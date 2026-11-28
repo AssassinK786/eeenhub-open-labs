@@ -11,6 +11,7 @@ import {
   EyeOff,
   FileText,
   FolderOpen,
+  Github,
   Grid,
   HelpCircle,
   Layers,
@@ -58,6 +59,7 @@ import {
   resolveEmCanvasColors,
   VLSI_THEME_FALLBACK_KEY,
 } from './data/themes';
+import { emWorkerClient, EmProgressState } from './engine/emWorkerClient';
 import { ProjectJsonBundle } from './engine/exporters';
 import { C0, Fdtd2DSolver } from './engine/fdtd2d';
 import { computeNtffRadiationPattern } from './engine/ntff';
@@ -86,6 +88,8 @@ import {
 } from './types/em';
 
 const clone = <T,>(obj: T): T => JSON.parse(JSON.stringify(obj));
+const EM_SPLASH_SEEN_KEY = 'em-studio-splash-seen-v1.2.1';
+const GITHUB_REPO_URL = 'https://github.com/baykalsarioglu/eeenhub-open-labs';
 
 export default function App() {
   const initialPreset = EM_PRESETS[0]; // ESP32 2.4 GHz PCB Inverted-F Antenna (instant relatable WoW!)
@@ -182,6 +186,13 @@ export default function App() {
   // Measured RF Results
   const [vna, setVna] = useState<VnaSweepResult | null>(null);
   const [isSweepingVna, setIsSweepingVna] = useState(false);
+  const [vnaProgress, setVnaProgress] = useState<EmProgressState>({
+    active: false,
+    pct: 0,
+    stageEn: '',
+    stageTr: '',
+  });
+  const [rendererLabel, setRendererLabel] = useState<string>('WebGL2 GPU');
   const [radiation, setRadiation] = useState<RadiationPatternResult | null>(null);
   const [probeHistories, setProbeHistories] = useState<ProbeHistory[]>([]);
   const [result3D, setResult3D] = useState<Fdtd3DResult | null>(null);
@@ -193,7 +204,21 @@ export default function App() {
   const [showSweepModal, setShowSweepModal] = useState(false);
   const [showPcbImportModal, setShowPcbImportModal] = useState(false);
   const [showReportModal, setShowReportModal] = useState(false);
-  const [showWelcomeModal, setShowWelcomeModal] = useState(false);
+  const [showWelcomeModal, setShowWelcomeModal] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(EM_SPLASH_SEEN_KEY) !== '1';
+    } catch {
+      return true;
+    }
+  });
+  const closeWelcomeModal = useCallback(() => {
+    setShowWelcomeModal(false);
+    try {
+      localStorage.setItem(EM_SPLASH_SEEN_KEY, '1');
+    } catch {
+      /* ignore */
+    }
+  }, []);
   const [textbookMode, setTextbookMode] = useState<'docked' | 'full'>('docked');
   const [textbookChapterIdx, setTextbookChapterIdx] = useState(0);
 
@@ -207,6 +232,8 @@ export default function App() {
   const solverRef = useRef<Fdtd2DSolver | null>(null);
   const canvasExportRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const vnaJobIdRef = useRef<number>(0);
+  const autoVnaTimerRef = useRef<number | null>(null);
   const isLight = theme === 'light';
 
   // Sync language preference with EEENHUB ecosystem
@@ -219,20 +246,64 @@ export default function App() {
     }
   };
 
-  // Trigger calibrated 2D VNA S-parameter sweep
+  // Trigger calibrated 2D VNA S-parameter sweep in background Web Worker with live % progress
   const triggerVnaSweep = useCallback(
     (dom = domain, st = stackup, sh = shapes, pts = ports) => {
+      if (autoVnaTimerRef.current !== null) {
+        window.clearTimeout(autoVnaTimerRef.current);
+        autoVnaTimerRef.current = null;
+      }
       setIsSweepingVna(true);
-      setTimeout(() => {
-        try {
-          const res = runVnaSweep2D(dom, st, sh, pts, 121, 640);
-          setVna(res);
-        } finally {
-          setIsSweepingVna(false);
-        }
-      }, 20);
+      setVnaProgress({
+        active: true,
+        pct: 4,
+        stageEn: 'VNA Broadband Sweep...',
+        stageTr: 'VNA Genişbant Tarama...',
+      });
+      try {
+        const { jobId, promise } = emWorkerClient.runVna(dom, st, sh, pts, 121, 640, (p) => {
+          if (vnaJobIdRef.current === jobId) {
+            setVnaProgress(p);
+          }
+        });
+        vnaJobIdRef.current = jobId;
+        promise
+          .then((res) => {
+            if (vnaJobIdRef.current !== jobId) return;
+            setVna(res);
+          })
+          .catch(() => {
+            if (vnaJobIdRef.current !== jobId) return;
+            const res = runVnaSweep2D(dom, st, sh, pts, 121, 640);
+            setVna(res);
+          })
+          .finally(() => {
+            if (vnaJobIdRef.current !== jobId) return;
+            setIsSweepingVna(false);
+            setVnaProgress({ active: false, pct: 100, stageEn: '', stageTr: '' });
+          });
+      } catch {
+        const res = runVnaSweep2D(dom, st, sh, pts, 121, 640);
+        setVna(res);
+        setIsSweepingVna(false);
+        setVnaProgress({ active: false, pct: 100, stageEn: '', stageTr: '' });
+      }
     },
     [domain, stackup, shapes, ports]
+  );
+
+  // Debounced auto-VNA sweep after interactive geometry / port / stackup edits
+  const scheduleAutoVna = useCallback(
+    (dom: SimDomain, st: SubstrateStackup, sh: EmShape[], pts: EmPort[]) => {
+      if (autoVnaTimerRef.current !== null) {
+        window.clearTimeout(autoVnaTimerRef.current);
+      }
+      autoVnaTimerRef.current = window.setTimeout(() => {
+        autoVnaTimerRef.current = null;
+        triggerVnaSweep(dom, st, sh, pts);
+      }, 240);
+    },
+    [triggerVnaSweep]
   );
 
   // Rebuild FDTD 2D solver whenever domain / stackup / shapes / ports / probes / ntffBox changes
@@ -425,11 +496,11 @@ export default function App() {
       setShapes(next);
       setSelectedShapeId(shape.id);
       setResult3D(null);
-      if (solverRef.current) {
-        solverRef.current.rasterizeMaterials(stackup, next);
-      }
+      // Auto-reset FDTD fields & schedule VNA recalculation so the user never needs manual Reset!
+      rebuildSolver(domain, stackup, next, ports, probes, ntffBox, 75);
+      scheduleAutoVna(domain, stackup, next, ports);
     },
-    [shapes, stackup]
+    [shapes, domain, stackup, ports, probes, ntffBox, rebuildSolver, scheduleAutoVna]
   );
 
   const handleUpdateShape = useCallback(
@@ -438,11 +509,16 @@ export default function App() {
       const next = shapes.map((s) => (s.id === id ? { ...s, ...patch } : s));
       setShapes(next);
       setResult3D(null);
-      if (solverRef.current) {
+      if (commitHistory) {
+        // Committed move / resize / material change -> clean auto-reset + VNA update!
+        rebuildSolver(domain, stackup, next, ports, probes, ntffBox, 75);
+        scheduleAutoVna(domain, stackup, next, ports);
+      } else if (solverRef.current) {
+        // Live drag preview: fast in-place material re-rasterization
         solverRef.current.rasterizeMaterials(stackup, next);
       }
     },
-    [shapes, stackup]
+    [shapes, domain, stackup, ports, probes, ntffBox, rebuildSolver, scheduleAutoVna]
   );
 
   const handleDeleteShape = useCallback(
@@ -452,11 +528,10 @@ export default function App() {
       setShapes(next);
       if (selectedShapeId === id) setSelectedShapeId(null);
       setResult3D(null);
-      if (solverRef.current) {
-        solverRef.current.rasterizeMaterials(stackup, next);
-      }
+      rebuildSolver(domain, stackup, next, ports, probes, ntffBox, 75);
+      scheduleAutoVna(domain, stackup, next, ports);
     },
-    [shapes, selectedShapeId, stackup]
+    [shapes, selectedShapeId, domain, stackup, ports, probes, ntffBox, rebuildSolver, scheduleAutoVna]
   );
 
   const handleUndo = useCallback(() => {
@@ -465,8 +540,10 @@ export default function App() {
     setFuture((f) => [clone(shapes), ...f]);
     setHistory((h) => h.slice(0, -1));
     setShapes(prev);
-    if (solverRef.current) solverRef.current.rasterizeMaterials(stackup, prev);
-  }, [history, shapes, stackup]);
+    setResult3D(null);
+    rebuildSolver(domain, stackup, prev, ports, probes, ntffBox, 75);
+    scheduleAutoVna(domain, stackup, prev, ports);
+  }, [history, shapes, domain, stackup, ports, probes, ntffBox, rebuildSolver, scheduleAutoVna]);
 
   const handleRedo = useCallback(() => {
     if (future.length === 0) return;
@@ -474,25 +551,31 @@ export default function App() {
     setHistory((h) => [...h, clone(shapes)]);
     setFuture((f) => f.slice(1));
     setShapes(next);
-    if (solverRef.current) solverRef.current.rasterizeMaterials(stackup, next);
-  }, [future, shapes, stackup]);
+    setResult3D(null);
+    rebuildSolver(domain, stackup, next, ports, probes, ntffBox, 75);
+    scheduleAutoVna(domain, stackup, next, ports);
+  }, [future, shapes, domain, stackup, ports, probes, ntffBox, rebuildSolver, scheduleAutoVna]);
 
   const handleAddPort = useCallback(
     (port: EmPort) => {
       const next = [...ports, port];
       setPorts(next);
-      if (solverRef.current) solverRef.current.setPorts(next);
+      setResult3D(null);
+      rebuildSolver(domain, stackup, shapes, next, probes, ntffBox, 75);
+      scheduleAutoVna(domain, stackup, shapes, next);
     },
-    [ports]
+    [ports, domain, stackup, shapes, probes, ntffBox, rebuildSolver, scheduleAutoVna]
   );
 
   const handleUpdatePort = useCallback(
     (id: string, patch: Partial<EmPort>) => {
       const next = ports.map((p) => (p.id === id ? { ...p, ...patch } : p));
       setPorts(next);
-      if (solverRef.current) solverRef.current.setPorts(next);
+      setResult3D(null);
+      rebuildSolver(domain, stackup, shapes, next, probes, ntffBox, 75);
+      scheduleAutoVna(domain, stackup, shapes, next);
     },
-    [ports]
+    [ports, domain, stackup, shapes, probes, ntffBox, rebuildSolver, scheduleAutoVna]
   );
 
   const handleDeletePort = useCallback(
@@ -500,9 +583,11 @@ export default function App() {
       if (ports.length <= 1) return;
       const next = ports.filter((p) => p.id !== id);
       setPorts(next);
-      if (solverRef.current) solverRef.current.setPorts(next);
+      setResult3D(null);
+      rebuildSolver(domain, stackup, shapes, next, probes, ntffBox, 75);
+      scheduleAutoVna(domain, stackup, shapes, next);
     },
-    [ports]
+    [ports, domain, stackup, shapes, probes, ntffBox, rebuildSolver, scheduleAutoVna]
   );
 
   const handleLaunchBlankPcb = useCallback(() => {
@@ -750,10 +835,7 @@ export default function App() {
           );
           setShapes(nextShapes);
           setResult3D(null);
-          if (solverRef.current) {
-            solverRef.current.rasterizeMaterials(stackup, nextShapes);
-            solverRef.current.setFrequencyGHz(domain.freqGHz);
-          }
+          rebuildSolver(domain, stackup, nextShapes, ports, probes, ntffBox, 75);
           setIsRunning(true);
           triggerVnaSweep(domain, stackup, nextShapes, ports);
         }
@@ -866,14 +948,16 @@ export default function App() {
             <span className="w-2.5 h-2.5 bg-[#8c1515] inline-block flex-shrink-0" />
             <span>EM STUDIO</span>
             <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-500 font-bold">
-              v1.2
+              v1.2.1
             </span>
           </div>
           <span className="hidden 2xl:inline-block h-4 w-[1px] bg-slate-500/30" />
           <div className="hidden 2xl:flex items-center gap-1.5 text-[11px] font-mono opacity-75 whitespace-nowrap">
             <a href="../" className="hover:text-sky-400 transition">EEENHUB</a>
             <span>/</span>
-            <a href="../vlsi/" className="hover:text-sky-400 transition">VLSI Studio</a>
+            <a href="../vlsi/" className="hover:text-sky-400 transition">VLSI</a>
+            <span>/</span>
+            <a href="../fem/" className="hover:text-sky-400 transition">FEM</a>
           </div>
         </div>
 
@@ -1405,7 +1489,8 @@ export default function App() {
                     onChange={(e) => {
                       const nextSt = { ...stackup, enabled: e.target.checked, hasGroundPlane: e.target.checked };
                       setStackup(nextSt);
-                      rebuildSolver(domain, nextSt, shapes, ports, probes, ntffBox, 60);
+                      rebuildSolver(domain, nextSt, shapes, ports, probes, ntffBox, 75);
+                      scheduleAutoVna(domain, nextSt, shapes, ports);
                     }}
                     className="accent-sky-500 cursor-pointer"
                   />
@@ -1417,7 +1502,8 @@ export default function App() {
                       onChange={(e) => {
                         const nextSt = { ...stackup, materialId: e.target.value as MaterialId };
                         setStackup(nextSt);
-                        rebuildSolver(domain, nextSt, shapes, ports, probes, ntffBox, 60);
+                        rebuildSolver(domain, nextSt, shapes, ports, probes, ntffBox, 75);
+                        scheduleAutoVna(domain, nextSt, shapes, ports);
                       }}
                       className={`w-full px-1.5 py-1 rounded border font-mono text-[10.5px] ${isLight ? 'bg-white border-slate-300' : 'bg-slate-950 border-slate-700'}`}
                     >
@@ -1522,7 +1608,8 @@ export default function App() {
                       onChange={(e) => {
                         const nextDom = { ...domain, polarization: e.target.value as 'TMz' | 'TEz' };
                         setDomain(nextDom);
-                        rebuildSolver(nextDom, stackup, shapes, ports, probes, ntffBox, 60);
+                        rebuildSolver(nextDom, stackup, shapes, ports, probes, ntffBox, 75);
+                        scheduleAutoVna(nextDom, stackup, shapes, ports);
                       }}
                       className={`w-full px-1.5 py-1 rounded border font-mono text-[11px] ${isLight ? 'bg-white border-slate-300' : 'bg-slate-950 border-slate-700'}`}
                     >
@@ -1537,7 +1624,8 @@ export default function App() {
                       onChange={(e) => {
                         const nextDom = { ...domain, boundary: e.target.value as 'CPML' | 'PEC' | 'PMC' };
                         setDomain(nextDom);
-                        rebuildSolver(nextDom, stackup, shapes, ports, probes, ntffBox, 60);
+                        rebuildSolver(nextDom, stackup, shapes, ports, probes, ntffBox, 75);
+                        scheduleAutoVna(nextDom, stackup, shapes, ports);
                       }}
                       className={`w-full px-1.5 py-1 rounded border font-mono text-[11px] ${isLight ? 'bg-white border-slate-300' : 'bg-slate-950 border-slate-700'}`}
                     >
@@ -1758,27 +1846,9 @@ export default function App() {
             onAddProbe={handleAddProbe}
             onSteeringChange={handleSteeringChange}
             canvasExportRef={canvasExportRef}
+            vnaProgress={vnaProgress}
+            onRendererReady={setRendererLabel}
           />
-
-          {/* Status Footer Strip */}
-          <footer
-            className={`h-7 px-3 border-t flex items-center justify-between gap-4 text-[10.5px] font-mono flex-shrink-0 ${
-              isLight ? 'bg-white border-slate-300 text-slate-600' : 'bg-slate-900 border-slate-800 text-slate-400'
-            }`}
-          >
-            <div className="flex items-center gap-3 min-w-0 truncate">
-              <span className="font-bold text-sky-500 truncate">{projectTitle}</span>
-              <span className="flex-shrink-0">λ₀ = {lambda0Mm.toFixed(1)} mm</span>
-              <span className="flex-shrink-0">Δx = {(domain.widthMm / domain.nx).toFixed(2)} mm</span>
-            </div>
-            <div className="flex items-center gap-3 flex-shrink-0 pl-2 border-l border-slate-500/25">
-              <span>Step {simInfo.step}</span>
-              <span>t = {simInfo.timeNs.toFixed(2)} ns</span>
-              <span className="text-emerald-500 font-semibold">
-                {isRunning ? '● LIVE 60 FPS' : '❚❚ PAUSED'}
-              </span>
-            </div>
-          </footer>
         </main>
 
         {/* 4. Right RF Instrument & Live Side-by-Side Textbook Dock */}
@@ -1901,6 +1971,41 @@ export default function App() {
         </aside>
       </div>
 
+      {/* Unified Full-Width EEENHUB Status Footer Strip (zero clipping at 1440px!) */}
+      <footer
+        className={`h-7 px-3 border-t flex items-center justify-between gap-3 text-[10.5px] font-mono flex-shrink-0 ${
+          isLight ? 'bg-white border-slate-300 text-slate-600' : 'bg-slate-900 border-slate-800 text-slate-400'
+        }`}
+      >
+        <div className="flex items-center gap-3 min-w-0 overflow-hidden">
+          <span className="font-bold text-sky-500 truncate max-w-[290px]">{projectTitle}</span>
+          <span className="flex-shrink-0">λ₀={lambda0Mm.toFixed(1)}mm</span>
+          <span className="flex-shrink-0 hidden md:inline">Δx={(domain.widthMm / domain.nx).toFixed(2)}mm</span>
+          <span className="flex-shrink-0">Step {simInfo.step}</span>
+          <span className="text-emerald-500 font-semibold flex-shrink-0">
+            {isRunning ? '● LIVE' : '❚❚ PAUSED'}
+          </span>
+          <span className="px-1.5 py-0.2 rounded bg-sky-500/15 border border-sky-500/30 text-sky-400 font-bold flex-shrink-0">
+            {rendererLabel}
+          </span>
+        </div>
+        <div className="flex items-center gap-2.5 flex-shrink-0 pl-2 border-l border-slate-500/25 whitespace-nowrap">
+          <span className="opacity-85 hidden lg:inline">
+            EEENHUB Open Web Labs · Istanbul Bilgi University · Apache-2.0
+          </span>
+          <a
+            href={GITHUB_REPO_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="flex items-center gap-1 text-sky-400 hover:underline font-bold"
+            title="EEENHUB Open Labs on GitHub"
+          >
+            <Github className="w-3 h-3" />
+            GitHub
+          </a>
+        </div>
+      </footer>
+
       {/* =====================================================================
           PROFESSIONAL ENGINEERING MODALS
           ===================================================================== */}
@@ -1945,12 +2050,6 @@ export default function App() {
         lang={lang}
         onApplyOptimizedShape={(shapeId, patch) => {
           handleUpdateShape(shapeId, patch, true);
-          triggerVnaSweep(
-            domain,
-            stackup,
-            shapes.map((s) => (s.id === shapeId ? { ...s, ...patch } : s)),
-            ports
-          );
         }}
       />
 
@@ -2000,7 +2099,7 @@ export default function App() {
 
       <WelcomeModal
         isOpen={showWelcomeModal}
-        onClose={() => setShowWelcomeModal(false)}
+        onClose={closeWelcomeModal}
         onPickPreset={loadPreset}
         onOpenTextbook={(ch = 0) => {
           setTextbookChapterIdx(ch);

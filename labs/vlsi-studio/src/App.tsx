@@ -66,6 +66,7 @@ import {
   AppThemeId,
   CANVAS_MODE_STORAGE_KEY,
   CanvasSurfaceMode,
+  EEENHUB_SUITE_THEME_KEY,
   resolveCanvasColors,
   THEME_STORAGE_KEY,
 } from './data/themes';
@@ -149,11 +150,16 @@ import {
   Waypoints,
   Settings,
   BookOpen,
+  Github,
+  Moon,
   Radio,
+  Sun,
   X,
 } from 'lucide-react';
 
 const EM_STUDIO_PROMO_SEEN_KEY = 'vlsi-studio-seen-em-promo-v1';
+const VLSI_SPLASH_SEEN_KEY = 'vlsi-studio-splash-seen-v1.6.1';
+const GITHUB_REPO_URL = 'https://github.com/baykalsarioglu/eeenhub-open-labs';
 
 interface HistorySnapshot {
   boxes: LayoutBox[];
@@ -223,7 +229,7 @@ export function App() {
       if (typeof window !== 'undefined' && window.location.hash.includes('vlsi=')) {
         return false;
       }
-      return localStorage.getItem('vlsi-studio-hide-welcome') !== '1';
+      return localStorage.getItem(VLSI_SPLASH_SEEN_KEY) !== '1';
     } catch {
       return true;
     }
@@ -239,16 +245,23 @@ export function App() {
     nonce: number;
   } | null>(null);
 
-  // Layer-Safe Studio & Developer Color Theme + Canvas Contrast Guard
+  // Layer-Safe Studio & Developer Color Theme + Canvas Contrast Guard (synced across EEENHUB Suite!)
   const [themeId, setThemeId] = useState<AppThemeId>(() => {
     try {
-      const saved = localStorage.getItem(THEME_STORAGE_KEY) as AppThemeId | null;
+      const saved = (localStorage.getItem(EEENHUB_SUITE_THEME_KEY) ||
+        localStorage.getItem(THEME_STORAGE_KEY)) as AppThemeId | null;
       if (saved && APP_THEMES.some((t) => t.id === saved)) return saved;
     } catch {
       // ignore
     }
     return 'midnight';
   });
+  const lastDarkThemeRef = useRef<AppThemeId>(themeId === 'light-paper' ? 'midnight' : themeId);
+  useEffect(() => {
+    if (themeId !== 'light-paper') {
+      lastDarkThemeRef.current = themeId;
+    }
+  }, [themeId]);
   const [canvasMode, setCanvasMode] = useState<CanvasSurfaceMode>(() => {
     try {
       const saved = localStorage.getItem(CANVAS_MODE_STORAGE_KEY) as CanvasSurfaceMode | null;
@@ -260,7 +273,7 @@ export function App() {
   });
   const [showWelcomeOnStartup, setShowWelcomeOnStartup] = useState<boolean>(() => {
     try {
-      return localStorage.getItem('vlsi-studio-hide-welcome') !== '1';
+      return localStorage.getItem(VLSI_SPLASH_SEEN_KEY) !== '1';
     } catch {
       return true;
     }
@@ -270,6 +283,7 @@ export function App() {
     document.documentElement.setAttribute('data-theme', themeId);
     try {
       localStorage.setItem(THEME_STORAGE_KEY, themeId);
+      localStorage.setItem(EEENHUB_SUITE_THEME_KEY, themeId);
     } catch {
       // ignore
     }
@@ -375,8 +389,10 @@ export function App() {
     try {
       localStorage.setItem(SEEN_VERSION_STORAGE_KEY, APP_VERSION);
       if (dontShowAgain) {
+        localStorage.setItem(VLSI_SPLASH_SEEN_KEY, '1');
         localStorage.setItem('vlsi-studio-hide-welcome', '1');
       } else {
+        localStorage.removeItem(VLSI_SPLASH_SEEN_KEY);
         localStorage.removeItem('vlsi-studio-hide-welcome');
       }
     } catch {
@@ -388,8 +404,10 @@ export function App() {
     setShowWelcomeOnStartup(showOnStartup);
     try {
       if (showOnStartup) {
+        localStorage.removeItem(VLSI_SPLASH_SEEN_KEY);
         localStorage.removeItem('vlsi-studio-hide-welcome');
       } else {
+        localStorage.setItem(VLSI_SPLASH_SEEN_KEY, '1');
         localStorage.setItem('vlsi-studio-hide-welcome', '1');
       }
     } catch {
@@ -1914,25 +1932,25 @@ export function App() {
 
       {/* ==================== TOP HEADER & TOOLBAR ==================== */}
       <header
-        className={`min-h-12 px-2.5 py-1.5 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-1.5 shrink-0 relative z-30 ${
+        className={`min-h-12 px-2 py-1.5 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-1 shrink-0 relative z-30 ${
           isClean ? 'overflow-visible' : 'overflow-x-auto'
         }`}
       >
         {/* Left: Brand & Example Selector */}
-        <div className="flex items-center gap-2 shrink-0">
-          <div className="flex items-center gap-2 shrink-0">
-            <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-sky-500 to-indigo-600 flex items-center justify-center shadow-md shadow-sky-900/40 shrink-0">
-              <Cpu className="w-4 h-4 text-white" />
+        <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
+            <div className="w-6.5 h-6.5 rounded-lg bg-gradient-to-br from-sky-500 to-indigo-600 flex items-center justify-center shadow-md shadow-sky-900/40 shrink-0">
+              <Cpu className="w-3.5 h-3.5 text-white" />
             </div>
             <div>
-              <div className="flex items-center gap-1.5">
-                <span className="font-bold text-xs xl:text-sm tracking-tight text-white whitespace-nowrap">
+              <div className="flex items-center gap-1">
+                <span className="font-bold text-xs tracking-tight text-white whitespace-nowrap">
                   VLSI Studio
                 </span>
                 <button
                   type="button"
                   onClick={openWhatsNew}
-                  className="relative inline-flex items-center gap-1 text-[9px] px-1.5 py-0.5 rounded bg-fuchsia-500/20 hover:bg-fuchsia-500/35 text-fuchsia-300 border border-fuchsia-500/40 font-semibold font-mono transition cursor-pointer"
+                  className="relative inline-flex items-center gap-1 text-[9px] px-1 py-0.5 rounded bg-fuchsia-500/20 hover:bg-fuchsia-500/35 text-fuchsia-300 border border-fuchsia-500/40 font-semibold font-mono transition cursor-pointer"
                   title={
                     lang === 'en'
                       ? `What's New in v${APP_VERSION}`
@@ -1970,7 +1988,7 @@ export function App() {
             <select
               value={currentExampleId}
               onChange={(e) => handleLoadExample(e.target.value)}
-              className="bg-slate-800 border border-slate-700 hover:border-slate-600 rounded-lg px-2 py-1 text-[11px] text-slate-100 font-medium focus:outline-none focus:border-sky-500 max-w-[140px] xl:max-w-[175px] truncate"
+              className="bg-slate-800 border border-slate-700 hover:border-slate-600 rounded-lg px-1.5 py-1 text-[11px] text-slate-100 font-medium focus:outline-none focus:border-sky-500 max-w-[125px] xl:max-w-[138px] 2xl:max-w-[175px] truncate"
             >
               {(
                 [
@@ -2209,7 +2227,7 @@ export function App() {
                 ? 'Open Full-Screen Schematic Composer (Draw MOSFET/R/C/Source Schematics, ERC & Push to Layout)'
                 : 'Tam Ekran Şema Editörünü Aç (MOSFET/R/C/Kaynak Şema Çizimi, ERC ve Layout’a Aktarım)'
             }
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-bold bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/45 whitespace-nowrap transition"
+            className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-bold bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/45 whitespace-nowrap transition"
           >
             <Waypoints className="w-3.5 h-3.5 shrink-0" />
             <span>{lang === 'en' ? 'Schematic' : 'Şema'}</span>
@@ -2220,7 +2238,7 @@ export function App() {
             <div ref={buildMenuRef} className="relative">
               <button
                 onClick={() => setIsBuildMenuOpen((v) => !v)}
-                className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition ${
+                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition ${
                   isBuildMenuOpen || placingCell
                     ? 'bg-sky-600 border-sky-400 text-white shadow'
                     : 'bg-slate-800/90 hover:bg-slate-700 border-slate-700 text-slate-100'
@@ -2387,10 +2405,10 @@ export function App() {
                 ? 'View Real JEDEC IC Packages (QFN-16/32/64, SOIC-8, DIP-16, TQFP-44), Bond Pads, ESD & Wirebonds'
                 : 'Gerçek JEDEC Entegre Paketleri (QFN-16/32/64, SOIC-8, DIP-16, TQFP-44), ESD ve Altın Teller'
             }
-            className="flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-slate-800/90 hover:bg-amber-600 text-amber-300 hover:text-white border border-slate-700 hover:border-amber-400 whitespace-nowrap transition"
+            className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold bg-slate-800/90 hover:bg-amber-600 text-amber-300 hover:text-white border border-slate-700 hover:border-amber-400 whitespace-nowrap transition"
           >
             <Cpu className="w-3.5 h-3.5 shrink-0" />
-            <span>{lang === 'en' ? 'Full Chip' : 'Tam Çip'}</span>
+            <span>{lang === 'en' ? 'Chip' : 'Çip'}</span>
           </button>
 
           <button
@@ -2400,25 +2418,25 @@ export function App() {
                 ? 'Open Interactive VLSI 101 → Tape-Out Side-by-Side Textbook (8 Chapters)'
                 : 'Etkileşimli VLSI 101 → Tape-Out Yan Yana Ders Kitabını Aç (8 Bölüm)'
             }
-            className={`flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-bold border whitespace-nowrap transition ${
+            className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-bold border whitespace-nowrap transition ${
               isTextbookOpen
                 ? 'bg-rose-600 text-white border-rose-400 shadow'
                 : 'bg-rose-950/75 hover:bg-rose-600 text-rose-200 hover:text-white border-rose-500/50'
             }`}
           >
             <BookOpen className="w-3.5 h-3.5 shrink-0" />
-            <span>{lang === 'en' ? 'Textbook' : 'Kitap'}</span>
+            <span>{lang === 'en' ? 'Book' : 'Kitap'}</span>
           </button>
         </div>
 
         {/* Right: Clean UI Grouped Menu OR Studio UI Full Controls + UI Mode Switcher */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
           {isClean ? (
             /* ---- CLEAN UI MODE: Unified File & Tools Dropdown ---- */
             <div ref={fileMenuRef} className="relative">
               <button
                 onClick={() => setIsFileMenuOpen((v) => !v)}
-                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition whitespace-nowrap ${
+                className={`flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold transition whitespace-nowrap ${
                   isFileMenuOpen
                     ? 'bg-sky-600 border-sky-400 text-white'
                     : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-100'
@@ -2608,6 +2626,18 @@ export function App() {
                     <span className="text-[10px] font-mono opacity-80">↗</span>
                   </a>
                   <a
+                    href="../fem/"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => setIsFileMenuOpen(false)}
+                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center justify-between gap-2 text-emerald-300 font-semibold"
+                  >
+                    <span className="whitespace-nowrap">
+                      {lang === 'en' ? 'FEM Studio (2D/3D Multiphysics)' : 'FEM Studio (2B/3B Çoklu Fizik)'}
+                    </span>
+                    <span className="text-[10px] font-mono opacity-80">↗</span>
+                  </a>
+                  <a
                     href="../"
                     target="_blank"
                     rel="noopener noreferrer"
@@ -2693,7 +2723,7 @@ export function App() {
             className="flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 border border-amber-500/45 text-[11px] font-bold text-amber-200 whitespace-nowrap shrink-0 transition"
           >
             <Share2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span className="hidden lg:inline">{lang === 'en' ? 'Share' : 'Paylaş'}</span>
+            <span className="hidden 2xl:inline">{lang === 'en' ? 'Share' : 'Paylaş'}</span>
           </button>
 
           {/* Collapsible Right Inspector Toggle */}
@@ -2722,6 +2752,26 @@ export function App() {
               )}
             </button>
           )}
+
+          {/* Quick Light Paper / Dark Toggle (Synced across EEENHUB Suite!) */}
+          <button
+            type="button"
+            onClick={() =>
+              setThemeId((cur) => (cur === 'light-paper' ? lastDarkThemeRef.current : 'light-paper'))
+            }
+            className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 hover:text-white shrink-0 transition"
+            title={
+              lang === 'en'
+                ? 'Quick Light Paper / Dark Toggle'
+                : 'Hızlı Açık Kağıt / Koyu Tema Geçişi'
+            }
+          >
+            {themeId === 'light-paper' ? (
+              <Moon className="w-3.5 h-3.5 text-indigo-400" />
+            ) : (
+              <Sun className="w-3.5 h-3.5 text-amber-400" />
+            )}
+          </button>
 
           {/* Settings & Color Themes Button */}
           <button
@@ -3344,134 +3394,6 @@ export function App() {
               }}
             />
           )}
-
-          {/* Bottom Status Bar */}
-          <div className="h-8 px-3 bg-slate-900 border-t border-slate-800 flex items-center justify-between gap-2 text-[11px] text-slate-300 shrink-0 overflow-hidden">
-            <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
-              <span className="font-mono text-sky-400 font-semibold truncate">
-                {cursorPos.x}λ, {cursorPos.y}λ ({(cursorPos.x * tech.lambdaUm).toFixed(2)},{' '}
-                {(cursorPos.y * tech.lambdaUm).toFixed(2)}µm)
-              </span>
-              {!(isTextbookOpen && textbookViewMode === 'dock-right') && (
-                <>
-                  <span className="text-slate-600 shrink-0">|</span>
-                  <span className="truncate">
-                    <b className="text-white">
-                      {getLayerDisplayName(tech.layers[activeLayer], lang)}
-                    </b>
-                  </span>
-                </>
-              )}
-              {!isClean && (
-                <>
-                  <span className="text-slate-600 hidden 2xl:inline">|</span>
-                  <span className="hidden 2xl:inline text-slate-400 truncate">
-                    {lang === 'en' ? (
-                      <>
-                        Draw: <b>Click→Click</b> • <b>Right-Click</b>: Cancel | Pan: <b>Alt+Drag</b>
-                      </>
-                    ) : (
-                      <>
-                        Çizim: <b>Tık→Tık</b> • <b>Sağ-Tık</b>: İptal | Kaydır: <b>Alt+Sürükle</b>
-                      </>
-                    )}
-                  </span>
-                </>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              <span className="text-emerald-400 font-semibold whitespace-nowrap">
-                {extraction.mosfets.length} MOS
-              </span>
-              {(extraction.passives?.length ?? 0) > 0 && (
-                <span className="text-amber-300 font-semibold whitespace-nowrap">
-                  {extraction.passives!.length} R/C
-                </span>
-              )}
-              <span className="text-sky-400 font-semibold whitespace-nowrap">
-                {extraction.nets.length} {lang === 'en' ? 'Nets' : 'Düğ'}
-              </span>
-              <button
-                onClick={() => {
-                  setIsRightPanelOpen(true);
-                  setRightTab('drc');
-                }}
-                className={`flex items-center gap-1 px-2 py-0.5 rounded font-semibold ${
-                  extraction.drcViolations.length === 0
-                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                    : 'bg-red-500/20 text-red-300 border border-red-500/40 animate-pulse'
-                }`}
-              >
-                {extraction.drcViolations.length === 0 ? (
-                  <>
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>{lang === 'en' ? 'DRC: Clean (0)' : 'DRC: 0 Hata'}</span>
-                  </>
-                ) : (
-                  <>
-                    <AlertTriangle className="w-3.5 h-3.5" />
-                    <span>
-                      DRC: {extraction.drcViolations.length}{' '}
-                      {lang === 'en' ? 'Errors' : 'İhlal'}
-                    </span>
-                  </>
-                )}
-              </button>
-              <button
-                onClick={() => {
-                  setIsRightPanelOpen(true);
-                  setRightTab('lvs');
-                }}
-                className={`flex items-center gap-1 px-2 py-0.5 rounded font-semibold ${
-                  lvsReport.status === 'pass'
-                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                    : lvsReport.status === 'fail'
-                    ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                    : 'bg-slate-800 text-slate-400 border border-slate-700'
-                }`}
-                title={
-                  lang === 'en'
-                    ? 'Layout-vs-Schematic (LVS) & Schematic-Driven Layout (SDL) verification status'
-                    : 'Şema-Layout Karşılaştırma (LVS) ve SDL durumu'
-                }
-              >
-                <GitCompare className="w-3 h-3" />
-                <span>
-                  LVS:{' '}
-                  {lvsReport.status === 'pass'
-                    ? lang === 'en'
-                      ? 'Clean'
-                      : 'Temiz'
-                    : lvsReport.status === 'fail'
-                    ? `${lvsReport.matchedCount}/${lvsReport.refDeviceCount}`
-                    : '—'}
-                </span>
-              </button>
-              <span className="text-slate-600 hidden 2xl:inline">|</span>
-              <span className="hidden 2xl:inline text-[11px] text-slate-400 font-medium whitespace-nowrap">
-                VLSI Studio <span className="text-fuchsia-400 font-mono">v{APP_VERSION}</span>
-              </span>
-              {!(isTextbookOpen && textbookViewMode === 'dock-right') && (
-                <>
-                  <span className="text-slate-700 hidden xl:inline">·</span>
-                  <a
-                    href="../em/"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="hidden xl:inline text-[10.5px] font-semibold text-rose-300 hover:text-rose-200 whitespace-nowrap transition"
-                    title={
-                      lang === 'en'
-                        ? 'Open companion EEENHUB EM & RF Studio (2D/3D FDTD, Antennas & VNA) in a new tab'
-                        : 'Kardeş EEENHUB EM & RF Studio (2B/3B FDTD, Anten & VNA) laboratuvarını yeni sekmede aç'
-                    }
-                  >
-                    EM Studio ↗
-                  </a>
-                </>
-              )}
-            </div>
-          </div>
         </main>
 
         {/* ---------- SIDE-BY-SIDE VLSI TEXTBOOK (DOCKED RIGHT — KEEPS LAYER PALETTE + CANVAS VISIBLE!) ---------- */}
@@ -4288,6 +4210,115 @@ export function App() {
         )}
       </div>
 
+      {/* ==================== UNIFIED FULL-WIDTH EEENHUB STATUS FOOTER ==================== */}
+      <footer className="h-7 px-3 bg-slate-900 border-t border-slate-800 flex items-center justify-between gap-3 text-[10.5px] text-slate-300 shrink-0 overflow-hidden">
+        <div className="flex items-center gap-2 min-w-0 overflow-hidden">
+          <span className="font-mono text-sky-400 font-semibold whitespace-nowrap">
+            {cursorPos.x}λ, {cursorPos.y}λ ({(cursorPos.x * tech.lambdaUm).toFixed(2)},{' '}
+            {(cursorPos.y * tech.lambdaUm).toFixed(2)}µm)
+          </span>
+          <span className="text-slate-600 shrink-0">|</span>
+          <span className="truncate font-semibold text-white">
+            {getLayerDisplayName(tech.layers[activeLayer], lang)}
+          </span>
+          <span className="text-slate-600 shrink-0">|</span>
+          <span className="text-emerald-400 font-semibold whitespace-nowrap">
+            {extraction.mosfets.length} MOS
+          </span>
+          {(extraction.passives?.length ?? 0) > 0 && (
+            <span className="text-amber-300 font-semibold whitespace-nowrap">
+              {extraction.passives!.length} R/C
+            </span>
+          )}
+          <span className="text-sky-400 font-semibold whitespace-nowrap">
+            {extraction.nets.length} {lang === 'en' ? 'Nets' : 'Düğ'}
+          </span>
+          <button
+            onClick={() => {
+              setIsRightPanelOpen(true);
+              setRightTab('drc');
+            }}
+            className={`flex items-center gap-1 px-1.5 py-0.2 rounded font-semibold whitespace-nowrap cursor-pointer ${
+              extraction.drcViolations.length === 0
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                : 'bg-red-500/20 text-red-300 border border-red-500/40 animate-pulse'
+            }`}
+          >
+            {extraction.drcViolations.length === 0 ? (
+              <>
+                <CheckCircle2 className="w-3 h-3" />
+                <span>{lang === 'en' ? 'DRC: 0' : 'DRC: 0'}</span>
+              </>
+            ) : (
+              <>
+                <AlertTriangle className="w-3 h-3" />
+                <span>DRC: {extraction.drcViolations.length}</span>
+              </>
+            )}
+          </button>
+          <button
+            onClick={() => {
+              setIsRightPanelOpen(true);
+              setRightTab('lvs');
+            }}
+            className={`flex items-center gap-1 px-1.5 py-0.2 rounded font-semibold whitespace-nowrap cursor-pointer ${
+              lvsReport.status === 'pass'
+                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                : lvsReport.status === 'fail'
+                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                : 'bg-slate-800 text-slate-400 border border-slate-700'
+            }`}
+          >
+            <GitCompare className="w-3 h-3" />
+            <span>
+              LVS:{' '}
+              {lvsReport.status === 'pass'
+                ? lang === 'en'
+                  ? 'Clean'
+                  : 'Temiz'
+                : lvsReport.status === 'fail'
+                ? `${lvsReport.matchedCount}/${lvsReport.refDeviceCount}`
+                : '—'}
+            </span>
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2.5 shrink-0 font-mono whitespace-nowrap">
+          <span className="text-[10px] text-slate-400 hidden lg:inline">
+            EEENHUB Open Web Labs · Istanbul Bilgi University · Apache-2.0
+          </span>
+          <a
+            href={GITHUB_REPO_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 text-[10.5px] font-bold text-sky-400 hover:underline transition"
+            title="EEENHUB Open Labs on GitHub (Apache-2.0)"
+          >
+            <Github className="w-3 h-3" />
+            <span>GitHub</span>
+          </a>
+          <span className="text-slate-700 hidden xl:inline">·</span>
+          <a
+            href="../em/"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hidden xl:inline text-[10.5px] font-semibold text-rose-300 hover:text-rose-200 transition"
+            title="EEENHUB EM Studio (2D/3D FDTD)"
+          >
+            EM ↗
+          </a>
+          <a
+            href="../fem/"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="hidden xl:inline text-[10.5px] font-semibold text-emerald-300 hover:text-emerald-200 transition"
+            title="EEENHUB FEM Studio (2D/3D Multiphysics & MEMS)"
+          >
+            FEM ↗
+          </a>
+        </div>
+      </footer>
+
       {/* ==================== LABEL INPUT MODAL ==================== */}
       {pendingLabelCoord && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
@@ -4659,7 +4690,7 @@ export function App() {
                       {lang === 'en' ? 'We also have EM Studio!' : 'EM Studio’yu da Keşfedin!'}
                     </span>
                     <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/40 font-bold uppercase tracking-wide">
-                      v1.2
+                      v1.2.1
                     </span>
                   </div>
                   <p className="text-[10px] text-slate-400">

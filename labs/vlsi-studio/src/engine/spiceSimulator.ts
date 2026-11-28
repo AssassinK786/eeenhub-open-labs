@@ -98,11 +98,23 @@ export interface AnalogMnaOptions {
 export type StimulusKind =
   | 'clock'
   | 'invert_clock'
+  | 'unit_step'
+  | 'fall_step'
   | 'high'
   | 'low'
   | 'dc'
   | 'sine'
   | 'idc';
+
+export type TranIntegrationMethod = 'trapezoidal' | 'backward_euler';
+
+export interface TranProgressInfo {
+  pct: number;
+  timeNs: number;
+  durationNs: number;
+  step: number;
+  totalSteps: number;
+}
 
 export interface PinStimulusConfig {
   kind: StimulusKind;
@@ -116,6 +128,8 @@ export interface PinStimulusConfig {
   phaseDeg?: number;
   /** Constant DC current injected from VDD into this pin in uA (for 'idc') */
   currentUa?: number;
+  /** Step trigger delay in ns (for 'unit_step' and 'fall_step') */
+  stepDelayNs?: number;
 }
 
 export type AnalogCircuitKind =
@@ -157,6 +171,13 @@ export interface TranMetrics {
   vinP2pMv?: number;
   tranVoltageGain?: number | null;
   slewRateVPerUs?: number;
+  /** Miller gate-drain capacitive feedthrough overshoot above VDD (mV) */
+  overshootMv?: number;
+  /** Miller gate-drain capacitive feedthrough undershoot below 0V (mV) */
+  undershootMv?: number;
+  integrationMethod?: TranIntegrationMethod;
+  actualStepPs?: number;
+  totalSteps?: number;
 }
 
 export interface TranSimConfig {
@@ -166,9 +187,11 @@ export interface TranSimConfig {
   riseTimePs: number;
   loadCapFf: number;
   supplyVdd: number;
+  /** Integration method: 2nd-order Trapezoidal (SPICE default) or 1st-order Backward Euler */
+  integrationMethod?: TranIntegrationMethod;
   /** Legacy simple stimulus mode per input */
   inputModes?: Record<string, 'clock' | 'high' | 'low' | 'invert_clock'>;
-  /** Full analog/digital per-pin stimulus configurations (SIN, DC, IDC, PULSE, HIGH, LOW) */
+  /** Full analog/digital per-pin stimulus configurations (UNIT_STEP, FALL_STEP, SIN, DC, IDC, PULSE, HIGH, LOW) */
   pinStimuli?: Record<string, PinStimulusConfig>;
   /** Full-MNA analog options: floating R/C passives (e.g. Miller RZ/CC), IDC sources, feedback */
   mnaOpts?: AnalogMnaOptions;
@@ -1392,7 +1415,7 @@ function evalPulseWave(
 
 /**
  * Evaluates analog or digital pin voltage at time tNs from a full PinStimulusConfig
- * (supporting SIN(dcV, ampMv, freqMHz, phaseDeg), DC(dcV), PULSE, INV_PULSE, HIGH, LOW).
+ * (supporting UNIT_STEP u(t-td), FALL_STEP, SIN, DC, PULSE, INV_PULSE, HIGH, LOW).
  */
 function evalPinStimulusVoltage(
   tNs: number,
@@ -1400,7 +1423,8 @@ function evalPinStimulusVoltage(
   vdd: number,
   basePeriodNs: number,
   riseTimeNs: number,
-  cfg: PinStimulusConfig
+  cfg: PinStimulusConfig,
+  durationNs = 4.0
 ): number {
   if (cfg.kind === 'dc') {
     return Math.max(0, Math.min(vdd, cfg.dcV ?? vdd * 0.5));
@@ -1412,6 +1436,15 @@ function evalPinStimulusVoltage(
     const phaseRad = ((cfg.phaseDeg ?? 0) * Math.PI) / 180;
     const v = dcV + ampV * Math.sin(2 * Math.PI * freqMHz * 1e-3 * tNs + phaseRad);
     return Math.max(0, Math.min(vdd, v));
+  }
+  if (cfg.kind === 'unit_step' || cfg.kind === 'fall_step') {
+    const td = cfg.stepDelayNs ?? Math.max(0.05, Math.min(durationNs * 0.18, 0.35)) + inputIdx * Math.min(0.3, durationNs * 0.15);
+    const tr = Math.max(1e-4, riseTimeNs);
+    let frac = 0;
+    if (tNs <= td) frac = 0;
+    else if (tNs >= td + tr) frac = 1;
+    else frac = (tNs - td) / tr;
+    return cfg.kind === 'unit_step' ? vdd * frac : vdd * (1 - frac);
   }
   if (cfg.kind === 'high') return vdd;
   if (cfg.kind === 'low') return 0;
@@ -1425,17 +1458,25 @@ function evalPinStimulusVoltage(
   );
 }
 
-/**
- * Runs a physical Time-Domain Transient (.TRAN) SPICE simulation using Full-Matrix MNA
- * Backward-Euler implicit integration (for <= 48 free nodes, supporting floating R/C Miller
- * compensation, SIN/DC/IDC sources, and unity-gain feedback) and fast nodal relaxation for huge chips.
- */
-export function runSpiceTransient(
+interface FloatingCouplingCap {
+  nodeA: string;
+  nodeB: string;
+  cFarads: number;
+}
+
+interface TransientRunner {
+  totalSteps: number;
+  durationNs: number;
+  advanceSteps: (maxCount: number) => { done: boolean; step: number; timeNs: number };
+  finalize: () => TranSimResult;
+}
+
+function createTransientRunner(
   mosfets: ExtractedMosfet[],
   nets: ExtractedNet[],
   tech: TechFile,
   config: TranSimConfig
-): TranSimResult {
+): TransientRunner {
   const {
     durationNs,
     stepPs,
@@ -1443,6 +1484,7 @@ export function runSpiceTransient(
     riseTimePs,
     loadCapFf,
     supplyVdd: vdd,
+    integrationMethod = 'trapezoidal',
     inputModes = {},
     pinStimuli = {},
     mnaOpts,
@@ -1452,6 +1494,7 @@ export function runSpiceTransient(
 
   const nModel = parseModelCard(tech.models.nmos, false);
   const pModel = parseModelCard(tech.models.pmos, true);
+  const epsOx = 3.9 * 8.8541878e-12;
 
   const { inputNets, outputNets, internalNets, supplyNets, groundNets } =
     classifyCircuitNets(mosfets, nets);
@@ -1464,7 +1507,42 @@ export function runSpiceTransient(
     outputNets
   );
 
+  // Build true floating Miller Gate-Drain (Cgd) & Gate-Source (Cgs) coupling caps per MOSFET
+  // while subtracting those exact amounts from grounded nodeCapsFf to strictly conserve total capacitance!
+  const groundedCapsFf: Record<string, number> = { ...nodeCapsFf };
+  const floatingCaps: FloatingCouplingCap[] = [];
+
   const passives = mnaOpts?.passives ?? [];
+  for (const p of passives) {
+    if (p.kind === 'cap' && p.value > 0) {
+      floatingCaps.push({ nodeA: p.nodeA, nodeB: p.nodeB, cFarads: p.value });
+    }
+  }
+
+  for (const m of mosfets) {
+    const mdl = m.type === 'nmos' ? nModel : pModel;
+    const coxFPerM2 = epsOx / Math.max(1e-9, mdl.tox);
+    const wM = m.wUm * 1e-6;
+    const lM = m.lUm * 1e-6;
+    const cOxF = coxFPerM2 * wM * lM;
+    // Authentic Gate-Drain Miller overlap + channel partition capacitance (produces true Miller overshoot/undershoot!)
+    const cGdF = Math.max(0.15e-15, mdl.cgdo * wM + 0.18 * cOxF);
+    const cGsF = Math.max(0.15e-15, mdl.cgso * wM + 0.32 * cOxF);
+
+    if (m.gateNet !== m.drainNet) {
+      floatingCaps.push({ nodeA: m.gateNet, nodeB: m.drainNet, cFarads: cGdF });
+      const cGdFf = cGdF * 1e15;
+      groundedCapsFf[m.gateNet] = Math.max(0.5, (groundedCapsFf[m.gateNet] ?? 0.8) - cGdFf);
+      groundedCapsFf[m.drainNet] = Math.max(0.5, (groundedCapsFf[m.drainNet] ?? 0.8) - cGdFf);
+    }
+    if (m.gateNet !== m.sourceNet) {
+      floatingCaps.push({ nodeA: m.gateNet, nodeB: m.sourceNet, cFarads: cGsF });
+      const cGsFf = cGsF * 1e15;
+      groundedCapsFf[m.gateNet] = Math.max(0.5, (groundedCapsFf[m.gateNet] ?? 0.8) - cGsFf);
+      groundedCapsFf[m.sourceNet] = Math.max(0.5, (groundedCapsFf[m.sourceNet] ?? 0.8) - cGsFf);
+    }
+  }
+
   const externalVddLoads = mnaOpts?.externalVddLoads ?? [];
   const feedbackPair = mnaOpts?.feedbackPair ?? null;
 
@@ -1473,13 +1551,11 @@ export function runSpiceTransient(
   const voltageDrivenInputs: string[] = [];
   const currentSources: AnalogCurrentSource[] = [...(mnaOpts?.currentSources ?? [])];
 
-  // Collect all candidate stimulus pins (classified inputs + any explicitly configured pin)
   const stimulusPinList = Array.from(
     new Set([...inputNets, ...Object.keys(pinStimuli)])
   ).filter((nm) => nets.some((n) => n.name === nm));
 
   stimulusPinList.forEach((inName) => {
-    // If unity-gain feedback drives this input pin, release it from voltage source so MNA solves V_fb = V_out!
     if (feedbackPair && inName === feedbackPair.fbInNode) return;
     const explicit = pinStimuli[inName];
     const cfg: PinStimulusConfig = explicit
@@ -1498,7 +1574,7 @@ export function runSpiceTransient(
 
   // Determine initial input voltages at t = 0
   const initFixed: Record<string, number> = {};
-  const riseTimeNs = Math.max(0.01, riseTimePs * 1e-3);
+  const riseTimeNs = Math.max(0.002, riseTimePs * 1e-3);
 
   voltageDrivenInputs.forEach((inName, idx) => {
     initFixed[inName] = evalPinStimulusVoltage(
@@ -1507,7 +1583,8 @@ export function runSpiceTransient(
       vdd,
       basePeriodNs,
       riseTimeNs,
-      resolvedStimuli[inName]
+      resolvedStimuli[inName],
+      durationNs
     );
   });
 
@@ -1540,10 +1617,11 @@ export function runSpiceTransient(
     .filter((name) => !drivenSet.has(name));
 
   const totalSteps = Math.min(
-    1200,
-    Math.max(60, Math.round((durationNs * 1000) / Math.max(1, stepPs)))
+    2400,
+    Math.max(80, Math.round((durationNs * 1000) / Math.max(0.5, stepPs)))
   );
   const dtSec = Math.max(1e-13, (durationNs * 1e-9) / totalSteps);
+  const actualStepPs = Number(((dtSec * 1e12)).toFixed(2));
 
   const useFullMna = freeNodes.length > 0 && freeNodes.length <= 48;
   const N = freeNodes.length;
@@ -1552,11 +1630,20 @@ export function runSpiceTransient(
   const J = useFullMna ? new Float64Array(N * N) : null;
   const rhs = useFullMna ? new Float64Array(N) : null;
 
+  // Trapezoidal integration history currents (per grounded free node & per floating capacitor)
+  const prevGndCapI = new Float64Array(N);
+  const prevFloatCapI = new Float64Array(floatingCaps.length);
+
+  // Safety rail bounds wide enough to let true Miller overshoot (>VDD) & undershoot (<0V) resolve cleanly!
+  const vMinRail = -0.35 * vdd;
+  const vMaxRail = 1.35 * vdd;
+
   const points: TranTimePoint[] = [];
   let sumPowerUw = 0;
   let peakCurrentUa = 0;
+  let curStep = 0;
 
-  for (let step = 0; step <= totalSteps; step++) {
+  const runSingleStep = (step: number): number => {
     const tNs = Number(((step * durationNs) / totalSteps).toFixed(4));
     const prevV: Record<string, number> = { ...voltages };
 
@@ -1568,13 +1655,17 @@ export function runSpiceTransient(
         vdd,
         basePeriodNs,
         riseTimeNs,
-        resolvedStimuli[inName]
+        resolvedStimuli[inName],
+        durationNs
       );
     });
     for (const g of groundNets) voltages[g] = 0;
     for (const s of supplyNets) voltages[s] = vdd;
 
-    // Implicit Backward-Euler Newton-Raphson step
+    // Standard SPICE: use Backward Euler on step 1 to bootstrap, then 2nd-order Trapezoidal if selected!
+    const useTrap = integrationMethod === 'trapezoidal' && step >= 2;
+    const capFactor = useTrap ? 2.0 : 1.0;
+
     if (step > 0 && useFullMna && J && rhs) {
       const stampRes = (nA: string, nB: string, g: number) => {
         const va = voltages[nA] ?? 0;
@@ -1594,11 +1685,12 @@ export function runSpiceTransient(
         }
       };
 
-      const stampFloatCap = (nA: string, nB: string, cFarads: number) => {
-        const gC = cFarads / dtSec;
+      const stampFloatCap = (capIdx: number, nA: string, nB: string, cFarads: number) => {
+        const gC = (capFactor * cFarads) / dtSec;
         const dvNow = (voltages[nA] ?? 0) - (voltages[nB] ?? 0);
         const dvPrev = (prevV[nA] ?? 0) - (prevV[nB] ?? 0);
-        const iFlow = gC * (dvNow - dvPrev);
+        const iHist = useTrap ? prevFloatCapI[capIdx] : 0;
+        const iFlow = gC * (dvNow - dvPrev) - iHist;
         const iA = nodeIdx.get(nA);
         const iB = nodeIdx.get(nB);
         if (iA !== undefined) {
@@ -1620,13 +1712,14 @@ export function runSpiceTransient(
         // Grounded node capacitances + weak gmin
         for (let i = 0; i < N; i++) {
           const fn = freeNodes[i];
-          const cFarads = Math.max(0.8e-15, (nodeCapsFf[fn] ?? 2.0) * 1e-15);
-          const gCap = cFarads / dtSec;
-          rhs[i] -= gCap * (voltages[fn] - prevV[fn]);
+          const cFarads = Math.max(0.5e-15, (groundedCapsFf[fn] ?? 1.5) * 1e-15);
+          const gCap = (capFactor * cFarads) / dtSec;
+          const iHist = useTrap ? prevGndCapI[i] : 0;
+          rhs[i] -= gCap * (voltages[fn] - prevV[fn]) - iHist;
           J[i * N + i] += gCap + 1e-11;
         }
 
-        // MOSFET full 4-term Jacobian stamps
+        // MOSFET full 4-term DC Jacobian stamps
         for (const m of mosfets) {
           const ev = evaluateMosfetDevice(m, voltages, nModel, pModel, vdd);
           const iD = nodeIdx.get(ev.drainNode);
@@ -1661,13 +1754,17 @@ export function runSpiceTransient(
           }
         }
 
-        // Floating resistors & floating capacitors (e.g. Miller RZ + CC!)
+        // Floating resistors
         for (const p of passives) {
           if (p.kind === 'res' && p.value > 0) {
             stampRes(p.nodeA, p.nodeB, 1 / p.value);
-          } else if (p.kind === 'cap' && p.value > 0) {
-            stampFloatCap(p.nodeA, p.nodeB, p.value);
           }
+        }
+
+        // Floating capacitors (explicit Miller CC + physical MOSFET Cgd/Cgs overlap & channel coupling!)
+        for (let k = 0; k < floatingCaps.length; k++) {
+          const fc = floatingCaps[k];
+          stampFloatCap(k, fc.nodeA, fc.nodeB, fc.cFarads);
         }
 
         // External VDD load resistors
@@ -1699,19 +1796,34 @@ export function runSpiceTransient(
           if (!Number.isFinite(dV[i])) dV[i] = 0;
           maxRawStep = Math.max(maxRawStep, Math.abs(dV[i]));
         }
-        const scale = maxRawStep > 0.25 ? 0.25 / maxRawStep : 1.0;
+        const scale = maxRawStep > 0.35 ? 0.35 / maxRawStep : 1.0;
 
         let maxDelta = 0;
         for (let i = 0; i < N; i++) {
           const fn = freeNodes[i];
-          const nextV = Math.max(-0.08, Math.min(vdd + 0.08, voltages[fn] + dV[i] * scale));
+          const nextV = Math.max(vMinRail, Math.min(vMaxRail, voltages[fn] + dV[i] * scale));
           maxDelta = Math.max(maxDelta, Math.abs(nextV - voltages[fn]));
           voltages[fn] = nextV;
         }
         if (maxDelta < 1e-5) break;
       }
+
+      // Update capacitor companion history currents after Newton convergence (exact Trapezoidal state update)
+      for (let i = 0; i < N; i++) {
+        const fn = freeNodes[i];
+        const cFarads = Math.max(0.5e-15, (groundedCapsFf[fn] ?? 1.5) * 1e-15);
+        const gCap = (capFactor * cFarads) / dtSec;
+        prevGndCapI[i] = gCap * (voltages[fn] - prevV[fn]) - (useTrap ? prevGndCapI[i] : 0);
+      }
+      for (let k = 0; k < floatingCaps.length; k++) {
+        const fc = floatingCaps[k];
+        const gC = (capFactor * fc.cFarads) / dtSec;
+        const dvNow = (voltages[fc.nodeA] ?? 0) - (voltages[fc.nodeB] ?? 0);
+        const dvPrev = (prevV[fc.nodeA] ?? 0) - (prevV[fc.nodeB] ?? 0);
+        prevFloatCapI[k] = gC * (dvNow - dvPrev) - (useTrap ? prevFloatCapI[k] : 0);
+      }
     } else if (step > 0) {
-      // Fast O(N) Backward-Euler Nodal Relaxation for large digital chips (> 48 free nodes)
+      // Fast O(N) Nodal Relaxation for large digital chips (> 48 free nodes) with Miller input feedthrough!
       for (let nr = 0; nr < 14; nr++) {
         let maxDelta = 0;
         const netI: Record<string, number> = {};
@@ -1745,24 +1857,54 @@ export function runSpiceTransient(
           }
         }
 
-        for (const fn of freeNodes) {
-          const cFarads = Math.max(0.8e-15, (nodeCapsFf[fn] ?? 2.0) * 1e-15);
-          const gCap = cFarads / dtSec;
-          const residual = netI[fn] - gCap * (voltages[fn] - prevV[fn]);
+        // Stamp floating Miller Cgd/Cgs coupling currents into free nodes
+        for (let k = 0; k < floatingCaps.length; k++) {
+          const fc = floatingCaps[k];
+          const gC = (capFactor * fc.cFarads) / dtSec;
+          const dvNow = (voltages[fc.nodeA] ?? 0) - (voltages[fc.nodeB] ?? 0);
+          const dvPrev = (prevV[fc.nodeA] ?? 0) - (prevV[fc.nodeB] ?? 0);
+          const iFlow = gC * (dvNow - dvPrev) - (useTrap ? prevFloatCapI[k] : 0);
+          if (!drivenSet.has(fc.nodeA)) {
+            netI[fc.nodeA] -= iFlow;
+            netG[fc.nodeA] += gC;
+          }
+          if (!drivenSet.has(fc.nodeB)) {
+            netI[fc.nodeB] += iFlow;
+            netG[fc.nodeB] += gC;
+          }
+        }
+
+        for (let i = 0; i < N; i++) {
+          const fn = freeNodes[i];
+          const cFarads = Math.max(0.5e-15, (groundedCapsFf[fn] ?? 1.5) * 1e-15);
+          const gCap = (capFactor * cFarads) / dtSec;
+          const iHist = useTrap ? prevGndCapI[i] : 0;
+          const residual = netI[fn] - (gCap * (voltages[fn] - prevV[fn]) - iHist);
           const jacobian = gCap + netG[fn];
           let dv = residual / jacobian;
-          if (dv > 0.25) dv = 0.25;
-          if (dv < -0.25) dv = -0.25;
+          if (dv > 0.3) dv = 0.3;
+          if (dv < -0.3) dv = -0.3;
 
-          const nextV = Math.max(
-            -0.08,
-            Math.min(vdd + 0.08, voltages[fn] + dv)
-          );
+          const nextV = Math.max(vMinRail, Math.min(vMaxRail, voltages[fn] + dv));
           maxDelta = Math.max(maxDelta, Math.abs(nextV - voltages[fn]));
           voltages[fn] = nextV;
         }
 
         if (maxDelta < 1e-4) break;
+      }
+
+      for (let i = 0; i < N; i++) {
+        const fn = freeNodes[i];
+        const cFarads = Math.max(0.5e-15, (groundedCapsFf[fn] ?? 1.5) * 1e-15);
+        const gCap = (capFactor * cFarads) / dtSec;
+        prevGndCapI[i] = gCap * (voltages[fn] - prevV[fn]) - (useTrap ? prevGndCapI[i] : 0);
+      }
+      for (let k = 0; k < floatingCaps.length; k++) {
+        const fc = floatingCaps[k];
+        const gC = (capFactor * fc.cFarads) / dtSec;
+        const dvNow = (voltages[fc.nodeA] ?? 0) - (voltages[fc.nodeB] ?? 0);
+        const dvPrev = (prevV[fc.nodeA] ?? 0) - (prevV[fc.nodeB] ?? 0);
+        prevFloatCapI[k] = gC * (dvNow - dvPrev) - (useTrap ? prevFloatCapI[k] : 0);
       }
     }
 
@@ -1799,162 +1941,256 @@ export function runSpiceTransient(
       iddUa,
       powerUw,
     });
-  }
-
-  // Extract digital propagation delays (tpHL, tpLH, tr, tf) AND analog swing / gain / slew-rate!
-  const primaryIn =
-    primaryInputOverride ||
-    voltageDrivenInputs.find((n) => resolvedStimuli[n]?.kind === 'sine') ||
-    voltageDrivenInputs[0] ||
-    inputNets[0];
-  const primaryOut = primaryOutputOverride || outputNets[0];
-  const v50 = vdd * 0.5;
-  const v10 = vdd * 0.1;
-  const v90 = vdd * 0.9;
-
-  let tpHLPs: number | null = null;
-  let tpLHPs: number | null = null;
-  let trPs: number | null = null;
-  let tfPs: number | null = null;
-
-  let voutMinV = Infinity;
-  let voutMaxV = -Infinity;
-  let vinMinV = Infinity;
-  let vinMaxV = -Infinity;
-  let maxSlewVPerUs = 0;
-
-  if (primaryOut && points.length > 4) {
-    // Skip first 10% transient settling when measuring steady-state analog p2p swing
-    const steadyStart = Math.floor(points.length * 0.1);
-    for (let i = steadyStart; i < points.length; i++) {
-      const vo = points[i].nodeVoltages[primaryOut] ?? 0;
-      voutMinV = Math.min(voutMinV, vo);
-      voutMaxV = Math.max(voutMaxV, vo);
-      if (primaryIn) {
-        const vi = points[i].nodeVoltages[primaryIn] ?? 0;
-        vinMinV = Math.min(vinMinV, vi);
-        vinMaxV = Math.max(vinMaxV, vi);
-      }
-      if (i > steadyStart) {
-        const dtUs = Math.max(1e-9, (points[i].timeNs - points[i - 1].timeNs) * 1e-3);
-        const dv = Math.abs(vo - (points[i - 1].nodeVoltages[primaryOut] ?? vo));
-        maxSlewVPerUs = Math.max(maxSlewVPerUs, dv / dtUs);
-      }
-    }
-
-    const inCrossings: Array<{ tNs: number; dir: 'rise' | 'fall' }> = [];
-    const outCrossings: Array<{ tNs: number; dir: 'rise' | 'fall' }> = [];
-
-    let tOut10Rise: number | null = null;
-    let tOut90Fall: number | null = null;
-
-    for (let i = 0; i < points.length - 1; i++) {
-      const t0 = points[i].timeNs;
-      const t1 = points[i + 1].timeNs;
-
-      if (primaryIn) {
-        const vin0 = points[i].nodeVoltages[primaryIn] ?? 0;
-        const vin1 = points[i + 1].nodeVoltages[primaryIn] ?? 0;
-        if (vin0 < v50 && vin1 >= v50) {
-          const frac = (v50 - vin0) / Math.max(1e-6, vin1 - vin0);
-          inCrossings.push({ tNs: t0 + frac * (t1 - t0), dir: 'rise' });
-        } else if (vin0 > v50 && vin1 <= v50) {
-          const frac = (vin0 - v50) / Math.max(1e-6, vin0 - vin1);
-          inCrossings.push({ tNs: t0 + frac * (t1 - t0), dir: 'fall' });
-        }
-      }
-
-      const vo0 = points[i].nodeVoltages[primaryOut] ?? 0;
-      const vo1 = points[i + 1].nodeVoltages[primaryOut] ?? 0;
-
-      if (vo0 < v50 && vo1 >= v50) {
-        const frac = (v50 - vo0) / Math.max(1e-6, vo1 - vo0);
-        outCrossings.push({ tNs: t0 + frac * (t1 - t0), dir: 'rise' });
-      } else if (vo0 > v50 && vo1 <= v50) {
-        const frac = (vo0 - v50) / Math.max(1e-6, vo0 - vo1);
-        outCrossings.push({ tNs: t0 + frac * (t1 - t0), dir: 'fall' });
-      }
-
-      if (vo0 < v10 && vo1 >= v10) {
-        const frac = (v10 - vo0) / Math.max(1e-6, vo1 - vo0);
-        tOut10Rise = t0 + frac * (t1 - t0);
-      }
-      if (tOut10Rise !== null && vo0 < v90 && vo1 >= v90 && trPs === null) {
-        const frac = (v90 - vo0) / Math.max(1e-6, vo1 - vo0);
-        const t90 = t0 + frac * (t1 - t0);
-        if (t90 > tOut10Rise) {
-          trPs = Math.round((t90 - tOut10Rise) * 1000);
-        }
-      }
-
-      if (vo0 > v90 && vo1 <= v90) {
-        const frac = (vo0 - v90) / Math.max(1e-6, vo0 - vo1);
-        tOut90Fall = t0 + frac * (t1 - t0);
-      }
-      if (tOut90Fall !== null && vo0 > v10 && vo1 <= v10 && tfPs === null) {
-        const frac = (vo0 - v10) / Math.max(1e-6, vo0 - vo1);
-        const t10 = t0 + frac * (t1 - t0);
-        if (t10 > tOut90Fall) {
-          tfPs = Math.round((t10 - tOut90Fall) * 1000);
-        }
-      }
-    }
-
-    for (const oc of outCrossings) {
-      const prevIn = [...inCrossings]
-        .reverse()
-        .find((ic) => ic.tNs <= oc.tNs && oc.tNs - ic.tNs < basePeriodNs * 0.45);
-      if (prevIn) {
-        const delayPs = Math.max(1, Math.round((oc.tNs - prevIn.tNs) * 1000));
-        if (oc.dir === 'fall' && tpHLPs === null) tpHLPs = delayPs;
-        if (oc.dir === 'rise' && tpLHPs === null) tpLHPs = delayPs;
-      }
-    }
-  }
-
-  const tpdPs =
-    tpHLPs !== null && tpLHPs !== null
-      ? Math.round((tpHLPs + tpLHPs) / 2)
-      : tpHLPs ?? tpLHPs;
-
-  const avgPowerUw = Number((sumPowerUw / Math.max(1, points.length)).toFixed(2));
-  const energyPerCycleFj = Number((avgPowerUw * durationNs).toFixed(2));
-  const voutP2pMv =
-    Number.isFinite(voutMinV) && Number.isFinite(voutMaxV)
-      ? Number(((voutMaxV - voutMinV) * 1000).toFixed(1))
-      : undefined;
-  const vinP2pMv =
-    Number.isFinite(vinMinV) && Number.isFinite(vinMaxV)
-      ? Number(((vinMaxV - vinMinV) * 1000).toFixed(1))
-      : undefined;
-  const tranVoltageGain =
-    voutP2pMv !== undefined && vinP2pMv !== undefined && vinP2pMv > 0.2
-      ? Number((voutP2pMv / vinP2pMv).toFixed(2))
-      : null;
+    return tNs;
+  };
 
   return {
-    points,
-    inputNets,
-    outputNets,
-    internalNets,
-    nodeCapsFf,
-    metrics: {
-      tpHLPs,
-      tpLHPs,
-      tpdPs,
-      trPs,
-      tfPs,
-      avgPowerUw,
-      peakCurrentUa: Number(peakCurrentUa.toFixed(2)),
-      energyPerCycleFj,
-      voutMinV: Number.isFinite(voutMinV) ? Number(voutMinV.toFixed(3)) : undefined,
-      voutMaxV: Number.isFinite(voutMaxV) ? Number(voutMaxV.toFixed(3)) : undefined,
-      voutP2pMv,
-      vinP2pMv,
-      tranVoltageGain,
-      slewRateVPerUs: Number(maxSlewVPerUs.toFixed(1)),
+    totalSteps,
+    durationNs,
+    advanceSteps: (maxCount: number) => {
+      let lastT = 0;
+      const target = Math.min(totalSteps, curStep + Math.max(1, maxCount) - 1);
+      while (curStep <= target) {
+        lastT = runSingleStep(curStep);
+        curStep++;
+      }
+      return {
+        done: curStep > totalSteps,
+        step: Math.min(curStep, totalSteps),
+        timeNs: lastT,
+      };
+    },
+    finalize: () => {
+      // Extract digital propagation delays (tpHL, tpLH, tr, tf), Miller overshoot/undershoot, AND analog swing/gain/slew!
+      const primaryIn =
+        primaryInputOverride ||
+        voltageDrivenInputs.find((n) => resolvedStimuli[n]?.kind === 'sine') ||
+        voltageDrivenInputs[0] ||
+        inputNets[0];
+      const primaryOut = primaryOutputOverride || outputNets[0];
+      const v50 = vdd * 0.5;
+      const v10 = vdd * 0.1;
+      const v90 = vdd * 0.9;
+
+      let tpHLPs: number | null = null;
+      let tpLHPs: number | null = null;
+      let trPs: number | null = null;
+      let tfPs: number | null = null;
+
+      let voutMinV = Infinity;
+      let voutMaxV = -Infinity;
+      let fullVoutMin = Infinity;
+      let fullVoutMax = -Infinity;
+      let vinMinV = Infinity;
+      let vinMaxV = -Infinity;
+      let maxSlewVPerUs = 0;
+
+      if (primaryOut && points.length > 4) {
+        for (let i = 0; i < points.length; i++) {
+          const vo = points[i].nodeVoltages[primaryOut] ?? 0;
+          if (vo < fullVoutMin) fullVoutMin = vo;
+          if (vo > fullVoutMax) fullVoutMax = vo;
+        }
+
+        const steadyStart = Math.floor(points.length * 0.1);
+        for (let i = steadyStart; i < points.length; i++) {
+          const vo = points[i].nodeVoltages[primaryOut] ?? 0;
+          voutMinV = Math.min(voutMinV, vo);
+          voutMaxV = Math.max(voutMaxV, vo);
+          if (primaryIn) {
+            const vi = points[i].nodeVoltages[primaryIn] ?? 0;
+            vinMinV = Math.min(vinMinV, vi);
+            vinMaxV = Math.max(vinMaxV, vi);
+          }
+          if (i > steadyStart) {
+            const dtUs = Math.max(1e-9, (points[i].timeNs - points[i - 1].timeNs) * 1e-3);
+            const dv = Math.abs(vo - (points[i - 1].nodeVoltages[primaryOut] ?? vo));
+            maxSlewVPerUs = Math.max(maxSlewVPerUs, dv / dtUs);
+          }
+        }
+
+        const inCrossings: Array<{ tNs: number; dir: 'rise' | 'fall' }> = [];
+        const outCrossings: Array<{ tNs: number; dir: 'rise' | 'fall' }> = [];
+
+        let tOut10Rise: number | null = null;
+        let tOut90Fall: number | null = null;
+
+        for (let i = 0; i < points.length - 1; i++) {
+          const t0 = points[i].timeNs;
+          const t1 = points[i + 1].timeNs;
+
+          if (primaryIn) {
+            const vin0 = points[i].nodeVoltages[primaryIn] ?? 0;
+            const vin1 = points[i + 1].nodeVoltages[primaryIn] ?? 0;
+            if (vin0 < v50 && vin1 >= v50) {
+              const frac = (v50 - vin0) / Math.max(1e-6, vin1 - vin0);
+              inCrossings.push({ tNs: t0 + frac * (t1 - t0), dir: 'rise' });
+            } else if (vin0 > v50 && vin1 <= v50) {
+              const frac = (vin0 - v50) / Math.max(1e-6, vin0 - vin1);
+              inCrossings.push({ tNs: t0 + frac * (t1 - t0), dir: 'fall' });
+            }
+          }
+
+          const vo0 = points[i].nodeVoltages[primaryOut] ?? 0;
+          const vo1 = points[i + 1].nodeVoltages[primaryOut] ?? 0;
+
+          if (vo0 < v50 && vo1 >= v50) {
+            const frac = (v50 - vo0) / Math.max(1e-6, vo1 - vo0);
+            outCrossings.push({ tNs: t0 + frac * (t1 - t0), dir: 'rise' });
+          } else if (vo0 > v50 && vo1 <= v50) {
+            const frac = (vo0 - v50) / Math.max(1e-6, vo0 - vo1);
+            outCrossings.push({ tNs: t0 + frac * (t1 - t0), dir: 'fall' });
+          }
+
+          if (vo0 < v10 && vo1 >= v10) {
+            const frac = (v10 - vo0) / Math.max(1e-6, vo1 - vo0);
+            tOut10Rise = t0 + frac * (t1 - t0);
+          }
+          if (tOut10Rise !== null && vo0 < v90 && vo1 >= v90 && trPs === null) {
+            const frac = (v90 - vo0) / Math.max(1e-6, vo1 - vo0);
+            const t90 = t0 + frac * (t1 - t0);
+            if (t90 > tOut10Rise) {
+              trPs = Math.round((t90 - tOut10Rise) * 1000);
+            }
+          }
+
+          if (vo0 > v90 && vo1 <= v90) {
+            const frac = (vo0 - v90) / Math.max(1e-6, vo0 - vo1);
+            tOut90Fall = t0 + frac * (t1 - t0);
+          }
+          if (tOut90Fall !== null && vo0 > v10 && vo1 <= v10 && tfPs === null) {
+            const frac = (vo0 - v10) / Math.max(1e-6, vo0 - vo1);
+            const t10 = t0 + frac * (t1 - t0);
+            if (t10 > tOut90Fall) {
+              tfPs = Math.round((t10 - tOut90Fall) * 1000);
+            }
+          }
+        }
+
+        const maxDelayWindowNs = Math.max(basePeriodNs * 0.45, durationNs * 0.55);
+        for (const oc of outCrossings) {
+          const prevIn = [...inCrossings]
+            .reverse()
+            .find((ic) => ic.tNs <= oc.tNs && oc.tNs - ic.tNs < maxDelayWindowNs);
+          if (prevIn) {
+            const delayPs = Math.max(1, Math.round((oc.tNs - prevIn.tNs) * 1000));
+            if (oc.dir === 'fall' && tpHLPs === null) tpHLPs = delayPs;
+            if (oc.dir === 'rise' && tpLHPs === null) tpLHPs = delayPs;
+          }
+        }
+      }
+
+      const tpdPs =
+        tpHLPs !== null && tpLHPs !== null
+          ? Math.round((tpHLPs + tpLHPs) / 2)
+          : tpHLPs ?? tpLHPs;
+
+      const avgPowerUw = Number((sumPowerUw / Math.max(1, points.length)).toFixed(2));
+      const energyPerCycleFj = Number((avgPowerUw * durationNs).toFixed(2));
+      const voutP2pMv =
+        Number.isFinite(voutMinV) && Number.isFinite(voutMaxV)
+          ? Number(((voutMaxV - voutMinV) * 1000).toFixed(1))
+          : undefined;
+      const vinP2pMv =
+        Number.isFinite(vinMinV) && Number.isFinite(vinMaxV)
+          ? Number(((vinMaxV - vinMinV) * 1000).toFixed(1))
+          : undefined;
+      const tranVoltageGain =
+        voutP2pMv !== undefined && vinP2pMv !== undefined && vinP2pMv > 0.2
+          ? Number((voutP2pMv / vinP2pMv).toFixed(2))
+          : null;
+      const overshootMv = Number.isFinite(fullVoutMax)
+        ? Math.max(0, Math.round((fullVoutMax - vdd) * 1000))
+        : 0;
+      const undershootMv = Number.isFinite(fullVoutMin)
+        ? Math.max(0, Math.round((0 - fullVoutMin) * 1000))
+        : 0;
+
+      return {
+        points,
+        inputNets,
+        outputNets,
+        internalNets,
+        nodeCapsFf,
+        metrics: {
+          tpHLPs,
+          tpLHPs,
+          tpdPs,
+          trPs,
+          tfPs,
+          avgPowerUw,
+          peakCurrentUa: Number(peakCurrentUa.toFixed(2)),
+          energyPerCycleFj,
+          voutMinV: Number.isFinite(voutMinV) ? Number(voutMinV.toFixed(3)) : undefined,
+          voutMaxV: Number.isFinite(voutMaxV) ? Number(voutMaxV.toFixed(3)) : undefined,
+          voutP2pMv,
+          vinP2pMv,
+          tranVoltageGain,
+          slewRateVPerUs: Number(maxSlewVPerUs.toFixed(1)),
+          overshootMv,
+          undershootMv,
+          integrationMethod,
+          actualStepPs,
+          totalSteps,
+        },
+      };
     },
   };
+}
+
+/**
+ * Runs a physical Time-Domain Transient (.TRAN) SPICE simulation using Full-Matrix MNA
+ * 2nd-order Trapezoidal (default) or Backward-Euler implicit integration with true MOSFET
+ * Gate-Drain (Cgd) & Gate-Source (Cgs) Miller coupling capacitances.
+ */
+export function runSpiceTransient(
+  mosfets: ExtractedMosfet[],
+  nets: ExtractedNet[],
+  tech: TechFile,
+  config: TranSimConfig
+): TranSimResult {
+  const runner = createTransientRunner(mosfets, nets, tech, config);
+  runner.advanceSteps(runner.totalSteps + 2);
+  return runner.finalize();
+}
+
+/**
+ * Non-blocking chunked Time-Domain Transient (.TRAN) runner with live time-progress callbacks
+ * (0%..100%, t / T_stop) so fine 1–2 ps sweeps animate smoothly without freezing the browser!
+ */
+export function runSpiceTransientAsync(
+  mosfets: ExtractedMosfet[],
+  nets: ExtractedNet[],
+  tech: TechFile,
+  config: TranSimConfig,
+  onProgress?: (p: TranProgressInfo) => void,
+  signal?: { cancelled: boolean }
+): Promise<TranSimResult> {
+  return new Promise((resolve) => {
+    const runner = createTransientRunner(mosfets, nets, tech, config);
+    // Keep chunk size smooth (~8-12ms per frame) so progress bar visibly ticks cleanly on fine sweeps
+    const chunkSize = Math.max(40, Math.min(180, Math.ceil(runner.totalSteps / 14)));
+
+    const stepChunk = () => {
+      if (signal?.cancelled) return;
+      const { done, step, timeNs } = runner.advanceSteps(chunkSize);
+      const pct = Math.min(100, Math.round((step / Math.max(1, runner.totalSteps)) * 100));
+      onProgress?.({
+        pct,
+        timeNs,
+        durationNs: runner.durationNs,
+        step,
+        totalSteps: runner.totalSteps,
+      });
+      if (done) {
+        resolve(runner.finalize());
+      } else {
+        window.setTimeout(stepChunk, 0);
+      }
+    };
+
+    stepChunk();
+  });
 }
 
 /**

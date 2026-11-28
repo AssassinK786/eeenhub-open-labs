@@ -6,7 +6,8 @@ export type AppThemeId =
   | 'catppuccin'
   | 'monokai'
   | 'nord'
-  | 'gruvbox';
+  | 'gruvbox'
+  | 'light-paper';
 
 export type CanvasSurfaceMode = 'auto' | 'black' | 'paper';
 
@@ -23,7 +24,8 @@ export interface AppThemeDef {
   id: AppThemeId;
   nameEn: string;
   nameTr: string;
-  family: 'Studio Dark' | 'Developer Classic';
+  family: 'Studio Dark' | 'Developer Classic' | 'Studio Light';
+  isLightUi?: boolean;
   taglineEn: string;
   taglineTr: string;
   /** Preview swatch hexes [deepBg, panelBg, accent, canvasBg] */
@@ -37,6 +39,7 @@ export interface AppThemeDef {
   canvas: CanvasSurfaceColors;
 }
 
+export const EEENHUB_SUITE_THEME_KEY = 'eeenhub-suite-theme-v1';
 export const THEME_STORAGE_KEY = 'vlsi-studio-theme-v1';
 export const CANVAS_MODE_STORAGE_KEY = 'vlsi-studio-canvas-mode-v1';
 
@@ -175,6 +178,24 @@ export const APP_THEMES: AppThemeDef[] = [
       axis: '#504945',
       gridText: '#928374',
       isLightPaper: false,
+    },
+  },
+  {
+    id: 'light-paper',
+    nameEn: 'Industrial Paper (Light)',
+    nameTr: 'Aydınlık Stüdyo Kağıdı (Açık)',
+    family: 'Studio Light',
+    isLightUi: true,
+    taglineEn: 'Crisp daylight drafting paper UI ideal for bright classrooms & projectors',
+    taglineTr: 'Aydınlık sınıflar ve projektörler için net açık kağıt arayüzü',
+    swatches: ['#f1f5f9', '#ffffff', '#0284c7', '#f4f6fa'],
+    canvas: {
+      bg: '#f4f6fa',
+      minorGrid: '#e3e8f0',
+      majorGrid: '#cbd5e1',
+      axis: '#64748b',
+      gridText: '#475569',
+      isLightPaper: true,
     },
   },
 ];

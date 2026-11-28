@@ -28,7 +28,8 @@ export function runVnaSweep2D(
   shapes: EmShape[],
   ports: EmPort[],
   numFreqPoints = 141,
-  numSteps = 560
+  numSteps = 560,
+  onProgress?: (pct: number, stageEn: string, stageTr: string) => void
 ): VnaSweepResult {
   const tStart = performance.now();
   const port1Idx = ports.findIndex((p) => p.active);
@@ -115,6 +116,8 @@ export function runVnaSweep2D(
   const p1Trace = new Float64Array(totalSteps);
   const p2Trace = new Float64Array(totalSteps);
 
+  const reportStride = Math.max(20, Math.floor(totalSteps / 14));
+  onProgress?.(6, 'Running calibrated broadband VNA FDTD sweep...', 'Kalibreli geniş bant VNA FDTD taraması çalışıyor...');
   for (let n = 0; n < totalSteps; n++) {
     refSolver.step(1, false);
     dutSolver.step(1, false);
@@ -123,7 +126,16 @@ export function runVnaSweep2D(
     if (hasPort2) {
       p2Trace[n] = dutSolver.samplePortAverage(port2Idx);
     }
+    if (onProgress && n > 0 && n % reportStride === 0) {
+      const pct = Math.min(84, 8 + Math.round((n / totalSteps) * 76));
+      onProgress(
+        pct,
+        `VNA FDTD time-stepping (${n}/${totalSteps})...`,
+        `VNA FDTD zaman adımları (${n}/${totalSteps})...`
+      );
+    }
   }
+  onProgress?.(88, 'Computing broadband DFT S11 / S21 & Smith Z_in...', 'Geniş bant DFT S11 / S21 ve Smith Z_in hesaplanıyor...');
 
   // Reflected wave at Port 1: E_ref(t) = E_dut(t) - E_inc(t)
   const refTrace = new Float64Array(totalSteps);

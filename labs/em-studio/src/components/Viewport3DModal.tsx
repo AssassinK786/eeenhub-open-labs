@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Box, Cpu, Eye, Layers, Play, RefreshCw, RotateCcw, Sparkles, X } from 'lucide-react';
+import { Box, Cpu, Eye, Layers, Loader2, Play, RefreshCw, RotateCcw, Sparkles, X } from 'lucide-react';
 import { MATERIALS } from '../data/materials';
 import { colormapGradientCss, sampleColormapCss } from '../engine/colormaps';
+import { emWorkerClient, EmProgressState } from '../engine/emWorkerClient';
 import { Fdtd2DSolver } from '../engine/fdtd2d';
 import { runFdtd3DSolver } from '../engine/fdtd3d';
 import {
@@ -77,6 +78,12 @@ export const Viewport3DModal: React.FC<Viewport3DModalProps> = ({
   const [lobeOpacity, setLobeOpacity] = useState(0.74);
   const [sliceView, setSliceView] = useState<'xy' | 'xz' | 'yz'>('xy');
   const [solving3D, setSolving3D] = useState(false);
+  const [progress3D, setProgress3D] = useState<EmProgressState>({
+    active: false,
+    pct: 0,
+    stageEn: '',
+    stageTr: '',
+  });
 
   // Sync default lobe visibility when switching between antennas vs closed waveguides
   useEffect(() => {
@@ -98,19 +105,27 @@ export const Viewport3DModal: React.FC<Viewport3DModalProps> = ({
 
   const triggerSolve3D = () => {
     setSolving3D(true);
-    setTimeout(() => {
-      try {
-        const res = runFdtd3DSolver(domain, stackup, shapes, ports, {
-          nx: 44,
-          ny: 38,
-          nz: 18,
-          steps: 320,
-        });
+    setProgress3D({
+      active: true,
+      pct: 5,
+      stageEn: 'Initializing 3D Yee grid...',
+      stageTr: '3B Yee ızgarası hazırlanıyor...',
+    });
+    const opts = { nx: 44, ny: 38, nz: 18, steps: 320 };
+    emWorkerClient
+      .runFdtd3D(domain, stackup, shapes, ports, opts, (p) => setProgress3D(p))
+      .then((res) => {
         onResult3D(res);
-      } finally {
+      })
+      .catch(() => {
+        // Fallback to direct solver if Web Worker is unavailable
+        const res = runFdtd3DSolver(domain, stackup, shapes, ports, opts);
+        onResult3D(res);
+      })
+      .finally(() => {
         setSolving3D(false);
-      }
-    }, 30);
+        setProgress3D({ active: false, pct: 100, stageEn: '', stageTr: '' });
+      });
   };
 
   useEffect(() => {
@@ -618,8 +633,8 @@ export const Viewport3DModal: React.FC<Viewport3DModalProps> = ({
               {solving3D ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Cpu className="w-3.5 h-3.5" />}
               {solving3D
                 ? lang === 'tr'
-                  ? '3B Maxwell Çözülüyor...'
-                  : 'Solving 3D Maxwell...'
+                  ? `3B Çözülüyor (${Math.round(progress3D.pct)}%)`
+                  : `Solving 3D (${Math.round(progress3D.pct)}%)`
                 : lang === 'tr'
                 ? 'Gerçek 3B FDTD Çöz'
                 : 'Run True 3D FDTD Solver'}
@@ -696,6 +711,25 @@ export const Viewport3DModal: React.FC<Viewport3DModalProps> = ({
                 <RotateCcw className="w-3.5 h-3.5" />
               </button>
             </div>
+
+            {/* Live 3D Worker Progress Overlay */}
+            {solving3D && (
+              <div className="absolute top-3 right-3 px-3 py-2 rounded-lg bg-slate-900/92 border border-indigo-500/60 text-slate-100 shadow-lg backdrop-blur-md min-w-[220px] font-mono text-[11px]">
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <span className="flex items-center gap-1.5 font-semibold text-indigo-300">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    {lang === 'tr' ? progress3D.stageTr || '3B FDTD...' : progress3D.stageEn || '3D FDTD...'}
+                  </span>
+                  <span className="font-bold text-sky-400">{Math.round(progress3D.pct)}%</span>
+                </div>
+                <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-indigo-500 to-sky-400 transition-[width] duration-100"
+                    style={{ width: `${Math.max(6, Math.min(100, progress3D.pct))}%` }}
+                  />
+                </div>
+              </div>
+            )}
 
             {/* dBi Colorbar Overlay */}
             {activeRadiation && showLobe && (

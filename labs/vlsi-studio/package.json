@@ -1,11 +1,9 @@
 {
   "name": "vlsi-studio",
   "private": true,
-  "version": "1.6.0",
-  "license": "Apache-2.0",
-  "author": "Baykal Sarıoğlu <baykal.sarioglu@bilgi.edu.tr>",
-  "homepage": "https://eeenhub.com/vlsi/",
-  "description": "VLSI Studio — Browser-based CMOS IC Layout, Schematic Composer, DRC/LVS, SPICE, S/Z-Parameter & .NOISE Educational Environment (EEENHUB Open Web Labs)",
+  "version": "1.6.1",
+  "author": "Assoc. Prof. Baykal Sarıoğlu <baykal.sarioglu@bilgi.edu.tr>",
+  "description": "VLSI Studio — Web-based CMOS IC Layout, DRC & SPICE Extraction Environment",
   "type": "module",
   "scripts": {
     "dev": "vite",

@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.6.0';
+export const APP_VERSION = '1.6.1';
 export const SEEN_VERSION_STORAGE_KEY = 'vlsi-studio-seen-version';
 
 export interface ReleaseHighlight {
@@ -25,9 +25,48 @@ export interface ReleaseEntry {
 
 export const RELEASE_NOTES: ReleaseEntry[] = [
   {
-    version: '1.6.0',
+    version: '1.6.1',
     dateEn: 'Latest Release',
     dateTr: 'Son Sürüm',
+    headlineEn: 'Pro Trapezoidal SPICE .TRAN + Miller Cgd, Unit Step u(t), Time Progress, Light Paper Theme & Unified EEENHUB Splash',
+    headlineTr: 'Pro Trapezoidal SPICE .TRAN + Miller Cgd, Birim Basamak u(t), İlerleme Çubuğu, Açık Kağıt Tema & Birleşik EEENHUB Açılış',
+    highlights: [
+      {
+        tagEn: 'Pro SPICE',
+        tagTr: 'Pro SPICE',
+        titleEn: '2nd-Order Trapezoidal .TRAN, True Miller Cgd/Cgs Feedthrough & Unit Step u(t)',
+        titleTr: '2. Derece Trapezoidal .TRAN, Gerçek Miller Cgd/Cgs Kuplajı & Birim Basamak u(t)',
+        detailEn:
+          'Upgraded the transient solver with 2nd-order Trapezoidal integration (switchable vs Backward Euler), explicit floating MOSFET Gate-Drain (Cgd) and Gate-Source (Cgs) Miller overlap coupling that reveals authentic overshoot/undershoot spikes, 1-click Unit Step u(t) / Fall Step / Pulse modes, explicit T_stop / Δt (1–25 ps) / Edge (5–200 ps) controls, live time-progress feedback, and an explicit on-demand Run Sim workflow so layout editing stays 60 FPS lag-free.',
+        detailTr:
+          'Geçici hal çözücü 2. derece Trapezoidal integrasyon (BE ile seçilebilir), gerçek aşım/alt-aşım tepeciklerini gösteren yüzer MOSFET Gate-Drain (Cgd) & Gate-Source (Cgs) Miller kuplajı, tek tık Birim Basamak u(t) / Düşen Basamak / Darbe modları, açık T_stop / Δt (1–25 ps) / Eğim (5–200 ps) ayarları, canlı zaman-ilerleme çubuğu ve serim düzenlerken yavaşlamayı sıfırlayan isteğe bağlı "Simüle Et" (Run Sim) akışıyla yükseltildi.',
+      },
+      {
+        tagEn: 'Light Theme',
+        tagTr: 'Açık Tema',
+        titleEn: 'Industrial Paper (Light) Theme Synced Across VLSI, EM & FEM Studios',
+        titleTr: 'VLSI, EM & FEM Studio Arasında Senkron Aydınlık Kağıt Teması',
+        detailEn:
+          'Added the 9th shared EEENHUB Suite theme (Industrial Paper Light) with 1-click Sun/Moon header toggle and automatic cross-lab theme synchronization while keeping CMOS physical layers crisp and unmistakable.',
+        detailTr:
+          'Üst çubukta tek tık Güneş/Ay geçişli ve 3 EEENHUB laboratuvarı arasında senkron 9. tema (Aydınlık Stüdyo Kağıdı) eklendi; CMOS katman renkleri yüksek kontrastla korunur.',
+      },
+      {
+        tagEn: 'Suite Sync',
+        tagTr: 'Suite Senkron',
+        titleEn: 'Unified EEENHUB Branded Splash Gate, Disclaimer & Direct GitHub Access',
+        titleTr: 'Birleşik EEENHUB Açılış Ekranı, Eğitim Sorumluluk Notu & GitHub Bağlantısı',
+        detailEn:
+          'Aligned all three EEENHUB Open Web Labs (VLSI Studio v1.6.1, EM Studio v1.2.1, FEM Studio v1.0.0) with a unified bold entry gate, clear educational verification disclaimer, shared footer credit, and clickable Apache-2.0 GitHub link.',
+        detailTr:
+          'Üç EEENHUB Açık Web Laboratuvarı (VLSI Studio v1.6.1, EM Studio v1.2.1, FEM Studio v1.0.0) birleşik cesur açılış ekranı, şeffaf eğitim doğrulama uyarısı, ortak alt bilgi ve tıklanabilir Apache-2.0 GitHub bağlantısıyla senkronize edildi.',
+      },
+    ],
+  },
+  {
+    version: '1.6.0',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
     headlineEn: '2-Port S/Z-Parameters & Smith Chart, Adjoint-MNA .NOISE, VLSI 101 Side-by-Side Textbook & Live Wire Width Control',
     headlineTr: '2-Port S/Z-Parametre & Smith Diyagramı, Adjoint-MNA .NOISE, VLSI 101 Ders Kitabı & Canlı Yol Genişliği Kontrolü',
     highlights: [

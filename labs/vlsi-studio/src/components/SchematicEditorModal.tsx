@@ -729,7 +729,7 @@ function analyzeSchematic(
 
   // Generate SPICE Netlist & ERC
   const lines: string[] = [
-    `* VLSI Studio v1.6.0 Schematic Composer — ${cellName}`,
+    `* VLSI Studio v1.6.1 Schematic Composer — ${cellName}`,
     `* PDK: ${tech.name} (1λ = ${tech.lambdaUm}µm)`,
   ];
   const ercWarnings: ErcWarning[] = [];

@@ -1,26 +1,33 @@
 cff-version: 1.2.0
-title: "EEENHUB Open Web Labs: Browser-Based VLSI Studio and EM & RF Studio"
-message: "If you use VLSI Studio or EM Studio in teaching, coursework, or research, please cite this software using the metadata below."
+title: "EEENHUB Open Web Labs: Browser-Based VLSI Studio, EM & RF Studio, and FEM Multiphysics Studio"
+message: "If you use VLSI Studio, EM Studio, or FEM Studio in teaching, coursework, or research, please cite this software using the metadata below."
 type: software
 authors:
   - family-names: "Sarıoğlu"
     given-names: "Baykal"
     affiliation: "Department of Electrical & Electronics Engineering, Istanbul Bilgi University"
     email: "baykal.sarioglu@bilgi.edu.tr"
-version: "2026.1"
-date-released: "2026-11-28"
+version: "2026.2"
+date-released: "2026-11-29"
 license: Apache-2.0
 url: "https://eeenhub.com/"
+repository-code: "https://github.com/baykalsarioglu/eeenhub-open-labs"
 abstract: >
   EEENHUB Open Web Labs is a collection of zero-install, 100% client-side
   educational engineering studios developed at the Department of Electrical &
-  Electronics Engineering, Istanbul Bilgi University. The suite currently
-  includes VLSI Studio (CMOS IC layout, hierarchical Edit-in-Place,
-  bidirectional Schematic Composer, physical DRC/LVS/sign-off, built-in SPICE,
-  2-port S/Z-parameter, Smith Chart, and adjoint .NOISE simulation, 3D silicon
-  packaging, and an interactive VLSI 101 textbook) and EM Studio (2D/3D
-  Maxwell FDTD wavefield simulator, 24 antenna/waveguide/phased-array labs,
-  50-ohm VNA Smith Chart, and an interactive EM 101 textbook).
+  Electronics Engineering, Istanbul Bilgi University. The suite includes
+  VLSI Studio v1.6.1 (CMOS IC layout, hierarchical Edit-in-Place, bidirectional
+  Schematic Composer, physical DRC/LVS/sign-off, 2nd-order Trapezoidal SPICE
+  with Miller Cgd/Cgs feedthrough and on-demand simulation, 2-port S/Z-parameter,
+  Smith Chart, adjoint .NOISE, 3D silicon packaging, and an interactive VLSI 101
+  textbook), EM Studio v1.2.1 (WebGL2 GPU 2D and Web-Worker 3D Maxwell FDTD
+  wavefield simulator, 24 antenna/waveguide/phased-array labs, 50-ohm VNA Smith
+  Chart, and an interactive EM 101 textbook), and FEM Studio v1.0.0
+  (boundary-conforming Delaunay P1/P2 2D multiphysics FEM across electrostatics,
+  magnetostatics, thermal, coupled Joule heating, structural mechanics, and modal
+  eigenfrequency, plus a true 3D volumetric H8-IM MEMS and .STL/.OBJ import lab
+  for torsional micromirrors, AFM cantilevers, and heatsinks, with ParaView VTK
+  export and an interactive FEM 101 textbook).
 keywords:
   - VLSI
   - CMOS IC layout
@@ -29,6 +36,11 @@ keywords:
   - RFIC
   - FDTD
   - computational electromagnetics
+  - finite element method
+  - multiphysics FEM
+  - MEMS
+  - torsional micromirror
+  - WebGL2
   - engineering education
   - open-source hardware
   - Istanbul Bilgi University

@@ -1,0 +1,231 @@
+@import "tailwindcss";
+
+/* ============================================================================
+   EEENHUB Open Engineering Suite — Layer-Safe Smart Theme Engine (Tailwind v4)
+   Shared 9-theme palette architecture across VLSI Studio, EM Studio, and
+   FEM Studio (Midnight Obsidian, Dracula, Tokyo Night, Catppuccin Mocha,
+   Monokai, Nord, Gruvbox, Cosmic Nebula, Industrial Paper Light).
+   Strictly preserves scientific finite-element colormaps & CAD material colors.
+   ============================================================================ */
+
+:root,
+[data-theme="midnight"] {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --fem-root-bg: #020617;
+  --fem-scroll-thumb: #334155;
+  --fem-scroll-hover: #475569;
+}
+
+[data-theme="light-paper"] {
+  --fem-root-bg: #f1f5f9;
+  --fem-scroll-thumb: #cbd5e1;
+  --fem-scroll-hover: #94a3b8;
+}
+
+/* 2. Cosmic Nebula — Deep Space Indigo + Luminous Cyan */
+[data-theme="nebula"] {
+  --fem-root-bg: #070718;
+  --fem-scroll-thumb: #353869;
+  --fem-scroll-hover: #4c5194;
+  --color-slate-950: #070718;
+  --color-slate-900: #101228;
+  --color-slate-800: #1b1e3f;
+  --color-slate-700: #2c3161;
+  --color-slate-600: #454c85;
+  --color-slate-500: #6e77b2;
+  --color-slate-400: #99a3d6;
+  --color-slate-300: #c7cef0;
+  --color-slate-200: #e2e6fa;
+  --color-slate-100: #f3f5ff;
+  --color-sky-950: #092238;
+  --color-sky-900: #0e3a5c;
+  --color-sky-800: #124d78;
+  --color-sky-600: #0891b2;
+  --color-sky-500: #06b6d4;
+  --color-sky-400: #22d3ee;
+  --color-sky-300: #67e8f9;
+  --color-sky-200: #a5f3fc;
+}
+
+/* 3. Tokyo Night — Iconic VS Code Neon Night */
+[data-theme="tokyo-night"] {
+  --fem-root-bg: #16161e;
+  --fem-scroll-thumb: #3b4261;
+  --fem-scroll-hover: #565f89;
+  --color-slate-950: #16161e;
+  --color-slate-900: #1a1b26;
+  --color-slate-800: #24283b;
+  --color-slate-700: #363c58;
+  --color-slate-600: #4f587d;
+  --color-slate-500: #6c77a3;
+  --color-slate-400: #9aa5ce;
+  --color-slate-300: #c0caf5;
+  --color-slate-200: #d5ddf8;
+  --color-slate-100: #ecefff;
+  --color-sky-950: #18233d;
+  --color-sky-900: #22345e;
+  --color-sky-800: #2c4680;
+  --color-sky-600: #4c78d6;
+  --color-sky-500: #6890eb;
+  --color-sky-400: #7aa2f7;
+  --color-sky-300: #9cb9fa;
+  --color-sky-200: #c4d7fc;
+}
+
+/* 4. Dracula — Classic Dark Charcoal & Lavender Accent */
+[data-theme="dracula"] {
+  --fem-root-bg: #191a24;
+  --fem-scroll-thumb: #44475a;
+  --fem-scroll-hover: #6272a4;
+  --color-slate-950: #191a24;
+  --color-slate-900: #242632;
+  --color-slate-800: #2e303e;
+  --color-slate-700: #44475a;
+  --color-slate-600: #5c617d;
+  --color-slate-500: #7680a6;
+  --color-slate-400: #9da8cc;
+  --color-slate-300: #d6d9ec;
+  --color-slate-200: #ebedf7;
+  --color-slate-100: #f8f8f2;
+  --color-sky-950: #271b3d;
+  --color-sky-900: #3b265c;
+  --color-sky-800: #4f337d;
+  --color-sky-600: #6d28d9;
+  --color-sky-500: #8b5cf6;
+  --color-sky-400: #bd93f9;
+  --color-sky-300: #d4b5fb;
+  --color-sky-200: #e9d8fd;
+}
+
+/* 5. Catppuccin Mocha — Modern Soothing Pastel Dark */
+[data-theme="catppuccin"] {
+  --fem-root-bg: #11111b;
+  --fem-scroll-thumb: #45475a;
+  --fem-scroll-hover: #585b70;
+  --color-slate-950: #11111b;
+  --color-slate-900: #1e1e2e;
+  --color-slate-800: #2a2b3d;
+  --color-slate-700: #3e4057;
+  --color-slate-600: #585b70;
+  --color-slate-500: #7f849c;
+  --color-slate-400: #a6adc8;
+  --color-slate-300: #bac2de;
+  --color-slate-200: #cdd6f4;
+  --color-slate-100: #e6ebfb;
+  --color-sky-950: #18233a;
+  --color-sky-900: #24375c;
+  --color-sky-800: #324c80;
+  --color-sky-600: #5b8def;
+  --color-sky-500: #74a2f6;
+  --color-sky-400: #89b4fa;
+  --color-sky-300: #b4d0fc;
+  --color-sky-200: #d5e5fe;
+}
+
+/* 6. Monokai Pro — Warm Studio Charcoal & Golden Accent */
+[data-theme="monokai"] {
+  --fem-root-bg: #19181a;
+  --fem-scroll-thumb: #524e56;
+  --fem-scroll-hover: #6d6873;
+  --color-slate-950: #19181a;
+  --color-slate-900: #252327;
+  --color-slate-800: #322f35;
+  --color-slate-700: #47434b;
+  --color-slate-600: #635e69;
+  --color-slate-500: #827c88;
+  --color-slate-400: #a49ea9;
+  --color-slate-300: #cfcad3;
+  --color-slate-200: #e7e4ea;
+  --color-slate-100: #fcfcfa;
+  --color-sky-950: #362c12;
+  --color-sky-900: #524219;
+  --color-sky-800: #705a21;
+  --color-sky-600: #c9971c;
+  --color-sky-500: #e5b73b;
+  --color-sky-400: #ffd866;
+  --color-sky-300: #ffe494;
+  --color-sky-200: #fff0c2;
+}
+
+/* 7. Nord Arctic — Polar Night Slate & Frost Cyan */
+[data-theme="nord"] {
+  --fem-root-bg: #20252f;
+  --fem-scroll-thumb: #4c566a;
+  --fem-scroll-hover: #616e88;
+  --color-slate-950: #20252f;
+  --color-slate-900: #292f3b;
+  --color-slate-800: #353c4a;
+  --color-slate-700: #464f62;
+  --color-slate-600: #5e6a82;
+  --color-slate-500: #7b88a1;
+  --color-slate-400: #9aa7bd;
+  --color-slate-300: #c6d0e0;
+  --color-slate-200: #dfe5f0;
+  --color-slate-100: #eceff4;
+  --color-sky-950: #182b33;
+  --color-sky-900: #23404c;
+  --color-sky-800: #305766;
+  --color-sky-600: #4f8ea3;
+  --color-sky-500: #6ca9bd;
+  --color-sky-400: #88c0d0;
+  --color-sky-300: #a8d4e0;
+  --color-sky-200: #cde7ef;
+}
+
+/* 8. Gruvbox Dark — Retro Warm Workstation & Amber Gold */
+[data-theme="gruvbox"] {
+  --fem-root-bg: #1d2021;
+  --fem-scroll-thumb: #504945;
+  --fem-scroll-hover: #665c54;
+  --color-slate-950: #1d2021;
+  --color-slate-900: #262524;
+  --color-slate-800: #33302e;
+  --color-slate-700: #49443f;
+  --color-slate-600: #665c54;
+  --color-slate-500: #85796d;
+  --color-slate-400: #a89984;
+  --color-slate-300: #d5c4a1;
+  --color-slate-200: #ebdbb2;
+  --color-slate-100: #fbf1c7;
+  --color-sky-950: #38230c;
+  --color-sky-900: #543412;
+  --color-sky-800: #734717;
+  --color-sky-600: #c87b16;
+  --color-sky-500: #e09622;
+  --color-sky-400: #fabd2f;
+  --color-sky-300: #fbd065;
+  --color-sky-200: #fde4a1;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: var(--font-sans);
+    background-color: var(--fem-root-bg);
+  }
+}
+
+.font-mono {
+  font-family: var(--font-mono);
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--fem-scroll-thumb);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--fem-scroll-hover);
+}

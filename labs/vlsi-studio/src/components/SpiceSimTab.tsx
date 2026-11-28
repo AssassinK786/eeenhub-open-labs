@@ -1,10 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Cpu,
   Download,
   Gauge,
+  Loader2,
   Maximize2,
+  Play,
   Plus,
   Search,
   Sliders,
@@ -22,8 +24,13 @@ import {
 import {
   AnalogMnaOptions,
   AnalogPassive,
+  DcOpResult,
+  DcSweepResult,
   PinStimulusConfig,
   StimulusKind,
+  TranIntegrationMethod,
+  TranProgressInfo,
+  TranSimResult,
   classifyCircuitNets,
   detectAnalogTestbenchPreset,
   extractCoupledPexReport,
@@ -32,7 +39,7 @@ import {
   runPvtCornerAnalysis,
   runSpiceAcBodeAnalysis,
   runSpiceDcSweep,
-  runSpiceTransient,
+  runSpiceTransientAsync,
   solveAnalogDcOp,
 } from '../engine/spiceSimulator';
 import {
@@ -79,6 +86,78 @@ const TRACE_COLORS = [
   '#facc15', // yellow-400
 ];
 
+interface SimCircuitSnapshot {
+  mosfets: ExtractedMosfet[];
+  nets: ExtractedNet[];
+  tech: TechFile;
+  vddVoltage: number;
+  simInputMap: Record<string, boolean>;
+  cellName: string;
+  fingerprint: string;
+  rev: number;
+}
+
+function computeCircuitFingerprint(
+  mosfets: ExtractedMosfet[],
+  nets: ExtractedNet[],
+  tech: TechFile,
+  vddVoltage: number
+): string {
+  let s = `${tech.id}|${vddVoltage}|M${mosfets.length}|N${nets.length}|`;
+  for (let i = 0; i < mosfets.length; i++) {
+    const m = mosfets[i];
+    s += `${m.id}:${m.type}:${m.gateNet}:${m.drainNet}:${m.sourceNet}:${m.bulkNet}:${m.wUm}:${m.lUm}:${m.adUm2.toFixed(3)}:${m.asUm2.toFixed(3)};`;
+  }
+  for (let i = 0; i < nets.length; i++) {
+    const n = nets[i];
+    s += `${n.name}:${n.totalCapFf.toFixed(2)}:${n.tiles.length}:${n.connectedTerminals.length};`;
+  }
+  return s;
+}
+
+const EMPTY_TRAN_RESULT: TranSimResult = {
+  points: [],
+  inputNets: [],
+  outputNets: [],
+  internalNets: [],
+  nodeCapsFf: {},
+  metrics: {
+    tpHLPs: null,
+    tpLHPs: null,
+    tpdPs: null,
+    trPs: null,
+    tfPs: null,
+    avgPowerUw: 0,
+    peakCurrentUa: 0,
+    energyPerCycleFj: 0,
+  },
+};
+
+const EMPTY_DC_SWEEP: DcSweepResult = {
+  sweepInput: 'IN',
+  primaryOutput: 'OUT',
+  points: [],
+  metrics: {
+    vm: 0,
+    vil: 0,
+    vih: 0,
+    vol: 0,
+    voh: 0,
+    nml: 0,
+    nmh: 0,
+    maxGain: 0,
+    peakIddUa: 0,
+  },
+};
+
+const EMPTY_DC_OP: DcOpResult = {
+  nodeVoltages: {},
+  nodeCapsFf: {},
+  mosfetOps: {},
+  iddUa: 0,
+  staticPowerUw: 0,
+};
+
 export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   lang,
   cellName,
@@ -117,10 +196,16 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     }
   }, [requestedModeSignal?.nonce]);
 
-  // Transient (.TRAN) & Analog MNA Testbench parameters
+  // Transient (.TRAN) & Analog MNA Testbench parameters (Pro SPICE Defaults: 2nd-order Trap, sharp 20ps edge, step/dt/Tstop controls)
   const [basePeriodNs, setBasePeriodNs] = useState<number>(2.0);
-  const [riseTimePs, setRiseTimePs] = useState<number>(60);
-  const [loadCapFf, setLoadCapFf] = useState<number>(20);
+  const [riseTimePs, setRiseTimePs] = useState<number>(20);
+  const [loadCapFf, setLoadCapFf] = useState<number>(15);
+  const [digitalStopNs, setDigitalStopNs] = useState<number | null>(null);
+  const [stepPsChoice, setStepPsChoice] = useState<'auto' | number>(2);
+  const [integrationMethod, setIntegrationMethod] = useState<TranIntegrationMethod>('trapezoidal');
+  const [tranRunNonce, setTranRunNonce] = useState<number>(0);
+  const [isSimulatingTran, setIsSimulatingTran] = useState<boolean>(false);
+  const [tranProgress, setTranProgress] = useState<TranProgressInfo | null>(null);
   const [plotDisplayMode, setPlotDisplayMode] = useState<'stacked' | 'overlay'>(
     'stacked'
   );
@@ -145,25 +230,131 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   const [selectedAcOutput, setSelectedAcOutput] = useState<string>('');
   const [hoverIndexDc, setHoverIndexDc] = useState<number | null>(null);
 
+  // ---- ON-DEMAND SIMULATION SNAPSHOT (Zero auto-re-sim lag during layout edits!) ----
+  const liveFingerprint = useMemo(
+    () => computeCircuitFingerprint(mosfets, nets, tech, vddVoltage),
+    [mosfets, nets, tech, vddVoltage]
+  );
+
+  const [simSnapshot, setSimSnapshot] = useState<SimCircuitSnapshot>(() => ({
+    mosfets,
+    nets,
+    tech,
+    vddVoltage,
+    simInputMap,
+    cellName,
+    fingerprint: liveFingerprint,
+    rev: 0,
+  }));
+
+  // Keep latest live props in a ref so explicit Run Sim / cell-switch hooks always grab freshest extraction
+  const latestLiveRef = useRef({
+    mosfets,
+    nets,
+    tech,
+    vddVoltage,
+    simInputMap,
+    cellName,
+    fingerprint: liveFingerprint,
+  });
+  latestLiveRef.current = {
+    mosfets,
+    nets,
+    tech,
+    vddVoltage,
+    simInputMap,
+    cellName,
+    fingerprint: liveFingerprint,
+  };
+
+  // True whenever layout geometry, connectivity, parasitics, tech, or VDD changed since last Run Sim
+  const isLayoutDirty = liveFingerprint !== simSnapshot.fingerprint;
+
+  // Explicit "Run Sim" handler: snapshots latest layout and triggers the active SPICE analysis
+  const handleRunSimulation = useCallback(() => {
+    const cur = latestLiveRef.current;
+    setSimSnapshot((prev) => ({
+      mosfets: cur.mosfets,
+      nets: cur.nets,
+      tech: cur.tech,
+      vddVoltage: cur.vddVoltage,
+      simInputMap: cur.simInputMap,
+      cellName: cur.cellName,
+      fingerprint: cur.fingerprint,
+      rev: prev.rev + 1,
+    }));
+    setTranRunNonce((n) => n + 1);
+  }, []);
+
+  // Auto-sync snapshot ONLY when loading a completely different cell or via Textbook Launch signal (never on box moves/edits!)
+  const prevAutoSyncRef = useRef({ cellName, reqNonce: requestedModeSignal?.nonce ?? 0 });
+  useEffect(() => {
+    const reqNonce = requestedModeSignal?.nonce ?? 0;
+    if (
+      cellName !== prevAutoSyncRef.current.cellName ||
+      reqNonce !== prevAutoSyncRef.current.reqNonce
+    ) {
+      prevAutoSyncRef.current = { cellName, reqNonce };
+      const cur = latestLiveRef.current;
+      setSimSnapshot((prev) => ({
+        mosfets: cur.mosfets,
+        nets: cur.nets,
+        tech: cur.tech,
+        vddVoltage: cur.vddVoltage,
+        simInputMap: cur.simInputMap,
+        cellName: cur.cellName,
+        fingerprint: cur.fingerprint,
+        rev: prev.rev + 1,
+      }));
+    }
+  }, [cellName, requestedModeSignal?.nonce]);
+
+  // Interactive logic input toggle inside .OP / .DC updates both parent and current snapshot immediately
+  const handleToggleSimInput = useCallback(
+    (netName: string) => {
+      onToggleSimInput(netName);
+      setSimSnapshot((prev) => ({
+        ...prev,
+        simInputMap: {
+          ...prev.simInputMap,
+          [netName]: !prev.simInputMap[netName],
+        },
+        rev: prev.rev + 1,
+      }));
+    },
+    [onToggleSimInput]
+  );
+
+  // Shorthand aliases for the frozen simulation snapshot used by ALL SPICE solvers below
+  const simMosfets = simSnapshot.mosfets;
+  const simNets = simSnapshot.nets;
+  const simTech = simSnapshot.tech;
+  const simVdd = simSnapshot.vddVoltage;
+  const simInputs = simSnapshot.simInputMap;
+  const simCellName = simSnapshot.cellName;
+  const simRev = simSnapshot.rev;
+
   const classified = useMemo(
-    () => classifyCircuitNets(mosfets, nets),
-    [mosfets, nets]
+    () => classifyCircuitNets(simMosfets, simNets),
+    [simMosfets, simNets]
   );
 
   // Auto-detect analog testbench preset (2-Stage Miller Op-Amp, 5T OTA, Current Mirror, or Digital)
   const analogPreset = useMemo(
-    () => detectAnalogTestbenchPreset(mosfets, nets, tech, vddVoltage),
-    [mosfets, nets, tech, vddVoltage]
+    () => detectAnalogTestbenchPreset(simMosfets, simNets, simTech, simVdd),
+    [simMosfets, simNets, simTech, simVdd]
   );
 
   const isAnalogCircuit = analogPreset.kind !== 'digital';
 
   // Reset testbench defaults & active probes cleanly whenever cell or topology changes
-  const presetSignature = `${cellName}|${analogPreset.kind}|${analogPreset.primaryIn}|${analogPreset.primaryOut}`;
+  const presetSignature = `${simCellName}|${analogPreset.kind}|${analogPreset.primaryIn}|${analogPreset.primaryOut}`;
   useEffect(() => {
     setPinStimuli(analogPreset.defaultStimuli);
     setProbedNets(analogPreset.defaultProbes);
     setAnalogDurationNs(analogPreset.defaultDurationNs);
+    setDigitalStopNs(null);
+    setStepPsChoice(analogPreset.kind === 'digital' ? 2 : 'auto');
     setUnityGainFeedback(false);
     setMillerCcFf(200);
     setMillerRzOhm(2000);
@@ -186,8 +377,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   const activeMnaOpts = useMemo<AnalogMnaOptions>(() => {
     const passives: AnalogPassive[] = [];
     if (analogPreset.kind === 'miller_opamp') {
-      const v1 = nets.find((n) => n.name.toUpperCase() === 'V1')?.name;
-      const vmid = nets.find((n) => n.name.toUpperCase() === 'VMID')?.name;
+      const v1 = simNets.find((n) => n.name.toUpperCase() === 'V1')?.name;
+      const vmid = simNets.find((n) => n.name.toUpperCase() === 'VMID')?.name;
       const vout = analogPreset.primaryOut;
       if (v1 && vout && millerCcFf > 0) {
         if (vmid && millerRzOhm > 0) {
@@ -212,7 +403,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     return { passives, externalVddLoads, currentSources, feedbackPair };
   }, [
     analogPreset,
-    nets,
+    simNets,
     millerCcFf,
     millerRzOhm,
     mirrorLoadKOhm,
@@ -225,15 +416,15 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     const map: Record<string, number> = {};
     for (const [pin, cfg] of Object.entries(pinStimuli)) {
       if (cfg.kind === 'dc' || cfg.kind === 'sine') {
-        map[pin] = cfg.dcV ?? vddVoltage * 0.5;
+        map[pin] = cfg.dcV ?? simVdd * 0.5;
       } else if (cfg.kind === 'high') {
-        map[pin] = vddVoltage;
+        map[pin] = simVdd;
       } else if (cfg.kind === 'low') {
         map[pin] = 0;
       }
     }
     return map;
-  }, [pinStimuli, vddVoltage]);
+  }, [pinStimuli, simVdd]);
 
   const hasAnyAnalogStim = useMemo(
     () =>
@@ -246,37 +437,46 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
   // Active sweep / AC input & output ports
   const activeSweepInput = useMemo(() => {
-    if (selectedSweepInput && nets.some((n) => n.name === selectedSweepInput)) {
+    if (selectedSweepInput && simNets.some((n) => n.name === selectedSweepInput)) {
       return selectedSweepInput;
     }
-    return classified.inputNets[0] || nets[0]?.name || 'IN';
-  }, [selectedSweepInput, classified.inputNets, nets]);
+    return classified.inputNets[0] || simNets[0]?.name || 'IN';
+  }, [selectedSweepInput, classified.inputNets, simNets]);
 
   const activeDcOutput = useMemo(() => {
-    if (selectedDcOutput && nets.some((n) => n.name === selectedDcOutput)) {
+    if (selectedDcOutput && simNets.some((n) => n.name === selectedDcOutput)) {
       return selectedDcOutput;
     }
-    return classified.outputNets[0] || nets[0]?.name || 'OUT';
-  }, [selectedDcOutput, classified.outputNets, nets]);
+    return classified.outputNets[0] || simNets[0]?.name || 'OUT';
+  }, [selectedDcOutput, classified.outputNets, simNets]);
 
   const activeAcInput = useMemo(() => {
-    if (selectedAcInput && nets.some((n) => n.name === selectedAcInput)) {
+    if (selectedAcInput && simNets.some((n) => n.name === selectedAcInput)) {
       return selectedAcInput;
     }
     return analogPreset.primaryIn || classified.inputNets[0] || 'IN';
-  }, [selectedAcInput, analogPreset.primaryIn, classified.inputNets, nets]);
+  }, [selectedAcInput, analogPreset.primaryIn, classified.inputNets, simNets]);
 
   const activeAcOutput = useMemo(() => {
-    if (selectedAcOutput && nets.some((n) => n.name === selectedAcOutput)) {
+    if (selectedAcOutput && simNets.some((n) => n.name === selectedAcOutput)) {
       return selectedAcOutput;
     }
     return analogPreset.primaryOut || classified.outputNets[0] || 'OUT';
-  }, [selectedAcOutput, analogPreset.primaryOut, classified.outputNets, nets]);
+  }, [selectedAcOutput, analogPreset.primaryOut, classified.outputNets, simNets]);
 
-  // Compute total duration (analog sine duration vs digital binary clock cycle)
+  // Compute total duration (analog sine duration vs digital step/clock stop time)
   const durationNs = useMemo(() => {
     if (hasAnyAnalogStim) {
       return Math.max(10, analogDurationNs);
+    }
+    if (digitalStopNs !== null && Number.isFinite(digitalStopNs) && digitalStopNs >= 0.2) {
+      return Number(digitalStopNs.toFixed(2));
+    }
+    const anyStep = Object.values(pinStimuli).some(
+      (s) => s.kind === 'unit_step' || s.kind === 'fall_step'
+    );
+    if (anyStep) {
+      return 1.2;
     }
     const numClocked = Math.max(
       1,
@@ -288,18 +488,25 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       )
     );
     return Number((basePeriodNs * Math.pow(2, numClocked - 1) * 1.25).toFixed(2));
-  }, [hasAnyAnalogStim, analogDurationNs, basePeriodNs, classified.inputNets, pinStimuli]);
+  }, [hasAnyAnalogStim, analogDurationNs, digitalStopNs, basePeriodNs, classified.inputNets, pinStimuli]);
 
-  // 1. Run Full-MNA Transient (.TRAN) Simulation
-  const tranResult = useMemo(() => {
-    const stepPs = Math.max(8, Math.round((durationNs * 1000) / 260));
-    return runSpiceTransient(mosfets, nets, tech, {
+  const effectiveStepPs = useMemo(() => {
+    if (stepPsChoice === 'auto') {
+      return Math.max(2, Math.round((durationNs * 1000) / 520));
+    }
+    // Keep within 2400-step cap gracefully if user picks a huge T_stop with 1ps dt
+    return Math.max(stepPsChoice, Number(((durationNs * 1000) / 2400).toFixed(2)));
+  }, [stepPsChoice, durationNs]);
+
+  const tranConfigObj = useMemo(
+    () => ({
       durationNs,
-      stepPs,
+      stepPs: effectiveStepPs,
       basePeriodNs,
       riseTimePs,
       loadCapFf,
-      supplyVdd: vddVoltage,
+      supplyVdd: simVdd,
+      integrationMethod,
       pinStimuli,
       mnaOpts: {
         passives: activeMnaOpts.passives,
@@ -308,120 +515,224 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       },
       primaryInputOverride: analogPreset.primaryIn,
       primaryOutputOverride: activeDcOutput || analogPreset.primaryOut,
-    });
-  }, [
-    mosfets,
-    nets,
-    tech,
-    durationNs,
-    basePeriodNs,
-    riseTimePs,
-    loadCapFf,
-    vddVoltage,
-    pinStimuli,
-    activeMnaOpts,
-    analogPreset.primaryIn,
-    analogPreset.primaryOut,
-    activeDcOutput,
-  ]);
+    }),
+    [
+      durationNs,
+      effectiveStepPs,
+      basePeriodNs,
+      riseTimePs,
+      loadCapFf,
+      simVdd,
+      integrationMethod,
+      pinStimuli,
+      activeMnaOpts,
+      analogPreset.primaryIn,
+      analogPreset.primaryOut,
+      activeDcOutput,
+    ]
+  );
 
-  // 2. Run Full-MNA DC Sweep (.DC) Simulation
+  // 1. Run Full-MNA Transient (.TRAN) Simulation strictly when .TRAN (or Scope Lab) is active — chunked async with live % progress!
+  const [tranResult, setTranResult] = useState<TranSimResult>(EMPTY_TRAN_RESULT);
+
+  useEffect(() => {
+    if (analysisMode !== 'tran' && !isFullModalOpen) return;
+    if (simMosfets.length === 0) {
+      setTranResult(EMPTY_TRAN_RESULT);
+      setIsSimulatingTran(false);
+      setTranProgress(null);
+      return;
+    }
+    const signal = { cancelled: false };
+    setIsSimulatingTran(true);
+    setTranProgress({
+      pct: 5,
+      timeNs: 0,
+      durationNs: tranConfigObj.durationNs,
+      step: 0,
+      totalSteps: Math.min(2400, Math.max(80, Math.round((tranConfigObj.durationNs * 1000) / Math.max(0.5, tranConfigObj.stepPs)))),
+    });
+
+    runSpiceTransientAsync(
+      simMosfets,
+      simNets,
+      simTech,
+      tranConfigObj,
+      (prog) => {
+        if (!signal.cancelled) setTranProgress(prog);
+      },
+      signal
+    ).then((res) => {
+      if (signal.cancelled) return;
+      setTranResult(res);
+      setIsSimulatingTran(false);
+    });
+
+    return () => {
+      signal.cancelled = true;
+    };
+  }, [analysisMode, isFullModalOpen, simMosfets, simNets, simTech, tranConfigObj, tranRunNonce, simRev]);
+
+  // Quick 1-click Digital Stimulus Mode helper (Pulse Clock / Unit Step u(t) / Fall Step)
+  const applyDigitalStimPreset = (mode: 'clock' | 'unit_step' | 'fall_step') => {
+    // Also snapshot any pending layout edits when the user explicitly clicks a stimulus preset!
+    const cur = latestLiveRef.current;
+    const curClassified = classifyCircuitNets(cur.mosfets, cur.nets);
+    const primaryIn =
+      (cur.fingerprint === simSnapshot.fingerprint ? analogPreset.primaryIn : '') ||
+      curClassified.inputNets[0] ||
+      classified.inputNets[0];
+    if (!primaryIn) return;
+    setPinStimuli((prev) => {
+      const next = { ...prev };
+      curClassified.inputNets.forEach((inNet, idx) => {
+        if (inNet === primaryIn) {
+          next[inNet] = {
+            kind: mode,
+            stepDelayNs: mode === 'clock' ? undefined : 0.2,
+          };
+        } else if (mode === 'unit_step' || mode === 'fall_step') {
+          // Hold secondary inputs at active enable level so NAND/NOR/XOR gates respond cleanly to step!
+          next[inNet] = { kind: idx % 2 === 0 ? 'high' : 'high' };
+        } else {
+          next[inNet] = { kind: 'clock' };
+        }
+      });
+      return next;
+    });
+    if (mode === 'unit_step' || mode === 'fall_step') {
+      setDigitalStopNs(1.2);
+      setStepPsChoice(2);
+      setRiseTimePs(15);
+    } else {
+      setDigitalStopNs(null);
+      setStepPsChoice(2);
+      setRiseTimePs(20);
+    }
+    setAutoScaleY(false);
+    handleRunSimulation();
+  };
+
+  const activeDigitalPresetKind: 'clock' | 'unit_step' | 'fall_step' | 'custom' = useMemo(() => {
+    const pIn = analogPreset.primaryIn || classified.inputNets[0];
+    const k = pIn ? pinStimuli[pIn]?.kind ?? 'clock' : 'clock';
+    if (k === 'unit_step' || k === 'fall_step' || k === 'clock') return k;
+    return 'custom';
+  }, [analogPreset.primaryIn, classified.inputNets, pinStimuli]);
+
+  // 2. Run Full-MNA DC Sweep (.DC) Simulation strictly when .DC or Scope Lab is active
   const dcSweepResult = useMemo(() => {
+    if ((analysisMode !== 'dc' && !isFullModalOpen) || simMosfets.length === 0) {
+      return EMPTY_DC_SWEEP;
+    }
     return runSpiceDcSweep(
-      mosfets,
-      nets,
-      tech,
+      simMosfets,
+      simNets,
+      simTech,
       activeSweepInput,
-      simInputMap,
-      vddVoltage,
+      simInputs,
+      simVdd,
       80,
       hasAnyAnalogStim ? analogFixedBias : undefined,
       activeDcOutput,
       activeMnaOpts
     );
   }, [
-    mosfets,
-    nets,
-    tech,
+    analysisMode,
+    isFullModalOpen,
+    simMosfets,
+    simNets,
+    simTech,
     activeSweepInput,
-    simInputMap,
-    vddVoltage,
+    simInputs,
+    simVdd,
     hasAnyAnalogStim,
     analogFixedBias,
     activeDcOutput,
     activeMnaOpts,
+    simRev,
   ]);
 
   // 2B. Run Pelgrom Monte Carlo Mismatch + Coupled Lateral/Inter-Layer PEX (.MC)
   const monteCarloResult = useMemo(() => {
-    if (analysisMode !== 'mc' || mosfets.length === 0) return null;
+    if (analysisMode !== 'mc' || simMosfets.length === 0) return null;
     return runMonteCarloMismatch(
-      mosfets,
-      nets,
-      tech,
+      simMosfets,
+      simNets,
+      simTech,
       activeSweepInput,
-      simInputMap,
-      vddVoltage,
+      simInputs,
+      simVdd,
       mcRuns
     );
-  }, [analysisMode, mosfets, nets, tech, activeSweepInput, simInputMap, vddVoltage, mcRuns]);
+  }, [analysisMode, simMosfets, simNets, simTech, activeSweepInput, simInputs, simVdd, mcRuns, simRev]);
 
   const coupledPex = useMemo(() => {
-    if (analysisMode !== 'mc' || nets.length === 0) return null;
-    return extractCoupledPexReport(nets, tech);
-  }, [analysisMode, nets, tech]);
+    if (analysisMode !== 'mc' || simNets.length === 0) return null;
+    return extractCoupledPexReport(simNets, simTech);
+  }, [analysisMode, simNets, simTech, simRev]);
 
-  // 3. Run Full-MNA Analog Operating Point (.OP) & Truth Table
+  // 3. Run Full-MNA Analog Operating Point (.OP) & Truth Table strictly when needed
+  const needsOpResult =
+    analysisMode === 'op' ||
+    showProbePicker ||
+    (analysisMode === 'tran' && analogPreset.kind === 'current_mirror');
+
   const opResult = useMemo(() => {
+    if (!needsOpResult || simMosfets.length === 0) return EMPTY_DC_OP;
     const fixed: Record<string, number> = {};
     for (const inNet of classified.inputNets) {
       if (pinStimuli[inNet]?.kind === 'idc') continue;
       if (hasAnyAnalogStim && inNet in analogFixedBias) {
         fixed[inNet] = analogFixedBias[inNet];
       } else {
-        fixed[inNet] = simInputMap[inNet] ? vddVoltage : 0;
+        fixed[inNet] = simInputs[inNet] ? simVdd : 0;
       }
     }
     return solveAnalogDcOp(
-      mosfets,
-      nets,
-      tech,
+      simMosfets,
+      simNets,
+      simTech,
       fixed,
-      vddVoltage,
+      simVdd,
       loadCapFf,
       undefined,
       activeMnaOpts
     );
   }, [
-    mosfets,
-    nets,
-    tech,
+    needsOpResult,
+    simMosfets,
+    simNets,
+    simTech,
     classified.inputNets,
     pinStimuli,
     hasAnyAnalogStim,
     analogFixedBias,
-    simInputMap,
-    vddVoltage,
+    simInputs,
+    simVdd,
     loadCapFf,
     activeMnaOpts,
+    simRev,
   ]);
 
   const truthTable = useMemo(() => {
-    if (isAnalogCircuit) return { inputNets: [], outputNets: [], rows: [] };
-    return generateSpiceTruthTable(mosfets, nets, tech, vddVoltage);
-  }, [isAnalogCircuit, mosfets, nets, tech, vddVoltage]);
+    if (analysisMode !== 'op' || isAnalogCircuit || simMosfets.length === 0) {
+      return { inputNets: [], outputNets: [], rows: [] };
+    }
+    return generateSpiceTruthTable(simMosfets, simNets, simTech, simVdd);
+  }, [analysisMode, isAnalogCircuit, simMosfets, simNets, simTech, simVdd, simRev]);
 
   // 4. Run Full-MNA Small-Signal .AC Bode Analysis (with Miller RZ/CC & Analog Bias!) on demand
   const acBodeResult = useMemo(() => {
-    if (analysisMode !== 'ac' || mosfets.length === 0) return null;
+    if (analysisMode !== 'ac' || simMosfets.length === 0) return null;
     // In .AC Bode we always analyze the Open-Loop transfer function (unless user explicitly checks closed-loop feedback)
     return runSpiceAcBodeAnalysis(
-      mosfets,
-      nets,
-      tech,
+      simMosfets,
+      simNets,
+      simTech,
       activeAcInput,
-      simInputMap,
-      vddVoltage,
+      simInputs,
+      simVdd,
       loadCapFf,
       76,
       hasAnyAnalogStim ? analogFixedBias : undefined,
@@ -430,59 +741,61 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     );
   }, [
     analysisMode,
-    mosfets,
-    nets,
-    tech,
+    simMosfets,
+    simNets,
+    simTech,
     activeAcInput,
     activeAcOutput,
-    simInputMap,
-    vddVoltage,
+    simInputs,
+    simVdd,
     loadCapFf,
     hasAnyAnalogStim,
     analogFixedBias,
     activeMnaOpts,
+    simRev,
   ]);
 
   // 5. Run 5-Corner PVT Sign-Off Sweep (TT / FF / SS / SF / FS) on demand
   const pvtResults = useMemo(() => {
-    if (analysisMode !== 'pvt' || mosfets.length === 0) return null;
+    if (analysisMode !== 'pvt' || simMosfets.length === 0) return null;
     return runPvtCornerAnalysis(
-      mosfets,
-      nets,
-      tech,
+      simMosfets,
+      simNets,
+      simTech,
       activeSweepInput,
-      simInputMap,
-      vddVoltage,
+      simInputs,
+      simVdd,
       loadCapFf,
       pvtTempC,
       pvtVoltMarginPct
     );
   }, [
     analysisMode,
-    mosfets,
-    nets,
-    tech,
+    simMosfets,
+    simNets,
+    simTech,
     activeSweepInput,
-    simInputMap,
-    vddVoltage,
+    simInputs,
+    simVdd,
     loadCapFf,
     pvtTempC,
     pvtVoltMarginPct,
+    simRev,
   ]);
 
   // 6. Run True 2-Port Complex MNA S-Parameter & Z-Parameter Extraction on demand
   const rfNetworkResult = useMemo(() => {
-    if ((analysisMode !== 'sparam' && analysisMode !== 'zparam') || mosfets.length === 0) {
+    if ((analysisMode !== 'sparam' && analysisMode !== 'zparam') || simMosfets.length === 0) {
       return null;
     }
     return runSpiceRfNetworkAnalysis(
-      mosfets,
-      nets,
-      tech,
+      simMosfets,
+      simNets,
+      simTech,
       activeAcInput,
       activeAcOutput,
-      simInputMap,
-      vddVoltage,
+      simInputs,
+      simVdd,
       rfZ0Ohm,
       loadCapFf,
       rfIncludeLoadCap,
@@ -492,32 +805,33 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     );
   }, [
     analysisMode,
-    mosfets,
-    nets,
-    tech,
+    simMosfets,
+    simNets,
+    simTech,
     activeAcInput,
     activeAcOutput,
-    simInputMap,
-    vddVoltage,
+    simInputs,
+    simVdd,
     rfZ0Ohm,
     loadCapFf,
     rfIncludeLoadCap,
     hasAnyAnalogStim,
     analogFixedBias,
     activeMnaOpts,
+    simRev,
   ]);
 
   // 7. Run True Adjoint-MNA SPICE .NOISE Analysis (Thermal + 1/f + Poly Gate + Wire + IEEE NF) on demand
   const noiseResult = useMemo(() => {
-    if (analysisMode !== 'noise' || mosfets.length === 0) return null;
+    if (analysisMode !== 'noise' || simMosfets.length === 0) return null;
     return runSpiceNoiseAnalysis(
-      mosfets,
-      nets,
-      tech,
+      simMosfets,
+      simNets,
+      simTech,
       activeAcInput,
       activeAcOutput,
-      simInputMap,
-      vddVoltage,
+      simInputs,
+      simVdd,
       noiseSourceResOhm,
       noiseTempC,
       loadCapFf,
@@ -527,19 +841,20 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     );
   }, [
     analysisMode,
-    mosfets,
-    nets,
-    tech,
+    simMosfets,
+    simNets,
+    simTech,
     activeAcInput,
     activeAcOutput,
-    simInputMap,
-    vddVoltage,
+    simInputs,
+    simVdd,
     noiseSourceResOhm,
     noiseTempC,
     loadCapFf,
     hasAnyAnalogStim,
     analogFixedBias,
     activeMnaOpts,
+    simRev,
   ]);
 
   // Complete catalog of EVERY node/pin in the circuit (Inputs, Outputs, Internal, Rails) for Probe Picker!
@@ -559,12 +874,12 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     for (const n of tranResult.outputNets) add(n, 'OUT');
     for (const n of tranResult.inputNets) add(n, 'IN');
     for (const n of tranResult.internalNets) add(n, 'INT');
-    for (const n of nets) {
+    for (const n of simNets) {
       if (n.isSupply || n.isGround || n.name === '0') add(n.name, 'PWR');
       else add(n.name, 'INT');
     }
     return list;
-  }, [tranResult.outputNets, tranResult.inputNets, tranResult.internalNets, nets]);
+  }, [tranResult.outputNets, tranResult.inputNets, tranResult.internalNets, simNets]);
 
   const probeCandidateMap = useMemo(
     () => new Map(allProbeCandidates.map((p) => [p.name, p])),
@@ -600,7 +915,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     setUnityGainFeedback(enable);
     if (analogPreset.nonInvInput) {
       const targetPin = analogPreset.nonInvInput;
-      const vcm = Number((vddVoltage * 0.52).toFixed(2));
+      const vcm = Number((simVdd * 0.52).toFixed(2));
       updatePinStimulus(targetPin, {
         kind: 'sine',
         dcV: vcm,
@@ -764,6 +1079,18 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   // Interactive SVG Oscilloscope Renderer for Transient (.TRAN)
   const renderTransientChart = (isLarge = false) => {
     const pts = tranResult.points;
+    if (isSimulatingTran && pts.length === 0) {
+      return (
+        <div className="p-6 text-center text-xs text-sky-300 bg-slate-950 rounded-xl border border-slate-800 flex items-center justify-center gap-2">
+          <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+          <span className="font-mono">
+            {lang === 'en'
+              ? `Running SPICE .TRAN (${tranProgress?.pct ?? 10}%)...`
+              : `SPICE .TRAN çözülüyor (%${tranProgress?.pct ?? 10})...`}
+          </span>
+        </div>
+      );
+    }
     if (pts.length === 0 || visibleSignals.length === 0) {
       return (
         <div className="p-6 text-center text-xs text-slate-400 bg-slate-950 rounded-xl border border-slate-800">
@@ -857,8 +1184,9 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
               const botY = topY + rowH;
               const midY = topY + rowH * 0.5;
 
-              let yMinV = 0;
-              let yMaxV = Math.max(0.1, vddVoltage);
+              // Pad digital rails slightly [-14% .. +114% VDD] so genuine Miller Cgd overshoot (>VDD) & undershoot (<0V) spikes render visibly!
+              let yMinV = -0.14 * Math.max(0.1, simVdd);
+              let yMaxV = 1.14 * Math.max(0.1, simVdd);
               if (autoScaleY) {
                 let lo = Infinity;
                 let hi = -Infinity;
@@ -870,22 +1198,22 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                 const span = hi - lo;
                 if (Number.isFinite(lo) && Number.isFinite(hi)) {
                   const pad = Math.max(0.002, span * 0.18);
-                  yMinV = Math.max(0, lo - pad);
-                  yMaxV = Math.min(vddVoltage, hi + pad);
+                  yMinV = lo - pad;
+                  yMaxV = hi + pad;
                   if (yMaxV - yMinV < 0.004) {
                     const c = (lo + hi) * 0.5;
-                    yMinV = Math.max(0, c - 0.01);
-                    yMaxV = Math.min(vddVoltage, c + 0.01);
+                    yMinV = c - 0.01;
+                    yMaxV = c + 0.01;
                   }
                 }
               }
 
               const yOfV = (v: number) =>
                 botY -
-                4 -
+                3 -
                 ((Math.max(yMinV, Math.min(yMaxV, v)) - yMinV) /
                   Math.max(1e-6, yMaxV - yMinV)) *
-                  (rowH - 8);
+                  (rowH - 6);
 
               const pathD = pts
                 .map((pt, i) => {
@@ -910,7 +1238,29 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     stroke="#1e293b"
                     rx={3}
                   />
-                  {/* Center reference line */}
+                  {/* Rail & Center reference lines (0V, VDD/2, VDD — makes Miller overshoot/undershoot immediately clear!) */}
+                  {!autoScaleY && (
+                    <>
+                      <line
+                        x1={padL}
+                        y1={yOfV(simVdd)}
+                        x2={padL + plotW}
+                        y2={yOfV(simVdd)}
+                        stroke="#334155"
+                        strokeWidth={0.75}
+                        strokeDasharray="2 3"
+                      />
+                      <line
+                        x1={padL}
+                        y1={yOfV(0)}
+                        x2={padL + plotW}
+                        y2={yOfV(0)}
+                        stroke="#334155"
+                        strokeWidth={0.75}
+                        strokeDasharray="2 3"
+                      />
+                    </>
+                  )}
                   <line
                     x1={padL}
                     y1={midY}
@@ -1100,15 +1450,17 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       );
     }
 
-    // OVERLAY MODE: All voltages superimposed on a single [0 .. VDD] axis
+    // OVERLAY MODE: All voltages superimposed on [-14% .. +114% VDD] axis to preserve Miller overshoot/undershoot!
     const mainH = isLarge ? 250 : 170;
     const iddH = isLarge ? 70 : 50;
     const gap = 12;
     const height = padT + mainH + gap + iddH + padB;
+    const ovMin = -0.14 * Math.max(0.1, simVdd);
+    const ovMax = 1.14 * Math.max(0.1, simVdd);
     const yOfV = (v: number) =>
       padT +
       mainH -
-      (Math.max(0, Math.min(vddVoltage, v)) / Math.max(0.1, vddVoltage)) *
+      ((Math.max(ovMin, Math.min(ovMax, v)) - ovMin) / Math.max(0.1, ovMax - ovMin)) *
         mainH;
 
     return (
@@ -1140,7 +1492,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
         {/* Horizontal Voltage Grid */}
         {[0, 0.5, 1].map((f, idx) => {
-          const vy = yOfV(f * vddVoltage);
+          const vy = yOfV(f * simVdd);
           return (
             <g key={idx}>
               <line
@@ -1159,7 +1511,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                 fontSize={9}
                 fontFamily="monospace"
               >
-                {(f * vddVoltage).toFixed(1)}V
+                {(f * simVdd).toFixed(1)}V
               </text>
             </g>
           );
@@ -1291,11 +1643,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     const height = padT + vtcH + gap + iddH + padB;
 
     const xOf = (vIn: number) =>
-      padL + (vIn / Math.max(0.1, vddVoltage)) * plotW;
+      padL + (vIn / Math.max(0.1, simVdd)) * plotW;
     const yOfV = (vOut: number) =>
       padT +
       vtcH -
-      (Math.max(0, Math.min(vddVoltage, vOut)) / Math.max(0.1, vddVoltage)) *
+      (Math.max(0, Math.min(simVdd, vOut)) / Math.max(0.1, simVdd)) *
         vtcH;
 
     const maxIdd = Math.max(10, ...pts.map((p) => p.iddUa));
@@ -1360,7 +1712,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
           {[0, 0.25, 0.5, 0.75, 1].map((f, i) => {
             const gx = padL + f * plotW;
             const gy = padT + (1 - f) * vtcH;
-            const vVal = (f * vddVoltage).toFixed(2);
+            const vVal = (f * simVdd).toFixed(2);
             return (
               <g key={i}>
                 <line
@@ -1535,29 +1887,48 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden text-xs">
       {/* Top SPICE Simulator Mode Switcher Bar */}
       <div className="p-2.5 bg-slate-950/80 border-b border-slate-800 space-y-2 shrink-0">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <div className="w-6 h-6 rounded-md bg-gradient-to-br from-emerald-500 to-sky-600 flex items-center justify-center shadow">
+        <div className="flex items-center justify-between gap-1.5">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <div className="w-6 h-6 rounded-md bg-gradient-to-br from-emerald-500 to-sky-600 flex items-center justify-center shadow shrink-0">
               <Activity className="w-3.5 h-3.5 text-white" />
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="font-bold text-white text-xs flex items-center gap-1.5">
-                <span>
-                  {lang === 'en'
-                    ? 'Built-in Analog SPICE Simulator'
-                    : 'Yerleşik Analog SPICE Simülatörü'}
+                <span className="truncate">
+                  {lang === 'en' ? 'SPICE Simulator' : 'SPICE Simülatörü'}
                 </span>
-                <span className="text-[9.5px] px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-mono">
-                  VDD={vddVoltage}V
+                <span className="text-[9.5px] px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-mono shrink-0">
+                  VDD={simVdd}V
                 </span>
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={handleRunSimulation}
+              className={`flex items-center gap-1 px-2 py-1 rounded-md text-[10.5px] font-bold shadow transition cursor-pointer ${
+                isLayoutDirty
+                  ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 ring-2 ring-amber-400/50'
+                  : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+              }`}
+              title={
+                lang === 'en'
+                  ? 'Run SPICE simulation on current layout'
+                  : 'Mevcut serim üzerinde SPICE simülasyonunu çalıştır'
+              }
+            >
+              {isSimulatingTran ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <Play className="w-3 h-3 fill-current" />
+              )}
+              <span>{lang === 'en' ? 'Run Sim' : 'Simüle Et'}</span>
+            </button>
             <button
               onClick={handleExportCsv}
-              className="flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-semibold text-slate-200"
+              className="flex items-center gap-1 px-1.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-semibold text-slate-200"
               title={
                 lang === 'en'
                   ? 'Export simulated SPICE waveforms to CSV'
@@ -1569,7 +1940,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             </button>
             <button
               onClick={() => setIsFullModalOpen(true)}
-              className="flex items-center gap-1 px-2 py-1 rounded-md bg-sky-600 hover:bg-sky-500 text-[10.5px] font-bold text-white shadow"
+              className="flex items-center gap-1 px-1.5 py-1 rounded-md bg-sky-600 hover:bg-sky-500 text-[10px] font-bold text-white shadow"
               title={
                 lang === 'en'
                   ? 'Open Full-Screen SPICE Oscilloscope & Analysis Lab'
@@ -1577,7 +1948,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
               }
             >
               <Maximize2 className="w-3 h-3" />
-              <span>{lang === 'en' ? 'Scope Lab' : 'Tam Ekran'}</span>
+              <span>{lang === 'en' ? 'Scope' : 'Ekran'}</span>
             </button>
           </div>
         </div>
@@ -1709,11 +2080,30 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             </button>
           </div>
         </div>
+
+        {/* On-Demand Dirty Layout Notice Banner (No background auto-sim lag!) */}
+        {isLayoutDirty && (
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-200 text-[10.5px]">
+            <span className="truncate font-medium">
+              {lang === 'en'
+                ? 'Layout modified — click Run Sim to update results'
+                : 'Serim değişti — güncellemek için Simüle Et’e basın'}
+            </span>
+            <button
+              type="button"
+              onClick={handleRunSimulation}
+              className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-[10px] transition cursor-pointer"
+            >
+              <Play className="w-2.5 h-2.5 fill-current" />
+              <span>{lang === 'en' ? 'Run Sim' : 'Simüle Et'}</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Main Scrollable Analysis Content */}
       <div className="flex-1 overflow-y-auto p-3 space-y-3">
-        {mosfets.length === 0 ? (
+        {simMosfets.length === 0 && mosfets.length === 0 ? (
           <div className="p-6 text-center bg-slate-800/40 rounded-xl border border-slate-800 text-slate-400 space-y-2">
             <Cpu className="w-7 h-7 text-sky-400 mx-auto opacity-80" />
             <div className="font-bold text-slate-200">
@@ -1723,9 +2113,26 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             </div>
             <p className="text-[11px]">
               {lang === 'en'
-                ? 'Draw Polysilicon over N+ or P+ Diffusion and add port labels (VDD, GND, IN, OUT) to run real-time SPICE simulations.'
-                : 'Canlı SPICE simülasyonu çalıştırmak için N+ veya P+ Difüzyon üzerinden Polysilicon geçirin ve port etiketlerini (VDD, GND, IN, OUT) ekleyin.'}
+                ? 'Draw Polysilicon over N+ or P+ Diffusion, add port labels (VDD, GND, IN, OUT), then click Run Sim.'
+                : 'N+ veya P+ Difüzyon üzerinden Polysilicon geçirin, port etiketlerini (VDD, GND, IN, OUT) ekleyin ve Simüle Et’e basın.'}
             </p>
+          </div>
+        ) : simMosfets.length === 0 && mosfets.length > 0 ? (
+          <div className="p-6 text-center bg-emerald-950/30 rounded-xl border border-emerald-500/40 text-slate-300 space-y-3">
+            <Cpu className="w-7 h-7 text-emerald-400 mx-auto" />
+            <div className="font-bold text-white">
+              {lang === 'en'
+                ? `Circuit Ready (${mosfets.length} MOSFETs extracted)`
+                : `Devre Hazır (${mosfets.length} MOSFET çıkarıldı)`}
+            </div>
+            <button
+              type="button"
+              onClick={handleRunSimulation}
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              <span>{lang === 'en' ? 'Run Simulation' : 'Simülasyonu Başlat'}</span>
+            </button>
           </div>
         ) : (
           <>
@@ -1818,10 +2225,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
                     {/* Current Mirror Live Ratio & Load Control */}
                     {analogPreset.kind === 'current_mirror' && (() => {
-                      const refMos = mosfets.filter(
+                      const refMos = simMosfets.filter(
                         (m) => m.drainNet === analogPreset.primaryIn || m.sourceNet === analogPreset.primaryIn
                       );
-                      const outMos = mosfets.filter(
+                      const outMos = simMosfets.filter(
                         (m) => m.drainNet === analogPreset.primaryOut || m.sourceNet === analogPreset.primaryOut
                       );
                       const iRefUa = refMos.reduce((s, m) => s + (opResult.mosfetOps[m.id]?.idUa ?? 0), 0);
@@ -1880,7 +2287,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                           <button
                             type="button"
                             onClick={() => {
-                              const found = nets.find((n) => n.name === sig.name);
+                              const found = simNets.find((n) => n.name === sig.name);
                               if (found) onSelectNet(highlightedNetId === found.id ? null : found.id);
                             }}
                             className="flex items-center gap-1 hover:text-sky-300 transition"
@@ -2078,6 +2485,176 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   })()}
                 </div>
 
+                {/* Pro SPICE .TRAN Setup Bar: Unit Step u(t) / Pulse, T_stop, Δt, tr/tf, Trapezoidal/BE & Live Time-Progress */}
+                <div className="bg-slate-950/85 border border-slate-800 rounded-xl p-2 space-y-2">
+                  {/* Top Row: Quick Stimulus Mode + Run Button + Solver Spec Pill */}
+                  <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                    {!hasAnyAnalogStim ? (
+                      <div className="inline-flex items-center rounded-lg bg-slate-900 p-0.5 border border-slate-800 text-[10px] font-bold">
+                        <button
+                          type="button"
+                          onClick={() => applyDigitalStimPreset('clock')}
+                          className={`px-2 py-0.5 rounded transition ${
+                            activeDigitalPresetKind === 'clock'
+                              ? 'bg-sky-600 text-white shadow'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {lang === 'en' ? 'Pulse' : 'Darbe'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyDigitalStimPreset('unit_step')}
+                          className={`px-2 py-0.5 rounded transition ${
+                            activeDigitalPresetKind === 'unit_step'
+                              ? 'bg-emerald-600 text-white shadow'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
+                          title={
+                            lang === 'en'
+                              ? 'Apply crisp 0 → VDD Unit Step u(t-td) to measure step response & Miller Cgd overshoot'
+                              : 'Basamak tepkisi ve Miller Cgd aşımını ölçmek için 0 → VDD Birim Basamak u(t-td) uygula'
+                          }
+                        >
+                          {lang === 'en' ? 'Unit Step u(t)' : 'Birim Basamak u(t)'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyDigitalStimPreset('fall_step')}
+                          className={`px-2 py-0.5 rounded transition ${
+                            activeDigitalPresetKind === 'fall_step'
+                              ? 'bg-amber-600 text-white shadow'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
+                          title={
+                            lang === 'en'
+                              ? 'Apply VDD → 0 Falling Step to inspect pull-up rise time & Miller undershoot'
+                              : 'Yükselme süresi ve Miller alt aşımı için VDD → 0 Düşen Basamak uygula'
+                          }
+                        >
+                          {lang === 'en' ? 'Fall Step' : 'Düşen Basamak'}
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="text-[10px] font-mono font-bold text-sky-400">
+                        .TRAN {effectiveStepPs}ps {durationNs}ns ({integrationMethod === 'trapezoidal' ? 'TRAP' : 'BE'})
+                      </span>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={handleRunSimulation}
+                      className="px-2 py-0.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white font-bold text-[10px] inline-flex items-center gap-1 shadow-sm transition cursor-pointer"
+                      title={lang === 'en' ? 'Snapshot latest layout & run transient integration' : 'Güncel serimi al ve geçici hal simülasyonunu çalıştır'}
+                    >
+                      {isSimulatingTran ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Play className="w-3 h-3" />
+                      )}
+                      <span>{lang === 'en' ? 'Run .TRAN' : 'Çalıştır'}</span>
+                    </button>
+                  </div>
+
+                  {/* Second Row: Pro T_stop, Δt, Edge tr/tf, Integration Method */}
+                  <div className="grid grid-cols-4 gap-1.5 text-[10px] font-mono">
+                    <label className="space-y-0.5">
+                      <span className="text-slate-400 block font-sans text-[9.5px]">T_stop (ns)</span>
+                      <input
+                        type="number"
+                        step={hasAnyAnalogStim ? 10 : 0.2}
+                        min={hasAnyAnalogStim ? 10 : 0.2}
+                        max={hasAnyAnalogStim ? 500 : 20}
+                        value={hasAnyAnalogStim ? analogDurationNs : durationNs}
+                        onChange={(e) => {
+                          const v = parseFloat(e.target.value);
+                          if (!Number.isFinite(v) || v <= 0) return;
+                          if (hasAnyAnalogStim) setAnalogDurationNs(Math.max(10, Math.min(500, v)));
+                          else setDigitalStopNs(Math.max(0.2, Math.min(20, v)));
+                        }}
+                        className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-sky-300 font-bold"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-slate-400 block font-sans text-[9.5px]">Step Δt</span>
+                      <select
+                        value={String(stepPsChoice)}
+                        onChange={(e) =>
+                          setStepPsChoice(e.target.value === 'auto' ? 'auto' : Number(e.target.value))
+                        }
+                        className="w-full bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-emerald-300 font-bold"
+                      >
+                        <option value="auto">Auto</option>
+                        <option value="1">1 ps</option>
+                        <option value="2">2 ps</option>
+                        <option value="5">5 ps</option>
+                        <option value="10">10 ps</option>
+                        <option value="25">25 ps</option>
+                      </select>
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-slate-400 block font-sans text-[9.5px]">Edge tr/tf</span>
+                      <select
+                        value={riseTimePs}
+                        onChange={(e) => setRiseTimePs(Number(e.target.value))}
+                        className="w-full bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-amber-300 font-bold"
+                      >
+                        <option value={5}>5 ps</option>
+                        <option value={10}>10 ps</option>
+                        <option value={15}>15 ps</option>
+                        <option value={20}>20 ps</option>
+                        <option value={40}>40 ps</option>
+                        <option value={60}>60 ps</option>
+                        <option value={100}>100 ps</option>
+                        <option value={200}>200 ps</option>
+                      </select>
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-slate-400 block font-sans text-[9.5px]">
+                        {lang === 'en' ? 'Method' : 'Yöntem'}
+                      </span>
+                      <select
+                        value={integrationMethod}
+                        onChange={(e) => setIntegrationMethod(e.target.value as TranIntegrationMethod)}
+                        className="w-full bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-fuchsia-300 font-bold"
+                      >
+                        <option value="trapezoidal">Trap (2nd)</option>
+                        <option value="backward_euler">BE (1st)</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  {/* Live Time-Progress Strip (always displays current progress during solve OR completed run stats) */}
+                  <div className="space-y-0.5 pt-0.5">
+                    <div className="flex items-center justify-between text-[9.5px] font-mono text-slate-400">
+                      <span>
+                        {isSimulatingTran && tranProgress
+                          ? lang === 'en'
+                            ? `Integrating .TRAN · t = ${tranProgress.timeNs.toFixed(2)} / ${tranProgress.durationNs.toFixed(2)} ns`
+                            : `Çözülüyor .TRAN · t = ${tranProgress.timeNs.toFixed(2)} / ${tranProgress.durationNs.toFixed(2)} ns`
+                          : `SPICE .TRAN · ${tranResult.metrics.totalSteps ?? tranResult.points.length} pts · Δt=${tranResult.metrics.actualStepPs ?? effectiveStepPs}ps · ${
+                              integrationMethod === 'trapezoidal' ? 'Trapezoidal + Miller Cgd' : 'Backward Euler + Miller Cgd'
+                            }`}
+                      </span>
+                      <span className={`font-bold ${isSimulatingTran ? 'text-sky-400' : 'text-emerald-400'}`}>
+                        {isSimulatingTran && tranProgress ? `${tranProgress.pct}%` : '100%'}
+                      </span>
+                    </div>
+                    <div className="w-full h-1 rounded-full bg-slate-800 overflow-hidden">
+                      <div
+                        className={`h-full transition-[width] duration-75 ${
+                          isSimulatingTran
+                            ? 'bg-gradient-to-r from-sky-500 to-cyan-400'
+                            : 'bg-emerald-500/80'
+                        }`}
+                        style={{
+                          width: `${isSimulatingTran && tranProgress ? Math.max(5, tranProgress.pct) : 100}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                </div>
+
                 {/* Main Transient Waveform SVG */}
                 {renderTransientChart(false)}
 
@@ -2172,11 +2749,17 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     </div>
                     <div className="bg-slate-950/90 border border-slate-800 rounded-lg p-2">
                       <span className="text-[10px] text-slate-400 block">
-                        {lang === 'en' ? 'Avg Power / Peak I' : 'Ort. Güç / Tepe Akım'}
+                        {lang === 'en' ? 'Power / Miller OS' : 'Güç / Miller Aşım'}
                       </span>
                       <span className="font-mono font-bold text-rose-300 text-xs">
-                        {tranResult.metrics.avgPowerUw}µW /{' '}
-                        {tranResult.metrics.peakCurrentUa}µA
+                        {tranResult.metrics.avgPowerUw}µW
+                        {(tranResult.metrics.overshootMv || tranResult.metrics.undershootMv) ? (
+                          <span className="text-amber-300 ml-1">
+                            +{tranResult.metrics.overshootMv ?? 0}/-{tranResult.metrics.undershootMv ?? 0}mV
+                          </span>
+                        ) : (
+                          ` / ${tranResult.metrics.peakCurrentUa}µA`
+                        )}
                       </span>
                     </div>
                   </div>
@@ -2212,11 +2795,17 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     </div>
                     <div className="bg-slate-950/90 border border-slate-800 rounded-lg p-2">
                       <span className="text-[10px] text-slate-400 block">
-                        {lang === 'en' ? 'Avg Power / Peak I' : 'Ort. Güç / Tepe Akım'}
+                        {lang === 'en' ? 'Power / Miller OS' : 'Güç / Miller Aşım'}
                       </span>
                       <span className="font-mono font-bold text-rose-300 text-xs">
-                        {tranResult.metrics.avgPowerUw}µW /{' '}
-                        {tranResult.metrics.peakCurrentUa}µA
+                        {tranResult.metrics.avgPowerUw}µW
+                        {(tranResult.metrics.overshootMv || tranResult.metrics.undershootMv) ? (
+                          <span className="text-amber-300 ml-1">
+                            +{tranResult.metrics.overshootMv ?? 0}/-{tranResult.metrics.undershootMv ?? 0}mV
+                          </span>
+                        ) : (
+                          ` / ${tranResult.metrics.peakCurrentUa}µA`
+                        )}
                       </span>
                     </div>
                   </div>
@@ -2393,6 +2982,12 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                                     <option value="idc">
                                       {lang === 'en' ? 'IDC (Current µA)' : 'IDC (Akım Kaynağı µA)'}
                                     </option>
+                                    <option value="unit_step">
+                                      {lang === 'en' ? 'UNIT STEP u(t) (0→VDD)' : 'BİRİM BASAMAK u(t) (0→VDD)'}
+                                    </option>
+                                    <option value="fall_step">
+                                      {lang === 'en' ? 'FALL STEP (VDD→0)' : 'DÜŞEN BASAMAK (VDD→0)'}
+                                    </option>
                                     <option value="clock">
                                       {lang === 'en' ? 'PULSE (0→VDD)' : 'DARBE (0→VDD)'}
                                     </option>
@@ -2404,6 +2999,29 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                                   </select>
                                 )}
                               </div>
+
+                              {/* Inline Unit Step / Fall Step Delay Control */}
+                              {!isFbLocked && (cfg.kind === 'unit_step' || cfg.kind === 'fall_step') && (
+                                <div className="flex items-center gap-2 text-[10px] font-mono">
+                                  <span className="text-slate-400 shrink-0">t_delay (ns)</span>
+                                  <input
+                                    type="range"
+                                    min={0.05}
+                                    max={Math.max(0.5, Number((durationNs * 0.7).toFixed(2)))}
+                                    step={0.05}
+                                    value={cfg.stepDelayNs ?? 0.2}
+                                    onChange={(e) =>
+                                      updatePinStimulus(inName, {
+                                        stepDelayNs: parseFloat(e.target.value),
+                                      })
+                                    }
+                                    className="flex-1 accent-emerald-500"
+                                  />
+                                  <span className="text-emerald-300 font-bold w-12 text-right">
+                                    {(cfg.stepDelayNs ?? 0.2).toFixed(2)}ns
+                                  </span>
+                                </div>
+                              )}
 
                               {/* Inline Analog SIN Controls (DC Offset V, Amplitude mV, Freq MHz) */}
                               {!isFbLocked && cfg.kind === 'sine' && (
@@ -2566,18 +3184,18 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                         {classified.inputNets
                           .filter((n) => n !== activeSweepInput)
                           .map((otherIn) => {
-                            const isHigh = !!simInputMap[otherIn];
+                            const isHigh = !!simInputs[otherIn];
                             return (
                               <button
                                 key={otherIn}
-                                onClick={() => onToggleSimInput(otherIn)}
+                                onClick={() => handleToggleSimInput(otherIn)}
                                 className={`px-2 py-0.5 rounded font-mono text-[10.5px] font-bold border ${
                                   isHigh
                                     ? 'bg-emerald-600/30 border-emerald-400 text-emerald-200'
                                     : 'bg-slate-800 border-slate-700 text-slate-300'
                                 }`}
                               >
-                                {otherIn} = {isHigh ? `${vddVoltage}V (1)` : '0V (0)'}
+                                {otherIn} = {isHigh ? `${simVdd}V (1)` : '0V (0)'}
                               </button>
                             );
                           })}
@@ -2666,7 +3284,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     </span>
                   </div>
                   {classified.inputNets.map((inName) => {
-                    const isHigh = !!simInputMap[inName];
+                    const isHigh = !!simInputs[inName];
                     return (
                       <div
                         key={inName}
@@ -2676,7 +3294,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                           V({inName})
                         </span>
                         <button
-                          onClick={() => onToggleSimInput(inName)}
+                          onClick={() => handleToggleSimInput(inName)}
                           className={`px-3 py-1 rounded-md font-mono font-bold text-xs transition ${
                             isHigh
                               ? 'bg-emerald-600 text-white shadow'
@@ -2684,7 +3302,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                           }`}
                         >
                           {isHigh
-                            ? `${lang === 'en' ? 'Logic 1' : 'Lojik 1'} (${vddVoltage}V)`
+                            ? `${lang === 'en' ? 'Logic 1' : 'Lojik 1'} (${simVdd}V)`
                             : `${lang === 'en' ? 'Logic 0' : 'Lojik 0'} (0.00V)`}
                         </button>
                       </div>
@@ -2700,7 +3318,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       : 'SPICE .OP Düğüm Gerilimleri ve Toplam Kapasitans'}
                   </div>
                   <div className="grid grid-cols-2 gap-1.5">
-                    {nets.map((n) => {
+                    {simNets.map((n) => {
                       const v = opResult.nodeVoltages[n.name] ?? 0;
                       const cTot = opResult.nodeCapsFf[n.name] ?? n.totalCapFf;
                       const isSel = highlightedNetId === n.id;
@@ -2718,9 +3336,9 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                             <span className="text-white font-bold">{n.name}</span>
                             <span
                               className={
-                                v >= vddVoltage * 0.7
+                                v >= simVdd * 0.7
                                   ? 'text-emerald-400 font-bold'
-                                  : v <= vddVoltage * 0.3
+                                  : v <= simVdd * 0.3
                                   ? 'text-sky-400 font-bold'
                                   : 'text-amber-400 font-bold'
                               }
@@ -2748,7 +3366,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       : 'MOSFET Çalışma Bölgeleri (Kesim / Triyot / Doyum), Id & gm'}
                   </div>
                   <div className="space-y-1.5">
-                    {mosfets.map((m) => {
+                    {simMosfets.map((m) => {
                       const mop = opResult.mosfetOps[m.id];
                       if (!mop) return null;
                       const isSel = highlightedMosfetId === m.id;
@@ -3492,8 +4110,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             {analysisMode === 'sparam' && rfNetworkResult && (
               <SParamView
                 lang={lang}
-                cellName={cellName}
-                nets={nets}
+                cellName={simCellName}
+                nets={simNets}
                 result={rfNetworkResult}
                 port1={activeAcInput}
                 port2={activeAcOutput}
@@ -3512,7 +4130,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             {analysisMode === 'zparam' && rfNetworkResult && (
               <ZParamView
                 lang={lang}
-                nets={nets}
+                nets={simNets}
                 result={rfNetworkResult}
                 port1={activeAcInput}
                 port2={activeAcOutput}
@@ -3529,7 +4147,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             {analysisMode === 'noise' && noiseResult && (
               <NoiseSimView
                 lang={lang}
-                nets={nets}
+                nets={simNets}
                 result={noiseResult}
                 port1={activeAcInput}
                 port2={activeAcOutput}
@@ -3562,22 +4180,38 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   <h2 className="text-sm font-bold text-white flex items-center gap-2">
                     <span>
                       {lang === 'en'
-                        ? `SPICE Circuit Simulator & Waveform Oscilloscope — ${cellName}`
-                        : `SPICE Devre Simülatörü ve Osiloskop Laboratuvarı — ${cellName}`}
+                        ? `SPICE Circuit Simulator & Waveform Oscilloscope — ${simCellName}`
+                        : `SPICE Devre Simülatörü ve Osiloskop Laboratuvarı — ${simCellName}`}
                     </span>
                     <span className="text-[10px] px-2 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 font-mono">
-                      {tech.name} • VDD={vddVoltage}V
+                      {simTech.name} • VDD={simVdd}V
                     </span>
                   </h2>
                   <p className="text-[11px] text-slate-400">
                     {lang === 'en'
-                      ? 'Real-time Level-1 Shichman-Hodges + Subthreshold CMOS Solver with extracted Gate Oxide (Cox), Overlap (Cov), Junction (Cj/Cjsw) & Interconnect (Cpar) capacitances'
-                      : 'Özütlenen Gate Oksit (Cox), Örtüşme (Cov), Jonksiyon (Cj/Cjsw) ve Hat (Cpar) kapasitanslarıyla gerçek zamanlı Shichman-Hodges CMOS SPICE çözücü'}
+                      ? 'On-demand Level-1 Shichman-Hodges + Subthreshold CMOS Solver with extracted Gate Oxide (Cox), Overlap (Cov), Junction (Cj/Cjsw) & Interconnect (Cpar) capacitances'
+                      : 'Özütlenen Gate Oksit (Cox), Örtüşme (Cov), Jonksiyon (Cj/Cjsw) ve Hat (Cpar) kapasitanslarıyla isteğe bağlı Shichman-Hodges CMOS SPICE çözücü'}
                   </p>
                 </div>
               </div>
 
               <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleRunSimulation}
+                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold shadow transition cursor-pointer ${
+                    isLayoutDirty
+                      ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                      : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                  }`}
+                >
+                  {isSimulatingTran ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                  )}
+                  <span>{lang === 'en' ? 'Run Sim' : 'Simüle Et'}</span>
+                </button>
                 <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800">
                   <button
                     onClick={() => setAnalysisMode('tran')}
@@ -3655,8 +4289,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                 {analysisMode === 'sparam' && rfNetworkResult ? (
                   <SParamView
                     lang={lang}
-                    cellName={cellName}
-                    nets={nets}
+                    cellName={simCellName}
+                    nets={simNets}
                     result={rfNetworkResult}
                     port1={activeAcInput}
                     port2={activeAcOutput}
@@ -3673,7 +4307,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                 ) : analysisMode === 'zparam' && rfNetworkResult ? (
                   <ZParamView
                     lang={lang}
-                    nets={nets}
+                    nets={simNets}
                     result={rfNetworkResult}
                     port1={activeAcInput}
                     port2={activeAcOutput}
@@ -3688,7 +4322,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                 ) : analysisMode === 'noise' && noiseResult ? (
                   <NoiseSimView
                     lang={lang}
-                    nets={nets}
+                    nets={simNets}
                     result={noiseResult}
                     port1={activeAcInput}
                     port2={activeAcOutput}

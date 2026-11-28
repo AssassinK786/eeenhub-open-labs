@@ -68,9 +68,11 @@ export function runFdtd3DSolver(
   stackup: SubstrateStackup,
   shapes: EmShape[],
   ports: EmPort[],
-  options?: { nx?: number; ny?: number; nz?: number; steps?: number }
+  options?: { nx?: number; ny?: number; nz?: number; steps?: number },
+  onProgress?: (pct: number, stageEn: string, stageTr: string) => void
 ): Fdtd3DResult {
   const tStart = performance.now();
+  onProgress?.(5, 'Voxelizing 3D Yee stackup & PEC copper...', '3B Yee katmanları ve bakır maske ağlanıyor...');
   const nx = options?.nx ?? 44;
   const ny = options?.ny ?? 38;
   const nz = options?.nz ?? 18;
@@ -224,7 +226,16 @@ export function runFdtd3DSolver(
   const midJ = Math.floor(ny / 2);
   const midI = Math.floor(nx / 2);
 
+  const reportStride = Math.max(12, Math.floor(steps / 18));
   for (let n = 0; n < steps; n++) {
+    if (onProgress && n % reportStride === 0) {
+      const pct = Math.min(92, 12 + Math.round((n / steps) * 80));
+      onProgress(
+        pct,
+        `3D Maxwell Yee-grid FDTD step ${n}/${steps}...`,
+        `3B Maxwell Yee-ızgara FDTD adımı ${n}/${steps}...`
+      );
+    }
     // 1. Update H fields
     for (let k = 0; k < nz - 1; k++) {
       for (let j = 0; j < ny - 1; j++) {

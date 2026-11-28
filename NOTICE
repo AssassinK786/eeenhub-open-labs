@@ -1,4 +1,4 @@
-EEENHUB Open Web Labs (VLSI Studio & EM Studio)
+EEENHUB Open Web Labs (VLSI Studio, EM Studio & FEM Studio)
 Copyright 2026 Baykal Sarıoğlu
 Department of Electrical & Electronics Engineering, Istanbul Bilgi University
 Santralİstanbul Campus · https://eeenhub.com/
@@ -10,17 +10,19 @@ EDUCATIONAL PURPOSE, AI-ASSISTED DEVELOPMENT & NON-AFFILIATION NOTICE
 1. Educational & Academic Software (AI-Assisted Engineering):
    This repository contains independent, first-principles educational browser
    simulators developed with AI-assisted engineering for university teaching
-   and research in microelectronics, VLSI design, RF engineering, and
-   computational electromagnetics.
+   and research in microelectronics, VLSI design, RF engineering,
+   computational electromagnetics, multiphysics finite element analysis (FEM),
+   and MEMS modeling.
 
 2. Domain-Expert Review Required for Professional Use:
-   IC design, SPICE/RF modeling, and computational electromagnetics are
-   specialized professional disciplines. Even though these tools implement
-   first-principles physics solvers, accurate real-world engineering results
-   always require review, calibration, and verification by qualified domain
-   experts. Skilled engineers and researchers are welcome to fork and evolve
-   this codebase into production-grade tools under Apache-2.0, on their own
-   responsibility.
+   IC design, SPICE/RF modeling, computational electromagnetics, and 2D/3D
+   multiphysics FEM/MEMS analysis are specialized professional disciplines.
+   Even though these tools implement first-principles physics solvers verified
+   against analytical benchmarks, accurate real-world engineering results
+   always require independent review, calibration, and verification by
+   qualified domain experts. Skilled engineers and researchers are welcome to
+   fork and evolve this codebase into production-grade tools under Apache-2.0,
+   on their own responsibility.
 
 3. Open-Source PDK References Only (Zero Proprietary Foundry NDA Data):
    All technology presets in VLSI Studio are simplified educational lambda-rule
@@ -30,17 +32,19 @@ EDUCATIONAL PURPOSE, AI-ASSISTED DEVELOPMENT & NON-AFFILIATION NOTICE
    NO proprietary foundry design rules, NO confidential PDK decks, and NO
    NDA-protected silicon characterization data from any commercial foundry.
 
-4. Not for Unverified Production Tape-Out Sign-Off:
-   The built-in DRC, LVS, SPICE, S/Z-parameter, noise, and FDTD solvers are
-   educational modeling tools. Always run foundry-certified sign-off decks and
-   qualification flows prior to commercial silicon or hardware fabrication.
+4. Not for Unverified Production Tape-Out, RF Compliance, or Safety-Critical Use:
+   The built-in DRC, LVS, SPICE, S/Z-parameter, noise, FDTD, and 2D/3D FEM
+   solvers are educational modeling tools. Always run certified sign-off decks,
+   experimental validation, and qualification flows prior to commercial silicon,
+   MEMS/hardware fabrication, RF regulatory compliance, or safety-critical use.
 
 5. Trademarks & Non-Affiliation:
    This project is not affiliated with, endorsed by, or sponsored by any
-   commercial EDA vendor or semiconductor foundry. All third-party open-source
-   project names (SkyWater, GF180MCU, IHP, ngspice, KLayout, Magic, scikit-rf,
-   etc.) remain the property of their respective owners and are cited solely
-   for factual interoperability and educational reference.
+   commercial EDA, RF, or FEM software vendor or semiconductor foundry. All
+   third-party open-source project names (SkyWater, GF180MCU, IHP, ngspice,
+   KLayout, Magic, scikit-rf, ParaView, etc.) remain the property of their
+   respective owners and are cited solely for factual interoperability and
+   educational reference.
 
 6. Forks & Derivative Works (Apache-2.0 Section 4(b), 6, 7 & 8):
    Anyone modifying or redistributing this software assumes sole responsibility

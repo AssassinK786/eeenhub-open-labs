@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Maximize2, Compass } from 'lucide-react';
+import { Maximize2, Compass, Loader2 } from 'lucide-react';
 import { MATERIALS } from '../data/materials';
 import { CanvasSurfaceColors } from '../data/themes';
 import { colormapGradientCss, getColormapLut } from '../engine/colormaps';
+import { EmProgressState } from '../engine/emWorkerClient';
 import { C0, ETA0, Fdtd2DSolver } from '../engine/fdtd2d';
+import { WebGLFdtdRenderer } from '../engine/webglFdtd';
 import {
   ColormapId,
   EditorTool,
@@ -51,6 +53,8 @@ interface EmCanvasProps {
   onAddProbe: (probe: EmProbe) => void;
   onSteeringChange: (deg: number) => void;
   canvasExportRef: React.MutableRefObject<HTMLCanvasElement | null>;
+  vnaProgress?: EmProgressState;
+  onRendererReady?: (label: string) => void;
 }
 
 interface ViewTransform {
@@ -90,13 +94,32 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
   onAddProbe,
   onSteeringChange,
   canvasExportRef,
+  vnaProgress,
+  onRendererReady,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const offscreenRef = useRef<HTMLCanvasElement | null>(null);
   const imgDataRef = useRef<ImageData | null>(null);
+  const glCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const glRendererRef = useRef<WebGLFdtdRenderer | null>(null);
+  const packedFieldRef = useRef<Uint8Array | null>(null);
   const emaPeakRef = useRef<number>(0);
   const lastSolverRef = useRef<Fdtd2DSolver | null>(null);
+
+  // Initialize hardware WebGL2/WebGL1 GPU wavefield renderer (with graceful Canvas 2D fallback)
+  useEffect(() => {
+    const glCanvas = document.createElement('canvas');
+    glCanvasRef.current = glCanvas;
+    const renderer = WebGLFdtdRenderer.create(glCanvas);
+    glRendererRef.current = renderer;
+    onRendererReady?.(renderer ? renderer.rendererLabel : 'Canvas 2D');
+    return () => {
+      renderer?.dispose();
+      glRendererRef.current = null;
+      glCanvasRef.current = null;
+    };
+  }, [onRendererReady]);
 
   const [size, setSize] = useState({ w: 800, h: 560 });
   const [view, setView] = useState<ViewTransform>({ zoom: 1, panX: 0, panY: 0 });
@@ -122,6 +145,7 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
     origPanX: number;
     origPanY: number;
     origShape?: EmShape;
+    didMove?: boolean;
   }>({
     mode: 'none',
     startScreenX: 0,
@@ -259,77 +283,65 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
     ctx.fillStyle = domainBg;
     ctx.fillRect(originX, originY, drawW, drawH);
 
-    // 2. Render live FDTD field bitmap via offscreen canvas
+    // 2. Render live FDTD field via hardware WebGL2 GPU shader (with Canvas 2D fallback)
     const solver = solverRef.current;
     if (solver) {
-      if (!offscreenRef.current) {
-        offscreenRef.current = document.createElement('canvas');
-      }
-      const off = offscreenRef.current;
-      if (off.width !== solver.nx || off.height !== solver.ny) {
-        off.width = solver.nx;
-        off.height = solver.ny;
-        imgDataRef.current = null;
-      }
-      const offCtx = off.getContext('2d');
-      if (offCtx) {
-        if (!imgDataRef.current) {
-          imgDataRef.current = offCtx.createImageData(solver.nx, solver.ny);
-        }
-        const img = imgDataRef.current;
-        const data = img.data;
-        const lut = getColormapLut(colormap, isLight);
-        const { nx, ny, ez, hx, hy, avgIntensity, avgPoynting, pecMask, pmlCells } = solver;
+      const { nx, ny, ez, hx, hy, avgIntensity, avgPoynting, pecMask, pmlCells } = solver;
 
-        // Smart RMS Auto-Exposure: uses spatial RMS instead of single-pixel feed peak
-        // so point/gap-fed antennas (ESP32 IFA, LoRa Meander, Dipole) glow vividly across the whole domain!
-        if (lastSolverRef.current !== solver) {
-          lastSolverRef.current = solver;
-          emaPeakRef.current = 0;
+      // Smart RMS Auto-Exposure: uses spatial RMS instead of single-pixel feed peak
+      // so point/gap-fed antennas (ESP32 IFA, LoRa Meander, Dipole) glow vividly across the whole domain!
+      if (lastSolverRef.current !== solver) {
+        lastSolverRef.current = solver;
+        emaPeakRef.current = 0;
+      }
+      let sumSq = 0;
+      let sampleCount = 0;
+      const x0 = Math.min(nx - 2, pmlCells + 2);
+      const x1 = Math.max(x0 + 1, nx - pmlCells - 2);
+      const y0 = Math.min(ny - 2, pmlCells + 2);
+      const y1 = Math.max(y0 + 1, ny - pmlCells - 2);
+      for (let jj = y0; jj < y1; jj += 3) {
+        const row = jj * nx;
+        for (let ii = x0; ii < x1; ii += 3) {
+          if (pecMask[row + ii] === 1) continue;
+          const v = ez[row + ii];
+          sumSq += v * v;
+          sampleCount++;
         }
-        let sumSq = 0;
-        let sampleCount = 0;
-        const x0 = Math.min(nx - 2, pmlCells + 2);
-        const x1 = Math.max(x0 + 1, nx - pmlCells - 2);
-        const y0 = Math.min(ny - 2, pmlCells + 2);
-        const y1 = Math.max(y0 + 1, ny - pmlCells - 2);
-        for (let jj = y0; jj < y1; jj += 3) {
-          const row = jj * nx;
-          for (let ii = x0; ii < x1; ii += 3) {
-            if (pecMask[row + ii] === 1) continue;
-            const v = ez[row + ii];
-            sumSq += v * v;
-            sampleCount++;
-          }
-        }
-        const rmsVal = sampleCount > 0 ? Math.sqrt(sumSq / sampleCount) : 0;
-        const targetRef = rmsVal * 2.6;
-        if (targetRef > 1e-6) {
-          emaPeakRef.current =
-            emaPeakRef.current === 0
-              ? targetRef
-              : targetRef > emaPeakRef.current
-              ? emaPeakRef.current * 0.78 + targetRef * 0.22
-              : emaPeakRef.current * 0.96 + targetRef * 0.04;
-        }
-        const refPeak = Math.max(emaPeakRef.current, 1e-4);
-        const normScale = (fieldGain * 0.95) / refPeak;
+      }
+      const rmsVal = sampleCount > 0 ? Math.sqrt(sumSq / sampleCount) : 0;
+      const targetRef = rmsVal * 2.6;
+      if (targetRef > 1e-6) {
+        emaPeakRef.current =
+          emaPeakRef.current === 0
+            ? targetRef
+            : targetRef > emaPeakRef.current
+            ? emaPeakRef.current * 0.78 + targetRef * 0.22
+            : emaPeakRef.current * 0.96 + targetRef * 0.04;
+      }
+      const refPeak = Math.max(emaPeakRef.current, 1e-4);
+      const normScale = (fieldGain * 0.95) / refPeak;
 
-        for (let idx = 0; idx < nx * ny; idx++) {
+      const glRenderer = glRendererRef.current;
+      const glCanvas = glCanvasRef.current;
+      if (glRenderer && glCanvas) {
+        const total = nx * ny;
+        if (!packedFieldRef.current || packedFieldRef.current.length !== total * 4) {
+          packedFieldRef.current = new Uint8Array(total * 4);
+        }
+        const packed = packedFieldRef.current;
+        for (let idx = 0; idx < total; idx++) {
           const p = idx * 4;
           if (pecMask[idx] === 1 && showGeometry) {
-            // Leave PEC metallic cells slightly translucent so crisp vector copper draws cleanly on top
-            data[p] = isLight ? 215 : 28;
-            data[p + 1] = isLight ? 200 : 34;
-            data[p + 2] = isLight ? 175 : 46;
-            data[p + 3] = 255;
+            packed[p] = 0;
+            packed[p + 1] = 255;
+            packed[p + 2] = 0;
+            packed[p + 3] = 255;
             continue;
           }
-
           let norm = 0;
           if (fieldQuantity === 'Ez') {
-            const v = Math.tanh(ez[idx] * normScale);
-            norm = 0.5 + 0.5 * v;
+            norm = 0.5 + 0.5 * Math.tanh(ez[idx] * normScale);
           } else if (fieldQuantity === 'E_mag') {
             norm = Math.min(1, Math.tanh(Math.abs(ez[idx]) * normScale));
           } else if (fieldQuantity === 'H_mag') {
@@ -340,21 +352,75 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
           } else if (fieldQuantity === 'Intensity') {
             norm = Math.min(1, Math.tanh(Math.sqrt(Math.max(0, avgIntensity[idx])) * normScale * 1.6));
           } else {
-            // dB Power scale (-40 dB to 0 dB normalized to peak)
             const val = (Math.sqrt(Math.max(0, avgIntensity[idx])) * fieldGain) / refPeak;
             const db = 20 * Math.log10(Math.max(val, 1e-4));
             norm = Math.max(0, Math.min(1, (db + 40) / 40));
           }
-
-          const cIdx = Math.max(0, Math.min(255, Math.round(norm * 255))) * 3;
-          data[p] = lut[cIdx];
-          data[p + 1] = lut[cIdx + 1];
-          data[p + 2] = lut[cIdx + 2];
-          data[p + 3] = 255;
+          packed[p] = Math.max(0, Math.min(255, Math.round(norm * 255)));
+          packed[p + 1] = 0;
+          packed[p + 2] = 0;
+          packed[p + 3] = 255;
         }
-        offCtx.putImageData(img, 0, 0);
+        glRenderer.setColormap(colormap, isLight);
+        const outW = Math.min(1280, Math.max(128, Math.round(drawW * dpr)));
+        const outH = Math.min(960, Math.max(128, Math.round(drawH * dpr)));
+        glRenderer.renderField(nx, ny, packed, outW, outH, isLight);
         ctx.imageSmoothingEnabled = true;
-        ctx.drawImage(off, originX, originY, drawW, drawH);
+        ctx.drawImage(glCanvas, originX, originY, drawW, drawH);
+      } else {
+        if (!offscreenRef.current) {
+          offscreenRef.current = document.createElement('canvas');
+        }
+        const off = offscreenRef.current;
+        if (off.width !== nx || off.height !== ny) {
+          off.width = nx;
+          off.height = ny;
+          imgDataRef.current = null;
+        }
+        const offCtx = off.getContext('2d');
+        if (offCtx) {
+          if (!imgDataRef.current) {
+            imgDataRef.current = offCtx.createImageData(nx, ny);
+          }
+          const img = imgDataRef.current;
+          const data = img.data;
+          const lut = getColormapLut(colormap, isLight);
+          for (let idx = 0; idx < nx * ny; idx++) {
+            const p = idx * 4;
+            if (pecMask[idx] === 1 && showGeometry) {
+              data[p] = isLight ? 215 : 28;
+              data[p + 1] = isLight ? 200 : 34;
+              data[p + 2] = isLight ? 175 : 46;
+              data[p + 3] = 255;
+              continue;
+            }
+            let norm = 0;
+            if (fieldQuantity === 'Ez') {
+              norm = 0.5 + 0.5 * Math.tanh(ez[idx] * normScale);
+            } else if (fieldQuantity === 'E_mag') {
+              norm = Math.min(1, Math.tanh(Math.abs(ez[idx]) * normScale));
+            } else if (fieldQuantity === 'H_mag') {
+              const hm = Math.sqrt(hx[idx] * hx[idx] + hy[idx] * hy[idx]) * ETA0;
+              norm = Math.min(1, Math.tanh(hm * normScale));
+            } else if (fieldQuantity === 'Poynting') {
+              norm = Math.min(1, Math.tanh(Math.sqrt(Math.max(0, avgPoynting[idx])) * normScale * 1.4));
+            } else if (fieldQuantity === 'Intensity') {
+              norm = Math.min(1, Math.tanh(Math.sqrt(Math.max(0, avgIntensity[idx])) * normScale * 1.6));
+            } else {
+              const val = (Math.sqrt(Math.max(0, avgIntensity[idx])) * fieldGain) / refPeak;
+              const db = 20 * Math.log10(Math.max(val, 1e-4));
+              norm = Math.max(0, Math.min(1, (db + 40) / 40));
+            }
+            const cIdx = Math.max(0, Math.min(255, Math.round(norm * 255))) * 3;
+            data[p] = lut[cIdx];
+            data[p + 1] = lut[cIdx + 1];
+            data[p + 2] = lut[cIdx + 2];
+            data[p + 3] = 255;
+          }
+          offCtx.putImageData(img, 0, 0);
+          ctx.imageSmoothingEnabled = true;
+          ctx.drawImage(off, originX, originY, drawW, drawH);
+        }
       }
     }
 
@@ -698,6 +764,7 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
           origPanX: view.panX,
           origPanY: view.panY,
           origShape: JSON.parse(JSON.stringify(hit)),
+          didMove: false,
         };
       } else {
         // Dragging empty background pans smoothly
@@ -769,6 +836,9 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
     if (d.mode === 'move' && d.origShape) {
       const dxMm = snapMm(mm.x - d.startMmX);
       const dyMm = snapMm(mm.y - d.startMmY);
+      if (Math.abs(dxMm) > 1e-6 || Math.abs(dyMm) > 1e-6) {
+        d.didMove = true;
+      }
       const s = d.origShape;
       if (s.type === 'rect') {
         onUpdateShape(s.id, { x: Number(((s.x ?? 0) + dxMm).toFixed(2)), y: Number(((s.y ?? 0) + dyMm).toFixed(2)) }, false);
@@ -796,9 +866,11 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
   const handleMouseUp = () => {
     const d = dragRef.current;
     if (d.mode === 'move' && d.origShape) {
-      // Commit history snapshot on drop
-      const cur = shapes.find((s) => s.id === d.origShape!.id);
-      if (cur) onUpdateShape(cur.id, {}, true);
+      // Commit history snapshot & trigger auto-reset only when the shape actually moved!
+      if (d.didMove) {
+        const cur = shapes.find((s) => s.id === d.origShape!.id);
+        if (cur) onUpdateShape(cur.id, {}, true);
+      }
     } else if (d.mode === 'draw') {
       const x1 = Math.min(d.startMmX, d.curMmX);
       const y1 = Math.min(d.startMmY, d.curMmY);
@@ -922,6 +994,33 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
           {domain.polarization} · {domain.nx}×{domain.ny} · {domain.boundary}
         </span>
       </div>
+
+      {/* Top-Center Live VNA / Worker Progress HUD (Non-blocking!) */}
+      {vnaProgress?.active && (
+        <div
+          className={`absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-lg border shadow-lg backdrop-blur-md flex items-center gap-2.5 text-[11px] font-mono z-20 pointer-events-none ${
+            isLight
+              ? 'bg-white/95 border-sky-300 text-slate-800'
+              : 'bg-slate-900/92 border-sky-500/50 text-slate-100'
+          }`}
+        >
+          <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin flex-shrink-0" />
+          <div className="flex flex-col gap-0.5 min-w-[160px]">
+            <div className="flex items-center justify-between gap-2 text-[10px]">
+              <span className="font-semibold truncate">
+                {lang === 'tr' ? vnaProgress.stageTr : vnaProgress.stageEn}
+              </span>
+              <span className="font-bold text-sky-400">{Math.round(vnaProgress.pct)}%</span>
+            </div>
+            <div className="w-full h-1.5 rounded-full bg-slate-500/25 overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-sky-500 to-cyan-400 transition-[width] duration-100"
+                style={{ width: `${Math.max(4, Math.min(100, vnaProgress.pct))}%` }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Top-Right Live Cursor Field Telemetry HUD */}
       {cursorInfo && (

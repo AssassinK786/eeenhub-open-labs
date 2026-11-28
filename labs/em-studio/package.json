@@ -1,10 +1,8 @@
 {
   "name": "em-studio",
   "private": true,
-  "version": "1.2.0",
-  "license": "Apache-2.0",
+  "version": "1.2.1",
   "author": "Baykal Sarıoğlu <baykal.sarioglu@bilgi.edu.tr>",
-  "homepage": "https://eeenhub.com/em/",
   "description": "EEENHUB EM & RF Studio — Browser-based Full-Wave 2D/3D FDTD, Antenna, Waveguide, S-Parameter & Smith Chart Environment",
   "type": "module",
   "scripts": {

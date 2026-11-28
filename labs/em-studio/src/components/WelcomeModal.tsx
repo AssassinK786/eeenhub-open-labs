@@ -1,5 +1,15 @@
 import React from 'react';
-import { ArrowRight, BookOpen, Compass, Radio, Sparkles, Waves, X } from 'lucide-react';
+import {
+  ArrowRight,
+  BookOpen,
+  Compass,
+  ExternalLink,
+  Github,
+  Radio,
+  ShieldAlert,
+  Sparkles,
+  Waves,
+} from 'lucide-react';
 import { LangMode, ThemeMode } from '../types/em';
 
 interface WelcomeModalProps {
@@ -10,6 +20,8 @@ interface WelcomeModalProps {
   theme: ThemeMode;
   lang: LangMode;
 }
+
+const GITHUB_REPO_URL = 'https://github.com/baykalsarioglu/eeenhub-open-labs';
 
 export const WelcomeModal: React.FC<WelcomeModalProps> = ({
   isOpen,
@@ -26,7 +38,7 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
     {
       id: 'patch-24ghz-fr4',
       icon: Radio,
-      color: 'text-sky-500',
+      color: 'text-sky-400',
       title: lang === 'tr' ? '2.4 GHz Patch Anten + 3B FDTD' : '2.4 GHz Patch Antenna + 3D FDTD',
       desc: lang === 'tr'
         ? 'Gerçek S₁₁, Smith Chart, 3B ışıma lobu ve Balanis sentezleyici ile anten mühendisliği.'
@@ -35,7 +47,7 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
     {
       id: 'wr90-waveguide-cutoff',
       icon: Waves,
-      color: 'text-amber-500',
+      color: 'text-amber-400',
       title: lang === 'tr' ? 'WR-90 Dalga Kılavuzu (TE10 Kesim)' : 'WR-90 Waveguide (TE10 Cutoff)',
       desc: lang === 'tr'
         ? 'Frekansı 6.56 GHz altına düşürüp dalganın sönümlenmesini ve S₂₁ basamağını canlı görün.'
@@ -44,7 +56,7 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
     {
       id: 'phased-array-4el',
       icon: Compass,
-      color: 'text-emerald-500',
+      color: 'text-emerald-400',
       title: lang === 'tr' ? '5G / Radar Faz Dizili Anten' : '5G / Radar Steerable Phased Array',
       desc: lang === 'tr'
         ? 'Faz kaydırıcı Δφ sürgüsüyle RF huzmesini −55° ile +55° arasında canlı yönlendirin.'
@@ -62,32 +74,96 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
   ];
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-md p-4">
       <div
-        className={`w-full max-w-[680px] rounded-xl border shadow-2xl overflow-hidden ${
-          isLight ? 'bg-white border-slate-300 text-slate-900' : 'bg-slate-950 border-slate-700 text-slate-100'
+        className={`w-full max-w-[740px] max-h-[92vh] overflow-y-auto rounded-2xl border shadow-2xl ${
+          isLight ? 'bg-white border-slate-300 text-slate-900' : 'bg-slate-950 border-slate-700/90 text-slate-100'
         }`}
       >
-        <div className="px-5 py-4 border-b border-slate-500/20 flex items-start justify-between bg-gradient-to-r from-[#8c1515]/15 via-sky-600/10 to-indigo-600/10">
-          <div>
-            <div className="text-[10.5px] font-mono uppercase tracking-widest font-bold text-sky-500 mb-1">
-              EEENHUB Open Engineering Suite · Istanbul Bilgi University
+        {/* Unified EEENHUB Bold Branded Splash Header */}
+        <div
+          className={`px-6 py-5 border-b relative overflow-hidden ${
+            isLight
+              ? 'bg-gradient-to-br from-slate-50 via-sky-50/70 to-indigo-50/60 border-slate-200'
+              : 'bg-gradient-to-br from-slate-900 via-slate-950 to-indigo-950/50 border-slate-800'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-4 flex-wrap">
+            <div className="flex items-center gap-4">
+              {/* Bold Geometric EEENHUB EM Emblem */}
+              <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-sky-500 via-indigo-500 to-rose-500 p-[2px] shadow-lg shadow-sky-500/25 flex-shrink-0">
+                <div className="w-full h-full rounded-[14px] bg-slate-950 flex items-center justify-center">
+                  <svg viewBox="0 0 40 40" className="w-9 h-9">
+                    <path d="M5,20 Q12.5,6 20,20 T35,20" fill="none" stroke="#38bdf8" strokeWidth="2.6" strokeLinecap="round" />
+                    <path d="M5,20 Q12.5,34 20,20 T35,20" fill="none" stroke="#f43f5e" strokeWidth="1.9" strokeLinecap="round" strokeDasharray="2.5 2.5" />
+                    <circle cx="20" cy="20" r="3.1" fill="#fbbf24" />
+                    <circle cx="5" cy="20" r="2.2" fill="#38bdf8" />
+                    <circle cx="35" cy="20" r="2.2" fill="#38bdf8" />
+                  </svg>
+                </div>
+              </div>
+              <div>
+                <div className="text-[10px] font-mono font-bold uppercase tracking-[0.22em] text-sky-400">
+                  EEENHUB OPEN WEB LABS · ISTANBUL BILGI UNIVERSITY
+                </div>
+                <div className="flex items-baseline gap-2.5 mt-0.5">
+                  <h1 className="text-2xl sm:text-3xl font-black tracking-tight">
+                    EM STUDIO
+                  </h1>
+                  <span className="px-2 py-0.5 rounded-md bg-sky-500/15 border border-sky-500/40 text-sky-400 font-mono text-xs font-extrabold">
+                    v1.2.1
+                  </span>
+                </div>
+                <p className="text-xs opacity-80 mt-0.5 font-medium">
+                  {lang === 'tr'
+                    ? '2B/3B Tam-Dalga Maxwell FDTD · WebGL2 GPU · 50 Ω VNA, Smith Chart & Gerber PCB Laboratuvarı'
+                    : '2D/3D Full-Wave Maxwell FDTD · WebGL2 GPU · 50 Ω VNA, Smith Chart & Gerber PCB Lab'}
+                </p>
+              </div>
             </div>
-            <h2 className="text-lg font-extrabold tracking-tight">
-              {lang === 'tr' ? 'EM & RF Studio v1.2 — Açık Tam-Dalga Elektromanyetik Lab' : 'EM & RF Studio v1.2 — Open Full-Wave Electromagnetics Lab'}
-            </h2>
-            <p className="text-xs opacity-80 mt-1 max-w-xl">
-              {lang === 'tr'
-                ? 'Her öğrenci için tamamen ücretsiz, kurulumsuz, tarayıcıda çalışan gerçek 2B/3B Maxwell FDTD çözücü, VNA (S₁₁/S₂₁), Smith Chart, Gerber PCB yükleyici ve 8 Bölümlü Etkileşimli Ders Kitabı.'
-                : 'Free, zero-install, browser-native 2D/3D Full-Wave Maxwell FDTD solver, calibrated VNA (S₁₁/S₂₁), interactive Smith Chart, Gerber PCB Importer, and 8-Chapter Interactive Textbook.'}
-            </p>
+
+            <a
+              href={GITHUB_REPO_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={`px-3 py-1.5 rounded-lg border text-xs font-mono font-bold flex items-center gap-1.5 transition ${
+                isLight
+                  ? 'bg-white hover:bg-slate-100 border-slate-300 text-slate-800'
+                  : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200'
+              }`}
+            >
+              <Github className="w-3.5 h-3.5" />
+              GitHub (Apache-2.0)
+              <ExternalLink className="w-3 h-3 opacity-60" />
+            </a>
           </div>
-          <button type="button" onClick={onClose} className="p-1.5 rounded hover:bg-slate-500/20 cursor-pointer">
-            <X className="w-4 h-4" />
-          </button>
         </div>
 
         <div className="p-5 space-y-4">
+          {/* Mandatory Clear Educational & Independent Verification Disclaimer */}
+          <div
+            className={`p-3.5 rounded-xl border flex items-start gap-3 ${
+              isLight
+                ? 'bg-amber-50 border-amber-300 text-amber-950'
+                : 'bg-amber-950/30 border-amber-500/45 text-amber-100'
+            }`}
+          >
+            <ShieldAlert className="w-5 h-5 text-amber-400 flex-shrink-0 mt-0.5" />
+            <div className="text-[11.5px] leading-relaxed space-y-1">
+              <div className="font-extrabold uppercase tracking-wider text-[10.5px] text-amber-400">
+                {lang === 'tr'
+                  ? 'Eğitim Amaçlı Açık Simülatör · Lütfen Sonuçları Kendiniz Doğrulayın'
+                  : 'Educational Open Simulator · Please Independently Verify Results'}
+              </div>
+              <p className="opacity-90">
+                {lang === 'tr'
+                  ? 'Gerçekçi ve profesyonel seviyede fiziksel sonuçlar üretmeyi hedefliyoruz; ancak bu araç yapay zekâ destekli açık kaynaklı (Apache-2.0) bir eğitim ve ön-tasarım simülatörüdür. PCB/anten üretimi veya FCC/CE EMC uyumluluk kararları almadan önce sonuçları lütfen kendiniz test edin ve laboratuvar ölçümleri / alan uzmanlarıyla doğrulayın. Mühendisler projeyi GitHub üzerinden çatallayıp (fork) kendi sorumluluklarında geliştirebilir.'
+                  : 'We strive for genuine physics-accurate, professional-grade results, yet this is an AI-assisted open-source (Apache-2.0) educational and preliminary exploration tool. Before relying on any simulation for PCB/antenna fabrication or FCC/CE RF/EMC compliance, please independently test and verify results with hardware measurements and domain experts. Engineers are welcome to fork and extend it on GitHub.'}
+              </p>
+            </div>
+          </div>
+
+          {/* 4 Quick-Start EM Tracks */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             {tracks.map((tr) => {
               const Icon = tr.icon;
@@ -99,10 +175,10 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
                     onPickPreset(tr.id);
                     onClose();
                   }}
-                  className={`text-left p-3 rounded-lg border transition group cursor-pointer ${
+                  className={`text-left p-3 rounded-xl border transition group cursor-pointer ${
                     isLight
                       ? 'bg-slate-50 hover:bg-sky-50 border-slate-200 hover:border-sky-300'
-                      : 'bg-slate-900/70 hover:bg-slate-800 border-slate-800 hover:border-sky-500/50'
+                      : 'bg-slate-900/75 hover:bg-slate-800 border-slate-800 hover:border-sky-500/50'
                   }`}
                 >
                   <div className="flex items-center justify-between mb-1">
@@ -116,55 +192,53 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
             })}
           </div>
 
-          {/* Featured 8-Chapter Textbook Banner */}
+          {/* EM 101 Interactive Textbook Banner */}
           <button
             type="button"
             onClick={() => {
               onClose();
               onOpenTextbook(0);
             }}
-            className={`w-full text-left p-3.5 rounded-xl border transition flex items-center justify-between gap-3 cursor-pointer ${
+            className={`w-full text-left p-3 rounded-xl border transition flex items-center justify-between gap-3 cursor-pointer ${
               isLight
                 ? 'bg-gradient-to-r from-rose-50 via-sky-50 to-indigo-50 border-sky-300 hover:border-sky-500'
                 : 'bg-gradient-to-r from-[#8c1515]/25 via-sky-950/40 to-indigo-950/40 border-sky-600/50 hover:border-sky-400'
             }`}
           >
             <div className="flex items-center gap-3 min-w-0">
-              <div className="w-9 h-9 rounded-lg bg-rose-600 text-white flex items-center justify-center flex-shrink-0 shadow-sm">
-                <BookOpen className="w-4.5 h-4.5" />
+              <div className="w-8 h-8 rounded-lg bg-rose-600 text-white flex items-center justify-center flex-shrink-0">
+                <BookOpen className="w-4 h-4" />
               </div>
               <div className="min-w-0">
-                <div className="font-extrabold text-xs sm:text-[13px]">
+                <div className="font-extrabold text-xs">
                   {lang === 'tr'
-                    ? 'Sıfırdan Başla: EM 101 → Pro Etkileşimli Ders Kitabı (8 Kolay Bölüm)'
-                    : 'Start From Zero: EM 101 → Pro Interactive Textbook (8 Easy Chapters)'}
+                    ? 'EM 101 → Pro Etkileşimli Ders Kitabı (8 Bölüm, EN/TR)'
+                    : 'EM 101 → Pro Interactive Textbook (8 Chapters, EN/TR)'}
                 </div>
-                <p className="text-[11px] opacity-75 mt-0.5 truncate">
+                <p className="text-[11px] opacity-75 truncate">
                   {lang === 'tr'
-                    ? 'Bölüm 1 ("Bu kırmızı-mavi dalgalar nedir?") ile başlayıp adım adım GND, VNA ve PCB antenine ulaşın.'
-                    : 'Starts with Chapter 1 ("What are these red & blue ripples?") and guides you step by step to antennas & PCBs.'}
+                    ? 'İlk kırmızı-mavi dalgadan 50 Ω VNA, Smith Chart, faz dizisi ve Gerber PCB antenlerine.'
+                    : 'From your first red-blue Maxwell ripple to 50 Ω VNA, Smith Chart, phased arrays & PCB antennas.'}
                 </p>
               </div>
             </div>
             <ArrowRight className="w-4 h-4 text-sky-400 flex-shrink-0" />
           </button>
 
-          <div className="flex items-center justify-between pt-2 border-t border-slate-500/20 text-[11px] gap-2 flex-wrap">
-            <span className="opacity-70 font-mono">24 Built-in Labs · 8-Ch Textbook · Gerber PCB · 3D FDTD</span>
+          {/* Bottom Acknowledge & Enter Action Bar */}
+          <div className="flex items-center justify-between pt-2 border-t border-slate-500/20 gap-3 flex-wrap">
+            <div className="text-[10.5px] font-mono opacity-70">
+              EEENHUB Open Web Labs · Istanbul Bilgi University · Apache-2.0
+            </div>
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-1.5 rounded bg-sky-600 hover:bg-sky-500 text-white font-semibold cursor-pointer"
+              className="px-5 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-extrabold text-xs flex items-center gap-1.5 shadow-md shadow-sky-600/20 cursor-pointer transition"
             >
-              {lang === 'tr' ? 'Çalışma Alanına Başla' : 'Enter Workbench'}
+              {lang === 'tr' ? 'Anladım, Çalışma Alanına Gir' : 'Acknowledge & Enter EM Studio'}
+              <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
-
-          <p className="text-[10px] opacity-55 leading-relaxed">
-            {lang === 'tr'
-              ? 'Eğitim ve ön tasarım amaçlıdır; FCC/CE EMC sertifikasyonu yerine geçmez. Adı geçen standart ve ürün adları ilgili sahiplerine aittir.'
-              : 'For educational & preliminary design use only; not a substitute for FCC/CE EMC compliance certification. Referenced standard/product names belong to their respective owners.'}
-          </p>
         </div>
       </div>
     </div>
