@@ -555,8 +555,12 @@ export function distributeSelection(
   return { boxes: nextBoxes, labels: nextLabels, changed: true };
 }
 
+export type ArrayLabelMode = 'auto_number' | 'keep_same' | 'power_only';
+
 /**
- * Creates a rows x cols array from the current selection with specified gapX / gapY (in lambda)
+ * Creates a rows x cols array from the current selection with specified gapX / gapY (in lambda).
+ * By default (`auto_number`), power rail labels (VDD/GND) stay shared while copied signal labels
+ * are numbered uniquely (IN_2, OUT_2...) so arrayed cells never create accidental split-net collisions.
  */
 export function createArrayDuplicate(
   allBoxes: LayoutBox[],
@@ -565,7 +569,8 @@ export function createArrayDuplicate(
   rows: number,
   cols: number,
   gapX: number,
-  gapY: number
+  gapY: number,
+  labelMode: ArrayLabelMode = 'auto_number'
 ): { boxes: LayoutBox[]; labels: LayoutLabel[]; newIds: string[] } {
   const clip = buildClipboardFromSelection(allBoxes, allLabels, selectedIds);
   if (!clip) return { boxes: allBoxes, labels: allLabels, newIds: [] };
@@ -575,10 +580,15 @@ export function createArrayDuplicate(
 
   const addedBoxes: LayoutBox[] = [];
   const addedLabels: LayoutLabel[] = [];
+  const usedLabelNames = new Set(
+    allLabels.map((l) => l.text.trim().toUpperCase())
+  );
+  let copyIdx = 1;
 
   for (let r = 0; r < rows; r++) {
     for (let c = 0; c < cols; c++) {
       if (r === 0 && c === 0) continue; // Keep original at (0,0)
+      copyIdx++;
       const inst = instantiateClipboard(
         clip,
         c * stepX,
@@ -586,7 +596,28 @@ export function createArrayDuplicate(
         [...allBoxes, ...addedBoxes]
       );
       addedBoxes.push(...inst.boxes);
-      addedLabels.push(...inst.labels);
+
+      for (const lbl of inst.labels) {
+        const clean = lbl.text.trim();
+        const upper = clean.toUpperCase();
+        const isPower = POWER_LABEL_NAMES.has(upper);
+        if (isPower || labelMode === 'keep_same') {
+          addedLabels.push(lbl);
+        } else if (labelMode === 'power_only') {
+          continue;
+        } else {
+          // auto_number: IN -> IN_2, IN_3, ... (skip already-used names cleanly)
+          const base = clean.replace(/_\d+$/, '');
+          let n = copyIdx;
+          let cand = `${base}_${n}`;
+          while (usedLabelNames.has(cand.toUpperCase())) {
+            n++;
+            cand = `${base}_${n}`;
+          }
+          usedLabelNames.add(cand.toUpperCase());
+          addedLabels.push({ ...lbl, text: cand });
+        }
+      }
     }
   }
 

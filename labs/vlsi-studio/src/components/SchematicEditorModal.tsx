@@ -530,6 +530,7 @@ function analyzeSchematic(
   mosCount: number;
   passiveCount: number;
   deviceCount: number;
+  mosPinNets: Map<string, { g: string; d: string; s: string }>;
 } {
   const parent = new Map<string, string>();
   const ensure = (k: string) => {
@@ -729,7 +730,7 @@ function analyzeSchematic(
 
   // Generate SPICE Netlist & ERC
   const lines: string[] = [
-    `* VLSI Studio v1.6.1 Schematic Composer — ${cellName}`,
+    `* VLSI Studio v1.6.2 Schematic Composer — ${cellName}`,
     `* PDK: ${tech.name} (1λ = ${tech.lambdaUm}µm)`,
   ];
   const ercWarnings: ErcWarning[] = [];
@@ -742,6 +743,7 @@ function analyzeSchematic(
 
   let mosCount = 0;
   let passiveCount = 0;
+  const mosPinNets = new Map<string, { g: string; d: string; s: string }>();
   for (const c of comps) {
     const wps = getWorldPins(c);
     const pinNet = (pid: string) => {
@@ -755,6 +757,7 @@ function analyzeSchematic(
       const dN = pinNet('D');
       const gN = pinNet('G');
       const sN = pinNet('S');
+      mosPinNets.set(c.id, { g: gN, d: dN, s: sN });
       const bN = (c.bulkNet || (c.kind === 'pmos' ? 'VDD' : 'GND')).toUpperCase();
       const wL = Math.max(2, Math.round(c.wLambda ?? (c.kind === 'pmos' ? 8 : 6)));
       const lL = Math.max(2, Math.round(c.lLambda ?? 2));
@@ -833,6 +836,7 @@ function analyzeSchematic(
     mosCount,
     passiveCount,
     deviceCount,
+    mosPinNets,
   };
 }
 
@@ -1275,9 +1279,20 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   const svgRef = useRef<SVGSVGElement | null>(null);
   const lastSyncedSpiceRef = useRef<string | null>(null);
 
+  const analysis = useMemo(
+    () => analyzeSchematic(comps, wires, cellName, tech),
+    [comps, wires, cellName, tech]
+  );
+
   const layoutDiff = useMemo(
-    () => diffLayoutAgainstSchematic(extractedMosfets, comps, extractedPassives),
-    [extractedMosfets, comps, extractedPassives]
+    () =>
+      diffLayoutAgainstSchematic(
+        extractedMosfets,
+        comps,
+        extractedPassives,
+        analysis.mosPinNets
+      ),
+    [extractedMosfets, comps, extractedPassives, analysis.mosPinNets]
   );
   const hasUnsyncedLayoutChanges =
     hasAnyLayoutDevices &&
@@ -1323,11 +1338,6 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     setComps(nxt.comps);
     setWires(nxt.wires);
   }, [future, comps, wires]);
-
-  const analysis = useMemo(
-    () => analyzeSchematic(comps, wires, cellName, tech),
-    [comps, wires, cellName, tech]
-  );
 
   // Capture initial schematic snapshot on modal open so we know if user added/edited devices!
   useEffect(() => {
@@ -1384,19 +1394,33 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     });
   }, []);
 
-  // Non-destructive Layout -> Schematic ECO Append (keeps all existing schematic wires/devices!)
+  // Non-destructive Layout -> Schematic ECO Sync (updates finger multipliers in-place + appends only genuinely new devices!)
   const handleAppendFromLayout = useCallback(() => {
-    if (layoutDiff.addedDevices.length === 0 && layoutDiff.addedPassives.length === 0) {
+    if (
+      layoutDiff.addedDevices.length === 0 &&
+      layoutDiff.addedPassives.length === 0 &&
+      layoutDiff.multUpdates.length === 0
+    ) {
       setShowLayoutSyncPrompt(false);
       setLastSyncedLayoutSig(initialLayoutSignature);
       return;
     }
-    const eco = appendLayoutMosfetsToSchematic(
-      comps,
-      wires,
-      layoutDiff.addedDevices,
-      layoutDiff.addedPassives
-    );
+    const multMap = new Map(layoutDiff.multUpdates.map((u) => [u.compId, u.newMult]));
+    const updatedComps =
+      multMap.size > 0
+        ? comps.map((c) => (multMap.has(c.id) ? { ...c, mult: multMap.get(c.id)! } : c))
+        : comps;
+
+    const eco =
+      layoutDiff.addedDevices.length > 0 || layoutDiff.addedPassives.length > 0
+        ? appendLayoutMosfetsToSchematic(
+            updatedComps,
+            wires,
+            layoutDiff.addedDevices,
+            layoutDiff.addedPassives
+          )
+        : { snapshot: { comps: updatedComps, wires }, addedMosIds: Array.from(multMap.keys()) };
+
     const nextCellName = comps.length === 0 ? currentCellName || cellName : cellName;
     if (nextCellName !== cellName) setCellName(nextCellName);
     commitChange(eco.snapshot.comps, eco.snapshot.wires);
@@ -1411,6 +1435,11 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
       tech
     ).spiceText;
     const parts: string[] = [];
+    if (layoutDiff.multUpdates.length > 0) {
+      parts.push(
+        layoutDiff.multUpdates.map((u) => `${u.compName} m=${u.oldMult}→${u.newMult}`).join(', ')
+      );
+    }
     if (layoutDiff.addedDevices.length > 0) {
       parts.push(
         lang === 'en'
@@ -1422,8 +1451,8 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     if (layoutDiff.addedCapCount > 0) parts.push(`+${layoutDiff.addedCapCount} C`);
     setTidyNotice(
       lang === 'en'
-        ? `Synced from Layout: ${parts.join(', ')} appended — existing schematic preserved!`
-        : `Layout’tan aktarıldı: ${parts.join(', ')} eklendi — mevcut şema korundu!`
+        ? `Synced from Layout: ${parts.join(' · ')} — existing schematic preserved!`
+        : `Layout’tan senkronlandı: ${parts.join(' · ')} — mevcut şema korundu!`
     );
     window.setTimeout(() => setTidyNotice(null), 5000);
     window.setTimeout(() => fitViewFor(eco.snapshot.comps), 25);
@@ -3567,26 +3596,36 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             </div>
 
             <div className="p-4 space-y-2">
-              {layoutDiff.totalAddedSymbolCount > 0 && comps.length > 0 && (
-                <button
-                  onClick={handleAppendFromLayout}
-                  data-testid="layout-sync-append-btn"
-                  className="w-full py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center justify-center gap-2 shadow transition"
-                >
-                  <Plus className="w-4 h-4 shrink-0" />
-                  <span>
-                    {lang === 'en'
-                      ? `Yes — Add Only New Devices (+${layoutDiff.totalAddedSymbolCount}, Keep Schematic ✓)`
-                      : `Evet — Sadece Yeni Elemanları Ekle (+${layoutDiff.totalAddedSymbolCount}, Şema Korunur ✓)`}
-                  </span>
-                </button>
-              )}
+              {(layoutDiff.totalAddedSymbolCount > 0 || layoutDiff.multUpdates.length > 0) &&
+                comps.length > 0 && (
+                  <button
+                    onClick={handleAppendFromLayout}
+                    data-testid="layout-sync-append-btn"
+                    className="w-full py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center justify-center gap-2 shadow transition"
+                  >
+                    <Plus className="w-4 h-4 shrink-0" />
+                    <span>
+                      {layoutDiff.totalAddedSymbolCount > 0 && layoutDiff.multUpdates.length > 0
+                        ? lang === 'en'
+                          ? `Yes — Update ${layoutDiff.multUpdates.length} Mult + Add ${layoutDiff.totalAddedSymbolCount} New (Keep Schematic ✓)`
+                          : `Evet — ${layoutDiff.multUpdates.length} Çarpan Güncelle + ${layoutDiff.totalAddedSymbolCount} Yeni Ekle ✓`
+                        : layoutDiff.multUpdates.length > 0
+                        ? lang === 'en'
+                          ? `Yes — Update Finger Multipliers (${layoutDiff.multUpdates.map((u) => `${u.compName}×${u.newMult}`).join(', ')}, Keep Schematic ✓)`
+                          : `Evet — Parmak Çarpanlarını Güncelle (${layoutDiff.multUpdates.map((u) => `${u.compName}×${u.newMult}`).join(', ')}, Şema Korunur ✓)`
+                        : lang === 'en'
+                        ? `Yes — Add Only New Devices (+${layoutDiff.totalAddedSymbolCount}, Keep Schematic ✓)`
+                        : `Evet — Sadece Yeni Elemanları Ekle (+${layoutDiff.totalAddedSymbolCount}, Şema Korunur ✓)`}
+                    </span>
+                  </button>
+                )}
 
               <button
                 onClick={handleRebuildFromLayout}
                 data-testid="layout-sync-rebuild-btn"
                 className={`w-full py-2.5 px-3 rounded-xl font-bold flex items-center justify-center gap-2 transition ${
-                  comps.length === 0 || layoutDiff.totalAddedSymbolCount === 0
+                  comps.length === 0 ||
+                  (layoutDiff.totalAddedSymbolCount === 0 && layoutDiff.multUpdates.length === 0)
                     ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow'
                     : 'bg-sky-600/20 hover:bg-sky-600/35 border border-sky-500/45 text-sky-200 font-semibold'
                 }`}

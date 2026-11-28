@@ -76,6 +76,7 @@ import {
 } from '../engine/extractor';
 import {
   alignSelection,
+  ArrayLabelMode,
   buildClipboardFromSelection,
   buildSubcircuitInstanceAt,
   ClipboardData,
@@ -957,6 +958,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   const [arrayRows, setArrayRows] = useState<number>(1);
   const [arrayGapX, setArrayGapX] = useState<number>(4);
   const [arrayGapY, setArrayGapY] = useState<number>(4);
+  const [arrayLabelMode, setArrayLabelMode] = useState<ArrayLabelMode>('auto_number');
   const [placeTransform, setPlaceTransform] = useState<PlacementTransform>({
     flipX: false,
     flipY: false,
@@ -1809,7 +1811,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       r,
       c,
       arrayGapX,
-      arrayGapY
+      arrayGapY,
+      arrayLabelMode
     );
     onCommitBoxesMove(boxes, res.boxes, labels, res.labels);
     setSelectedBoxIds(res.newIds);
@@ -1827,6 +1830,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     arrayCols,
     arrayGapX,
     arrayGapY,
+    arrayLabelMode,
     onCommitBoxesMove,
     lang,
     showToast,
@@ -6221,6 +6225,32 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                         />
                       </label>
                     </div>
+                    <label className="flex flex-col gap-0.5 text-[11px]">
+                      <span className="text-slate-400">
+                        {lang === 'en' ? 'Signal Labels:' : 'Sinyal Etiketleri:'}
+                      </span>
+                      <select
+                        value={arrayLabelMode}
+                        onChange={(e) => setArrayLabelMode(e.target.value as ArrayLabelMode)}
+                        className="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-[11px] text-emerald-300 font-medium"
+                      >
+                        <option value="auto_number">
+                          {lang === 'en'
+                            ? 'Auto-Number (IN_2, OUT_2…)'
+                            : 'Otomatik Numarala (IN_2, OUT_2…)'}
+                        </option>
+                        <option value="keep_same">
+                          {lang === 'en'
+                            ? 'Keep Same (Wire as Bus / Parallel)'
+                            : 'Aynı Bırak (Paralel / Bus Bağlanacak)'}
+                        </option>
+                        <option value="power_only">
+                          {lang === 'en'
+                            ? 'Power Rails Only (VDD/GND)'
+                            : 'Yalnız Güç Rayları (VDD/GND)'}
+                        </option>
+                      </select>
+                    </label>
                     <div className="flex justify-end gap-1.5 pt-1">
                       <button
                         onClick={() => setShowArrayPopover(false)}

@@ -759,10 +759,44 @@ export function runLvsVerification(
     }
   }
 
+  const splitNets = extraction.splitNets ?? [];
+  const splitByNormLabel = new Map(
+    splitNets.map((sn) => [normalizeLvsNetName(sn.label), sn])
+  );
+
+  // 3B. Physical Split-Net (Duplicated Label on Unconnected Islands) — ALWAYS a hard LVS OPEN error!
+  for (const sn of splitNets) {
+    const names = sn.islands.map((i) => i.netName).join(', ');
+    issues.push({
+      id: `LVS-${issueIdx++}`,
+      severity: 'error',
+      code: 'NET_OPEN',
+      title:
+        lang === 'en'
+          ? `Open (Split) Net Label "${sn.label}" (${sn.islands.length} disconnected islands)`
+          : `Kopuk (Bölünmüş) Etiket Düğümü "${sn.label}" (${sn.islands.length} ayrı ada)`,
+      message:
+        lang === 'en'
+          ? `Label "${sn.label}" sits on ${sn.islands.length} physically unconnected islands (${names}). Route metal/via to merge them, or rename each port uniquely (e.g. ${sn.label}_1, ${sn.label}_2…).`
+          : `"${sn.label}" etiketi fiziksel olarak birbirine değmeyen ${sn.islands.length} ayrı adada bulunuyor (${names}). Birleştirmek için metal/via yolu çizin ya da her porta farklı ad verin (örn. ${sn.label}_1, ${sn.label}_2…).`,
+      highlightNetName: sn.islands[1]?.netName ?? sn.islands[0]?.netName,
+    });
+  }
+
   const netSummaries: LvsNetSummary[] = [];
   for (const rn of Array.from(refNetNames).sort()) {
+    const splitMatch = splitByNormLabel.get(rn);
     const obsLay = Array.from(refNetToObservedLay.get(rn) || []);
     let status: LvsNetSummary['status'] = 'unmapped';
+    if (splitMatch && splitMatch.islands.length > 1) {
+      status = 'open';
+      netSummaries.push({
+        refNet: rn,
+        layoutNets: splitMatch.islands.map((i) => i.netName),
+        status,
+      });
+      continue;
+    }
     if (obsLay.length === 1) {
       const sharedWith = Array.from(layNetToObservedRef.get(obsLay[0]) || []);
       status = sharedWith.length > 1 ? 'short' : 'matched';
@@ -1808,7 +1842,8 @@ export function computeRatsnestFlylines(
   refPassives: RefPassive[] = [],
   labels: LayoutLabel[] = []
 ): RatsnestFlyline[] {
-  if (refDevices.length === 0 && refPassives.length === 0) return [];
+  const splitNets = extraction.splitNets ?? [];
+  if (refDevices.length === 0 && refPassives.length === 0 && splitNets.length === 0) return [];
 
   // Map each layout MOSFET channel center to its containing groupName (e.g. "M1", "M2") if SDL-generated
   const findGroupNameForMosfet = (m: ExtractedMosfet): string | null => {
@@ -2037,6 +2072,53 @@ export function computeRatsnestFlylines(
       });
     }
   }
+
+  // Also emit Minimum-Spanning-Tree Open-Net Flylines between physically disconnected islands sharing the same label!
+  const splitPalette = ['#f43f5e', '#38bdf8', '#f59e0b', '#a855f7', '#10b981', '#ec4899'];
+  splitNets.forEach((sn, sIdx) => {
+    if (sn.islands.length < 2) return;
+    const color =
+      sn.label.toUpperCase() === 'VDD'
+        ? '#f59e0b'
+        : sn.label.toUpperCase() === 'GND'
+        ? '#10b981'
+        : splitPalette[sIdx % splitPalette.length];
+
+    const connected = new Set<number>([0]);
+    while (connected.size < sn.islands.length) {
+      let bestDist = Infinity;
+      let bestA = -1;
+      let bestB = -1;
+      for (const iA of connected) {
+        const a = sn.islands[iA];
+        for (let iB = 0; iB < sn.islands.length; iB++) {
+          if (connected.has(iB)) continue;
+          const b = sn.islands[iB];
+          const d = Math.hypot(a.cx - b.cx, a.cy - b.cy);
+          if (d < bestDist) {
+            bestDist = d;
+            bestA = iA;
+            bestB = iB;
+          }
+        }
+      }
+      if (bestA < 0 || bestB < 0) break;
+      connected.add(bestB);
+      const a = sn.islands[bestA];
+      const b = sn.islands[bestB];
+      flylines.push({
+        id: `fly-split-${sn.label}-${flylines.length}`,
+        netName: sn.label,
+        x1: a.cx,
+        y1: a.cy,
+        x2: b.cx,
+        y2: b.cy,
+        fromPin: a.netName,
+        toPin: b.netName,
+        color,
+      });
+    }
+  });
 
   return flylines;
 }

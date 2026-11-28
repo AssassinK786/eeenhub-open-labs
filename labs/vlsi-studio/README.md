@@ -1,4 +1,4 @@
-# VLSI Studio (`v1.6.1`)
+# VLSI Studio (`v1.6.2`)
 
 Part of **[EEENHUB Open Web Labs](../../README.md)** — developed at the **Department of Electrical & Electronics Engineering, Istanbul Bilgi University** ([eeenhub.com/vlsi](https://eeenhub.com/vlsi/)).
 
@@ -10,10 +10,11 @@ npm run dev      # Start local dev server
 npm run build    # Typecheck & build static bundle into dist/
 ```
 
-## Key Highlights (`v1.6.1`)
+## Key Highlights (`v1.6.2`)
 
-- **Mask Layout & Hierarchy:** Full multi-layer CMOS canvas, live `SREF`/`AREF` instances, Edit-in-Place, smart wide-bus routing (`Shift+Scroll`, `[` / `]`, `PgUp` / `PgDn` auto-vias), partial-edge stretch, and binary GDSII (`.gds`) import/export.
-- **Bidirectional Layout ↔ Schematic Composer (ECO):** Orthogonal wire-segment dragging, live ERC, topology-aware Auto-Tidy, multi-finger folding (`m=N`), off-state lithography dummy filtering, and physical Poly Resistor / MIM & MOM Capacitor extraction.
+- **Physical Mask Layout, Smart Array & Hierarchy:** Full multi-layer CMOS canvas, live `SREF`/`AREF` instances, Edit-in-Place, smart wide-bus routing (`Shift+Scroll`, `[` / `]`, `PgUp` / `PgDn` auto-vias), partial-edge stretch, smart Array duplication with automatic signal-label numbering (`IN_2`, `OUT_2…`), and binary GDSII (`.gds`) import/export.
+- **True Physical Split-Net Extraction & LVS Open-Net Detection (`v1.6.2`):** Strict physical Union-Find connectivity (never virtually connecting disconnected islands by duplicate label text), deterministic `IN#2..IN#N` disambiguation, `SPLIT-NET` ERC warnings, hard `NET_OPEN` LVS diagnostics, and automatic MST **Open-Net Ratsnest Flylines** on the layout canvas.
+- **Bidirectional Layout ↔ Schematic Composer (ECO):** Orthogonal wire-segment dragging, live ERC, topology-aware Auto-Tidy, multi-finger folding (`m=N`) with topology-exact **in-place multiplier updates**, off-state lithography dummy filtering, and physical Poly Resistor / MIM & MOM Capacitor extraction.
 - **Pro SPICE & RF/Noise Simulation:**
   - 2nd-order **Trapezoidal `.TRAN`** (switchable vs Backward Euler), explicit floating MOSFET **$C_{gd}$ / $C_{gs}$ Miller coupling**, 1-click **`Unit Step u(t)` / `Fall Step` / `Pulse`**, explicit `T_stop`, `Δt (1–25 ps)`, `Edge tr/tf (5–200 ps)`, live `%` progress, and **On-Demand `Run Sim`** workflow (60 FPS lag-free layout editing).
   - `.DC`, `.AC` Bode, PVT Corners, Monte Carlo mismatch, 2-Port S-Parameters + Smith Chart + Touchstone `.s2p`, Z-Matrix, and Adjoint-MNA `.NOISE`.

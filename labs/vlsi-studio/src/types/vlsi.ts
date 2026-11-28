@@ -284,6 +284,8 @@ export interface NetGeometryTile extends Rect {
 export interface ExtractedNet {
   id: string;
   name: string;
+  /** Original raw label if this physical island was disambiguated from a duplicated label (e.g. "IN" for "IN#2") */
+  originalLabel?: string;
   isGround: boolean;
   isSupply: boolean;
   isLabeled: boolean;
@@ -300,6 +302,21 @@ export interface ExtractedNet {
   >;
   tiles: NetGeometryTile[];
   connectedTerminals: string[];
+}
+
+export interface SplitNetIsland {
+  netId: string;
+  netName: string;
+  cx: number;
+  cy: number;
+  bbox: Rect;
+}
+
+export interface SplitNetIssue {
+  /** Base label shared across multiple physically disconnected islands (e.g. "IN", "OUT", "VDD") */
+  label: string;
+  isPowerRail: boolean;
+  islands: SplitNetIsland[];
 }
 
 export interface DrcViolation {
@@ -331,6 +348,8 @@ export interface ExtractionResult {
   passives?: ExtractedPassive[];
   nets: ExtractedNet[];
   drcViolations: DrcViolation[];
+  /** Physically disconnected conductor islands sharing the exact same port/net label (OPEN / Split-Net) */
+  splitNets?: SplitNetIssue[];
 }
 
 export interface SpiceExportOptions {

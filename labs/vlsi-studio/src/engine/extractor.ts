@@ -9,10 +9,35 @@ import {
   LayoutBox,
   LayoutLabel,
   Rect,
+  SplitNetIssue,
   TechFile,
 } from '../types/vlsi';
 import { getLayerDisplayName, LAYER_ORDER } from '../data/defaultTech';
 import { getPdkPassiveCatalog } from '../data/pdkDeviceCatalog';
+
+function buildSplitNetDrcWarnings(
+  splitNets: SplitNetIssue[],
+  lang: Language
+): DrcViolation[] {
+  return splitNets.map((sn, idx) => {
+    const islandNames = sn.islands.map((i) => i.netName).join(', ');
+    const targetBbox = sn.islands[1]?.bbox ?? sn.islands[0].bbox;
+    return {
+      id: `drc-split-net-${idx + 1}`,
+      ruleCode: 'SPLIT-NET',
+      severity: 'warning',
+      title:
+        lang === 'en'
+          ? `Split (Open) Net "${sn.label}" (${sn.islands.length} disconnected islands)`
+          : `Bölünmüş (Kopuk) Düğüm "${sn.label}" (${sn.islands.length} ayrı ada)`,
+      message:
+        lang === 'en'
+          ? `Label "${sn.label}" is placed on ${sn.islands.length} physically unconnected conductor islands (${islandNames}). Route metal/via between them to merge electrically, or assign distinct port names (e.g. ${sn.label}_1, ${sn.label}_2…).`
+          : `"${sn.label}" etiketi fiziksel olarak birbirine değmeyen ${sn.islands.length} ayrı iletken adada bulunuyor (${islandNames}). Elektriksel olarak birleştirmek için metal/via yolu çizin ya da her porta farklı ad verin (örn. ${sn.label}_1, ${sn.label}_2…).`,
+      bbox: targetBbox,
+    };
+  });
+}
 
 function formatSpicePassiveValue(kind: 'res' | 'cap', valueSi: number): string {
   if (!Number.isFinite(valueSi) || valueSi <= 0) return kind === 'res' ? '1k' : '50f';
@@ -825,27 +850,76 @@ function extractLayoutFastSpatial(
     arr.push(p);
   }
 
+  // Compute bounding box per physical root & sort deterministically (bottom-left -> top-right)
+  const rootBbox = new Map<number, Rect>();
+  for (const [r, rPieces] of rootPieces.entries()) {
+    let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+    for (const p of rPieces) {
+      if (p.x1 < x1) x1 = p.x1;
+      if (p.y1 < y1) y1 = p.y1;
+      if (p.x2 > x2) x2 = p.x2;
+      if (p.y2 > y2) y2 = p.y2;
+    }
+    rootBbox.set(r, { x1, y1, x2, y2 });
+  }
+  const sortedRoots = Array.from(rootPieces.keys()).sort((a, b) => {
+    const ba = rootBbox.get(a)!;
+    const bb = rootBbox.get(b)!;
+    if (ba.y1 !== bb.y1) return ba.y1 - bb.y1;
+    if (ba.x1 !== bb.x1) return ba.x1 - bb.x1;
+    return a - b;
+  });
+
   const rootToNetName = new Map<number, string>();
+  const rootOriginalLabel = new Map<number, string>();
   const usedNetNames = new Set<string>();
+  const splitGroups = new Map<string, { displayLabel: string; isPowerRail: boolean; roots: number[] }>();
   let autoNetIdx = 1;
 
-  for (const r of rootPieces.keys()) {
+  for (const r of sortedRoots) {
     const lbls = rootLabels.get(r) || [];
     const primary = lbls.filter((l) => !l.includes(':'));
     const pick = primary.length > 0 ? primary : lbls;
+    if (pick.length === 0) continue;
+
+    let baseName: string;
+    let displayLabel: string;
+    let isPowerRail = false;
     if (pick.some(isGroundName)) {
-      rootToNetName.set(r, '0');
-      usedNetNames.add('0');
+      baseName = '0';
+      displayLabel = 'GND';
+      isPowerRail = true;
     } else if (pick.some(isSupplyName)) {
-      const vddLbl = pick.find(isSupplyName) || 'VDD';
-      rootToNetName.set(r, vddLbl);
-      usedNetNames.add(vddLbl);
-    } else if (pick.length > 0) {
-      rootToNetName.set(r, pick[0]);
-      usedNetNames.add(pick[0]);
+      const vddLbl = (pick.find(isSupplyName) || 'VDD').replace(/\s+/g, '_');
+      baseName = vddLbl;
+      displayLabel = vddLbl;
+      isPowerRail = true;
+    } else {
+      baseName = pick[0].replace(/\s+/g, '_');
+      displayLabel = baseName;
+    }
+
+    const grpKey = baseName.toUpperCase();
+    const grp = splitGroups.get(grpKey);
+    if (!grp) {
+      splitGroups.set(grpKey, { displayLabel, isPowerRail, roots: [r] });
+      rootToNetName.set(r, baseName);
+      usedNetNames.add(baseName);
+    } else {
+      grp.roots.push(r);
+      const prefix = baseName === '0' ? 'GND' : baseName;
+      let suffix = grp.roots.length;
+      let disambig = `${prefix}#${suffix}`;
+      while (usedNetNames.has(disambig)) {
+        suffix++;
+        disambig = `${prefix}#${suffix}`;
+      }
+      rootToNetName.set(r, disambig);
+      rootOriginalLabel.set(r, displayLabel);
+      usedNetNames.add(disambig);
     }
   }
-  for (const r of rootPieces.keys()) {
+  for (const r of sortedRoots) {
     if (!rootToNetName.has(r)) {
       while (usedNetNames.has(`n${autoNetIdx}`)) autoNetIdx++;
       const name = `n${autoNetIdx++}`;
@@ -854,8 +928,30 @@ function extractLayoutFastSpatial(
     }
   }
 
-  const netMap = new Map<string, ExtractedNet>();
-  for (const [r, rPieces] of rootPieces.entries()) {
+  const splitNets: SplitNetIssue[] = [];
+  for (const grp of splitGroups.values()) {
+    if (grp.roots.length >= 2) {
+      splitNets.push({
+        label: grp.displayLabel,
+        isPowerRail: grp.isPowerRail,
+        islands: grp.roots.map((r) => {
+          const bb = rootBbox.get(r)!;
+          return {
+            netId: `net-${r}`,
+            netName: rootToNetName.get(r)!,
+            cx: (bb.x1 + bb.x2) / 2,
+            cy: (bb.y1 + bb.y2) / 2,
+            bbox: bb,
+          };
+        }),
+      });
+    }
+  }
+
+  const netMap = new Map<number, ExtractedNet>();
+  const netByName = new Map<string, ExtractedNet>();
+  for (const r of sortedRoots) {
+    const rPieces = rootPieces.get(r)!;
     const name = rootToNetName.get(r)!;
     const isGround = name === '0';
     const isSupply = isSupplyName(name);
@@ -896,23 +992,20 @@ function extractLayoutFastSpatial(
       });
     }
 
-    const existing = netMap.get(name);
-    if (existing) {
-      existing.totalCapFf = Number((existing.totalCapFf + totalCapFf).toFixed(3));
-      existing.tiles.push(...tiles);
-    } else {
-      netMap.set(name, {
-        id: `net-${name}`,
-        name,
-        isGround,
-        isSupply,
-        isLabeled,
-        totalCapFf: Number(totalCapFf.toFixed(3)),
-        layerBreakdown,
-        tiles,
-        connectedTerminals: [],
-      });
-    }
+    const netObj: ExtractedNet = {
+      id: `net-${r}`,
+      name,
+      originalLabel: rootOriginalLabel.get(r),
+      isGround,
+      isSupply,
+      isLabeled,
+      totalCapFf: Number(totalCapFf.toFixed(3)),
+      layerBreakdown,
+      tiles,
+      connectedTerminals: [],
+    };
+    netMap.set(r, netObj);
+    netByName.set(name, netObj);
   }
 
   // 5. Extract MOSFETs from rawChannels (limit to 2,000 devices max for UI responsiveness)
@@ -1029,7 +1122,7 @@ function extractLayoutFastSpatial(
     });
 
     const addTerm = (netName: string, term: string) => {
-      const n = netMap.get(netName);
+      const n = netByName.get(netName);
       if (n && n.connectedTerminals.length < 32) {
         n.connectedTerminals.push(`${mId}.${term}`);
       }
@@ -1040,7 +1133,7 @@ function extractLayoutFastSpatial(
   });
 
   // 6. Fast essential DRC checks (capped at 100 violations for large GDS files)
-  const drcViolations: DrcViolation[] = [];
+  const drcViolations: DrcViolation[] = buildSplitNetDrcWarnings(splitNets, lang);
   for (const b of boxes) {
     if (drcViolations.length >= 100) break;
     const lDef = tech.layers[b.layer];
@@ -1097,7 +1190,7 @@ function extractLayoutFastSpatial(
   });
 
   const passives = extractLayoutPassives(boxes, nets, tech);
-  return { mosfets, passives, nets, drcViolations };
+  return { mosfets, passives, nets, drcViolations, splitNets };
 }
 
 export function extractLayout(
@@ -1400,37 +1493,122 @@ export function extractLayout(
     }
   }
 
-  // 5. Collect all unique electrical nets
+  // 5. Collect all unique electrical nets + physical bounding boxes for deterministic ordering
   const allRoots = new Set<string>();
+  const rootBbox = new Map<string, Rect>();
   for (const cl of CONDUCTING_LAYERS) {
     for (let i = 0; i < nx; i++) {
+      const rx1 = xs[i];
+      const rx2 = xs[i + 1];
       for (let j = 0; j < ny; j++) {
-        if (hasCond[cl][i][j]) {
-          allRoots.add(netDS.find(netNodeKey(cl, i, j)));
+        if (!hasCond[cl][i][j]) continue;
+        const r = netDS.find(netNodeKey(cl, i, j));
+        allRoots.add(r);
+        const ry1 = ys[j];
+        const ry2 = ys[j + 1];
+        const bb = rootBbox.get(r);
+        if (!bb) {
+          rootBbox.set(r, { x1: rx1, y1: ry1, x2: rx2, y2: ry2 });
+        } else {
+          if (rx1 < bb.x1) bb.x1 = rx1;
+          if (ry1 < bb.y1) bb.y1 = ry1;
+          if (rx2 > bb.x2) bb.x2 = rx2;
+          if (ry2 > bb.y2) bb.y2 = ry2;
         }
       }
     }
   }
 
+  // Sort roots deterministically (bottom-left -> top-right) so split-island numbering (IN, IN#2..IN#N) is stable!
+  const sortedRoots = Array.from(allRoots).sort((a, b) => {
+    const ba = rootBbox.get(a)!;
+    const bb = rootBbox.get(b)!;
+    if (ba.y1 !== bb.y1) return ba.y1 - bb.y1;
+    if (ba.x1 !== bb.x1) return ba.x1 - bb.x1;
+    return a.localeCompare(b);
+  });
+
   const rootToNetName = new Map<string, string>();
+  const rootOriginalLabel = new Map<string, string>();
+  const usedNetNames = new Set<string>();
+  const splitGroups = new Map<
+    string,
+    { displayLabel: string; isPowerRail: boolean; roots: string[] }
+  >();
   let autoNetCounter = 1;
 
-  for (const root of allRoots) {
+  for (const root of sortedRoots) {
     const lbls = rootLabels.get(root);
-    if (lbls && lbls.length > 0) {
-      const primary = lbls.filter((l) => !l.includes(':'));
-      const pick = primary.length > 0 ? primary : lbls;
-      const gndLbl = pick.find(isGroundName);
-      const vddLbl = pick.find(isSupplyName);
-      if (gndLbl) {
-        rootToNetName.set(root, '0');
-      } else if (vddLbl) {
-        rootToNetName.set(root, 'VDD');
-      } else {
-        rootToNetName.set(root, pick[0].replace(/\s+/g, '_'));
-      }
+    if (!lbls || lbls.length === 0) continue;
+    const primary = lbls.filter((l) => !l.includes(':'));
+    const pick = primary.length > 0 ? primary : lbls;
+    const gndLbl = pick.find(isGroundName);
+    const vddLbl = pick.find(isSupplyName);
+
+    let baseName: string;
+    let displayLabel: string;
+    let isPowerRail = false;
+    if (gndLbl) {
+      baseName = '0';
+      displayLabel = 'GND';
+      isPowerRail = true;
+    } else if (vddLbl) {
+      baseName = 'VDD';
+      displayLabel = 'VDD';
+      isPowerRail = true;
     } else {
-      rootToNetName.set(root, `n${autoNetCounter++}`);
+      baseName = pick[0].replace(/\s+/g, '_');
+      displayLabel = baseName;
+    }
+
+    const grpKey = baseName.toUpperCase();
+    const grp = splitGroups.get(grpKey);
+    if (!grp) {
+      splitGroups.set(grpKey, { displayLabel, isPowerRail, roots: [root] });
+      rootToNetName.set(root, baseName);
+      usedNetNames.add(baseName);
+    } else {
+      // Physically disconnected island carrying a duplicated label — NEVER virtually connect!
+      grp.roots.push(root);
+      const prefix = baseName === '0' ? 'GND' : baseName;
+      let suffix = grp.roots.length;
+      let disambig = `${prefix}#${suffix}`;
+      while (usedNetNames.has(disambig)) {
+        suffix++;
+        disambig = `${prefix}#${suffix}`;
+      }
+      rootToNetName.set(root, disambig);
+      rootOriginalLabel.set(root, displayLabel);
+      usedNetNames.add(disambig);
+    }
+  }
+
+  for (const root of sortedRoots) {
+    if (!rootToNetName.has(root)) {
+      while (usedNetNames.has(`n${autoNetCounter}`)) autoNetCounter++;
+      const name = `n${autoNetCounter++}`;
+      rootToNetName.set(root, name);
+      usedNetNames.add(name);
+    }
+  }
+
+  const splitNets: SplitNetIssue[] = [];
+  for (const grp of splitGroups.values()) {
+    if (grp.roots.length >= 2) {
+      splitNets.push({
+        label: grp.displayLabel,
+        isPowerRail: grp.isPowerRail,
+        islands: grp.roots.map((r) => {
+          const bb = rootBbox.get(r)!;
+          return {
+            netId: r,
+            netName: rootToNetName.get(r)!,
+            cx: (bb.x1 + bb.x2) / 2,
+            cy: (bb.y1 + bb.y2) / 2,
+            bbox: bb,
+          };
+        }),
+      });
     }
   }
 
@@ -1596,6 +1774,13 @@ export function extractLayout(
   const mosfets: ExtractedMosfet[] = [];
   let mosCounter = 1;
 
+  const mosfetRoots: Array<{
+    id: string;
+    drainRoot?: string;
+    gateRoot: string;
+    sourceRoot?: string;
+  }> = [];
+
   for (const rm of rawMosfets) {
     let minX = Infinity;
     let minY = Infinity;
@@ -1680,8 +1865,15 @@ export function extractLayout(
     const pdUm = Number((drainMetrics.perim * lambdaUm).toFixed(4));
     const psUm = Number((sourceMetrics.perim * lambdaUm).toFixed(4));
 
+    const mId = `M${mosCounter++}`;
+    mosfetRoots.push({
+      id: mId,
+      drainRoot: drainTerm?.netRoot,
+      gateRoot: rm.gateRoot,
+      sourceRoot: sourceTerm?.netRoot,
+    });
     mosfets.push({
-      id: `M${mosCounter++}`,
+      id: mId,
       type: rm.type,
       modelName:
         rm.type === 'nmos'
@@ -1731,12 +1923,13 @@ export function extractLayout(
   };
 
   const netMap = new Map<string, ExtractedNet>();
-  for (const root of allRoots) {
+  for (const root of sortedRoots) {
     const name = rootToNetName.get(root)!;
     const lbls = rootLabels.get(root) || [];
     netMap.set(root, {
       id: root,
       name,
+      originalLabel: rootOriginalLabel.get(root),
       isGround: isGroundName(name),
       isSupply: isSupplyName(name),
       isLabeled: lbls.length > 0,
@@ -1813,17 +2006,14 @@ export function extractLayout(
     }
   }
 
-  for (const m of mosfets) {
-    for (const netObj of netMap.values()) {
-      if (netObj.name === m.drainNet) {
-        netObj.connectedTerminals.push(`${m.id}.D`);
-      }
-      if (netObj.name === m.gateNet) {
-        netObj.connectedTerminals.push(`${m.id}.G`);
-      }
-      if (netObj.name === m.sourceNet) {
-        netObj.connectedTerminals.push(`${m.id}.S`);
-      }
+  // Attach MOSFET terminals strictly by physical Union-Find root (zero cross-island bleed!)
+  for (const mr of mosfetRoots) {
+    if (mr.drainRoot) {
+      netMap.get(mr.drainRoot)?.connectedTerminals.push(`${mr.id}.D`);
+    }
+    netMap.get(mr.gateRoot)?.connectedTerminals.push(`${mr.id}.G`);
+    if (mr.sourceRoot) {
+      netMap.get(mr.sourceRoot)?.connectedTerminals.push(`${mr.id}.S`);
     }
   }
 
@@ -1834,18 +2024,21 @@ export function extractLayout(
     return a.name.localeCompare(b.name);
   });
 
-  // 9. Run Design Rule Checks (DRC)
-  const drcViolations = runDrcChecks(
-    boxes,
-    xs,
-    ys,
-    hasLayer,
-    isNmosChan,
-    isPmosChan,
-    rootLabels,
-    tech,
-    lang
-  );
+  // 9. Run Design Rule Checks (DRC) + Split-Net Open-Label ERC Warnings
+  const drcViolations = [
+    ...buildSplitNetDrcWarnings(splitNets, lang),
+    ...runDrcChecks(
+      boxes,
+      xs,
+      ys,
+      hasLayer,
+      isNmosChan,
+      isPmosChan,
+      rootLabels,
+      tech,
+      lang
+    ),
+  ];
 
   const passives = extractLayoutPassives(boxes, nets, tech);
 
@@ -1854,6 +2047,7 @@ export function extractLayout(
     passives,
     nets,
     drcViolations,
+    splitNets,
   };
 }
 

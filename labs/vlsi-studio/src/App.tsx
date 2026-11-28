@@ -158,7 +158,7 @@ import {
 } from 'lucide-react';
 
 const EM_STUDIO_PROMO_SEEN_KEY = 'vlsi-studio-seen-em-promo-v1';
-const VLSI_SPLASH_SEEN_KEY = 'vlsi-studio-splash-seen-v1.6.1';
+const VLSI_SPLASH_SEEN_KEY = 'vlsi-studio-splash-seen-v1.6.2';
 const GITHUB_REPO_URL = 'https://github.com/baykalsarioglu/eeenhub-open-labs';
 
 interface HistorySnapshot {
@@ -418,6 +418,7 @@ export function App() {
   // LVS & Schematic-Driven Layout (SDL) State
   const [refNetlistText, setRefNetlistText] = useState<string>(LVS_TEMPLATES[0].netlist);
   const [showFlylines, setShowFlylines] = useState<boolean>(false);
+  const [showSplitFlylines, setShowSplitFlylines] = useState<boolean>(true);
 
   // Subcircuit / Custom Cell Library (persisted in localStorage) & Active Ghost Placement state
   const [customCells, setCustomCells] = useState<SubcircuitCell[]>(() => {
@@ -817,7 +818,7 @@ export function App() {
   );
   const flylines = useMemo(
     () =>
-      refDevices.length > 0 || refPassives.length > 0
+      refDevices.length > 0 || refPassives.length > 0 || (extraction.splitNets?.length ?? 0) > 0
         ? computeRatsnestFlylines(
             refDevices,
             flattened.boxes,
@@ -3293,6 +3294,19 @@ export function App() {
                       : 'Eksen λ Sayıları'}
                   </span>
                 </label>
+                <label className="flex items-center gap-2 cursor-pointer text-slate-300 hover:text-white">
+                  <input
+                    type="checkbox"
+                    checked={showSplitFlylines}
+                    onChange={(e) => setShowSplitFlylines(e.target.checked)}
+                    className="rounded accent-rose-500"
+                  />
+                  <span>
+                    {lang === 'en'
+                      ? 'Open-Net Flylines'
+                      : 'Kopuk Ağ Kılavuzu'}
+                  </span>
+                </label>
               </div>
             )}
           </div>
@@ -3331,7 +3345,10 @@ export function App() {
             fitRequestKey={fitRequestKey}
             vddVoltage={spiceOptions.vddVoltage}
             flylines={flylines}
-            showFlylines={showFlylines}
+            showFlylines={
+              showFlylines ||
+              (showSplitFlylines && (extraction.splitNets?.length ?? 0) > 0)
+            }
             highlightedFlylineId={highlightedFlylineId}
             instances={activeInstances}
             cellLibrary={cellLibrary}
@@ -4265,7 +4282,7 @@ export function App() {
               lvsReport.status === 'pass'
                 ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
                 : lvsReport.status === 'fail'
-                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
                 : 'bg-slate-800 text-slate-400 border border-slate-700'
             }`}
           >
@@ -4277,7 +4294,9 @@ export function App() {
                   ? 'Clean'
                   : 'Temiz'
                 : lvsReport.status === 'fail'
-                ? `${lvsReport.matchedCount}/${lvsReport.refDeviceCount}`
+                ? lang === 'en'
+                  ? `Fail (${lvsReport.issues.length})`
+                  : `Hata (${lvsReport.issues.length})`
                 : '—'}
             </span>
           </button>

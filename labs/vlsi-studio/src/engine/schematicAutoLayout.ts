@@ -1368,6 +1368,14 @@ export interface FoldedLayoutMosfet {
   isDummy: boolean;
 }
 
+export interface SchematicMultUpdate {
+  compId: string;
+  compName: string;
+  type: 'pmos' | 'nmos';
+  oldMult: number;
+  newMult: number;
+}
+
 export interface LayoutToSchematicDiff {
   hasDeviceDiff: boolean;
   layoutFingerCount: number;
@@ -1379,6 +1387,8 @@ export interface LayoutToSchematicDiff {
   schematicPassiveCount: number;
   addedDevices: FoldedLayoutMosfet[];
   addedPassives: ExtractedPassive[];
+  /** In-place finger multiplier updates for existing schematic MOSFETs on the exact same nets */
+  multUpdates: SchematicMultUpdate[];
   addedFingerCount: number;
   addedNmosCount: number;
   addedPmosCount: number;
@@ -1532,7 +1542,7 @@ function inferPortsFromMosfets(mosfets: LogicalMos[]): {
     if (!channelNets.has(g) && !/^N\d+$/.test(g)) inputPorts.add(g);
   }
   for (const ch of channelNets) {
-    if (/^(OUT|VOUT|IOUT|Y\d*|Q|QB|COUT|ZERO|CLK_OUT)$/.test(ch)) {
+    if (/^(OUT|VOUT|IOUT|Y\d*|Q|QB|COUT|ZERO|CLK_OUT)([#_]\d+)?$/.test(ch)) {
       outputPorts.add(ch);
     }
   }
@@ -1559,18 +1569,28 @@ function passiveValuesApproxMatch(
 export function diffLayoutAgainstSchematic(
   extractedMosfets: ExtractedMosfet[],
   schComps: SchematicComp[],
-  extractedPassives: ExtractedPassive[] = []
+  extractedPassives: ExtractedPassive[] = [],
+  schMosPinNets?: Map<string, { g: string; d: string; s: string }>
 ): LayoutToSchematicDiff {
   const { active: foldedLayout, ignoredDummyFingerCount } =
     foldLayoutMosfetsWithDummies(extractedMosfets);
   const schMos = schComps
     .filter((c) => c.kind === 'pmos' || c.kind === 'nmos')
-    .map((c) => ({
-      type: c.kind as 'pmos' | 'nmos',
-      wLambda: c.wLambda ?? (c.kind === 'pmos' ? 8 : 6),
-      lLambda: c.lLambda ?? 2,
-      remainingMult: Math.max(1, Math.round(c.mult ?? 1)),
-    }));
+    .map((c) => {
+      const pn = schMosPinNets?.get(c.id);
+      const origMult = Math.max(1, Math.round(c.mult ?? 1));
+      return {
+        id: c.id,
+        name: c.name,
+        type: c.kind as 'pmos' | 'nmos',
+        wLambda: c.wLambda ?? (c.kind === 'pmos' ? 8 : 6),
+        lLambda: c.lLambda ?? 2,
+        origMult,
+        remainingMult: origMult,
+        g: pn ? normNet(pn.g) : '',
+        sdKey: pn ? [normNet(pn.d), normNet(pn.s)].sort().join('::') : '',
+      };
+    });
 
   const layoutFingerCount = foldedLayout.reduce((acc, f) => acc + f.mult, 0);
   const schematicSymbolCount = schMos.length;
@@ -1579,10 +1599,45 @@ export function diffLayoutAgainstSchematic(
   // Track remaining unmatched fingers per folded layout MOSFET
   const remLayout = foldedLayout.map((fl) => ({
     dev: fl,
+    sdKey: [normNet(fl.d), normNet(fl.s)].sort().join('::'),
     remainingMult: fl.mult,
   }));
 
-  // Pass 1: exact (type, W, L, mult) match first so folded multi-finger devices match 1-to-1
+  const multUpdates: SchematicMultUpdate[] = [];
+
+  // Pass 0: Topology-Exact Match (same type, W, L, gate net & unordered {D,S} nets)!
+  // If a schematic MOSFET sits on the EXACT same nets as a folded layout MOSFET whose finger count changed
+  // (e.g. MP1 m=1 -> m=6 when adding parallel fingers), update `mult` in-place instead of appending a twin symbol!
+  if (schMosPinNets && schMosPinNets.size > 0) {
+    for (const rl of remLayout) {
+      if (rl.remainingMult <= 0) continue;
+      const gNorm = normNet(rl.dev.g);
+      const match = schMos.find(
+        (s) =>
+          s.remainingMult > 0 &&
+          s.type === rl.dev.type &&
+          s.wLambda === rl.dev.wLambda &&
+          s.lLambda === rl.dev.lLambda &&
+          s.g === gNorm &&
+          s.sdKey === rl.sdKey
+      );
+      if (match) {
+        if (match.origMult !== rl.dev.mult) {
+          multUpdates.push({
+            compId: match.id,
+            compName: match.name,
+            type: match.type,
+            oldMult: match.origMult,
+            newMult: rl.dev.mult,
+          });
+        }
+        match.remainingMult = 0;
+        rl.remainingMult = 0;
+      }
+    }
+  }
+
+  // Pass 1: exact (type, W, L, mult) match for remaining devices (e.g. renamed internal nets)
   for (const rl of remLayout) {
     if (rl.remainingMult <= 0) continue;
     const match = schMos.find(
@@ -1598,20 +1653,22 @@ export function diffLayoutAgainstSchematic(
     }
   }
 
-  // Pass 2: finger-level multiset match by (type, W, L)
-  for (const rl of remLayout) {
-    if (rl.remainingMult <= 0) continue;
-    for (const s of schMos) {
-      if (s.remainingMult <= 0) continue;
-      if (
-        s.type === rl.dev.type &&
-        s.wLambda === rl.dev.wLambda &&
-        s.lLambda === rl.dev.lLambda
-      ) {
-        const take = Math.min(rl.remainingMult, s.remainingMult);
-        rl.remainingMult -= take;
-        s.remainingMult -= take;
-        if (rl.remainingMult <= 0) break;
+  // Pass 2: finger-level multiset fallback ONLY when topology pin map wasn't supplied
+  if (!schMosPinNets || schMosPinNets.size === 0) {
+    for (const rl of remLayout) {
+      if (rl.remainingMult <= 0) continue;
+      for (const s of schMos) {
+        if (s.remainingMult <= 0) continue;
+        if (
+          s.type === rl.dev.type &&
+          s.wLambda === rl.dev.wLambda &&
+          s.lLambda === rl.dev.lLambda
+        ) {
+          const take = Math.min(rl.remainingMult, s.remainingMult);
+          rl.remainingMult -= take;
+          s.remainingMult -= take;
+          if (rl.remainingMult <= 0) break;
+        }
       }
     }
   }
@@ -1683,6 +1740,7 @@ export function diffLayoutAgainstSchematic(
     hasDeviceDiff:
       addedFingerCount > 0 ||
       removedFingerCount > 0 ||
+      multUpdates.length > 0 ||
       addedPassives.length > 0 ||
       removedPassiveCount > 0,
     layoutFingerCount,
@@ -1694,6 +1752,7 @@ export function diffLayoutAgainstSchematic(
     schematicPassiveCount: schPassives.length,
     addedDevices,
     addedPassives,
+    multUpdates,
     addedFingerCount,
     addedNmosCount,
     addedPmosCount,

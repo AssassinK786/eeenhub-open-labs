@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.6.1';
+export const APP_VERSION = '1.6.2';
 export const SEEN_VERSION_STORAGE_KEY = 'vlsi-studio-seen-version';
 
 export interface ReleaseHighlight {
@@ -25,9 +25,38 @@ export interface ReleaseEntry {
 
 export const RELEASE_NOTES: ReleaseEntry[] = [
   {
-    version: '1.6.1',
+    version: '1.6.2',
     dateEn: 'Latest Release',
     dateTr: 'Son Sürüm',
+    headlineEn: 'True Physical Split-Net Extraction, LVS Open-Net Detection & Flylines, In-Place ECO Multiplier Sync & Smart Array Labels',
+    headlineTr: 'Gerçek Fiziksel Bölünmüş-Düğüm Çıkarımı, LVS Kopuk Ağ + Kılavuz Çizgileri, Yerinde ECO Çarpan Senkronu & Akıllı Dizi Etiketleri',
+    highlights: [
+      {
+        tagEn: 'LVS & Extractor',
+        tagTr: 'LVS & Çıkarıcı',
+        titleEn: 'Zero Virtual-Connect: Physical Split-Net Disambiguation, LVS NET_OPEN & Auto Open-Net Flylines',
+        titleTr: 'Sıfır Sanal Bağlantı: Fiziksel Bölünmüş-Düğüm Ayrışımı, LVS NET_OPEN & Otomatik Kopuk Ağ Kılavuzu',
+        detailEn:
+          'Physically disconnected conductor islands carrying duplicate labels (e.g. unwired arrayed IN/OUT ports) are now deterministically disambiguated (IN, IN#2..IN#N) with strict physical root terminal tracking, flagged as SPLIT-NET ERC warnings and hard LVS NET_OPEN failures, and guided on-canvas with automatic MST Open-Net Ratsnest Flylines.',
+        detailTr:
+          'Fiziksel olarak birbirine değmeyen ancak aynı etiketi taşıyan iletken adaları (örn. bağlanmamış dizi IN/OUT portları) artık sanal olarak birleştirilmiyor; kararlı biçimde IN, IN#2..IN#N olarak ayrılıyor, SPLIT-NET ERC uyarısı ve LVS NET_OPEN hatası üretiyor ve tuvalde otomatik Kopuk Ağ Kılavuz Çizgileriyle gösteriliyor.',
+      },
+      {
+        tagEn: 'Schematic ECO',
+        tagTr: 'Şematik ECO',
+        titleEn: 'Topology-Aware In-Place Multiplier Sync & Smart Array Signal Auto-Numbering',
+        titleTr: 'Topoloji Duyarlı Yerinde Çarpan Güncelleme & Akıllı Dizi Otomatik Numaralama',
+        detailEn:
+          'Layout → Schematic ECO now matches existing schematic MOSFETs by exact electrical topology and updates parallel finger multipliers (m=1→N) in-place instead of creating duplicate twin symbols. The Array Duplicate dialog adds a Signal Labels selector defaulting to Auto-Number (IN_2, OUT_2…) while keeping VDD/GND rails shared.',
+        detailTr:
+          'Layout → Şematik ECO artık mevcut MOSFET’leri birebir elektriksel topolojiyle eşleyip ikiz sembol eklemek yerine parmak çarpanını (m=1→N) yerinde günceller. Dizi Çoğaltma penceresi de VDD/GND güç raylarını ortak tutup sinyal portlarını otomatik numaralayan (IN_2, OUT_2…) seçenekle güçlendirildi.',
+      },
+    ],
+  },
+  {
+    version: '1.6.1',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
     headlineEn: 'Pro Trapezoidal SPICE .TRAN + Miller Cgd, Unit Step u(t), Time Progress, Light Paper Theme & Unified EEENHUB Splash',
     headlineTr: 'Pro Trapezoidal SPICE .TRAN + Miller Cgd, Birim Basamak u(t), İlerleme Çubuğu, Açık Kağıt Tema & Birleşik EEENHUB Açılış',
     highlights: [
