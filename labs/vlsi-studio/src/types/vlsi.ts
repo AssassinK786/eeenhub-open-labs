@@ -1,0 +1,359 @@
+export type Language = 'en' | 'tr';
+
+export type LayerId =
+  | 'nwell'
+  | 'ndiff'
+  | 'pdiff'
+  | 'ntap'
+  | 'ptap'
+  | 'poly'
+  | 'contact'
+  | 'metal1'
+  | 'via1'
+  | 'metal2'
+  | 'via2'
+  | 'metal3'
+  | 'via3'
+  | 'metal4'
+  | 'via4'
+  | 'metal5'
+  | 'via5'
+  | 'metal6';
+
+export interface Rect {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export interface LayoutPassiveMeta {
+  kind: 'res' | 'cap';
+  topology: 'poly_res' | 'mim' | 'mom';
+  /** Nominal SPICE engineering value string (e.g. "2k", "200f", "15.4f") */
+  valueText: string;
+  /** Nominal SI numeric value (Ohms for resistor, Farads for capacitor) */
+  valueSi: number;
+  pdkModel?: string;
+  sheetResOhmPerSq?: number;
+  contactResOhm?: number;
+  areaCapFfPerUm2?: number;
+  perimCapFfPerUm?: number;
+  role?: 'body' | 'top' | 'bot' | 'finger';
+}
+
+export interface LayoutBox extends Rect {
+  id: string;
+  layer: LayerId;
+  /** Optional subcircuit/cell instance group identifier */
+  groupId?: string;
+  /** Optional human-readable subcircuit instance name (e.g. "U1:CMOS_INVERTER") */
+  groupName?: string;
+  /** True for resistive polysilicon body strips (prevents extractor shorting R terminals) */
+  isResistorBody?: boolean;
+  /** Optional physical passive device metadata (Poly Resistor, MIM Cap, MOM Cap PCells) */
+  passiveMeta?: LayoutPassiveMeta;
+}
+
+export interface LayoutLabel {
+  id: string;
+  text: string;
+  x: number;
+  y: number;
+  layer: LayerId;
+  /** Optional subcircuit/cell instance group identifier */
+  groupId?: string;
+  groupName?: string;
+}
+
+export interface SubcircuitCell {
+  id: string;
+  name: string;
+  enTitle: string;
+  trTitle: string;
+  category: 'builtin' | 'custom' | 'imported';
+  boxes: LayoutBox[];
+  labels: LayoutLabel[];
+  /** Optional nested hierarchical child instances */
+  instances?: CellInstance[];
+}
+
+export interface OrthoTransform {
+  /** Exact integer 2x2 orthogonal matrix [[a, b], [c, d]] + translation (tx, ty) */
+  a: number;
+  b: number;
+  c: number;
+  d: number;
+  tx: number;
+  ty: number;
+}
+
+export interface CellInstance {
+  id: string;
+  /** References CellDefinition.id in cellLibrary */
+  cellId: string;
+  /** Human-readable instance name (e.g. "I_INV_0", "X1") */
+  name: string;
+  /** Placement origin in parent coordinates (lambda) */
+  x: number;
+  y: number;
+  flipX?: boolean;
+  flipY?: boolean;
+  rot90?: 0 | 1 | 2 | 3; // clockwise 90° steps
+  /** Optional AREF array dimensions (omitted or 1x1 = single SREF) */
+  cols?: number;
+  rows?: number;
+  /** Origin-to-origin array pitch in lambda */
+  pitchX?: number;
+  pitchY?: number;
+  /** How internal signal labels expand into the flattened netlist */
+  labelMode?: SubcircuitLabelMode;
+  /** Optional logical group identifier so multiple cells + wires move together as one unit */
+  groupId?: string;
+  /** Optional human-readable group label (e.g. "U1:GROUP") */
+  groupName?: string;
+}
+
+export interface CellDefinition {
+  id: string;
+  name: string;
+  boxes: LayoutBox[];
+  labels: LayoutLabel[];
+  instances: CellInstance[];
+}
+
+export interface EditContextFrame {
+  instanceId: string;
+  instanceName: string;
+  cellId: string;
+  cellName: string;
+  arrayCol: number;
+  arrayRow: number;
+  /** Transform from this cell's local coordinates to its immediate parent's coordinates */
+  localToParent: OrthoTransform;
+  /** Cumulative transform from this cell's local coordinates to TOP world coordinates */
+  worldTransform: OrthoTransform;
+}
+
+export type HierarchyDisplayMode = 'expanded' | 'bbox';
+
+export interface PersistentRuler {
+  id: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export interface CrossSectionCut {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export type AlignMode = 'left' | 'centerX' | 'right' | 'top' | 'centerY' | 'bottom';
+export type DistributeAxis = 'horizontal' | 'vertical';
+export type SubcircuitLabelMode = 'prefix' | 'keep' | 'none';
+
+export interface SmartGuideLine {
+  axis: 'x' | 'y';
+  coord: number;
+  kind: 'edge' | 'center';
+  spanStart: number;
+  spanEnd: number;
+}
+
+export type LayerPattern =
+  | 'well'
+  | 'solid'
+  | 'diag-right'
+  | 'diag-left'
+  | 'cross'
+  | 'dots'
+  | 'contact-cut'
+  | 'via-cut';
+
+export interface TechLayerDef {
+  id: LayerId;
+  name: string;
+  enName: string;
+  trName: string;
+  magicAliases: string[];
+  color: string;
+  borderColor: string;
+  pattern: LayerPattern;
+  opacity: number;
+  /** Area capacitance to substrate in aF/um^2 */
+  areaCapAfPerUm2: number;
+  /** Perimeter (fringe) capacitance in aF/um */
+  perimCapAfPerUm: number;
+  /** Sheet resistance in Ohm/square */
+  sheetResOhmPerSq: number;
+  minWidthLambda: number;
+  minSpacingLambda: number;
+  shortcut: string;
+  zOrder: number;
+  enDescription: string;
+  description: string;
+}
+
+export interface DrcRuleSet {
+  polyOverhangDiffLambda: number;
+  diffOverhangPolyLambda: number;
+  nwellEnclosurePdiffLambda: number;
+  nwellSpacingNdiffLambda: number;
+  contactMinSizeLambda: number;
+  contactMaxSizeLambda: number;
+  contactEnclosureDiffLambda: number;
+  contactEnclosurePolyLambda: number;
+  contactEnclosureMetal1Lambda: number;
+  via1SizeLambda: number;
+  via1EnclosureMetal1Lambda: number;
+  via1EnclosureMetal2Lambda: number;
+  ndiffToPdiffSpacingLambda: number;
+  polyToDiffSpacingLambda: number;
+}
+
+export interface SpiceModelCard {
+  modelName: string;
+  type: 'NMOS' | 'PMOS';
+  level: number;
+  vto: number;
+  kp: string;
+  gamma: number;
+  phi: number;
+  lambda: number;
+  tox: string;
+  cj: string;
+  cjsw: string;
+  cgso: string;
+  cgdo: string;
+}
+
+export interface TechFile {
+  id: string;
+  name: string;
+  processNode: string;
+  /** Lambda in micrometers (um). E.g. 0.075 means 1 lambda = 0.075 um (SkyWater 130nm educational deck) */
+  lambdaUm: number;
+  /** Number of metal interconnect layers supported by this process (e.g. 6 for IHP/FreePDK45/SCMOS180, 5 for Sky130/GF180, 4 for SCMOS350, 3 for SCMOS500) */
+  maxMetalLayers?: number;
+  defaultVdd?: number;
+  prmFileName?: string;
+  /** Optional verbatim SPICE .MODEL cards from a .prm / .mod / .lib file (e.g. sky130.prm BSIM3v3) */
+  rawSpiceModels?: string;
+  enDescription: string;
+  description: string;
+  layers: Record<LayerId, TechLayerDef>;
+  drcRules: DrcRuleSet;
+  models: {
+    nmos: SpiceModelCard;
+    pmos: SpiceModelCard;
+  };
+}
+
+export interface ExtractedMosfet {
+  id: string;
+  type: 'nmos' | 'pmos';
+  modelName: string;
+  drainNet: string;
+  gateNet: string;
+  sourceNet: string;
+  bulkNet: string;
+  wLambda: number;
+  lLambda: number;
+  wUm: number;
+  lUm: number;
+  adLambda2: number;
+  asLambda2: number;
+  pdLambda: number;
+  psLambda: number;
+  adUm2: number;
+  asUm2: number;
+  pdUm: number;
+  psUm: number;
+  channelBbox: Rect;
+  warnings: string[];
+}
+
+export interface NetGeometryTile extends Rect {
+  layer: LayerId;
+}
+
+export interface ExtractedNet {
+  id: string;
+  name: string;
+  isGround: boolean;
+  isSupply: boolean;
+  isLabeled: boolean;
+  totalCapFf: number;
+  layerBreakdown: Partial<
+    Record<
+      LayerId,
+      {
+        areaLambda2: number;
+        perimLambda: number;
+        capFf: number;
+      }
+    >
+  >;
+  tiles: NetGeometryTile[];
+  connectedTerminals: string[];
+}
+
+export interface DrcViolation {
+  id: string;
+  ruleCode: string;
+  title: string;
+  message: string;
+  severity: 'error' | 'warning';
+  bbox: Rect;
+}
+
+export interface ExtractedPassive {
+  id: string;
+  kind: 'res' | 'cap';
+  topology: 'poly_res' | 'mim' | 'mom';
+  netA: string;
+  netB: string;
+  /** Formatted SPICE engineering value string (e.g. "2k", "200f", "15.4f") */
+  valueText: string;
+  /** Physical value in SI units (Ohms for res, Farads for cap) */
+  valueSi: number;
+  pdkModel?: string;
+  bbox: Rect;
+  groupName?: string;
+}
+
+export interface ExtractionResult {
+  mosfets: ExtractedMosfet[];
+  passives?: ExtractedPassive[];
+  nets: ExtractedNet[];
+  drcViolations: DrcViolation[];
+}
+
+export interface SpiceExportOptions {
+  cellName: string;
+  asSubckt: boolean;
+  includeAreaPerim: boolean;
+  includeParasiticCaps: boolean;
+  minParasiticCapFf: number;
+  includeModelCards: boolean;
+  useIncludeDirective: boolean;
+  includeTestbench: boolean;
+  vddVoltage: number;
+  useScaleOption: boolean;
+}
+
+export interface LayoutProject {
+  version: string;
+  cellName: string;
+  techId: string;
+  customTech?: TechFile;
+  boxes: LayoutBox[];
+  labels: LayoutLabel[];
+  /** Optional true hierarchical instances & cell definitions (v1.5.0+) */
+  instances?: CellInstance[];
+  cellLibrary?: Record<string, CellDefinition>;
+}

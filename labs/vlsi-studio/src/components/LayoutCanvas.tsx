@@ -1,0 +1,7162 @@
+import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
+import type { CanvasSurfaceColors } from '../data/themes';
+import {
+  AlignCenterHorizontal,
+  AlignCenterVertical,
+  AlignEndHorizontal,
+  AlignEndVertical,
+  AlignHorizontalDistributeCenter,
+  AlignStartHorizontal,
+  AlignStartVertical,
+  AlignVerticalDistributeCenter,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpRight,
+  BookmarkPlus,
+  Boxes,
+  ClipboardPaste,
+  Copy,
+  CopyPlus,
+  CornerLeftUp,
+  FlipHorizontal2,
+  FlipVertical2,
+  Grid2x2,
+  Group,
+  Layers,
+  RotateCw,
+  Route,
+  Sparkles,
+  Tag,
+  Trash2,
+  Ungroup,
+} from 'lucide-react';
+import {
+  AlignMode,
+  CellDefinition,
+  CellInstance,
+  CrossSectionCut,
+  DistributeAxis,
+  DrcViolation,
+  EditContextFrame,
+  ExtractedMosfet,
+  ExtractedNet,
+  HierarchyDisplayMode,
+  Language,
+  LayerId,
+  LayoutBox,
+  LayoutLabel,
+  PersistentRuler,
+  Rect,
+  SmartGuideLine,
+  SubcircuitCell,
+  SubcircuitLabelMode,
+  TechFile,
+} from '../types/vlsi';
+import { RatsnestFlyline } from '../engine/lvsEngine';
+import { SignoffReport } from '../engine/signoffEngine';
+import {
+  buildInstanceTransform,
+  computeCellLocalBounds,
+  computeInstanceBounds,
+  findClickedArrayTile,
+  flattenHierarchy,
+  invertTransform,
+  transformPoint,
+  transformRect,
+} from '../engine/hierarchyEngine';
+import {
+  getActiveLayersForTech,
+  getLayerDisplayName,
+  LAYER_ORDER,
+} from '../data/defaultTech';
+import {
+  findIntersectingSameLayerBoxIds,
+  mergeSameLayerBoxes,
+  subtractIntervals1D,
+} from '../engine/extractor';
+import {
+  alignSelection,
+  buildClipboardFromSelection,
+  buildSubcircuitInstanceAt,
+  ClipboardData,
+  computeBoxesBounds,
+  computeSmartGuides,
+  createArrayDuplicate,
+  distributeSelection,
+  findAssociatedLabels,
+  instantiateClipboard,
+  PlacementTransform,
+  transformSelection,
+} from '../engine/layoutEditUtils';
+
+export type EditorTool =
+  | 'draw'
+  | 'wire'
+  | 'select'
+  | 'erase'
+  | 'probe'
+  | 'label'
+  | 'ruler'
+  | 'cut';
+export type ResizeHandle = 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'e' | 'w';
+
+const ROUTABLE_STACK: LayerId[] = [
+  'poly',
+  'metal1',
+  'metal2',
+  'metal3',
+  'metal4',
+  'metal5',
+  'metal6',
+];
+
+// Layers that Interactive smart wire-continue can pick up and extend seamlessly (highest priority first)
+const CONTINUABLE_LAYERS: LayerId[] = [
+  'metal6',
+  'metal5',
+  'metal4',
+  'metal3',
+  'metal2',
+  'metal1',
+  'poly',
+  'ndiff',
+  'pdiff',
+];
+
+const MAX_WIRE_WIDTH_LAMBDA = 256;
+
+function wireWidthStepFor(w: number): number {
+  if (w >= 80) return 8;
+  if (w >= 32) return 4;
+  if (w >= 12) return 2;
+  return 1;
+}
+
+export function computeContinueFromBox(
+  box: LayoutBox,
+  cursorPt: { x: number; y: number },
+  tech: TechFile
+): {
+  layer: LayerId;
+  width: number;
+  anchor: { x: number; y: number };
+  bendMode: 'hv' | 'vh';
+} {
+  const bx1 = Math.min(box.x1, box.x2);
+  const bx2 = Math.max(box.x1, box.x2);
+  const by1 = Math.min(box.y1, box.y2);
+  const by2 = Math.max(box.y1, box.y2);
+  const bw = bx2 - bx1;
+  const bh = by2 - by1;
+
+  const minW = Math.max(2, tech.layers[box.layer]?.minWidthLambda || 3);
+
+  // Small square contact pad / via pad -> snap right to exact center
+  if (bw <= 8 && bh <= 8 && Math.abs(bw - bh) <= 2) {
+    const padW = Math.max(minW, Math.round(Math.min(bw, bh)));
+    return {
+      layer: box.layer,
+      width: padW,
+      anchor: {
+        x: bx1 + Math.floor(bw / 2),
+        y: by1 + Math.floor(bh / 2),
+      },
+      bendMode: 'hv',
+    };
+  }
+
+  const dLeft = Math.abs(cursorPt.x - bx1);
+  const dRight = Math.abs(bx2 - cursorPt.x);
+  const dBot = Math.abs(cursorPt.y - by1);
+  const dTop = Math.abs(by2 - cursorPt.y);
+
+  // Determine whether this shape is a clearly horizontal bus, clearly vertical bus, or chunky/square wide block:
+  // On chunky/near-square wide blocks (e.g. 64λ × 96λ), follow whichever edge (Left/Right vs Top/Bottom) the user points at!
+  const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
+  const isHorizontalOrient =
+    aspect >= 1.25
+      ? bw >= bh
+      : Math.min(dLeft, dRight) <= Math.min(dBot, dTop);
+
+  if (isHorizontalOrient) {
+    // Full height of horizontal bus / right-left face (up to 256λ — never arbitrarily shrink wide power buses!)
+    const width = Math.max(minW, Math.min(MAX_WIRE_WIDTH_LAMBDA, Math.round(bh)));
+    const halfLow = Math.floor(width / 2);
+    const halfHigh = width - halfLow;
+    const flushY = bh === width ? by1 + halfLow : Math.round((by1 + by2) / 2);
+
+    // For wide buses (w > 8), buildManhattanWireBoxes uses flush outer tips so anchor sits RIGHT on the edge (bx1 or bx2)!
+    // For narrow wires (w <= 8), anchor is inset by halfLow/halfHigh so the cap lands flush on bx1/bx2.
+    const leftEdgeAnchor = width > 8 ? bx1 : bx1 + halfLow;
+    const rightEdgeAnchor = width > 8 ? bx2 : Math.max(leftEdgeAnchor, bx2 - halfHigh);
+    const tipZone = Math.max(4, Math.min(24, bw * 0.28));
+
+    let ax = Math.round(cursorPt.x);
+    if (dLeft <= tipZone && dLeft <= dRight) {
+      ax = leftEdgeAnchor;
+    } else if (dRight <= tipZone) {
+      ax = rightEdgeAnchor;
+    }
+    return {
+      layer: box.layer,
+      width,
+      anchor: { x: ax, y: flushY },
+      bendMode: 'hv',
+    };
+  }
+
+  // Vertical bus / top-bottom face -> exact full width bw (up to 256λ)!
+  const width = Math.max(minW, Math.min(MAX_WIRE_WIDTH_LAMBDA, Math.round(bw)));
+  const halfLow = Math.floor(width / 2);
+  const halfHigh = width - halfLow;
+  const flushX = bw === width ? bx1 + halfLow : Math.round((bx1 + bx2) / 2);
+
+  const botEdgeAnchor = width > 8 ? by1 : by1 + halfLow;
+  const topEdgeAnchor = width > 8 ? by2 : Math.max(botEdgeAnchor, by2 - halfHigh);
+  const tipZone = Math.max(4, Math.min(24, bh * 0.28));
+
+  let ay = Math.round(cursorPt.y);
+  if (dBot <= tipZone && dBot <= dTop) {
+    ay = botEdgeAnchor;
+  } else if (dTop <= tipZone) {
+    ay = topEdgeAnchor;
+  }
+  return {
+    layer: box.layer,
+    width,
+    anchor: { x: flushX, y: ay },
+    bendMode: 'vh',
+  };
+}
+
+const VIA_BETWEEN_ROUTABLE: LayerId[] = [
+  'contact', // poly <-> metal1
+  'via1',    // metal1 <-> metal2
+  'via2',    // metal2 <-> metal3
+  'via3',    // metal3 <-> metal4
+  'via4',    // metal4 <-> metal5
+  'via5',    // metal5 <-> metal6
+];
+
+export function buildManhattanWireBoxes(
+  pA: { x: number; y: number },
+  pB: { x: number; y: number },
+  layer: LayerId,
+  width: number,
+  bendMode: 'hv' | 'vh',
+  idPrefix: string,
+  startFlush = false
+): LayoutBox[] {
+  const w = Math.max(2, Math.round(width));
+  const halfLow = Math.floor(w / 2);
+  const halfHigh = w - halfLow;
+  const out: LayoutBox[] = [];
+  let idx = 0;
+
+  // Narrow signal wires (w <= 8) wrap contact centers with square end-caps on both ends.
+  // Wide buses (w > 8) terminate FLUSH at the cursor tip (extEnd = false -> zero wild +32λ overshoot!)
+  // and flush at the starting box edge when startFlush = true, while chained waypoints & interior 90° L-corners
+  // extend cleanly by halfLow/halfHigh so elbows have ZERO missing corner notch!
+  const extStartOuter = w <= 8 ? true : !startFlush;
+  const extEndOuter = w <= 8;
+
+  const pushSeg = (
+    xA: number,
+    yA: number,
+    xB: number,
+    yB: number,
+    extStart: boolean,
+    extEnd: boolean
+  ) => {
+    if (xA === xB && yA === yB) return;
+    if (yA === yB) {
+      const goingRight = xB >= xA;
+      const x1 = goingRight
+        ? xA - (extStart ? halfLow : 0)
+        : xB - (extEnd ? halfLow : 0);
+      const x2 = goingRight
+        ? xB + (extEnd ? halfHigh : 0)
+        : xA + (extStart ? halfHigh : 0);
+      out.push({
+        id: `${idPrefix}-${idx++}`,
+        layer,
+        x1,
+        x2,
+        y1: yA - halfLow,
+        y2: yA + halfHigh,
+      });
+    } else if (xA === xB) {
+      const goingUp = yB >= yA;
+      const y1 = goingUp
+        ? yA - (extStart ? halfLow : 0)
+        : yB - (extEnd ? halfLow : 0);
+      const y2 = goingUp
+        ? yB + (extEnd ? halfHigh : 0)
+        : yA + (extStart ? halfHigh : 0);
+      out.push({
+        id: `${idPrefix}-${idx++}`,
+        layer,
+        x1: xA - halfLow,
+        x2: xA + halfHigh,
+        y1,
+        y2,
+      });
+    }
+  };
+
+  if (pA.x === pB.x || pA.y === pB.y) {
+    pushSeg(pA.x, pA.y, pB.x, pB.y, extStartOuter, extEndOuter);
+  } else if (bendMode === 'hv') {
+    // Seg 1 ends at corner (extend end to fill outer corner); Seg 2 starts at corner (extend start to fill corner)
+    pushSeg(pA.x, pA.y, pB.x, pA.y, extStartOuter, true);
+    pushSeg(pB.x, pA.y, pB.x, pB.y, true, extEndOuter);
+  } else {
+    pushSeg(pA.x, pA.y, pA.x, pB.y, extStartOuter, true);
+    pushSeg(pA.x, pB.y, pB.x, pB.y, true, extEndOuter);
+  }
+  return out;
+}
+
+function buildAutoViaTransitionBoxes(
+  cx: number,
+  cy: number,
+  fromLayer: LayerId,
+  toLayer: LayerId,
+  tech: TechFile,
+  idPrefix: string
+): LayoutBox[] {
+  const cutSize = Math.max(2, tech.drcRules.via1SizeLambda || 2);
+  const halfCut = Math.floor(cutSize / 2);
+  const out: LayoutBox[] = [];
+  let idx = 0;
+
+  // Support stepping straight up from N-Diff / P-Diff -> Contact -> Metal 1 (and higher!)
+  if (fromLayer === 'ndiff' || fromLayer === 'pdiff') {
+    const iTo = ROUTABLE_STACK.indexOf(toLayer);
+    if (iTo < 1) return []; // must target metal1 or higher
+    const diffPadHalf = Math.max(2, halfCut + (tech.drcRules.contactEnclosureDiffLambda || 1));
+    out.push({
+      id: `${idPrefix}-diff-${idx++}`,
+      layer: fromLayer,
+      x1: cx - diffPadHalf,
+      y1: cy - diffPadHalf,
+      x2: cx + diffPadHalf,
+      y2: cy + diffPadHalf,
+    });
+    out.push({
+      id: `${idPrefix}-cont-${idx++}`,
+      layer: 'contact',
+      x1: cx - halfCut,
+      y1: cy - halfCut,
+      x2: cx - halfCut + cutSize,
+      y2: cy - halfCut + cutSize,
+    });
+    const m1PadHalf = Math.max(
+      Math.ceil((tech.layers.metal1.minWidthLambda || 3) / 2),
+      halfCut + 1
+    );
+    out.push({
+      id: `${idPrefix}-m1-${idx++}`,
+      layer: 'metal1',
+      x1: cx - m1PadHalf,
+      y1: cy - m1PadHalf,
+      x2: cx + m1PadHalf,
+      y2: cy + m1PadHalf,
+    });
+    if (iTo > 1) {
+      out.push(
+        ...buildAutoViaTransitionBoxes(
+          cx,
+          cy,
+          'metal1',
+          toLayer,
+          tech,
+          `${idPrefix}-up`
+        )
+      );
+    }
+    return out;
+  }
+
+  const iFrom = ROUTABLE_STACK.indexOf(fromLayer);
+  const iTo = ROUTABLE_STACK.indexOf(toLayer);
+  if (iFrom < 0 || iTo < 0 || iFrom === iTo) return [];
+
+  const lo = Math.min(iFrom, iTo);
+  const hi = Math.max(iFrom, iTo);
+
+  for (let s = lo; s <= hi; s++) {
+    const lid = ROUTABLE_STACK[s];
+    const padHalf = Math.max(
+      Math.ceil((tech.layers[lid].minWidthLambda || 3) / 2),
+      halfCut + 1
+    );
+    out.push({
+      id: `${idPrefix}-pad-${idx++}`,
+      layer: lid,
+      x1: cx - padHalf,
+      y1: cy - padHalf,
+      x2: cx + padHalf,
+      y2: cy + padHalf,
+    });
+    if (s < hi) {
+      const viaLid = VIA_BETWEEN_ROUTABLE[s];
+      out.push({
+        id: `${idPrefix}-via-${idx++}`,
+        layer: viaLid,
+        x1: cx - halfCut,
+        y1: cy - halfCut,
+        x2: cx - halfCut + cutSize,
+        y2: cy - halfCut + cutSize,
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * Smart Multi-Via Array Generator ("O" shortcut):
+ * Inspects all overlapping conductive layers at `pt` (e.g. Metal1 ∩ Metal2, Poly/Diff ∩ Metal1),
+ * computes the exact overlap rectangle, and fills it with the maximum DRC-clean N×M contact/via matrix!
+ */
+function buildMultiViaArrayAtPoint(
+  pt: { x: number; y: number },
+  boxes: LayoutBox[],
+  visibleLayers: Record<LayerId, boolean>,
+  tech: TechFile
+): { viaLayer: LayerId; cuts: LayoutBox[]; cols: number; rows: number } | null {
+  const viaPairs: Array<{ bot: LayerId[]; top: LayerId; via: LayerId }> = [
+    { bot: ['metal5'], top: 'metal6', via: 'via5' },
+    { bot: ['metal4'], top: 'metal5', via: 'via4' },
+    { bot: ['metal3'], top: 'metal4', via: 'via3' },
+    { bot: ['metal2'], top: 'metal3', via: 'via2' },
+    { bot: ['metal1'], top: 'metal2', via: 'via1' },
+    { bot: ['poly', 'ndiff', 'pdiff', 'ntap', 'ptap'], top: 'metal1', via: 'contact' },
+  ];
+
+  const atPt = boxes.filter((b) => {
+    if (!visibleLayers[b.layer]) return false;
+    const x1 = Math.min(b.x1, b.x2);
+    const x2 = Math.max(b.x1, b.x2);
+    const y1 = Math.min(b.y1, b.y2);
+    const y2 = Math.max(b.y1, b.y2);
+    return pt.x >= x1 && pt.x <= x2 && pt.y >= y1 && pt.y <= y2;
+  });
+
+  for (const pair of viaPairs) {
+    const topBox = atPt.find((b) => b.layer === pair.top);
+    const botBox = atPt.find((b) => pair.bot.includes(b.layer));
+    if (!topBox || !botBox) continue;
+
+    const ix1 = Math.max(Math.min(topBox.x1, topBox.x2), Math.min(botBox.x1, botBox.x2));
+    const iy1 = Math.max(Math.min(topBox.y1, topBox.y2), Math.min(botBox.y1, botBox.y2));
+    const ix2 = Math.min(Math.max(topBox.x1, topBox.x2), Math.max(botBox.x1, botBox.x2));
+    const iy2 = Math.min(Math.max(topBox.y1, topBox.y2), Math.max(botBox.y1, botBox.y2));
+
+    const cutSize = Math.max(2, tech.drcRules.via1SizeLambda || 2);
+    const enc = Math.max(1, tech.drcRules.via1EnclosureMetal1Lambda || 1);
+    const minSp = Math.max(2, tech.layers[pair.via]?.minSpacingLambda || 3);
+
+    const innerW = ix2 - ix1 - 2 * enc;
+    const innerH = iy2 - iy1 - 2 * enc;
+    if (innerW < cutSize || innerH < cutSize) continue;
+
+    const pitch = cutSize + minSp;
+    const cols = Math.max(1, Math.floor((innerW - cutSize) / pitch) + 1);
+    const rows = Math.max(1, Math.floor((innerH - cutSize) / pitch) + 1);
+    const spanW = (cols - 1) * pitch + cutSize;
+    const spanH = (rows - 1) * pitch + cutSize;
+    const startX = Math.round(ix1 + enc + (innerW - spanW) / 2);
+    const startY = Math.round(iy1 + enc + (innerH - spanH) / 2);
+
+    const existingVias = boxes.filter((b) => b.layer === pair.via);
+    const cuts: LayoutBox[] = [];
+    const uid = `mva-${Date.now().toString(36)}`;
+    let idx = 0;
+
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const cx1 = startX + c * pitch;
+        const cy1 = startY + r * pitch;
+        const cx2 = cx1 + cutSize;
+        const cy2 = cy1 + cutSize;
+        const overlapsExisting = existingVias.some((ev) => {
+          const ex1 = Math.min(ev.x1, ev.x2);
+          const ex2 = Math.max(ev.x1, ev.x2);
+          const ey1 = Math.min(ev.y1, ev.y2);
+          const ey2 = Math.max(ev.y1, ev.y2);
+          return !(cx2 + minSp <= ex1 || cx1 - minSp >= ex2 || cy2 + minSp <= ey1 || cy1 - minSp >= ey2);
+        });
+        if (!overlapsExisting) {
+          cuts.push({
+            id: `${uid}-${idx++}`,
+            layer: pair.via,
+            x1: cx1,
+            y1: cy1,
+            x2: cx2,
+            y2: cy2,
+          });
+        }
+      }
+    }
+
+    if (cuts.length > 0) {
+      return { viaLayer: pair.via, cuts, cols, rows };
+    }
+  }
+  return null;
+}
+
+/**
+ * Computes DRC-clean multi-via arrays for any adjacent-layer overlaps involving `selectedIds`
+ * (so users can select two crossing metals or a pad and click "Via Array (O)" directly!).
+ */
+function buildMultiViaArraysForSelectedBoxes(
+  selectedIds: string[],
+  boxes: LayoutBox[],
+  visibleLayers: Record<LayerId, boolean>,
+  tech: TechFile
+): { viaLayer: LayerId; cuts: LayoutBox[]; countRegions: number } | null {
+  if (selectedIds.length === 0) return null;
+  const selSet = new Set(selectedIds);
+  const selBoxes = boxes.filter((b) => selSet.has(b.id) && visibleLayers[b.layer]);
+  if (selBoxes.length === 0) return null;
+
+  const viaPairs: Array<{ bot: LayerId[]; top: LayerId; via: LayerId }> = [
+    { bot: ['metal5'], top: 'metal6', via: 'via5' },
+    { bot: ['metal4'], top: 'metal5', via: 'via4' },
+    { bot: ['metal3'], top: 'metal4', via: 'via3' },
+    { bot: ['metal2'], top: 'metal3', via: 'via2' },
+    { bot: ['metal1'], top: 'metal2', via: 'via1' },
+    { bot: ['poly', 'ndiff', 'pdiff', 'ntap', 'ptap'], top: 'metal1', via: 'contact' },
+  ];
+
+  const allCuts: LayoutBox[] = [];
+  let firstViaLayer: LayerId | null = null;
+  let countRegions = 0;
+  const workingBoxes = [...boxes];
+
+  for (const sb of selBoxes) {
+    const sx1 = Math.min(sb.x1, sb.x2);
+    const sx2 = Math.max(sb.x1, sb.x2);
+    const sy1 = Math.min(sb.y1, sb.y2);
+    const sy2 = Math.max(sb.y1, sb.y2);
+
+    for (const other of boxes) {
+      if (other.id === sb.id || !visibleLayers[other.layer]) continue;
+      // Check if (sb, other) form an adjacent via pair
+      const pair = viaPairs.find(
+        (p) =>
+          (sb.layer === p.top && p.bot.includes(other.layer)) ||
+          (other.layer === p.top && p.bot.includes(sb.layer))
+      );
+      if (!pair) continue;
+
+      const ox1 = Math.min(other.x1, other.x2);
+      const ox2 = Math.max(other.x1, other.x2);
+      const oy1 = Math.min(other.y1, other.y2);
+      const oy2 = Math.max(other.y1, other.y2);
+      const ix1 = Math.max(sx1, ox1);
+      const iy1 = Math.max(sy1, oy1);
+      const ix2 = Math.min(sx2, ox2);
+      const iy2 = Math.min(sy2, oy2);
+      if (ix2 - ix1 < 4 || iy2 - iy1 < 4) continue;
+
+      const midPt = { x: (ix1 + ix2) / 2, y: (iy1 + iy2) / 2 };
+      const res = buildMultiViaArrayAtPoint(midPt, workingBoxes, visibleLayers, tech);
+      if (res && res.cuts.length > 0) {
+        if (!firstViaLayer) firstViaLayer = res.viaLayer;
+        allCuts.push(...res.cuts);
+        workingBoxes.push(...res.cuts);
+        countRegions++;
+      }
+    }
+  }
+
+  if (allCuts.length === 0 || !firstViaLayer) return null;
+  return { viaLayer: firstViaLayer, cuts: allCuts, countRegions };
+}
+
+interface LayoutCanvasProps {
+  lang: Language;
+  boxes: LayoutBox[];
+  labels: LayoutLabel[];
+  tech: TechFile;
+  activeLayer: LayerId;
+  visibleLayers: Record<LayerId, boolean>;
+  activeTool: EditorTool;
+  autoPaintOnBox: boolean;
+  mosfets: ExtractedMosfet[];
+  nets: ExtractedNet[];
+  drcViolations: DrcViolation[];
+  highlightedNetId: string | null;
+  highlightedMosfetId: string | null;
+  highlightedDrcId: string | null;
+  showTransistorOverlay: boolean;
+  showDrcOverlay: boolean;
+  showGridNumbers: boolean;
+  uiMode?: 'clean' | 'studio';
+  fitRequestKey?: number;
+  vddVoltage?: number;
+  flylines?: RatsnestFlyline[];
+  showFlylines?: boolean;
+  highlightedFlylineId?: string | null;
+  // True Hierarchy & Edit-in-Place Props
+  instances?: CellInstance[];
+  cellLibrary?: Record<string, CellDefinition>;
+  editStack?: EditContextFrame[];
+  dimmedContextBoxes?: LayoutBox[];
+  liveMasterInstanceCount?: number;
+  hierarchyDisplayMode?: HierarchyDisplayMode;
+  onToggleHierarchyDisplayMode?: (mode: HierarchyDisplayMode) => void;
+  selectedInstanceId?: string | null;
+  onSelectInstanceId?: (id: string | null) => void;
+  onEnterEditInPlace?: (inst: CellInstance, col: number, row: number) => void;
+  onPopEditInPlace?: () => void;
+  onUpdateInstances?: (
+    nextInstances: CellInstance[],
+    nextLibrary?: Record<string, CellDefinition>
+  ) => void;
+  onUpdateInstancesLive?: (nextInstances: CellInstance[]) => void;
+  onPlaceHierarchicalSubcell?: (
+    cell: SubcircuitCell,
+    x: number,
+    y: number,
+    transform: PlacementTransform,
+    labelMode: SubcircuitLabelMode
+  ) => void;
+  onMakeSubcellFromSelection?: (
+    selectedBoxIds: string[],
+    cellName: string,
+    selectedInstanceIds?: string[],
+    selectedLabelIds?: string[]
+  ) => void;
+  onFlattenInstance?: (instanceId: string) => void;
+  onMakeInstanceUnique?: (instanceId: string) => void;
+  // Physical Sign-Off, Live DRC Halo & 2D Cross-Section Cut Line
+  signoffReport?: SignoffReport;
+  signoffHeatmapMode?: 'none' | 'latchup' | 'density';
+  crossSectionCut?: CrossSectionCut | null;
+  onChangeCrossSectionCut?: (cut: CrossSectionCut | null) => void;
+  focusRectRequest?: { rect: Rect; key: number } | null;
+  showDrcHalo?: boolean;
+  canvasColors?: CanvasSurfaceColors;
+  onActiveLayerChange?: (layer: LayerId) => void;
+  onActiveToolChange?: (tool: EditorTool) => void;
+  onOpenTechModal?: () => void;
+  magicBox: Rect | null;
+  placingCell: SubcircuitCell | null;
+  placingOptions: { asGroup: boolean; labelMode: SubcircuitLabelMode };
+  onCancelPlaceCell: () => void;
+  onSaveSelectionAsCell?: (boxes: LayoutBox[], labels: LayoutLabel[]) => void;
+  onMagicBoxChange: (rect: Rect | null) => void;
+  onAddBox: (box: Omit<LayoutBox, 'id'>) => void;
+  onUpdateBoxes: (boxes: LayoutBox[]) => void;
+  onUpdateLabels: (labels: LayoutLabel[]) => void;
+  onCommitBoxesMove: (
+    beforeBoxes: LayoutBox[],
+    afterBoxes: LayoutBox[],
+    beforeLabels?: LayoutLabel[],
+    afterLabels?: LayoutLabel[],
+    beforeInstances?: CellInstance[],
+    afterInstances?: CellInstance[]
+  ) => void;
+  onDeleteBoxIds: (ids: string[]) => void;
+  onEraseInRect: (rect: Rect, onlyActiveLayer: boolean) => void;
+  onAddLabel: (x: number, y: number, layer: LayerId) => void;
+  onDeleteLabel: (id: string) => void;
+  onDeleteSelection?: (boxIds: string[], labelIds: string[], instIds?: string[]) => void;
+  onSelectNet: (netId: string | null) => void;
+  onCursorMove: (pos: { x: number; y: number }) => void;
+}
+
+export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
+  lang,
+  boxes,
+  labels,
+  tech,
+  activeLayer,
+  visibleLayers,
+  activeTool,
+  autoPaintOnBox,
+  mosfets,
+  nets,
+  drcViolations,
+  highlightedNetId,
+  highlightedMosfetId,
+  highlightedDrcId,
+  showTransistorOverlay,
+  showDrcOverlay,
+  showGridNumbers,
+  uiMode = 'clean',
+  fitRequestKey = 0,
+  vddVoltage,
+  flylines = [],
+  showFlylines = false,
+  highlightedFlylineId = null,
+  instances = [],
+  cellLibrary = {},
+  editStack = [],
+  dimmedContextBoxes = [],
+  liveMasterInstanceCount = 0,
+  hierarchyDisplayMode = 'expanded',
+  onToggleHierarchyDisplayMode,
+  selectedInstanceId = null,
+  onSelectInstanceId,
+  onEnterEditInPlace,
+  onPopEditInPlace,
+  onUpdateInstances,
+  onUpdateInstancesLive,
+  onPlaceHierarchicalSubcell,
+  onMakeSubcellFromSelection,
+  onFlattenInstance,
+  onMakeInstanceUnique,
+  signoffReport,
+  signoffHeatmapMode = 'none',
+  crossSectionCut = null,
+  onChangeCrossSectionCut,
+  focusRectRequest = null,
+  showDrcHalo = true,
+  canvasColors,
+  onActiveLayerChange,
+  onActiveToolChange,
+  onOpenTechModal,
+  magicBox,
+  placingCell,
+  placingOptions,
+  onCancelPlaceCell,
+  onSaveSelectionAsCell,
+  onMagicBoxChange,
+  onAddBox,
+  onUpdateBoxes,
+  onUpdateLabels,
+  onCommitBoxesMove,
+  onDeleteBoxIds,
+  onEraseInRect,
+  onAddLabel,
+  onDeleteLabel,
+  onDeleteSelection,
+  onSelectNet,
+  onCursorMove,
+}) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const [zoom, setZoom] = useState<number>(18);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 140, y: 580 });
+
+  const [isPanning, setIsPanning] = useState(false);
+  const [panStart, setPanStart] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+
+  // Magic-style 2-step corner anchor:
+  // Left-click sets anchorPoint (no need to hold button!).
+  // Moving mouse updates hoverPoint.
+  // Right-click (or second Left-click) decides the opposite corner!
+  const [anchorPoint, setAnchorPoint] = useState<{ x: number; y: number } | null>(null);
+  const [hoverPoint, setHoverPoint] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [mouseDownPoint, setMouseDownPoint] = useState<{ x: number; y: number } | null>(null);
+
+  const [selectedBoxIds, setSelectedBoxIds] = useState<string[]>([]);
+  const [selectedInstanceIds, setSelectedInstanceIds] = useState<string[]>([]);
+  const [selectedLabelIds, setSelectedLabelIds] = useState<string[]>([]);
+  const [draggingLabelId, setDraggingLabelId] = useState<string | null>(null);
+  const [viaArrayMode, setViaArrayMode] = useState<boolean>(false);
+  const [overlappingBoxIds, setOverlappingBoxIds] = useState<string[]>([]);
+  const [cycleOnMouseUpId, setCycleOnMouseUpId] = useState<string | null>(null);
+  const [moveStartLambda, setMoveStartLambda] = useState<{ x: number; y: number } | null>(null);
+  const [moveInitialBoxes, setMoveInitialBoxes] = useState<LayoutBox[]>([]);
+  const [moveInitialLabels, setMoveInitialLabels] = useState<LayoutLabel[]>([]);
+  const [moveInitialInstances, setMoveInitialInstances] = useState<CellInstance[]>([]);
+  const [moveAssocLabelIds, setMoveAssocLabelIds] = useState<Set<string>>(new Set());
+  const [dragPreviewDelta, setDragPreviewDelta] = useState<{ dx: number; dy: number } | null>(null);
+  const dragMoveTargetRef = useRef<{ boxIds: Set<string>; instIds: Set<string> }>({
+    boxIds: new Set(),
+    instIds: new Set(),
+  });
+  const lastInternalInstSyncRef = useRef<string | null | undefined>(undefined);
+
+  const syncSelectedInstances = useCallback(
+    (nextIds: string[]) => {
+      setSelectedInstanceIds(nextIds);
+      const primary = nextIds.length === 1 ? nextIds[0] : null;
+      lastInternalInstSyncRef.current = primary;
+      onSelectInstanceId?.(primary);
+    },
+    [onSelectInstanceId]
+  );
+
+  // Sync external single-instance selection (e.g. clicking in Hierarchy sidebar or placing a new cell)
+  useEffect(() => {
+    if (selectedInstanceId === lastInternalInstSyncRef.current) return;
+    lastInternalInstSyncRef.current = selectedInstanceId;
+    if (!selectedInstanceId) {
+      setSelectedInstanceIds([]);
+      return;
+    }
+    const inst = instances.find((i) => i.id === selectedInstanceId);
+    if (inst?.groupId) {
+      const gid = inst.groupId;
+      setSelectedBoxIds(boxes.filter((b) => b.groupId === gid).map((b) => b.id));
+      setSelectedInstanceIds(instances.filter((i) => i.groupId === gid).map((i) => i.id));
+      setSelectedLabelIds(labels.filter((l) => l.groupId === gid).map((l) => l.id));
+    } else {
+      setSelectedInstanceIds([selectedInstanceId]);
+      setSelectedBoxIds([]);
+      setSelectedLabelIds([]);
+    }
+  }, [selectedInstanceId, boxes, instances, labels]);
+
+  // Remove deleted instances from multi-selection automatically
+  useEffect(() => {
+    if (selectedInstanceIds.length > 0) {
+      const validIds = new Set(instances.map((i) => i.id));
+      const filtered = selectedInstanceIds.filter((id) => validIds.has(id));
+      if (filtered.length !== selectedInstanceIds.length) {
+        syncSelectedInstances(filtered);
+      }
+    }
+  }, [instances, selectedInstanceIds, syncSelectedInstances]);
+
+  const getGroupMembers = useCallback(
+    (gid: string) => ({
+      boxIds: boxes.filter((b) => b.groupId === gid).map((b) => b.id),
+      instIds: instances.filter((i) => i.groupId === gid).map((i) => i.id),
+      labelIds: labels.filter((l) => l.groupId === gid).map((l) => l.id),
+    }),
+    [boxes, instances, labels]
+  );
+  const [activeResizeHandle, setActiveResizeHandle] = useState<ResizeHandle | null>(null);
+  const [hoveredResizeHandle, setHoveredResizeHandle] = useState<ResizeHandle | null>(null);
+  const [activeStretchEdge, setActiveStretchEdge] = useState<'n' | 's' | 'e' | 'w' | null>(null);
+  const [hoveredStretchEdge, setHoveredStretchEdge] = useState<'n' | 's' | 'e' | 'w' | null>(null);
+  const [stretchInitBounds, setStretchInitBounds] = useState<{
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+  } | null>(null);
+
+  // Interactive Multi-Layer Wire Routing + Auto-Via + Interactive Continue-Wire State
+  const [wireAnchor, setWireAnchor] = useState<{ x: number; y: number } | null>(null);
+  const [wireStartFlush, setWireStartFlush] = useState<boolean>(false);
+  const [wireBendMode, setWireBendMode] = useState<'hv' | 'vh'>('hv');
+  const [wireWidthOverride, setWireWidthOverride] = useState<number | null>(null);
+  const [wireAutoPick, setWireAutoPick] = useState<boolean>(true);
+  const prevActiveToolRef = useRef<EditorTool>(activeTool);
+
+  const availableRoutableLayers = useMemo(() => {
+    const activeSet = new Set(getActiveLayersForTech(tech));
+    return ROUTABLE_STACK.filter((l) => activeSet.has(l));
+  }, [tech]);
+
+  const wireLayer: LayerId = useMemo(() => {
+    if (availableRoutableLayers.includes(activeLayer)) return activeLayer;
+    if (activeLayer === 'ndiff' || activeLayer === 'pdiff') return activeLayer;
+    return 'metal1';
+  }, [availableRoutableLayers, activeLayer]);
+
+  const wireWidthLambda = useMemo(() => {
+    const minW = Math.max(2, tech.layers[wireLayer]?.minWidthLambda || 3);
+    return wireWidthOverride !== null ? Math.max(minW, wireWidthOverride) : minW;
+  }, [tech.layers, wireLayer, wireWidthOverride]);
+
+  // Find the best existing continuable shape under a lambda point (interactive wire-continue)
+  const findContinuableBoxAt = useCallback(
+    (pt: { x: number; y: number }, preferredLayer?: LayerId): LayoutBox | null => {
+      const hits: LayoutBox[] = [];
+      for (const b of boxes) {
+        if (!visibleLayers[b.layer]) continue;
+        if (!CONTINUABLE_LAYERS.includes(b.layer)) continue;
+        const x1 = Math.min(b.x1, b.x2);
+        const x2 = Math.max(b.x1, b.x2);
+        const y1 = Math.min(b.y1, b.y2);
+        const y2 = Math.max(b.y1, b.y2);
+        if (pt.x >= x1 && pt.x <= x2 && pt.y >= y1 && pt.y <= y2) {
+          hits.push(b);
+        }
+      }
+      if (hits.length === 0) return null;
+      // If active/preferred routable layer is directly under the cursor, prefer it first
+      if (preferredLayer && CONTINUABLE_LAYERS.includes(preferredLayer)) {
+        const prefHit = hits.find((h) => h.layer === preferredLayer);
+        if (prefHit) return prefHit;
+      }
+      // Otherwise choose highest-priority layer (Metal 6 -> Metal 1 -> Poly -> Diff)
+      hits.sort(
+        (a, b) =>
+          CONTINUABLE_LAYERS.indexOf(a.layer) - CONTINUABLE_LAYERS.indexOf(b.layer)
+      );
+      return hits[0];
+    },
+    [boxes, visibleLayers]
+  );
+
+  // While routing an active wire, softly snap the endpoint flush onto any target shape on the SAME layer!
+  const snapWireTargetPoint = useCallback(
+    (
+      pt: { x: number; y: number }
+    ): { snappedPt: { x: number; y: number }; targetBox: LayoutBox | null } => {
+      if (!wireAutoPick) return { snappedPt: pt, targetBox: null };
+      for (let i = boxes.length - 1; i >= 0; i--) {
+        const b = boxes[i];
+        if (b.layer !== wireLayer || !visibleLayers[b.layer]) continue;
+        const x1 = Math.min(b.x1, b.x2);
+        const x2 = Math.max(b.x1, b.x2);
+        const y1 = Math.min(b.y1, b.y2);
+        const y2 = Math.max(b.y1, b.y2);
+        if (pt.x >= x1 && pt.x <= x2 && pt.y >= y1 && pt.y <= y2) {
+          const bw = x2 - x1;
+          const bh = y2 - y1;
+          // Small pad -> lock to pad center
+          if (bw <= 8 && bh <= 8 && Math.abs(bw - bh) <= 2) {
+            return {
+              snappedPt: { x: x1 + Math.floor(bw / 2), y: y1 + Math.floor(bh / 2) },
+              targetBox: b,
+            };
+          }
+          // Wide metal blocks (both sides > 24λ): don't violently snap cursor to dead center; keep exact cursor!
+          if (bw > 24 && bh > 24) {
+            return { snappedPt: pt, targetBox: b };
+          }
+          // Horizontal target -> flush centerline Y
+          if (bw > bh) {
+            return {
+              snappedPt: { x: pt.x, y: y1 + Math.floor(bh / 2) },
+              targetBox: b,
+            };
+          }
+          // Vertical target -> flush centerline X
+          return {
+            snappedPt: { x: x1 + Math.floor(bw / 2), y: pt.y },
+            targetBox: b,
+          };
+        }
+      }
+      return { snappedPt: pt, targetBox: null };
+    },
+    [wireAutoPick, boxes, wireLayer, visibleLayers]
+  );
+
+  // Clear deleted labels from selectedLabelIds if removed externally
+  useEffect(() => {
+    if (selectedLabelIds.length > 0) {
+      const validIds = new Set(labels.map((l) => l.id));
+      const filtered = selectedLabelIds.filter((id) => validIds.has(id));
+      if (filtered.length !== selectedLabelIds.length) {
+        setSelectedLabelIds(filtered);
+      }
+    }
+  }, [labels, selectedLabelIds]);
+
+  // Copy/Paste Clipboard, Smart Guides, Array Dialog & Placement Transform
+  const [clipboard, setClipboard] = useState<ClipboardData | null>(null);
+  const [pasteStepCount, setPasteStepCount] = useState<number>(0);
+  const [smartGuides, setSmartGuides] = useState<SmartGuideLine[]>([]);
+  const [canvasToast, setCanvasToast] = useState<string | null>(null);
+  const [showArrayPopover, setShowArrayPopover] = useState<boolean>(false);
+  const [arrayCols, setArrayCols] = useState<number>(2);
+  const [arrayRows, setArrayRows] = useState<number>(1);
+  const [arrayGapX, setArrayGapX] = useState<number>(4);
+  const [arrayGapY, setArrayGapY] = useState<number>(4);
+  const [placeTransform, setPlaceTransform] = useState<PlacementTransform>({
+    flipX: false,
+    flipY: false,
+    rot90: 0,
+  });
+
+  const showToast = useCallback((msg: string) => {
+    setCanvasToast(msg);
+    setTimeout(() => {
+      setCanvasToast((cur) => (cur === msg ? null : cur));
+    }, 2200);
+  }, []);
+
+  // Reset placement transform whenever user picks a new subcircuit to place
+  useEffect(() => {
+    if (placingCell) {
+      setPlaceTransform({ flipX: false, flipY: false, rot90: 0 });
+      setAnchorPoint(null);
+      setMouseDownPoint(null);
+      setShowArrayPopover(false);
+    }
+  }, [placingCell]);
+
+  const [rulerRect, setRulerRect] = useState<{
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+  } | null>(null);
+  // Persistent Multi-Rulers (K to add, Shift+K to clear all)
+  const [persistentRulers, setPersistentRulers] = useState<PersistentRuler[]>([]);
+  // Hierarchical Instance Inline Array Popover
+  const [showInstArrayPopover, setShowInstArrayPopover] = useState<boolean>(false);
+  // Live 2D Cross-Section Cut Line Handle Dragging ('a' | 'b' | 'new')
+  const [draggingCutHandle, setDraggingCutHandle] = useState<'a' | 'b' | 'new' | null>(null);
+  // Make-Subcell inline name popover
+  const [showMakeCellPopover, setShowMakeCellPopover] = useState<boolean>(false);
+  const [makeCellName, setMakeCellName] = useState<string>('MY_SUBCELL');
+
+  const screenToLambda = useCallback(
+    (clientX: number, clientY: number, snap = true): { x: number; y: number } => {
+      const canvas = canvasRef.current;
+      if (!canvas) return { x: 0, y: 0 };
+      const rect = canvas.getBoundingClientRect();
+      const sx = clientX - rect.left;
+      const sy = clientY - rect.top;
+      const rawX = (sx - pan.x) / zoom;
+      const rawY = (pan.y - sy) / zoom;
+      return {
+        x: snap ? Math.round(rawX) : rawX,
+        y: snap ? Math.round(rawY) : rawY,
+      };
+    },
+    [pan, zoom]
+  );
+
+  const lambdaToScreen = useCallback(
+    (lx: number, ly: number): { sx: number; sy: number } => {
+      return {
+        sx: pan.x + lx * zoom,
+        sy: pan.y - ly * zoom,
+      };
+    },
+    [pan, zoom]
+  );
+
+  // Hit-test Port Labels on screen (both the crosshair anchor AND the label text pill!)
+  const getHitLabelAtScreen = useCallback(
+    (clientX: number, clientY: number): LayoutLabel | null => {
+      const canvas = canvasRef.current;
+      if (!canvas) return null;
+      const rect = canvas.getBoundingClientRect();
+      const mx = clientX - rect.left;
+      const my = clientY - rect.top;
+
+      // Reverse order so topmost-rendered label wins
+      for (let i = labels.length - 1; i >= 0; i--) {
+        const lbl = labels[i];
+        const pt = lambdaToScreen(lbl.x, lbl.y);
+        const estTextW = Math.max(20, lbl.text.length * 7.6);
+        const hitCrosshair = Math.hypot(mx - pt.sx, my - pt.sy) <= 9;
+        const hitPill =
+          mx >= pt.sx + 4 &&
+          mx <= pt.sx + 18 + estTextW &&
+          my >= pt.sy - 11 &&
+          my <= pt.sy + 11;
+        if (hitCrosshair || hitPill) {
+          return lbl;
+        }
+      }
+      return null;
+    },
+    [labels, lambdaToScreen]
+  );
+
+  // Switch routing layer during active Wire routing and auto-insert a DRC-clean Via / Contact stack!
+  const handleWireLayerSwitch = useCallback(
+    (targetLayer: LayerId) => {
+      if (!availableRoutableLayers.includes(targetLayer)) return;
+      if (targetLayer === wireLayer) return;
+
+      if (activeTool === 'wire' && wireAnchor) {
+        const segBoxes = buildManhattanWireBoxes(
+          wireAnchor,
+          hoverPoint,
+          wireLayer,
+          wireWidthLambda,
+          wireBendMode,
+          `wire-${Date.now().toString(36)}`
+        );
+        const viaBoxes = buildAutoViaTransitionBoxes(
+          hoverPoint.x,
+          hoverPoint.y,
+          wireLayer,
+          targetLayer,
+          tech,
+          `autovia-${Date.now().toString(36)}`
+        );
+        const nextBoxes = [...boxes, ...segBoxes, ...viaBoxes];
+        onCommitBoxesMove(boxes, nextBoxes);
+        setWireAnchor({ x: hoverPoint.x, y: hoverPoint.y });
+        const nextMinW = Math.max(2, tech.layers[targetLayer]?.minWidthLambda || 3);
+        setWireWidthOverride((prev) => (prev !== null ? Math.max(nextMinW, prev) : null));
+        onActiveLayerChange?.(targetLayer);
+        showToast(
+          lang === 'en'
+            ? `Auto-Via inserted: ${wireLayer.toUpperCase()} → ${targetLayer.toUpperCase()} (W=${Math.max(nextMinW, wireWidthLambda)}λ)`
+            : `Otomatik Via eklendi: ${wireLayer.toUpperCase()} → ${targetLayer.toUpperCase()} (W=${Math.max(nextMinW, wireWidthLambda)}λ)`
+        );
+      } else {
+        const nextMinW = Math.max(2, tech.layers[targetLayer]?.minWidthLambda || 3);
+        setWireWidthOverride((prev) => (prev !== null ? Math.max(nextMinW, prev) : null));
+        onActiveLayerChange?.(targetLayer);
+      }
+    },
+    [
+      availableRoutableLayers,
+      wireLayer,
+      activeTool,
+      wireAnchor,
+      hoverPoint,
+      wireWidthLambda,
+      wireBendMode,
+      tech,
+      boxes,
+      onCommitBoxesMove,
+      onActiveLayerChange,
+      showToast,
+      lang,
+    ]
+  );
+
+  const handleWireStepDelta = useCallback(
+    (delta: 1 | -1) => {
+      // Stepping UP from N-Diff / P-Diff drops a Contact directly to Metal 1!
+      if (wireLayer === 'ndiff' || wireLayer === 'pdiff') {
+        if (delta === 1 && availableRoutableLayers.includes('metal1')) {
+          handleWireLayerSwitch('metal1');
+        }
+        return;
+      }
+      const idx = availableRoutableLayers.indexOf(wireLayer);
+      if (idx < 0) return;
+      const nextIdx = Math.max(0, Math.min(availableRoutableLayers.length - 1, idx + delta));
+      if (nextIdx !== idx) {
+        handleWireLayerSwitch(availableRoutableLayers[nextIdx]);
+      }
+    },
+    [availableRoutableLayers, wireLayer, handleWireLayerSwitch]
+  );
+
+  // Symmetrically widen/narrow selected wire(s) around their centerline!
+  const handleResizeSelectedWireWidth = useCallback(
+    (deltaOrAbsolute: number, isAbsolute = false) => {
+      if (selectedBoxIds.length === 0) return;
+      const selSet = new Set(selectedBoxIds);
+      let changed = false;
+      let lastNewW = 0;
+      const nextBoxes = boxes.map((b) => {
+        if (!selSet.has(b.id)) return b;
+        const x1 = Math.min(b.x1, b.x2);
+        const x2 = Math.max(b.x1, b.x2);
+        const y1 = Math.min(b.y1, b.y2);
+        const y2 = Math.max(b.y1, b.y2);
+        const bw = x2 - x1;
+        const bh = y2 - y1;
+        const minW = Math.max(2, tech.layers[b.layer]?.minWidthLambda || 3);
+        const isHorizontal = bw >= bh;
+        const curW = isHorizontal ? bh : bw;
+        const step = wireWidthStepFor(curW);
+        const deltaScaled = isAbsolute ? deltaOrAbsolute : curW + deltaOrAbsolute * step;
+        const targetW = Math.max(
+          minW,
+          Math.min(MAX_WIRE_WIDTH_LAMBDA, Math.round(deltaScaled))
+        );
+        if (targetW === curW) return b;
+        changed = true;
+        lastNewW = targetW;
+        if (isHorizontal) {
+          const midY = (y1 + y2) / 2;
+          const ny1 = Math.round(midY - targetW / 2);
+          return { ...b, y1: ny1, y2: ny1 + targetW };
+        }
+        const midX = (x1 + x2) / 2;
+        const nx1 = Math.round(midX - targetW / 2);
+        return { ...b, x1: nx1, x2: nx1 + targetW };
+      });
+      if (changed) {
+        onCommitBoxesMove(boxes, nextBoxes);
+        const um = (lastNewW * tech.lambdaUm).toFixed(2);
+        showToast(
+          lang === 'en'
+            ? `Wire Width → ${lastNewW}λ (${um} µm)`
+            : `Hat Genişliği → ${lastNewW}λ (${um} µm)`
+        );
+      }
+    },
+    [selectedBoxIds, boxes, tech.layers, tech.lambdaUm, onCommitBoxesMove, showToast, lang]
+  );
+
+  // Smart wire continue: pick up layer, width, orientation & flush centerline from an existing shape!
+  const startContinuingBox = useCallback(
+    (box: LayoutBox, cursorPt: { x: number; y: number }) => {
+      const info = computeContinueFromBox(box, cursorPt, tech);
+      onActiveLayerChange?.(info.layer);
+      setWireWidthOverride(info.width);
+      setWireBendMode(info.bendMode);
+      setWireAnchor(info.anchor);
+      setWireStartFlush(info.width > 8);
+      setSelectedBoxIds([]);
+      setSelectedLabelIds([]);
+      setOverlappingBoxIds([]);
+      const lName = getLayerDisplayName(tech.layers[info.layer], lang);
+      showToast(
+        lang === 'en'
+          ? `Continuing ${lName} (W=${info.width}λ)`
+          : `${lName} (W=${info.width}λ) yolundan devam ediliyor`
+      );
+    },
+    [tech, onActiveLayerChange, lang, showToast]
+  );
+
+  // Auto-continue selected shape when entering Wire (W) mode; clean up anchor when leaving Wire mode
+  useEffect(() => {
+    const prevTool = prevActiveToolRef.current;
+    prevActiveToolRef.current = activeTool;
+
+    if (activeTool !== 'wire') {
+      setWireAnchor(null);
+      return;
+    }
+
+    if (prevTool !== 'wire' && wireAutoPick && !wireAnchor && selectedBoxIds.length > 0) {
+      // Find the most recently selected continuable shape and pick it up automatically!
+      for (let i = selectedBoxIds.length - 1; i >= 0; i--) {
+        const selBox = boxes.find((b) => b.id === selectedBoxIds[i]);
+        if (selBox && CONTINUABLE_LAYERS.includes(selBox.layer)) {
+          startContinuingBox(selBox, hoverPoint);
+          break;
+        }
+      }
+    }
+  }, [activeTool, wireAutoPick, wireAnchor, selectedBoxIds, boxes, hoverPoint, startContinuingBox]);
+
+  const getResizeHandlesForBox = useCallback(
+    (
+      b: LayoutBox
+    ): { handle: ResizeHandle; sx: number; sy: number }[] => {
+      const x1 = Math.min(b.x1, b.x2);
+      const y1 = Math.min(b.y1, b.y2);
+      const x2 = Math.max(b.x1, b.x2);
+      const y2 = Math.max(b.y1, b.y2);
+      const p1 = lambdaToScreen(x1, y2); // top-left
+      const p2 = lambdaToScreen(x2, y1); // bottom-right
+      const midX = (p1.sx + p2.sx) / 2;
+      const midY = (p1.sy + p2.sy) / 2;
+      const out = 3; // slight outward offset so interior of small 2x2 boxes stays easy to move/click
+      return [
+        { handle: 'nw', sx: p1.sx - out, sy: p1.sy - out },
+        { handle: 'ne', sx: p2.sx + out, sy: p1.sy - out },
+        { handle: 'sw', sx: p1.sx - out, sy: p2.sy + out },
+        { handle: 'se', sx: p2.sx + out, sy: p2.sy + out },
+        { handle: 'n', sx: midX, sy: p1.sy - out },
+        { handle: 's', sx: midX, sy: p2.sy + out },
+        { handle: 'w', sx: p1.sx - out, sy: midY },
+        { handle: 'e', sx: p2.sx + out, sy: midY },
+      ];
+    },
+    [lambdaToScreen]
+  );
+
+  const hitTestResizeHandle = useCallback(
+    (clientX: number, clientY: number): ResizeHandle | null => {
+      if (selectedBoxIds.length !== 1) return null;
+      const selBox = boxes.find((b) => b.id === selectedBoxIds[0]);
+      if (!selBox || !visibleLayers[selBox.layer]) return null;
+      const canvas = canvasRef.current;
+      if (!canvas) return null;
+      const rect = canvas.getBoundingClientRect();
+      const mx = clientX - rect.left;
+      const my = clientY - rect.top;
+      const handles = getResizeHandlesForBox(selBox);
+      for (const h of handles) {
+        if (Math.hypot(mx - h.sx, my - h.sy) <= 7.5) {
+          return h.handle;
+        }
+      }
+      return null;
+    },
+    [selectedBoxIds, boxes, visibleLayers, getResizeHandlesForBox]
+  );
+
+  // Multi-Box Partial-Edge Stretch bounds & 4 cyan edge handles (N/S/E/W)
+  const getMultiSelectionBounds = useCallback((): {
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+  } | null => {
+    if (selectedBoxIds.length < 2) return null;
+    const idSet = new Set(selectedBoxIds);
+    let x1 = Infinity;
+    let y1 = Infinity;
+    let x2 = -Infinity;
+    let y2 = -Infinity;
+    let count = 0;
+    for (const b of boxes) {
+      if (!idSet.has(b.id) || !visibleLayers[b.layer]) continue;
+      x1 = Math.min(x1, b.x1, b.x2);
+      y1 = Math.min(y1, b.y1, b.y2);
+      x2 = Math.max(x2, b.x1, b.x2);
+      y2 = Math.max(y2, b.y1, b.y2);
+      count++;
+    }
+    return count >= 2 ? { x1, y1, x2, y2 } : null;
+  }, [selectedBoxIds, boxes, visibleLayers]);
+
+  const getMultiStretchHandles = useCallback((): Array<{
+    edge: 'n' | 's' | 'e' | 'w';
+    sx: number;
+    sy: number;
+  }> => {
+    const b = getMultiSelectionBounds();
+    if (!b) return [];
+    const tl = lambdaToScreen(b.x1, b.y2);
+    const br = lambdaToScreen(b.x2, b.y1);
+    const midX = (tl.sx + br.sx) / 2;
+    const midY = (tl.sy + br.sy) / 2;
+    return [
+      { edge: 'n', sx: midX, sy: tl.sy - 6 },
+      { edge: 's', sx: midX, sy: br.sy + 6 },
+      { edge: 'w', sx: tl.sx - 6, sy: midY },
+      { edge: 'e', sx: br.sx + 6, sy: midY },
+    ];
+  }, [getMultiSelectionBounds, lambdaToScreen]);
+
+  const selectedGroupIds = useMemo(() => {
+    const bIdSet = new Set(selectedBoxIds);
+    const iIdSet = new Set(selectedInstanceIds);
+    const gSet = new Set<string>();
+    for (const b of boxes) {
+      if (bIdSet.has(b.id) && b.groupId) gSet.add(b.groupId);
+    }
+    for (const inst of instances) {
+      if (iIdSet.has(inst.id) && inst.groupId) gSet.add(inst.groupId);
+    }
+    return Array.from(gSet);
+  }, [boxes, instances, selectedBoxIds, selectedInstanceIds]);
+
+  const hitTestMultiStretchHandle = useCallback(
+    (clientX: number, clientY: number): 'n' | 's' | 'e' | 'w' | null => {
+      if (
+        selectedBoxIds.length < 2 ||
+        selectedInstanceIds.length > 0 ||
+        selectedGroupIds.length > 0
+      ) {
+        return null;
+      }
+      const canvas = canvasRef.current;
+      if (!canvas) return null;
+      const rect = canvas.getBoundingClientRect();
+      const mx = clientX - rect.left;
+      const my = clientY - rect.top;
+      const handles = getMultiStretchHandles();
+      for (const h of handles) {
+        if (Math.hypot(mx - h.sx, my - h.sy) <= 9) {
+          return h.edge;
+        }
+      }
+      return null;
+    },
+    [selectedBoxIds.length, selectedInstanceIds.length, selectedGroupIds.length, getMultiStretchHandles]
+  );
+
+  // Return all visible boxes containing rawPt, sorted so smaller/active layers come first and huge wells come last
+  const getHitBoxesAtPoint = useCallback(
+    (rawPt: { x: number; y: number }): LayoutBox[] => {
+      const hits = boxes.filter(
+        (b) =>
+          visibleLayers[b.layer] &&
+          rawPt.x >= Math.min(b.x1, b.x2) &&
+          rawPt.x <= Math.max(b.x1, b.x2) &&
+          rawPt.y >= Math.min(b.y1, b.y2) &&
+          rawPt.y <= Math.max(b.y1, b.y2)
+      );
+      return hits.sort((a, b) => {
+        // 1. Prefer currently active layer in sidebar if user selected it
+        const aActive = a.layer === activeLayer ? 1 : 0;
+        const bActive = b.layer === activeLayer ? 1 : 0;
+        if (aActive !== bActive) return bActive - aActive;
+
+        // 2. Keep nwell at the back of the cycle unless nwell is activeLayer
+        const aWell = a.layer === 'nwell' ? 1 : 0;
+        const bWell = b.layer === 'nwell' ? 1 : 0;
+        if (aWell !== bWell) return aWell - bWell;
+
+        // 3. Smaller area boxes (contacts, gates, vias) before huge power rails/diffusions
+        const areaA = Math.abs((a.x2 - a.x1) * (a.y2 - a.y1));
+        const areaB = Math.abs((b.x2 - b.x1) * (b.y2 - b.y1));
+        if (areaA !== areaB) return areaA - areaB;
+
+        // 4. Higher zOrder first
+        return tech.layers[b.layer].zOrder - tech.layers[a.layer].zOrder;
+      });
+    },
+    [boxes, visibleLayers, activeLayer, tech.layers]
+  );
+
+  const fitViewToLayout = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    if (boxes.length === 0 && instances.length === 0) {
+      setZoom(18);
+      setPan({ x: 120, y: canvas.height - 100 });
+      return;
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const b of boxes) {
+      minX = Math.min(minX, b.x1, b.x2);
+      maxX = Math.max(maxX, b.x1, b.x2);
+      minY = Math.min(minY, b.y1, b.y2);
+      maxY = Math.max(maxY, b.y1, b.y2);
+    }
+    for (const inst of instances) {
+      const ib = computeInstanceBounds(inst, cellLibrary);
+      if (ib) {
+        minX = Math.min(minX, ib.x1);
+        maxX = Math.max(maxX, ib.x2);
+        minY = Math.min(minY, ib.y1);
+        maxY = Math.max(maxY, ib.y2);
+      }
+    }
+    for (const l of labels) {
+      minX = Math.min(minX, l.x - 2);
+      maxX = Math.max(maxX, l.x + 4);
+      minY = Math.min(minY, l.y - 2);
+      maxY = Math.max(maxY, l.y + 2);
+    }
+    if (!Number.isFinite(minX)) {
+      setZoom(18);
+      setPan({ x: 120, y: canvas.height - 100 });
+      return;
+    }
+    const rawW = Math.max(14, maxX - minX);
+    const rawH = Math.max(14, maxY - minY);
+    const padX = Math.max(14, rawW * 0.22);
+    const padY = Math.max(14, rawH * 0.22);
+    const spanX = rawW + padX;
+    const spanY = rawH + padY;
+    const usableHeight = Math.max(200, canvas.height - 76);
+    const rawFitZoom = Math.min(canvas.width / spanX, usableHeight / spanY);
+    const newZoom = Math.max(
+      0.2,
+      Math.min(
+        32,
+        rawFitZoom >= 4
+          ? Math.floor(rawFitZoom)
+          : rawFitZoom >= 1
+          ? Number(rawFitZoom.toFixed(2))
+          : Number(rawFitZoom.toFixed(3))
+      )
+    );
+    const centerX = (minX + maxX) / 2;
+    const centerY = (minY + maxY) / 2;
+    setZoom(newZoom);
+    setPan({
+      x: Math.round(canvas.width / 2 - centerX * newZoom),
+      y: Math.round((canvas.height + 36) / 2 + centerY * newZoom),
+    });
+  }, [boxes, labels, instances, cellLibrary]);
+
+  // Active Edit-in-Place world <-> local transforms:
+  // Extraction overlays (MOSFETs, Nets, DRC, Flylines, Sign-Off, Cut Line) are computed in
+  // flattened world coordinates, while Edit-in-Place renders the active cell in its local frame.
+  const activeEditWorldTransform = useMemo(
+    () => (editStack.length > 0 ? editStack[editStack.length - 1].worldTransform : null),
+    [editStack]
+  );
+  const editInvTransform = useMemo(
+    () => (activeEditWorldTransform ? invertTransform(activeEditWorldTransform) : null),
+    [activeEditWorldTransform]
+  );
+  const worldRectToLocal = useCallback(
+    (r: Rect): Rect => (editInvTransform ? transformRect(r, editInvTransform) : r),
+    [editInvTransform]
+  );
+  const worldPtToLocal = useCallback(
+    (x: number, y: number): { x: number; y: number } =>
+      editInvTransform ? transformPoint(x, y, editInvTransform) : { x, y },
+    [editInvTransform]
+  );
+  const localPtToWorld = useCallback(
+    (x: number, y: number): { x: number; y: number } =>
+      activeEditWorldTransform ? transformPoint(x, y, activeEditWorldTransform) : { x, y },
+    [activeEditWorldTransform]
+  );
+
+  // Smooth Zoom-to-Violation when user clicks a DRC or Sign-Off issue
+  const lastFocusKeyRef = useRef<number>(0);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!focusRectRequest || !canvas || focusRectRequest.key === lastFocusKeyRef.current) return;
+    lastFocusKeyRef.current = focusRectRequest.key;
+    const r = worldRectToLocal(focusRectRequest.rect);
+    const cx = (r.x1 + r.x2) / 2;
+    const cy = (r.y1 + r.y2) / 2;
+    const rw = Math.max(16, Math.abs(r.x2 - r.x1) + 18);
+    const rh = Math.max(16, Math.abs(r.y2 - r.y1) + 18);
+    const targetZoom = Math.max(
+      10,
+      Math.min(28, Math.floor(Math.min(canvas.width / rw, canvas.height / rh)))
+    );
+    setZoom(targetZoom);
+    setPan({
+      x: Math.round(canvas.width / 2 - cx * targetZoom),
+      y: Math.round(canvas.height / 2 + cy * targetZoom),
+    });
+  }, [focusRectRequest, worldRectToLocal]);
+
+  // Hierarchical Edit-in-Place Seamless Pan Compensation (keeps instance frozen in place on screen!)
+  const prevEditDepthRef = useRef<number>(editStack.length);
+  const prevTopFrameRef = useRef<EditContextFrame | null>(
+    editStack.length > 0 ? editStack[editStack.length - 1] : null
+  );
+  useEffect(() => {
+    const prevDepth = prevEditDepthRef.current;
+    const prevFrame = prevTopFrameRef.current;
+    const curDepth = editStack.length;
+    const curFrame = curDepth > 0 ? editStack[curDepth - 1] : null;
+    prevEditDepthRef.current = curDepth;
+    prevTopFrameRef.current = curFrame;
+
+    if (curDepth > prevDepth && curFrame) {
+      const t = curFrame.localToParent;
+      if (t.a === 1 && t.b === 0 && t.c === 0 && t.d === 1) {
+        setPan((p) => ({ x: Math.round(p.x + t.tx * zoom), y: Math.round(p.y - t.ty * zoom) }));
+      } else {
+        fitViewToLayout();
+      }
+      setSelectedBoxIds([]);
+      setSelectedLabelIds([]);
+      onSelectInstanceId?.(null);
+    } else if (curDepth < prevDepth && prevFrame) {
+      const t = prevFrame.localToParent;
+      if (t.a === 1 && t.b === 0 && t.c === 0 && t.d === 1) {
+        setPan((p) => ({ x: Math.round(p.x - t.tx * zoom), y: Math.round(p.y + t.ty * zoom) }));
+      } else {
+        fitViewToLayout();
+      }
+      setSelectedBoxIds([]);
+      setSelectedLabelIds([]);
+    }
+  }, [editStack, zoom, fitViewToLayout, onSelectInstanceId]);
+
+  // Hit-test hierarchical CellInstances at lambda point
+  const getHitInstanceAtPoint = useCallback(
+    (rawPt: { x: number; y: number }): CellInstance | null => {
+      for (let i = instances.length - 1; i >= 0; i--) {
+        const inst = instances[i];
+        const ib = computeInstanceBounds(inst, cellLibrary);
+        if (
+          ib &&
+          rawPt.x >= ib.x1 &&
+          rawPt.x <= ib.x2 &&
+          rawPt.y >= ib.y1 &&
+          rawPt.y <= ib.y2
+        ) {
+          return inst;
+        }
+      }
+      return null;
+    },
+    [instances, cellLibrary]
+  );
+
+  // Smart Multi-Via Array Generator ("O" shortcut):
+  // 1) If cursor is directly over an adjacent-layer overlap -> stamp immediately!
+  // 2) Else if selected box(es) overlap an adjacent layer -> fill selected overlaps!
+  // 3) Else -> toggle interactive Live Ghost Preview Via-Array placement mode!
+  const handleInsertMultiViaArray = useCallback(
+    (preferToggleMode = false) => {
+      if (!preferToggleMode) {
+        const atCursor = buildMultiViaArrayAtPoint(hoverPoint, boxes, visibleLayers, tech);
+        if (atCursor) {
+          onCommitBoxesMove(boxes, [...boxes, ...atCursor.cuts]);
+          showToast(
+            lang === 'en'
+              ? `Inserted ${atCursor.cols}×${atCursor.rows} ${atCursor.viaLayer.toUpperCase()} array (${atCursor.cuts.length} cuts)`
+              : `${atCursor.cols}×${atCursor.rows} ${atCursor.viaLayer.toUpperCase()} dizisi eklendi (${atCursor.cuts.length} kesik)`
+          );
+          return;
+        }
+      }
+
+      if (selectedBoxIds.length > 0) {
+        const fromSel = buildMultiViaArraysForSelectedBoxes(
+          selectedBoxIds,
+          boxes,
+          visibleLayers,
+          tech
+        );
+        if (fromSel) {
+          onCommitBoxesMove(boxes, [...boxes, ...fromSel.cuts]);
+          showToast(
+            lang === 'en'
+              ? `Filled ${fromSel.countRegions} overlap(s) with ${fromSel.cuts.length} ${fromSel.viaLayer.toUpperCase()} cuts!`
+              : `${fromSel.countRegions} kesişim ${fromSel.cuts.length} adet ${fromSel.viaLayer.toUpperCase()} kesikle dolduruldu!`
+          );
+          return;
+        }
+      }
+
+      setViaArrayMode((prev) => {
+        const next = !prev;
+        if (next) {
+          showToast(
+            lang === 'en'
+              ? 'Via Array Mode ON: Hover over any Metal/Poly/Diff overlap & Left-Click to stamp (Right-Click / Esc to exit)'
+              : 'Via Dizisi Modu AÇIK: Metal/Poly/Difüzyon kesişimine gelip Sol-Tıklayın (Çıkmak için Sağ-Tık / Esc)'
+          );
+        }
+        return next;
+      });
+    },
+    [hoverPoint, selectedBoxIds, boxes, visibleLayers, tech, onCommitBoxesMove, showToast, lang]
+  );
+
+  const [canvasSize, setCanvasSize] = useState<{ w: number; h: number }>({
+    w: 0,
+    h: 0,
+  });
+  const hasInitialFitRef = useRef(false);
+  const lastFitKeyRef = useRef(fitRequestKey);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !canvas.parentElement) return;
+    const updateSize = () => {
+      if (!canvas.parentElement) return;
+      const w = canvas.parentElement.clientWidth;
+      const h = canvas.parentElement.clientHeight;
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+        setCanvasSize({ w, h });
+      }
+    };
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(canvas.parentElement);
+    updateSize();
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!hasInitialFitRef.current && canvasSize.w > 0 && canvasSize.h > 0) {
+      hasInitialFitRef.current = true;
+      fitViewToLayout();
+    }
+  }, [canvasSize, fitViewToLayout]);
+
+  useEffect(() => {
+    if (fitRequestKey !== lastFitKeyRef.current && canvasSize.w > 0 && canvasSize.h > 0) {
+      lastFitKeyRef.current = fitRequestKey;
+      setWireWidthOverride(null);
+      setWireAnchor(null);
+      setWireStartFlush(false);
+      fitViewToLayout();
+    }
+  }, [fitRequestKey, canvasSize.w, canvasSize.h, fitViewToLayout]);
+
+  const handleSelectIntersectingSameLayer = useCallback(() => {
+    if (selectedBoxIds.length === 0) return;
+    const connected = findIntersectingSameLayerBoxIds(boxes, selectedBoxIds);
+    setSelectedBoxIds(connected);
+  }, [boxes, selectedBoxIds]);
+
+  const handleMergeSameLayer = useCallback(() => {
+    const res = mergeSameLayerBoxes(
+      boxes,
+      selectedBoxIds.length > 0 ? selectedBoxIds : undefined
+    );
+    if (res.changed) {
+      onCommitBoxesMove(boxes, res.boxes);
+      setSelectedBoxIds(res.mergedIds);
+    } else if (res.mergedIds.length > 0) {
+      setSelectedBoxIds(res.mergedIds);
+    }
+  }, [boxes, selectedBoxIds, onCommitBoxesMove]);
+
+  // --- COPY / PASTE / DUPLICATE / ARRAY (Supports Boxes + Hierarchical CellInstances + Labels!) ---
+  const handleCopySelection = useCallback(() => {
+    if (selectedBoxIds.length === 0 && selectedInstanceIds.length === 0) return;
+    const selInsts = instances.filter((i) => selectedInstanceIds.includes(i.id));
+    const instBounds = selInsts
+      .map((i) => computeInstanceBounds(i, cellLibrary))
+      .filter((r): r is Rect => Boolean(r));
+    const clip = buildClipboardFromSelection(
+      boxes,
+      labels,
+      selectedBoxIds,
+      selInsts,
+      instBounds
+    );
+    if (!clip) return;
+    setClipboard(clip);
+    setPasteStepCount(0);
+    const instCount = clip.instances?.length ?? 0;
+    showToast(
+      lang === 'en'
+        ? `Copied ${instCount > 0 ? `${instCount} cell(s) + ` : ''}${clip.boxes.length} box(es) & ${clip.labels.length} label(s)`
+        : `${instCount > 0 ? `${instCount} hücre + ` : ''}${clip.boxes.length} kutu ve ${clip.labels.length} etiket kopyalandı`
+    );
+  }, [boxes, instances, cellLibrary, labels, selectedBoxIds, selectedInstanceIds, lang, showToast]);
+
+  const handlePasteClipboard = useCallback(
+    (atCursor = false) => {
+      if (!clipboard || (clipboard.boxes.length === 0 && (clipboard.instances?.length ?? 0) === 0)) return;
+      const step = pasteStepCount + 1;
+      const dx = atCursor
+        ? hoverPoint.x - clipboard.bbox.x1
+        : step * 4;
+      const dy = atCursor
+        ? hoverPoint.y - clipboard.bbox.y1
+        : 0;
+
+      const inst = instantiateClipboard(clipboard, dx, dy, boxes, instances);
+      const nextBoxes = [...boxes, ...inst.boxes];
+      const nextLabels = [...labels, ...inst.labels];
+      const nextInstances =
+        inst.instances.length > 0 ? [...instances, ...inst.instances] : undefined;
+      onCommitBoxesMove(
+        boxes,
+        nextBoxes,
+        labels,
+        nextLabels,
+        nextInstances ? instances : undefined,
+        nextInstances
+      );
+      setSelectedBoxIds(inst.boxes.map((b) => b.id));
+      syncSelectedInstances(inst.instances.map((i) => i.id));
+      setSelectedLabelIds(inst.labels.map((l) => l.id));
+      setOverlappingBoxIds([]);
+      setPasteStepCount(step);
+      showToast(
+        lang === 'en'
+          ? `Pasted ${inst.instances.length > 0 ? `${inst.instances.length} cell(s) + ` : ''}${inst.boxes.length} box(es)`
+          : `${inst.instances.length > 0 ? `${inst.instances.length} hücre + ` : ''}${inst.boxes.length} kutu yapıştırıldı`
+      );
+    },
+    [
+      clipboard,
+      pasteStepCount,
+      hoverPoint,
+      boxes,
+      instances,
+      labels,
+      onCommitBoxesMove,
+      syncSelectedInstances,
+      lang,
+      showToast,
+    ]
+  );
+
+  const handleDuplicateSelection = useCallback(() => {
+    if (selectedBoxIds.length === 0 && selectedInstanceIds.length === 0) return;
+    const selInsts = instances.filter((i) => selectedInstanceIds.includes(i.id));
+    const instBounds = selInsts
+      .map((i) => computeInstanceBounds(i, cellLibrary))
+      .filter((r): r is Rect => Boolean(r));
+    const clip = buildClipboardFromSelection(
+      boxes,
+      labels,
+      selectedBoxIds,
+      selInsts,
+      instBounds
+    );
+    if (!clip) return;
+    const spanW = clip.bbox.x2 - clip.bbox.x1;
+    const dx = Math.max(4, spanW + 4);
+    const inst = instantiateClipboard(clip, dx, 0, boxes, instances);
+    const nextBoxes = [...boxes, ...inst.boxes];
+    const nextLabels = [...labels, ...inst.labels];
+    const nextInstances =
+      inst.instances.length > 0 ? [...instances, ...inst.instances] : undefined;
+    onCommitBoxesMove(
+      boxes,
+      nextBoxes,
+      labels,
+      nextLabels,
+      nextInstances ? instances : undefined,
+      nextInstances
+    );
+    setSelectedBoxIds(inst.boxes.map((b) => b.id));
+    syncSelectedInstances(inst.instances.map((i) => i.id));
+    setSelectedLabelIds(inst.labels.map((l) => l.id));
+    setOverlappingBoxIds([]);
+    showToast(
+      lang === 'en'
+        ? `Duplicated ${inst.instances.length > 0 ? `${inst.instances.length} cell(s) + ` : ''}${inst.boxes.length} box(es) (+${dx}λ)`
+        : `${inst.instances.length > 0 ? `${inst.instances.length} hücre + ` : ''}${inst.boxes.length} kutu çoğaltıldı (+${dx}λ)`
+    );
+  }, [
+    boxes,
+    instances,
+    cellLibrary,
+    labels,
+    selectedBoxIds,
+    selectedInstanceIds,
+    onCommitBoxesMove,
+    syncSelectedInstances,
+    lang,
+    showToast,
+  ]);
+
+  const handleApplyArrayDuplicate = useCallback(() => {
+    if (selectedBoxIds.length === 0) return;
+    const r = Math.max(1, Math.min(12, arrayRows));
+    const c = Math.max(1, Math.min(12, arrayCols));
+    if (r === 1 && c === 1) {
+      setShowArrayPopover(false);
+      return;
+    }
+    const res = createArrayDuplicate(
+      boxes,
+      labels,
+      selectedBoxIds,
+      r,
+      c,
+      arrayGapX,
+      arrayGapY
+    );
+    onCommitBoxesMove(boxes, res.boxes, labels, res.labels);
+    setSelectedBoxIds(res.newIds);
+    setShowArrayPopover(false);
+    showToast(
+      lang === 'en'
+        ? `Created ${c}×${r} array (${res.newIds.length} boxes)`
+        : `${c}×${r} dizi oluşturuldu (${res.newIds.length} kutu)`
+    );
+  }, [
+    boxes,
+    labels,
+    selectedBoxIds,
+    arrayRows,
+    arrayCols,
+    arrayGapX,
+    arrayGapY,
+    onCommitBoxesMove,
+    lang,
+    showToast,
+  ]);
+
+  // --- TRANSFORM (FLIP X, FLIP Y, ROTATE 90 CW) ---
+  const handleTransform = useCallback(
+    (action: 'flipX' | 'flipY' | 'rotate90') => {
+      if (selectedBoxIds.length === 0) return;
+      const res = transformSelection(boxes, labels, selectedBoxIds, action);
+      if (res.changed) {
+        onCommitBoxesMove(boxes, res.boxes, labels, res.labels);
+      }
+    },
+    [boxes, labels, selectedBoxIds, onCommitBoxesMove]
+  );
+
+  // --- ALIGNMENT & DISTRIBUTE ---
+  const handleAlign = useCallback(
+    (mode: AlignMode) => {
+      if (selectedBoxIds.length < 2) return;
+      const res = alignSelection(boxes, labels, selectedBoxIds, mode);
+      if (res.changed) {
+        onCommitBoxesMove(boxes, res.boxes, labels, res.labels);
+        showToast(
+          lang === 'en' ? `Aligned (${mode})` : `Hizalandı (${mode})`
+        );
+      }
+    },
+    [boxes, labels, selectedBoxIds, onCommitBoxesMove, lang, showToast]
+  );
+
+  const handleDistribute = useCallback(
+    (axis: DistributeAxis) => {
+      if (selectedBoxIds.length < 3) return;
+      const res = distributeSelection(boxes, labels, selectedBoxIds, axis);
+      if (res.changed) {
+        onCommitBoxesMove(boxes, res.boxes, labels, res.labels);
+        showToast(
+          lang === 'en'
+            ? `Distributed (${axis})`
+            : axis === 'horizontal'
+            ? 'Yatay eşit dağıtıldı'
+            : 'Dikey eşit dağıtıldı'
+        );
+      }
+    },
+    [boxes, labels, selectedBoxIds, onCommitBoxesMove, lang, showToast]
+  );
+
+  // --- GROUP / FLATTEN SUBCIRCUIT INSTANCES (Unified across Boxes + Hierarchical CellInstances + Labels!) ---
+  // Selection unit count (each group counts as 1 unit; each ungrouped box or cell instance counts as 1 unit)
+  const selectionUnitCount = useMemo(() => {
+    const bIdSet = new Set(selectedBoxIds);
+    const iIdSet = new Set(selectedInstanceIds);
+    const groups = new Set<string>();
+    let standalone = 0;
+    for (const b of boxes) {
+      if (!bIdSet.has(b.id)) continue;
+      if (b.groupId) groups.add(b.groupId);
+      else standalone++;
+    }
+    for (const inst of instances) {
+      if (!iIdSet.has(inst.id)) continue;
+      if (inst.groupId) groups.add(inst.groupId);
+      else standalone++;
+    }
+    return groups.size + standalone;
+  }, [boxes, instances, selectedBoxIds, selectedInstanceIds]);
+
+  const handleGroupSelection = useCallback(() => {
+    if (selectedBoxIds.length + selectedInstanceIds.length < 2) return;
+    const bIdSet = new Set(selectedBoxIds);
+    const iIdSet = new Set(selectedInstanceIds);
+    const selBoxes = boxes.filter((b) => bIdSet.has(b.id));
+    const selInsts = instances.filter((i) => iIdSet.has(i.id));
+
+    // Also include all members of any partially-selected existing group so nothing gets orphaned
+    const touchedGroups = new Set<string>();
+    for (const b of selBoxes) if (b.groupId) touchedGroups.add(b.groupId);
+    for (const i of selInsts) if (i.groupId) touchedGroups.add(i.groupId);
+    for (const b of boxes) if (b.groupId && touchedGroups.has(b.groupId)) bIdSet.add(b.id);
+    for (const i of instances) if (i.groupId && touchedGroups.has(i.groupId)) iIdSet.add(i.id);
+
+    const finalSelBoxes = boxes.filter((b) => bIdSet.has(b.id));
+    const finalSelInsts = instances.filter((i) => iIdSet.has(i.id));
+    const instBounds: Rect[] = [];
+    for (const inst of finalSelInsts) {
+      const ib = computeInstanceBounds(inst, cellLibrary);
+      if (ib) instBounds.push(ib);
+    }
+
+    const assocLblIds = new Set<string>([
+      ...selectedLabelIds,
+      ...findAssociatedLabels(finalSelBoxes, labels).map((l) => l.id),
+    ]);
+    for (const l of labels) {
+      if (l.groupId && touchedGroups.has(l.groupId)) {
+        assocLblIds.add(l.id);
+      } else if (
+        instBounds.some(
+          (ib) => l.x >= ib.x1 - 1 && l.x <= ib.x2 + 1 && l.y >= ib.y1 - 1 && l.y <= ib.y2 + 1
+        )
+      ) {
+        assocLblIds.add(l.id);
+      }
+    }
+
+    const existingNames = new Set<string>([
+      ...(boxes.map((b) => b.groupName).filter(Boolean) as string[]),
+      ...(instances.map((i) => i.groupName).filter(Boolean) as string[]),
+    ]);
+    let idx = existingNames.size + 1;
+    let groupName = `U${idx}:GROUP`;
+    while (existingNames.has(groupName)) {
+      idx++;
+      groupName = `U${idx}:GROUP`;
+    }
+    const groupId = `grp-${Date.now().toString(36)}`;
+    const nextBoxes = boxes.map((b) =>
+      bIdSet.has(b.id) ? { ...b, groupId, groupName } : b
+    );
+    const nextInstances = instances.map((i) =>
+      iIdSet.has(i.id) ? { ...i, groupId, groupName } : i
+    );
+    const nextLabels = labels.map((l) =>
+      assocLblIds.has(l.id) ? { ...l, groupId, groupName } : l
+    );
+    onCommitBoxesMove(boxes, nextBoxes, labels, nextLabels, instances, nextInstances);
+    setSelectedBoxIds(Array.from(bIdSet));
+    syncSelectedInstances(Array.from(iIdSet));
+    setSelectedLabelIds(Array.from(assocLblIds));
+    const partsEn: string[] = [];
+    const partsTr: string[] = [];
+    if (iIdSet.size > 0) {
+      partsEn.push(`${iIdSet.size} cell${iIdSet.size > 1 ? 's' : ''}`);
+      partsTr.push(`${iIdSet.size} hücre`);
+    }
+    if (bIdSet.size > 0) {
+      partsEn.push(`${bIdSet.size} shape${bIdSet.size > 1 ? 's' : ''}`);
+      partsTr.push(`${bIdSet.size} şekil`);
+    }
+    showToast(
+      lang === 'en'
+        ? `Grouped as ${groupName} (${partsEn.join(' + ')})`
+        : `${groupName} olarak gruplandı (${partsTr.join(' + ')})`
+    );
+  }, [
+    boxes,
+    instances,
+    labels,
+    cellLibrary,
+    selectedBoxIds,
+    selectedInstanceIds,
+    selectedLabelIds,
+    onCommitBoxesMove,
+    syncSelectedInstances,
+    lang,
+    showToast,
+  ]);
+
+  const handleFlattenSelection = useCallback(() => {
+    if (selectedGroupIds.length === 0) return;
+    const gSet = new Set(selectedGroupIds);
+    const nextBoxes = boxes.map((b) => {
+      if (!b.groupId || !gSet.has(b.groupId)) return b;
+      const copy = { ...b };
+      delete copy.groupId;
+      delete copy.groupName;
+      return copy;
+    });
+    const nextInstances = instances.map((i) => {
+      if (!i.groupId || !gSet.has(i.groupId)) return i;
+      const copy = { ...i };
+      delete copy.groupId;
+      delete copy.groupName;
+      return copy;
+    });
+    const nextLabels = labels.map((l) => {
+      if (!l.groupId || !gSet.has(l.groupId)) return l;
+      const copy = { ...l };
+      delete copy.groupId;
+      delete copy.groupName;
+      return copy;
+    });
+    onCommitBoxesMove(boxes, nextBoxes, labels, nextLabels, instances, nextInstances);
+    showToast(
+      lang === 'en'
+        ? 'Ungrouped selection into individual editable units'
+        : 'Grup çözüldü — birimler artık tekil düzenlenebilir'
+    );
+  }, [boxes, instances, labels, selectedGroupIds, onCommitBoxesMove, lang, showToast]);
+
+  // Keyboard navigation & editing shortcuts (Ctrl+C/V/D/A, Flip, Rotate, Delete, Tab, I, M, F, Esc, Arrows)
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (
+        document.activeElement &&
+        ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)
+      ) {
+        return;
+      }
+
+      const mod = e.ctrlKey || e.metaKey;
+      const k = e.key.toLowerCase();
+
+      // Placement mode shortcuts (R rotate, H/F flipX, V flipY, Esc cancel)
+      if (placingCell) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          onCancelPlaceCell();
+          return;
+        }
+        if (!mod && k === 'r') {
+          e.preventDefault();
+          setPlaceTransform((t) => ({
+            ...t,
+            rot90: ((t.rot90 + 1) % 4) as 0 | 1 | 2 | 3,
+          }));
+          return;
+        }
+        if (!mod && (k === 'h' || k === 'f')) {
+          e.preventDefault();
+          setPlaceTransform((t) => ({ ...t, flipX: !t.flipX }));
+          return;
+        }
+        if (!mod && k === 'v') {
+          e.preventDefault();
+          setPlaceTransform((t) => ({ ...t, flipY: !t.flipY }));
+          return;
+        }
+        return;
+      }
+
+      // Copy / Paste / Duplicate / Select All
+      if (mod && k === 'c' && (selectedBoxIds.length > 0 || selectedInstanceIds.length > 0)) {
+        e.preventDefault();
+        handleCopySelection();
+        return;
+      }
+      if (mod && k === 'v' && clipboard) {
+        e.preventDefault();
+        handlePasteClipboard(false);
+        return;
+      }
+      if (mod && k === 'd' && (selectedBoxIds.length > 0 || selectedInstanceIds.length > 0)) {
+        e.preventDefault();
+        handleDuplicateSelection();
+        return;
+      }
+      if (mod && k === 'a') {
+        e.preventDefault();
+        const visIds = boxes
+          .filter((b) => visibleLayers[b.layer])
+          .map((b) => b.id);
+        setSelectedBoxIds(visIds);
+        syncSelectedInstances(instances.map((i) => i.id));
+        setSelectedLabelIds(labels.map((l) => l.id));
+        return;
+      }
+      if (mod && k === 'g') {
+        e.preventDefault();
+        if (e.shiftKey) {
+          handleFlattenSelection();
+        } else {
+          handleGroupSelection();
+        }
+        return;
+      }
+
+      // Hierarchy Display Shortcut: Ctrl+F -> BBox view!
+      if (mod && k === 'f') {
+        e.preventDefault();
+        onToggleHierarchyDisplayMode?.('bbox');
+        showToast(
+          lang === 'en'
+            ? 'Hierarchy Display: Bounding Boxes Only (Ctrl+F — press Shift+F to expand)'
+            : 'Hiyerarşi Görünümü: Sadece Çerçeve Kutuları (Ctrl+F — açmak için Shift+F)'
+        );
+        return;
+      }
+      // Duplicate selected hierarchical instance (Ctrl+D)
+      if (mod && k === 'd' && selectedInstanceId && onUpdateInstances) {
+        const src = instances.find((i) => i.id === selectedInstanceId);
+        if (src) {
+          e.preventDefault();
+          const ib = computeInstanceBounds(src, cellLibrary);
+          const dx = ib ? Math.max(8, ib.x2 - ib.x1 + 4) : 16;
+          const dup: CellInstance = {
+            ...src,
+            id: `inst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+            name: `${src.name}_DUP`,
+            x: src.x + dx,
+          };
+          onUpdateInstances([...instances, dup]);
+          onSelectInstanceId?.(dup.id);
+          showToast(
+            lang === 'en'
+              ? `Duplicated live reference ${dup.name}`
+              : `Canlı referans ${dup.name} çoğaltıldı`
+          );
+          return;
+        }
+      }
+
+      if (mod) return;
+
+      // Hierarchy & Productivity Shortcuts!
+      if (k === 'f' && e.shiftKey) {
+        e.preventDefault();
+        onToggleHierarchyDisplayMode?.('expanded');
+        showToast(
+          lang === 'en'
+            ? 'Hierarchy Display: Full Expanded Geometry (Shift+F)'
+            : 'Hiyerarşi Görünümü: Tam Açık Geometri (Shift+F)'
+        );
+        return;
+      }
+      if (k === 'x' && e.shiftKey && editStack.length > 0) {
+        e.preventDefault();
+        onPopEditInPlace?.();
+        return;
+      }
+      if (k === 'x' && !e.shiftKey && selectedInstanceId && onEnterEditInPlace) {
+        const inst = instances.find((i) => i.id === selectedInstanceId);
+        if (inst) {
+          e.preventDefault();
+          onEnterEditInPlace(inst, 0, 0);
+          return;
+        }
+      }
+      if (k === 'k' && e.shiftKey && persistentRulers.length > 0) {
+        e.preventDefault();
+        setPersistentRulers([]);
+        setRulerRect(null);
+        showToast(lang === 'en' ? 'Cleared all rulers (Shift+K)' : 'Tüm cetveller temizlendi (Shift+K)');
+        return;
+      }
+      if (k === 'o') {
+        e.preventDefault();
+        handleInsertMultiViaArray();
+        return;
+      }
+
+      // Instance edit shortcuts when a single ungrouped instance is selected
+      if (
+        selectedInstanceIds.length === 1 &&
+        selectedBoxIds.length === 0 &&
+        selectedGroupIds.length === 0 &&
+        onUpdateInstances
+      ) {
+        const selInst = instances.find((i) => i.id === selectedInstanceIds[0]);
+        if (selInst) {
+          if (e.key === 'Delete' || e.key === 'Backspace') {
+            e.preventDefault();
+            onUpdateInstances(instances.filter((i) => i.id !== selInst.id));
+            onSelectInstanceId?.(null);
+            showToast(lang === 'en' ? `Deleted instance ${selInst.name}` : `${selInst.name} örneği silindi`);
+            return;
+          }
+          if (k === 'r') {
+            e.preventDefault();
+            onUpdateInstances(
+              instances.map((i) =>
+                i.id === selInst.id
+                  ? { ...i, rot90: (((i.rot90 ?? 0) + 1) % 4) as 0 | 1 | 2 | 3 }
+                  : i
+              )
+            );
+            return;
+          }
+          if (k === 'h') {
+            e.preventDefault();
+            onUpdateInstances(
+              instances.map((i) =>
+                i.id === selInst.id ? { ...i, flipX: !i.flipX } : i
+              )
+            );
+            return;
+          }
+          if (k === 'v' && e.shiftKey) {
+            e.preventDefault();
+            onUpdateInstances(
+              instances.map((i) =>
+                i.id === selInst.id ? { ...i, flipY: !i.flipY } : i
+              )
+            );
+            return;
+          }
+        }
+      }
+
+      // Active Wire Routing shortcuts (Space / '/' flip bend, '[' / ']' width, PageUp / PageDown / '+' / '-' Auto-Via!)
+      if (activeTool === 'wire') {
+        if (e.key === ' ' || e.key === '/') {
+          e.preventDefault();
+          setWireBendMode((m) => (m === 'hv' ? 'vh' : 'hv'));
+          return;
+        }
+        if (e.key === '[') {
+          e.preventDefault();
+          const minW = Math.max(2, tech.layers[wireLayer]?.minWidthLambda || 3);
+          const step = wireWidthStepFor(Math.max(minW, wireWidthLambda - 1));
+          setWireWidthOverride((prev) => Math.max(minW, (prev ?? minW) - step));
+          return;
+        }
+        if (e.key === ']') {
+          e.preventDefault();
+          const minW = Math.max(2, tech.layers[wireLayer]?.minWidthLambda || 3);
+          const step = wireWidthStepFor(wireWidthLambda);
+          setWireWidthOverride((prev) => Math.min(MAX_WIRE_WIDTH_LAMBDA, (prev ?? minW) + step));
+          return;
+        }
+        if (e.key === 'PageUp' || e.key === '+' || e.key === '=') {
+          e.preventDefault();
+          handleWireStepDelta(1);
+          return;
+        }
+        if (e.key === 'PageDown' || e.key === '-') {
+          e.preventDefault();
+          handleWireStepDelta(-1);
+          return;
+        }
+        if ((e.key === 'Escape' || e.key === 'Enter') && wireAnchor) {
+          e.preventDefault();
+          setWireAnchor(null);
+          return;
+        }
+      }
+
+      // Selected Wire Width Grow/Shrink ('[' / ']') in Select mode!
+      if (activeTool === 'select' && selectedBoxIds.length > 0) {
+        if (e.key === '[') {
+          e.preventDefault();
+          handleResizeSelectedWireWidth(-1, false);
+          return;
+        }
+        if (e.key === ']') {
+          e.preventDefault();
+          handleResizeSelectedWireWidth(1, false);
+          return;
+        }
+      }
+
+      if (
+        (e.key === 'Delete' || e.key === 'Backspace') &&
+        (selectedBoxIds.length > 0 ||
+          selectedLabelIds.length > 0 ||
+          selectedInstanceIds.length > 0)
+      ) {
+        e.preventDefault();
+        if (onDeleteSelection) {
+          onDeleteSelection(selectedBoxIds, selectedLabelIds, selectedInstanceIds);
+        } else {
+          if (selectedBoxIds.length > 0) onDeleteBoxIds(selectedBoxIds);
+          if (selectedInstanceIds.length > 0 && onUpdateInstances) {
+            const delSet = new Set(selectedInstanceIds);
+            onUpdateInstances(instances.filter((i) => !delSet.has(i.id)));
+          }
+          for (const lid of selectedLabelIds) onDeleteLabel(lid);
+        }
+        if (
+          selectedLabelIds.length > 0 &&
+          selectedBoxIds.length === 0 &&
+          selectedInstanceIds.length === 0
+        ) {
+          showToast(
+            lang === 'en'
+              ? `Deleted ${selectedLabelIds.length} port label(s)`
+              : `${selectedLabelIds.length} port etiketi silindi`
+          );
+        }
+        setSelectedBoxIds([]);
+        syncSelectedInstances([]);
+        setSelectedLabelIds([]);
+        setOverlappingBoxIds([]);
+        setShowArrayPopover(false);
+        return;
+      } else if (e.key === 'Tab' && overlappingBoxIds.length > 1) {
+        e.preventDefault();
+        const curId = selectedBoxIds[0];
+        const idx = overlappingBoxIds.indexOf(curId);
+        const nextId = overlappingBoxIds[(idx + 1) % overlappingBoxIds.length];
+        if (nextId) {
+          setSelectedBoxIds([nextId]);
+        }
+      } else if (k === 'r' && selectedBoxIds.length > 0) {
+        e.preventDefault();
+        handleTransform('rotate90');
+      } else if (k === 'h' && selectedBoxIds.length > 0) {
+        e.preventDefault();
+        handleTransform('flipX');
+      } else if (k === 'v' && e.shiftKey && selectedBoxIds.length > 0) {
+        e.preventDefault();
+        handleTransform('flipY');
+      } else if (k === 'i' && selectedBoxIds.length > 0) {
+        e.preventDefault();
+        handleSelectIntersectingSameLayer();
+      } else if (k === 'm') {
+        e.preventDefault();
+        handleMergeSameLayer();
+      } else if (k === 'f') {
+        fitViewToLayout();
+      } else if (e.key === 'Escape') {
+        setViaArrayMode(false);
+        setAnchorPoint(null);
+        setWireAnchor(null);
+        setMouseDownPoint(null);
+        setSelectedBoxIds([]);
+        syncSelectedInstances([]);
+        setSelectedLabelIds([]);
+        setDraggingLabelId(null);
+        setOverlappingBoxIds([]);
+        setActiveResizeHandle(null);
+        setRulerRect(null);
+        setShowArrayPopover(false);
+        setSmartGuides([]);
+        onMagicBoxChange(null);
+        onSelectNet(null);
+      } else if (e.key === 'ArrowLeft') {
+        setPan((p) => ({ ...p, x: p.x + zoom * 2 }));
+      } else if (e.key === 'ArrowRight') {
+        setPan((p) => ({ ...p, x: p.x - zoom * 2 }));
+      } else if (e.key === 'ArrowUp') {
+        setPan((p) => ({ ...p, y: p.y + zoom * 2 }));
+      } else if (e.key === 'ArrowDown') {
+        setPan((p) => ({ ...p, y: p.y - zoom * 2 }));
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    placingCell,
+    onCancelPlaceCell,
+    activeTool,
+    wireLayer,
+    wireAnchor,
+    tech.layers,
+    handleWireStepDelta,
+    selectedLabelIds,
+    onDeleteLabel,
+    onDeleteSelection,
+    showToast,
+    lang,
+    selectedBoxIds,
+    selectedInstanceIds,
+    selectedGroupIds,
+    syncSelectedInstances,
+    labels,
+    handleGroupSelection,
+    handleFlattenSelection,
+    overlappingBoxIds,
+    clipboard,
+    boxes,
+    visibleLayers,
+    onDeleteBoxIds,
+    handleCopySelection,
+    handlePasteClipboard,
+    handleDuplicateSelection,
+    handleTransform,
+    handleSelectIntersectingSameLayer,
+    handleMergeSameLayer,
+    fitViewToLayout,
+    onMagicBoxChange,
+    onSelectNet,
+    zoom,
+    onToggleHierarchyDisplayMode,
+    selectedInstanceId,
+    onUpdateInstances,
+    instances,
+    cellLibrary,
+    onSelectInstanceId,
+    editStack.length,
+    onPopEditInPlace,
+    onEnterEditInPlace,
+    persistentRulers.length,
+    handleInsertMultiViaArray,
+  ]);
+
+  // Clear pending anchor and stale magicBox if user switches tools
+  useEffect(() => {
+    setAnchorPoint(null);
+    setMouseDownPoint(null);
+    if (activeTool === 'select' || activeTool === 'erase') {
+      onMagicBoxChange(null);
+    }
+  }, [activeTool, onMagicBoxChange]);
+
+  const createHatchPattern = useCallback(
+    (
+      ctx: CanvasRenderingContext2D,
+      color: string,
+      patternType: string
+    ): CanvasPattern | string => {
+      const pCanvas = document.createElement('canvas');
+      pCanvas.width = 16;
+      pCanvas.height = 16;
+      const pCtx = pCanvas.getContext('2d');
+      if (!pCtx) return color;
+
+      pCtx.fillStyle = color + '44';
+      pCtx.fillRect(0, 0, 16, 16);
+
+      pCtx.strokeStyle = color;
+      pCtx.lineWidth = 1.5;
+
+      if (patternType === 'diag-right') {
+        pCtx.beginPath();
+        pCtx.moveTo(0, 16);
+        pCtx.lineTo(16, 0);
+        pCtx.moveTo(-8, 8);
+        pCtx.lineTo(8, -8);
+        pCtx.moveTo(8, 24);
+        pCtx.lineTo(24, 8);
+        pCtx.stroke();
+      } else if (patternType === 'diag-left') {
+        pCtx.beginPath();
+        pCtx.moveTo(0, 0);
+        pCtx.lineTo(16, 16);
+        pCtx.moveTo(-8, 8);
+        pCtx.lineTo(8, 24);
+        pCtx.moveTo(8, -8);
+        pCtx.lineTo(24, 8);
+        pCtx.stroke();
+      } else if (patternType === 'cross') {
+        pCtx.beginPath();
+        pCtx.moveTo(0, 16);
+        pCtx.lineTo(16, 0);
+        pCtx.moveTo(0, 0);
+        pCtx.lineTo(16, 16);
+        pCtx.stroke();
+      } else if (patternType === 'dots') {
+        pCtx.fillStyle = color;
+        pCtx.fillRect(3, 3, 3, 3);
+        pCtx.fillRect(11, 11, 3, 3);
+        pCtx.fillRect(3, 11, 2, 2);
+        pCtx.fillRect(11, 3, 2, 2);
+      } else if (patternType === 'well') {
+        pCtx.fillStyle = color + '28';
+        pCtx.fillRect(0, 0, 16, 16);
+        pCtx.strokeStyle = color + '88';
+        pCtx.lineWidth = 1;
+        pCtx.beginPath();
+        pCtx.moveTo(0, 8);
+        pCtx.lineTo(6, 8);
+        pCtx.moveTo(10, 8);
+        pCtx.lineTo(16, 8);
+        pCtx.stroke();
+      } else {
+        pCtx.fillStyle = color + '99';
+        pCtx.fillRect(0, 0, 16, 16);
+      }
+
+      return ctx.createPattern(pCanvas, 'repeat') || color;
+    },
+    []
+  );
+
+  // Commit a decided box between cornerA and cornerB
+  const finalizeBoxDecision = useCallback(
+    (cornerA: { x: number; y: number }, cornerB: { x: number; y: number }) => {
+      const x1 = Math.min(cornerA.x, cornerB.x);
+      const y1 = Math.min(cornerA.y, cornerB.y);
+      const x2 = Math.max(cornerA.x, cornerB.x);
+      const y2 = Math.max(cornerA.y, cornerB.y);
+
+      if (activeTool === 'ruler') {
+        if (cornerA.x !== cornerB.x || cornerA.y !== cornerB.y) {
+          setPersistentRulers((prev) => [
+            ...prev,
+            {
+              id: `ruler-${Date.now().toString(36)}-${prev.length}`,
+              x1: cornerA.x,
+              y1: cornerA.y,
+              x2: cornerB.x,
+              y2: cornerB.y,
+            },
+          ]);
+        }
+        setRulerRect(null);
+        setAnchorPoint(null);
+        setMouseDownPoint(null);
+        return;
+      }
+
+      if (activeTool === 'cut') {
+        if (cornerA.x !== cornerB.x || cornerA.y !== cornerB.y) {
+          onChangeCrossSectionCut?.({
+            x1: cornerA.x,
+            y1: cornerA.y,
+            x2: cornerB.x,
+            y2: cornerB.y,
+          });
+        }
+        setAnchorPoint(null);
+        setMouseDownPoint(null);
+        return;
+      }
+
+      if (x2 > x1 && y2 > y1) {
+        if (activeTool === 'draw') {
+          if (autoPaintOnBox) {
+            onAddBox({ layer: activeLayer, x1, y1, x2, y2 });
+            onMagicBoxChange(null);
+          } else {
+            onMagicBoxChange({ x1, y1, x2, y2 });
+          }
+        } else if (activeTool === 'erase') {
+          onEraseInRect({ x1, y1, x2, y2 }, false);
+          onMagicBoxChange(null);
+        } else if (activeTool === 'select') {
+          const boxIdSet = new Set(
+            boxes
+              .filter((b) => {
+                if (!visibleLayers[b.layer]) return false;
+                const bx1 = Math.min(b.x1, b.x2);
+                const by1 = Math.min(b.y1, b.y2);
+                const bx2 = Math.max(b.x1, b.x2);
+                const by2 = Math.max(b.y1, b.y2);
+                return !(bx2 <= x1 || bx1 >= x2 || by2 <= y1 || by1 >= y2);
+              })
+              .map((b) => b.id)
+          );
+          // Also capture all hierarchical CellInstances overlapping the selection marquee!
+          const instIdSet = new Set(
+            instances
+              .filter((inst) => {
+                const ib = computeInstanceBounds(inst, cellLibrary);
+                if (!ib) return false;
+                return !(ib.x2 <= x1 || ib.x1 >= x2 || ib.y2 <= y1 || ib.y1 >= y2);
+              })
+              .map((inst) => inst.id)
+          );
+          // Also select all Port Labels inside the selection box!
+          const labelIdSet = new Set(
+            labels
+              .filter((lbl) => {
+                const estPillWLambda = Math.max(2, (lbl.text.length * 7.5 + 16) / Math.max(4, zoom));
+                const lx1 = lbl.x - 1;
+                const lx2 = lbl.x + estPillWLambda;
+                const ly1 = lbl.y - 1;
+                const ly2 = lbl.y + 1;
+                return !(lx2 < x1 || lx1 > x2 || ly2 < y1 || ly1 > y2);
+              })
+              .map((l) => l.id)
+          );
+          // Expand any partially-touched logical groups so moving/re-grouping keeps groups intact!
+          const touchedGroups = new Set<string>();
+          for (const b of boxes) if (boxIdSet.has(b.id) && b.groupId) touchedGroups.add(b.groupId);
+          for (const inst of instances) if (instIdSet.has(inst.id) && inst.groupId) touchedGroups.add(inst.groupId);
+          for (const lbl of labels) if (labelIdSet.has(lbl.id) && lbl.groupId) touchedGroups.add(lbl.groupId);
+          if (touchedGroups.size > 0) {
+            for (const b of boxes) if (b.groupId && touchedGroups.has(b.groupId)) boxIdSet.add(b.id);
+            for (const inst of instances) if (inst.groupId && touchedGroups.has(inst.groupId)) instIdSet.add(inst.id);
+            for (const lbl of labels) if (lbl.groupId && touchedGroups.has(lbl.groupId)) labelIdSet.add(lbl.id);
+          }
+
+          setSelectedBoxIds(Array.from(boxIdSet));
+          syncSelectedInstances(Array.from(instIdSet));
+          setSelectedLabelIds(Array.from(labelIdSet));
+          onMagicBoxChange(null);
+        }
+      }
+
+      setAnchorPoint(null);
+      setMouseDownPoint(null);
+    },
+    [
+      activeTool,
+      autoPaintOnBox,
+      activeLayer,
+      boxes,
+      instances,
+      cellLibrary,
+      labels,
+      zoom,
+      visibleLayers,
+      syncSelectedInstances,
+      onMagicBoxChange,
+      onAddBox,
+      onEraseInRect,
+      onChangeCrossSectionCut,
+    ]
+  );
+
+  // Render Canvas
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const width = canvas.width;
+    const height = canvas.height;
+
+    const cBg = canvasColors?.bg ?? '#090d16';
+    const cMinor = canvasColors?.minorGrid ?? '#162032';
+    const cMajor = canvasColors?.majorGrid ?? '#1e293b';
+    const cAxis = canvasColors?.axis ?? '#334155';
+    const cGridText = canvasColors?.gridText ?? '#64748b';
+    const isLightPaper = canvasColors?.isLightPaper ?? false;
+
+    ctx.fillStyle = cBg;
+    ctx.fillRect(0, 0, width, height);
+
+    const minLambdaX = Math.floor(-pan.x / zoom) - 1;
+    const maxLambdaX = Math.ceil((width - pan.x) / zoom) + 1;
+    const minLambdaY = Math.floor((pan.y - height) / zoom) - 1;
+    const maxLambdaY = Math.ceil(pan.y / zoom) + 1;
+
+    if (zoom >= 8) {
+      ctx.strokeStyle = cMinor;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let lx = minLambdaX; lx <= maxLambdaX; lx++) {
+        const sx = Math.round(pan.x + lx * zoom) + 0.5;
+        ctx.moveTo(sx, 0);
+        ctx.lineTo(sx, height);
+      }
+      for (let ly = minLambdaY; ly <= maxLambdaY; ly++) {
+        const sy = Math.round(pan.y - ly * zoom) + 0.5;
+        ctx.moveTo(0, sy);
+        ctx.lineTo(width, sy);
+      }
+      ctx.stroke();
+    }
+
+    ctx.strokeStyle = cMajor;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let lx = minLambdaX; lx <= maxLambdaX; lx++) {
+      if (lx % 5 !== 0) continue;
+      const sx = Math.round(pan.x + lx * zoom) + 0.5;
+      ctx.moveTo(sx, 0);
+      ctx.lineTo(sx, height);
+    }
+    for (let ly = minLambdaY; ly <= maxLambdaY; ly++) {
+      if (ly % 5 !== 0) continue;
+      const sy = Math.round(pan.y - ly * zoom) + 0.5;
+      ctx.moveTo(0, sy);
+      ctx.lineTo(width, sy);
+    }
+    ctx.stroke();
+
+    ctx.strokeStyle = cAxis;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    const ox = Math.round(pan.x) + 0.5;
+    const oy = Math.round(pan.y) + 0.5;
+    ctx.moveTo(ox, 0);
+    ctx.lineTo(ox, height);
+    ctx.moveTo(0, oy);
+    ctx.lineTo(width, oy);
+    ctx.stroke();
+
+    if (showGridNumbers && zoom >= 11) {
+      ctx.fillStyle = cGridText;
+      ctx.font = '10px monospace';
+      for (let lx = minLambdaX; lx <= maxLambdaX; lx += 5) {
+        const sx = pan.x + lx * zoom;
+        ctx.fillText(`${lx}λ`, sx + 2, Math.min(height - 6, Math.max(14, oy + 12)));
+      }
+      for (let ly = minLambdaY; ly <= maxLambdaY; ly += 5) {
+        if (ly === 0) continue;
+        const sy = pan.y - ly * zoom;
+        ctx.fillText(`${ly}λ`, Math.min(width - 28, Math.max(4, ox + 4)), sy - 3);
+      }
+    }
+
+    const sortedLayers = [...LAYER_ORDER].sort(
+      (a, b) => tech.layers[a].zOrder - tech.layers[b].zOrder
+    );
+
+    const patternsCache = new Map<LayerId, CanvasPattern | string>();
+    for (const lid of sortedLayers) {
+      const lDef = tech.layers[lid];
+      patternsCache.set(lid, createHatchPattern(ctx, lDef.color, lDef.pattern));
+    }
+
+    // 0A. Hierarchical Edit-in-Place Dimmed Parent & Live Sibling Context (drawn subtly underneath!)
+    if (dimmedContextBoxes.length > 0) {
+      ctx.save();
+      ctx.globalAlpha = 0.24;
+      for (const lid of sortedLayers) {
+        if (!visibleLayers[lid]) continue;
+        const lDef = tech.layers[lid];
+        const fillStyle = patternsCache.get(lid) || lDef.color;
+        for (const cb of dimmedContextBoxes) {
+          if (cb.layer !== lid) continue;
+          const x1 = Math.min(cb.x1, cb.x2);
+          const y1 = Math.min(cb.y1, cb.y2);
+          const x2 = Math.max(cb.x1, cb.x2);
+          const y2 = Math.max(cb.y1, cb.y2);
+          const p1 = lambdaToScreen(x1, y2);
+          const p2 = lambdaToScreen(x2, y1);
+          const sw = p2.sx - p1.sx;
+          const sh = p2.sy - p1.sy;
+          if (p2.sx < 0 || p1.sx > width || p2.sy < 0 || p1.sy > height) continue;
+          ctx.fillStyle = fillStyle;
+          ctx.fillRect(p1.sx, p1.sy, sw, sh);
+          ctx.strokeStyle = lDef.borderColor;
+          ctx.lineWidth = 0.8;
+          ctx.strokeRect(p1.sx, p1.sy, sw, sh);
+        }
+      }
+      ctx.restore();
+    }
+
+    // 0B. Hierarchical Cell Instances (Expanded Shift+F Mode — drawn by layer before top-level geometry)
+    if (instances.length > 0 && hierarchyDisplayMode === 'expanded') {
+      const instFlat = flattenHierarchy([], [], instances, cellLibrary, 20000);
+      for (const lid of sortedLayers) {
+        if (!visibleLayers[lid]) continue;
+        const lDef = tech.layers[lid];
+        const fillStyle = patternsCache.get(lid) || lDef.color;
+        for (const ib of instFlat.boxes) {
+          if (ib.layer !== lid) continue;
+          const x1 = Math.min(ib.x1, ib.x2);
+          const y1 = Math.min(ib.y1, ib.y2);
+          const x2 = Math.max(ib.x1, ib.x2);
+          const y2 = Math.max(ib.y1, ib.y2);
+          const p1 = lambdaToScreen(x1, y2);
+          const p2 = lambdaToScreen(x2, y1);
+          const sw = p2.sx - p1.sx;
+          const sh = p2.sy - p1.sy;
+          if (p2.sx < 0 || p1.sx > width || p2.sy < 0 || p1.sy > height) continue;
+          ctx.save();
+          ctx.globalAlpha = lDef.opacity;
+          ctx.fillStyle = fillStyle;
+          ctx.fillRect(p1.sx, p1.sy, sw, sh);
+          ctx.globalAlpha = Math.min(1, lDef.opacity + 0.25);
+          ctx.strokeStyle = lDef.borderColor;
+          ctx.lineWidth = 1;
+          ctx.strokeRect(p1.sx, p1.sy, sw, sh);
+          ctx.restore();
+        }
+      }
+    }
+
+    for (const lid of sortedLayers) {
+      if (!visibleLayers[lid]) continue;
+      const lDef = tech.layers[lid];
+      const layerBoxes = boxes.filter((b) => b.layer === lid);
+      if (layerBoxes.length === 0) continue;
+
+      if (lDef.pattern === 'contact-cut' || lDef.pattern === 'via-cut') {
+        for (const b of layerBoxes) {
+          const x1 = Math.min(b.x1, b.x2);
+          const y1 = Math.min(b.y1, b.y2);
+          const x2 = Math.max(b.x1, b.x2);
+          const y2 = Math.max(b.y1, b.y2);
+
+          const p1 = lambdaToScreen(x1, y2);
+          const p2 = lambdaToScreen(x2, y1);
+          const w = p2.sx - p1.sx;
+          const h = p2.sy - p1.sy;
+
+          const invertContact = isLightPaper && lDef.pattern === 'contact-cut';
+          ctx.fillStyle = invertContact ? '#1e293bdd' : lDef.color + 'cc';
+          ctx.fillRect(p1.sx, p1.sy, w, h);
+          ctx.strokeStyle = invertContact ? '#f8fafc' : lDef.borderColor;
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(p1.sx, p1.sy, w, h);
+
+          ctx.beginPath();
+          ctx.moveTo(p1.sx, p1.sy);
+          ctx.lineTo(p2.sx, p2.sy);
+          ctx.moveTo(p2.sx, p1.sy);
+          ctx.lineTo(p1.sx, p2.sy);
+          ctx.stroke();
+        }
+      } else {
+        const normBoxes = layerBoxes.map((b) => ({
+          id: b.id,
+          x1: Math.min(b.x1, b.x2),
+          y1: Math.min(b.y1, b.y2),
+          x2: Math.max(b.x1, b.x2),
+          y2: Math.max(b.y1, b.y2),
+        }));
+
+        // 1. Fill all boxes on this layer
+        ctx.fillStyle = patternsCache.get(lid) || lDef.color;
+        for (const nb of normBoxes) {
+          const p1 = lambdaToScreen(nb.x1, nb.y2);
+          const p2 = lambdaToScreen(nb.x2, nb.y1);
+          ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+        }
+
+        // 2. Stroke outer perimeter edges (hide internal seam edges where merged same-layer boxes cleanly abut)
+        ctx.strokeStyle = lDef.borderColor;
+        ctx.lineWidth = lid === 'nwell' ? 1.5 : 1.2;
+        if (lid === 'nwell') {
+          ctx.setLineDash([6, 4]);
+        }
+        ctx.beginPath();
+        for (let i = 0; i < normBoxes.length; i++) {
+          const nb = normBoxes[i];
+          const topCuts: Array<[number, number]> = [];
+          const botCuts: Array<[number, number]> = [];
+          const leftCuts: Array<[number, number]> = [];
+          const rightCuts: Array<[number, number]> = [];
+
+          for (let j = 0; j < normBoxes.length; j++) {
+            if (i === j) continue;
+            const ob = normBoxes[j];
+            if (ob.y1 === nb.y2) {
+              topCuts.push([Math.max(nb.x1, ob.x1), Math.min(nb.x2, ob.x2)]);
+            }
+            if (ob.y2 === nb.y1) {
+              botCuts.push([Math.max(nb.x1, ob.x1), Math.min(nb.x2, ob.x2)]);
+            }
+            if (ob.x2 === nb.x1) {
+              leftCuts.push([Math.max(nb.y1, ob.y1), Math.min(nb.y2, ob.y2)]);
+            }
+            if (ob.x1 === nb.x2) {
+              rightCuts.push([Math.max(nb.y1, ob.y1), Math.min(nb.y2, ob.y2)]);
+            }
+          }
+
+          for (const [sx1, sx2] of subtractIntervals1D(nb.x1, nb.x2, topCuts)) {
+            const pA = lambdaToScreen(sx1, nb.y2);
+            const pB = lambdaToScreen(sx2, nb.y2);
+            ctx.moveTo(pA.sx, pA.sy);
+            ctx.lineTo(pB.sx, pB.sy);
+          }
+          for (const [sx1, sx2] of subtractIntervals1D(nb.x1, nb.x2, botCuts)) {
+            const pA = lambdaToScreen(sx1, nb.y1);
+            const pB = lambdaToScreen(sx2, nb.y1);
+            ctx.moveTo(pA.sx, pA.sy);
+            ctx.lineTo(pB.sx, pB.sy);
+          }
+          for (const [sy1, sy2] of subtractIntervals1D(nb.y1, nb.y2, leftCuts)) {
+            const pA = lambdaToScreen(nb.x1, sy1);
+            const pB = lambdaToScreen(nb.x1, sy2);
+            ctx.moveTo(pA.sx, pA.sy);
+            ctx.lineTo(pB.sx, pB.sy);
+          }
+          for (const [sy1, sy2] of subtractIntervals1D(nb.y1, nb.y2, rightCuts)) {
+            const pA = lambdaToScreen(nb.x2, sy1);
+            const pB = lambdaToScreen(nb.x2, sy2);
+            ctx.moveTo(pA.sx, pA.sy);
+            ctx.lineTo(pB.sx, pB.sy);
+          }
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+
+    // Draw Subcircuit / Group Boundaries (dashed cyan/amber frames encompassing BOTH boxes & grouped cell instances!)
+    const groupBuckets = new Map<
+      string,
+      { name: string; boxes: LayoutBox[]; insts: CellInstance[] }
+    >();
+    for (const b of boxes) {
+      if (!b.groupId || !visibleLayers[b.layer]) continue;
+      let bucket = groupBuckets.get(b.groupId);
+      if (!bucket) {
+        bucket = { name: b.groupName || 'SUBCELL', boxes: [], insts: [] };
+        groupBuckets.set(b.groupId, bucket);
+      }
+      bucket.boxes.push(b);
+    }
+    for (const inst of instances) {
+      if (!inst.groupId) continue;
+      let bucket = groupBuckets.get(inst.groupId);
+      if (!bucket) {
+        bucket = { name: inst.groupName || 'SUBCELL', boxes: [], insts: [] };
+        groupBuckets.set(inst.groupId, bucket);
+      }
+      bucket.insts.push(inst);
+    }
+
+    for (const [gid, gInfo] of groupBuckets.entries()) {
+      let gx1 = Infinity;
+      let gy1 = Infinity;
+      let gx2 = -Infinity;
+      let gy2 = -Infinity;
+      const bb = computeBoxesBounds(gInfo.boxes);
+      if (bb) {
+        gx1 = Math.min(gx1, bb.x1);
+        gy1 = Math.min(gy1, bb.y1);
+        gx2 = Math.max(gx2, bb.x2);
+        gy2 = Math.max(gy2, bb.y2);
+      }
+      for (const inst of gInfo.insts) {
+        const ib = computeInstanceBounds(inst, cellLibrary);
+        if (ib) {
+          gx1 = Math.min(gx1, ib.x1);
+          gy1 = Math.min(gy1, ib.y1);
+          gx2 = Math.max(gx2, ib.x2);
+          gy2 = Math.max(gy2, ib.y2);
+        }
+      }
+      if (!Number.isFinite(gx1)) continue;
+      const gp1 = lambdaToScreen(gx1, gy2);
+      const gp2 = lambdaToScreen(gx2, gy1);
+      const isAnySel =
+        gInfo.boxes.some((b) => selectedBoxIds.includes(b.id)) ||
+        gInfo.insts.some((inst) => selectedInstanceIds.includes(inst.id));
+      ctx.save();
+      ctx.strokeStyle = isAnySel ? '#facc15' : '#38bdf8';
+      ctx.lineWidth = isAnySel ? 2.4 : 1.5;
+      ctx.setLineDash([7, 4]);
+      ctx.strokeRect(
+        gp1.sx - 3,
+        gp1.sy - 3,
+        gp2.sx - gp1.sx + 6,
+        gp2.sy - gp1.sy + 6
+      );
+      ctx.setLineDash([]);
+
+      // Group name badge above top-left corner (visible when selected or zoom >= 2!)
+      if (isAnySel || zoom >= 2) {
+        const badgeText = gInfo.name;
+        ctx.font = 'bold 10.5px monospace';
+        const tw = ctx.measureText(badgeText).width;
+        ctx.fillStyle = isAnySel
+          ? 'rgba(113, 63, 18, 0.94)'
+          : 'rgba(8, 47, 73, 0.92)';
+        ctx.strokeStyle = isAnySel ? '#facc15' : '#38bdf8';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.roundRect(gp1.sx - 3, gp1.sy - 21, tw + 10, 16, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = isAnySel ? '#fef08a' : '#e0f2fe';
+        ctx.fillText(badgeText, gp1.sx + 2, gp1.sy - 9);
+      }
+      ctx.restore();
+      void gid;
+    }
+
+    // Draw selected boxes highlight & 8 interactive resize handles ON TOP of all layers
+    if (selectedBoxIds.length > 0) {
+      for (const selId of selectedBoxIds) {
+        const b = boxes.find((box) => box.id === selId);
+        if (!b || !visibleLayers[b.layer]) continue;
+        const x1 = Math.min(b.x1, b.x2);
+        const y1 = Math.min(b.y1, b.y2);
+        const x2 = Math.max(b.x1, b.x2);
+        const y2 = Math.max(b.y1, b.y2);
+        const p1 = lambdaToScreen(x1, y2);
+        const p2 = lambdaToScreen(x2, y1);
+        const w = p2.sx - p1.sx;
+        const h = p2.sy - p1.sy;
+
+        ctx.save();
+        ctx.fillStyle = 'rgba(250, 204, 21, 0.16)';
+        ctx.fillRect(p1.sx, p1.sy, w, h);
+        ctx.strokeStyle = '#facc15';
+        ctx.lineWidth = 2.5;
+        ctx.strokeRect(p1.sx - 1, p1.sy - 1, w + 2, h + 2);
+
+        // If a single rectangle is selected, draw 8 corner/edge resize handles + dimension badge
+        if (selectedBoxIds.length === 1) {
+          const handles = getResizeHandlesForBox(b);
+          for (const hPt of handles) {
+            const isHovered =
+              hoveredResizeHandle === hPt.handle || activeResizeHandle === hPt.handle;
+            const sz = isHovered ? 8 : 6;
+            ctx.fillStyle = isHovered ? '#38bdf8' : '#facc15';
+            ctx.strokeStyle = '#0f172a';
+            ctx.lineWidth = 1.5;
+            ctx.fillRect(hPt.sx - sz / 2, hPt.sy - sz / 2, sz, sz);
+            ctx.strokeRect(hPt.sx - sz / 2, hPt.sy - sz / 2, sz, sz);
+          }
+
+          const dW = x2 - x1;
+          const dH = y2 - y1;
+          const lName = getLayerDisplayName(tech.layers[b.layer], lang);
+          const badge = `${lName}: ${dW}λ × ${dH}λ`;
+          ctx.font = 'bold 11px monospace';
+          const tw = ctx.measureText(badge).width;
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+          ctx.strokeStyle = '#facc15';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.roundRect(p1.sx, p1.sy - 24, tw + 12, 18, 4);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#fde047';
+          ctx.fillText(badge, p1.sx + 6, p1.sy - 11);
+        }
+        ctx.restore();
+      }
+
+      // Multi-Box Partial-Edge Stretch Frame & 4 Cyan Edge Handles (N/S/E/W)
+      // Hidden when selection contains rigid groups or cell instances so moving never distorts them!
+      if (
+        selectedBoxIds.length >= 2 &&
+        selectedInstanceIds.length === 0 &&
+        selectedGroupIds.length === 0
+      ) {
+        const mb = getMultiSelectionBounds();
+        if (mb) {
+          const tl = lambdaToScreen(mb.x1, mb.y2);
+          const br = lambdaToScreen(mb.x2, mb.y1);
+          ctx.save();
+          ctx.strokeStyle = 'rgba(34, 211, 238, 0.75)';
+          ctx.lineWidth = 1.4;
+          ctx.setLineDash([5, 4]);
+          ctx.strokeRect(tl.sx - 4, tl.sy - 4, br.sx - tl.sx + 8, br.sy - tl.sy + 8);
+          ctx.setLineDash([]);
+
+          const sHandles = getMultiStretchHandles();
+          for (const sh of sHandles) {
+            const isAct = hoveredStretchEdge === sh.edge || activeStretchEdge === sh.edge;
+            const isHoriz = sh.edge === 'n' || sh.edge === 's';
+            const rw = isHoriz ? (isAct ? 18 : 14) : isAct ? 9 : 7;
+            const rh = isHoriz ? (isAct ? 9 : 7) : isAct ? 18 : 14;
+            ctx.fillStyle = isAct ? '#fde047' : '#22d3ee';
+            ctx.strokeStyle = '#0f172a';
+            ctx.lineWidth = 1.6;
+            ctx.beginPath();
+            ctx.roundRect(sh.sx - rw / 2, sh.sy - rh / 2, rw, rh, 3);
+            ctx.fill();
+            ctx.stroke();
+          }
+
+          const sBadge =
+            lang === 'en'
+              ? `Stretch ${selectedBoxIds.length} shapes (${mb.x2 - mb.x1}λ × ${mb.y2 - mb.y1}λ)`
+              : `Esnet: ${selectedBoxIds.length} şekil (${mb.x2 - mb.x1}λ × ${mb.y2 - mb.y1}λ)`;
+          ctx.font = 'bold 10.5px monospace';
+          const tw = ctx.measureText(sBadge).width;
+          ctx.fillStyle = 'rgba(8, 47, 73, 0.92)';
+          ctx.strokeStyle = '#22d3ee';
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          ctx.roundRect(tl.sx - 4, tl.sy - 26, tw + 12, 17, 4);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#67e8f9';
+          ctx.fillText(sBadge, tl.sx + 2, tl.sy - 14);
+          ctx.restore();
+        }
+      }
+    }
+
+    if (highlightedNetId) {
+      const net = nets.find((n) => n.id === highlightedNetId || n.name === highlightedNetId);
+      if (net) {
+        ctx.save();
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.35)';
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 2.5;
+        for (const t of net.tiles) {
+          const rt = worldRectToLocal(t);
+          const p1 = lambdaToScreen(rt.x1, rt.y2);
+          const p2 = lambdaToScreen(rt.x2, rt.y1);
+          ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+          ctx.strokeRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+        }
+        ctx.restore();
+      }
+    }
+
+    if (showTransistorOverlay) {
+      // When inside Edit-in-Place, gently dim MOSFET channel overlays that belong to the surrounding
+      // dimmed parent context so the active cell's transistors stand out cleanly.
+      let activeLocalBounds: Rect | null = null;
+      if (editInvTransform) {
+        let ax1 = Infinity;
+        let ay1 = Infinity;
+        let ax2 = -Infinity;
+        let ay2 = -Infinity;
+        for (const b of boxes) {
+          ax1 = Math.min(ax1, Math.min(b.x1, b.x2));
+          ay1 = Math.min(ay1, Math.min(b.y1, b.y2));
+          ax2 = Math.max(ax2, Math.max(b.x1, b.x2));
+          ay2 = Math.max(ay2, Math.max(b.y1, b.y2));
+        }
+        for (const inst of instances) {
+          const ib = computeInstanceBounds(inst, cellLibrary);
+          if (!ib) continue;
+          ax1 = Math.min(ax1, ib.x1);
+          ay1 = Math.min(ay1, ib.y1);
+          ax2 = Math.max(ax2, ib.x2);
+          ay2 = Math.max(ay2, ib.y2);
+        }
+        if (Number.isFinite(ax1)) {
+          activeLocalBounds = { x1: ax1 - 1, y1: ay1 - 1, x2: ax2 + 1, y2: ay2 + 1 };
+        }
+      }
+
+      for (const m of mosfets) {
+        const isHighlighted = m.id === highlightedMosfetId;
+        const chRect = worldRectToLocal(m.channelBbox);
+        const isDimmedContextMos =
+          Boolean(activeLocalBounds) &&
+          !isHighlighted &&
+          (chRect.x2 < activeLocalBounds!.x1 ||
+            chRect.x1 > activeLocalBounds!.x2 ||
+            chRect.y2 < activeLocalBounds!.y1 ||
+            chRect.y1 > activeLocalBounds!.y2);
+        const p1 = lambdaToScreen(chRect.x1, chRect.y2);
+        const p2 = lambdaToScreen(chRect.x2, chRect.y1);
+        const w = p2.sx - p1.sx;
+        const h = p2.sy - p1.sy;
+
+        ctx.save();
+        if (isDimmedContextMos) {
+          ctx.globalAlpha = 0.28;
+        }
+        ctx.strokeStyle = isHighlighted ? '#fde047' : '#ffffff';
+        ctx.lineWidth = isHighlighted ? 3 : 1.8;
+        ctx.setLineDash([3, 3]);
+        ctx.strokeRect(p1.sx, p1.sy, w, h);
+        ctx.setLineDash([]);
+
+        if (zoom >= 9 && !isDimmedContextMos) {
+          const badgeText =
+            zoom >= 13
+              ? `${m.id} ${m.type.toUpperCase()} ${m.wLambda}λ/${m.lLambda}λ (${m.wUm}/${m.lUm}µm)`
+              : `${m.id} (${m.wUm}/${m.lUm}µm)`;
+          ctx.font = 'bold 10.5px sans-serif';
+          const tw = ctx.measureText(badgeText).width;
+          const cx = (p1.sx + p2.sx) / 2;
+          const cy = (p1.sy + p2.sy) / 2;
+
+          ctx.fillStyle = isHighlighted
+            ? 'rgba(234, 179, 8, 0.95)'
+            : 'rgba(15, 23, 42, 0.88)';
+          ctx.strokeStyle = m.type === 'nmos' ? '#4ade80' : '#fbbf24';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.roundRect(cx - tw / 2 - 5, cy - 9, tw + 10, 18, 4);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = isHighlighted ? '#0f172a' : '#f8fafc';
+          ctx.fillText(badgeText, cx - tw / 2, cy + 4);
+        }
+        ctx.restore();
+      }
+    }
+
+    if (showDrcOverlay && drcViolations.length > 0) {
+      for (const v of drcViolations) {
+        const isSel = v.id === highlightedDrcId;
+        const vb = worldRectToLocal(v.bbox);
+        const p1 = lambdaToScreen(vb.x1, vb.y2);
+        const p2 = lambdaToScreen(vb.x2, vb.y1);
+        const w = Math.max(8, p2.sx - p1.sx);
+        const h = Math.max(8, p2.sy - p1.sy);
+
+        ctx.save();
+        ctx.fillStyle = isSel
+          ? 'rgba(239, 68, 68, 0.45)'
+          : 'rgba(248, 113, 113, 0.28)';
+        ctx.strokeStyle = isSel ? '#ffffff' : '#ef4444';
+        ctx.lineWidth = isSel ? 3 : 2;
+        ctx.setLineDash([4, 2]);
+        ctx.fillRect(p1.sx, p1.sy, w, h);
+        ctx.strokeRect(p1.sx, p1.sy, w, h);
+        ctx.restore();
+      }
+    }
+
+    // Live Schematic-Driven Layout (SDL) Rubber-Band Ratsnest Flylines!
+    if (showFlylines && flylines.length > 0) {
+      ctx.save();
+      for (const fl of flylines) {
+        const lp1 = worldPtToLocal(fl.x1, fl.y1);
+        const lp2 = worldPtToLocal(fl.x2, fl.y2);
+        const p1 = lambdaToScreen(lp1.x, lp1.y);
+        const p2 = lambdaToScreen(lp2.x, lp2.y);
+        const isHi = highlightedFlylineId === fl.id;
+        const isDimmed = highlightedFlylineId !== null && !isHi;
+
+        ctx.globalAlpha = isDimmed ? 0.25 : 1;
+
+        // Soft glow line
+        ctx.strokeStyle = isHi ? '#ffffffaa' : fl.color + '44';
+        ctx.lineWidth = isHi ? 7.5 : 4.5;
+        ctx.setLineDash([]);
+        ctx.beginPath();
+        ctx.moveTo(p1.sx, p1.sy);
+        ctx.lineTo(p2.sx, p2.sy);
+        ctx.stroke();
+
+        // Crisp dashed rubber-band guide
+        ctx.strokeStyle = isHi ? '#ffffff' : fl.color;
+        ctx.lineWidth = isHi ? 2.6 : 1.6;
+        ctx.setLineDash(isHi ? [8, 4] : [6, 4]);
+        ctx.beginPath();
+        ctx.moveTo(p1.sx, p1.sy);
+        ctx.lineTo(p2.sx, p2.sy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Endpoint pin dots
+        ctx.fillStyle = isHi ? '#ffffff' : fl.color;
+        for (const ep of [p1, p2]) {
+          ctx.beginPath();
+          ctx.arc(ep.sx, ep.sy, isHi ? 4.8 : 3.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Endpoint pin tags when hovered/highlighted or zoomed in closely
+        if (isHi || zoom >= 14) {
+          ctx.font = isHi ? 'bold 10px monospace' : '600 9px monospace';
+          const drawPinTag = (pt: { sx: number; sy: number }, text: string) => {
+            const tw = ctx.measureText(text).width;
+            const bx = pt.sx + 6;
+            const by = pt.sy - 14;
+            ctx.fillStyle = 'rgba(2, 6, 23, 0.92)';
+            ctx.strokeStyle = isHi ? '#ffffff' : fl.color;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.roundRect(bx - 3, by - 2, tw + 6, 13, 3);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = isHi ? '#ffffff' : '#e2e8f0';
+            ctx.fillText(text, bx, by + 8);
+          };
+          drawPinTag(p1, fl.fromPin);
+          drawPinTag(p2, fl.toPin);
+        }
+
+        // Midpoint Net badge
+        if (isHi || zoom >= 8) {
+          const mx = (p1.sx + p2.sx) / 2;
+          const my = (p1.sy + p2.sy) / 2;
+          ctx.font = isHi ? 'bold 10.5px monospace' : 'bold 9.5px monospace';
+          const labelTxt = isHi ? `${fl.netName} (${fl.fromPin} ↔ ${fl.toPin})` : fl.netName;
+          const tw = ctx.measureText(labelTxt).width;
+          ctx.fillStyle = isHi ? 'rgba(15, 23, 42, 0.96)' : 'rgba(2, 6, 23, 0.88)';
+          ctx.strokeStyle = isHi ? '#ffffff' : fl.color;
+          ctx.lineWidth = isHi ? 1.5 : 1;
+          ctx.beginPath();
+          ctx.roundRect(mx - tw / 2 - 5, my - 8, tw + 10, 16, 4);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = isHi ? '#ffffff' : fl.color;
+          ctx.fillText(labelTxt, mx - tw / 2, my + 3.5);
+        }
+      }
+      ctx.restore();
+    }
+
+    for (const lbl of labels) {
+      const pt = lambdaToScreen(lbl.x, lbl.y);
+      const lDef = tech.layers[lbl.layer];
+      const isLblSelected = selectedLabelIds.includes(lbl.id);
+
+      ctx.save();
+      ctx.strokeStyle = isLblSelected ? '#facc15' : '#ffffff';
+      ctx.lineWidth = isLblSelected ? 2.4 : 1.5;
+      ctx.beginPath();
+      ctx.moveTo(pt.sx - 5, pt.sy);
+        ctx.lineTo(pt.sx + 5, pt.sy);
+        ctx.moveTo(pt.sx, pt.sy - 5);
+        ctx.lineTo(pt.sx, pt.sy + 5);
+        ctx.stroke();
+
+        if (isLblSelected) {
+          ctx.beginPath();
+          ctx.arc(pt.sx, pt.sy, 7, 0, Math.PI * 2);
+          ctx.strokeStyle = '#facc15';
+          ctx.lineWidth = 1.6;
+          ctx.stroke();
+        }
+
+        ctx.font = 'bold 12px monospace';
+        const tw = ctx.measureText(lbl.text).width;
+        ctx.fillStyle = isLblSelected
+          ? 'rgba(113, 63, 18, 0.95)'
+          : 'rgba(15, 23, 42, 0.9)';
+        ctx.strokeStyle = isLblSelected
+          ? '#facc15'
+          : lDef?.borderColor || '#38bdf8';
+        ctx.lineWidth = isLblSelected ? 2.4 : 1.5;
+        ctx.beginPath();
+        ctx.roundRect(pt.sx + 6, pt.sy - 10, tw + 10, 20, 4);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = isLblSelected ? '#fef08a' : '#f8fafc';
+        ctx.fillText(lbl.text, pt.sx + 11, pt.sy + 4);
+        ctx.restore();
+      }
+
+    // Precision Wire Mode Crosshair & Live Alignment Beams (Before & During Routing!)
+    if (activeTool === 'wire' && !placingCell) {
+      const wirePt = wireAnchor ? snapWireTargetPoint(hoverPoint).snappedPt : hoverPoint;
+      const halfLow = Math.floor(wireWidthLambda / 2);
+      const halfHigh = wireWidthLambda - halfLow;
+      const wLeft = wirePt.x - halfLow;
+      const wRight = wirePt.x + halfHigh;
+      const wBot = wirePt.y - halfLow;
+      const wTop = wirePt.y + halfHigh;
+      const curS = lambdaToScreen(wirePt.x, wirePt.y);
+
+      ctx.save();
+      // 1. Subtle full-viewport precision crosshair centered on the active wire cursor
+      ctx.strokeStyle = isLightPaper ? 'rgba(2, 132, 199, 0.30)' : 'rgba(56, 189, 248, 0.28)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(0, Math.round(curS.sy) + 0.5);
+      ctx.lineTo(width, Math.round(curS.sy) + 0.5);
+      ctx.moveTo(Math.round(curS.sx) + 0.5, 0);
+      ctx.lineTo(Math.round(curS.sx) + 0.5, height);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // 2. Scan visible target shapes (same layer + contacts/vias + port labels) for exact Center & Edge alignments!
+      const alignedTargetsX: Array<{ cx: number; cy: number; label?: string }> = [];
+      const alignedTargetsY: Array<{ cx: number; cy: number; label?: string }> = [];
+      const alignedEdges: Array<{ axis: 'x' | 'y'; coord: number; s1: number; s2: number }> = [];
+
+      const relevantLayers = new Set<LayerId>([
+        wireLayer,
+        'contact',
+        'via1',
+        'via2',
+        'via3',
+        'via4',
+        'via5',
+      ]);
+      // Cap scan cleanly on huge multi-thousand polygon chips to stay 60fps
+      const scanBoxes = boxes.length > 800 ? boxes.slice(0, 800) : boxes;
+      for (const b of scanBoxes) {
+        if (!visibleLayers[b.layer] || !relevantLayers.has(b.layer)) continue;
+        const bx1 = Math.min(b.x1, b.x2);
+        const bx2 = Math.max(b.x1, b.x2);
+        const by1 = Math.min(b.y1, b.y2);
+        const by2 = Math.max(b.y1, b.y2);
+        const bcx = (bx1 + bx2) / 2;
+        const bcy = (by1 + by2) / 2;
+
+        // Center-to-center alignment (within 0.5λ so odd/even widths both lock cleanly!)
+        if (Math.abs(bcx - wirePt.x) <= 0.5 && Math.abs(bcy - wirePt.y) > 0.5) {
+          if (alignedTargetsX.length < 6) alignedTargetsX.push({ cx: bcx, cy: bcy });
+        }
+        if (Math.abs(bcy - wirePt.y) <= 0.5 && Math.abs(bcx - wirePt.x) > 0.5) {
+          if (alignedTargetsY.length < 6) alignedTargetsY.push({ cx: bcx, cy: bcy });
+        }
+
+        // Same-layer flush edge alignment (wire left/right or bottom/top flush with existing shape!)
+        if (b.layer === wireLayer && alignedEdges.length < 8) {
+          if (bx1 === wLeft || bx2 === wLeft) {
+            alignedEdges.push({
+              axis: 'x',
+              coord: wLeft,
+              s1: Math.min(by1, wBot),
+              s2: Math.max(by2, wTop),
+            });
+          } else if (bx1 === wRight || bx2 === wRight) {
+            alignedEdges.push({
+              axis: 'x',
+              coord: wRight,
+              s1: Math.min(by1, wBot),
+              s2: Math.max(by2, wTop),
+            });
+          }
+          if (by1 === wBot || by2 === wBot) {
+            alignedEdges.push({
+              axis: 'y',
+              coord: wBot,
+              s1: Math.min(bx1, wLeft),
+              s2: Math.max(bx2, wRight),
+            });
+          } else if (by1 === wTop || by2 === wTop) {
+            alignedEdges.push({
+              axis: 'y',
+              coord: wTop,
+              s1: Math.min(bx1, wLeft),
+              s2: Math.max(bx2, wRight),
+            });
+          }
+        }
+      }
+
+      // Check alignment with labeled ports / pins as well (highest readability!)
+      for (const lbl of labels) {
+        if (Math.abs(lbl.x - wirePt.x) <= 0.5 && Math.abs(lbl.y - wirePt.y) > 0.5) {
+          alignedTargetsX.unshift({ cx: lbl.x, cy: lbl.y, label: lbl.text });
+        }
+        if (Math.abs(lbl.y - wirePt.y) <= 0.5 && Math.abs(lbl.x - wirePt.x) > 0.5) {
+          alignedTargetsY.unshift({ cx: lbl.x, cy: lbl.y, label: lbl.text });
+        }
+      }
+
+      // Draw Cyan Flush-Edge Alignment Beams
+      if (alignedEdges.length > 0) {
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([6, 3]);
+        for (const eg of alignedEdges) {
+          ctx.beginPath();
+          if (eg.axis === 'x') {
+            const pA = lambdaToScreen(eg.coord, eg.s1);
+            const pB = lambdaToScreen(eg.coord, eg.s2);
+            ctx.moveTo(pA.sx, pA.sy);
+            ctx.lineTo(pB.sx, pB.sy);
+          } else {
+            const pA = lambdaToScreen(eg.s1, eg.coord);
+            const pB = lambdaToScreen(eg.s2, eg.coord);
+            ctx.moveTo(pA.sx, pA.sy);
+            ctx.lineTo(pB.sx, pB.sy);
+          }
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+      }
+
+      // Draw Fuchsia Center-to-Center Alignment Beams + Glowing Target Diamonds
+      const drawCenterBeam = (t: { cx: number; cy: number; label?: string }, axis: 'x' | 'y') => {
+        const tS = lambdaToScreen(t.cx, t.cy);
+        ctx.strokeStyle = '#e879f9';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(curS.sx, curS.sy);
+        ctx.lineTo(axis === 'x' ? curS.sx : tS.sx, axis === 'x' ? tS.sy : curS.sy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Glowing target diamond at aligned contact/pad/port
+        ctx.fillStyle = '#e879f9';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.moveTo(tS.sx, tS.sy - 5);
+        ctx.lineTo(tS.sx + 5, tS.sy);
+        ctx.lineTo(tS.sx, tS.sy + 5);
+        ctx.lineTo(tS.sx - 5, tS.sy);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        if (t.label) {
+          ctx.font = 'bold 10px monospace';
+          const tw = ctx.measureText(t.label).width;
+          ctx.fillStyle = 'rgba(74, 4, 78, 0.92)';
+          ctx.strokeStyle = '#e879f9';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.roundRect(tS.sx + 8, tS.sy - 9, tw + 8, 16, 4);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#f5d0fe';
+          ctx.fillText(t.label, tS.sx + 12, tS.sy + 3);
+        }
+      };
+
+      // Pick nearest aligned vertical & horizontal targets (plus any labeled ports!)
+      if (alignedTargetsX.length > 0) {
+        alignedTargetsX.sort((a, b) => Math.abs(a.cy - wirePt.y) - Math.abs(b.cy - wirePt.y));
+        drawCenterBeam(alignedTargetsX[0], 'x');
+        const labeledX = alignedTargetsX.find((t, i) => i > 0 && t.label);
+        if (labeledX) drawCenterBeam(labeledX, 'x');
+      }
+      if (alignedTargetsY.length > 0) {
+        alignedTargetsY.sort((a, b) => Math.abs(a.cx - wirePt.x) - Math.abs(b.cx - wirePt.x));
+        drawCenterBeam(alignedTargetsY[0], 'y');
+        const labeledY = alignedTargetsY.find((t, i) => i > 0 && t.label);
+        if (labeledY) drawCenterBeam(labeledY, 'y');
+      }
+
+      // Draw translucent wire-width footprint box right under cursor before first click so width is unmistakable!
+      if (!wireAnchor) {
+        const fp1 = lambdaToScreen(wLeft, wTop);
+        const fp2 = lambdaToScreen(wRight, wBot);
+        const lDefW = tech.layers[wireLayer];
+        ctx.fillStyle = (lDefW?.color || '#38bdf8') + '45';
+        ctx.strokeStyle =
+          alignedTargetsX.length > 0 || alignedTargetsY.length > 0
+            ? '#e879f9'
+            : alignedEdges.length > 0
+            ? '#22d3ee'
+            : lDefW?.borderColor || '#38bdf8';
+        ctx.lineWidth = 1.6;
+        ctx.fillRect(fp1.sx, fp1.sy, fp2.sx - fp1.sx, fp2.sy - fp1.sy);
+        ctx.strokeRect(fp1.sx, fp1.sy, fp2.sx - fp1.sx, fp2.sy - fp1.sy);
+      }
+
+      ctx.restore();
+    }
+
+    // Interactive Continue-Wire Hover Highlight (before starting a wire!)
+    if (activeTool === 'wire' && !wireAnchor && wireAutoPick) {
+      const hoverContinue = findContinuableBoxAt(hoverPoint, activeLayer);
+      if (hoverContinue) {
+        const info = computeContinueFromBox(hoverContinue, hoverPoint, tech);
+        const bx1 = Math.min(hoverContinue.x1, hoverContinue.x2);
+        const bx2 = Math.max(hoverContinue.x1, hoverContinue.x2);
+        const by1 = Math.min(hoverContinue.y1, hoverContinue.y2);
+        const by2 = Math.max(hoverContinue.y1, hoverContinue.y2);
+        const p1 = lambdaToScreen(bx1, by2);
+        const p2 = lambdaToScreen(bx2, by1);
+        const aPt = lambdaToScreen(info.anchor.x, info.anchor.y);
+
+        ctx.save();
+        ctx.strokeStyle = '#34d399';
+        ctx.lineWidth = 2.2;
+        ctx.setLineDash([5, 3]);
+        ctx.strokeRect(p1.sx - 1, p1.sy - 1, p2.sx - p1.sx + 2, p2.sy - p1.sy + 2);
+        ctx.setLineDash([]);
+
+        // Glowing flush centerline anchor dot
+        ctx.fillStyle = '#34d399';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(aPt.sx, aPt.sy, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        // Compact Continue cursor badge
+        const badge =
+          lang === 'en'
+            ? `Click to continue ${info.layer.toUpperCase()} (W=${info.width}λ)`
+            : `Devam et: ${info.layer.toUpperCase()} (W=${info.width}λ)`;
+        ctx.font = 'bold 11px monospace';
+        const tw = ctx.measureText(badge).width;
+        ctx.fillStyle = 'rgba(2, 44, 34, 0.94)';
+        ctx.strokeStyle = '#34d399';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.roundRect(aPt.sx + 10, aPt.sy - 24, tw + 12, 20, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#a7f3d0';
+        ctx.fillText(badge, aPt.sx + 16, aPt.sy - 10);
+        ctx.restore();
+      }
+    }
+
+    // Active Interactive Manhattan Wire Preview (with Flush Target Snap, Live Resistance & Auto-Via Hint!)
+    if (activeTool === 'wire' && wireAnchor) {
+      const { snappedPt: wireEndPt, targetBox: wireSnapBox } = snapWireTargetPoint(hoverPoint);
+      const previewSegs = buildManhattanWireBoxes(
+        wireAnchor,
+        wireEndPt,
+        wireLayer,
+        wireWidthLambda,
+        wireBendMode,
+        'wire-prev',
+        wireStartFlush
+      );
+      const lDef = tech.layers[wireLayer];
+      ctx.save();
+      for (const sb of previewSegs) {
+        const p1 = lambdaToScreen(sb.x1, sb.y2);
+        const p2 = lambdaToScreen(sb.x2, sb.y1);
+        ctx.fillStyle = (lDef?.color || '#38bdf8') + '88';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+        ctx.strokeRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+      }
+
+      // Start & end markers
+      const sPt = lambdaToScreen(wireAnchor.x, wireAnchor.y);
+      const ePt = lambdaToScreen(wireEndPt.x, wireEndPt.y);
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(sPt.sx, sPt.sy, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Target flush-snap ring when locked onto an existing same-layer shape
+      if (wireSnapBox) {
+        ctx.strokeStyle = '#34d399';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.arc(ePt.sx, ePt.sy, 7, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      const manhattanLen =
+        Math.abs(wireEndPt.x - wireAnchor.x) + Math.abs(wireEndPt.y - wireAnchor.y);
+      const lenUm = (manhattanLen * tech.lambdaUm).toFixed(2);
+      const squares = manhattanLen / Math.max(1, wireWidthLambda);
+      const rOhm = (squares * (lDef?.sheetResOhmPerSq || 0.1)).toFixed(2);
+      const snapTxt = wireSnapBox ? ' • SNAP ✓' : '';
+      const wireTag = `${wireLayer.toUpperCase()} W=${wireWidthLambda}λ • L=${manhattanLen}λ (${lenUm}µm) • R≈${rOhm}Ω${snapTxt} • [Space: Flip | PgUp/Dn: Via | Enter: Done]`;
+      ctx.font = 'bold 11.5px monospace';
+      const tw = ctx.measureText(wireTag).width;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
+      ctx.strokeStyle = wireSnapBox ? '#34d399' : lDef?.borderColor || '#38bdf8';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.roundRect(ePt.sx + 10, ePt.sy - 26, tw + 12, 22, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = wireSnapBox ? '#a7f3d0' : '#e0f2fe';
+      ctx.fillText(wireTag, ePt.sx + 16, ePt.sy - 11);
+      ctx.restore();
+    }
+
+    // Decided Magic Box overlay (white dashed Magic VLSI cursor box with corner handles)
+    if (magicBox && !anchorPoint) {
+      const x1 = Math.min(magicBox.x1, magicBox.x2);
+      const y1 = Math.min(magicBox.y1, magicBox.y2);
+      const x2 = Math.max(magicBox.x1, magicBox.x2);
+      const y2 = Math.max(magicBox.y1, magicBox.y2);
+      const p1 = lambdaToScreen(x1, y2);
+      const p2 = lambdaToScreen(x2, y1);
+      const sw = p2.sx - p1.sx;
+      const sh = p2.sy - p1.sy;
+
+      ctx.save();
+      ctx.strokeStyle = '#f8fafc';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(p1.sx, p1.sy, sw, sh);
+      ctx.setLineDash([]);
+
+      // Draw lower-left (x1,y1) and upper-right (x2,y2) corner ticks like Magic VLSI
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(p1.sx - 3, p2.sy - 3, 6, 6);
+      ctx.fillStyle = '#facc15';
+      ctx.fillRect(p2.sx - 3, p1.sy - 3, 6, 6);
+
+      const dW = x2 - x1;
+      const dH = y2 - y1;
+      const boxBadge = `Box: ${dW}λ × ${dH}λ`;
+      ctx.font = 'bold 11px monospace';
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+      ctx.fillRect(p1.sx, p1.sy - 18, ctx.measureText(boxBadge).width + 10, 16);
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillText(boxBadge, p1.sx + 5, p1.sy - 6);
+      ctx.restore();
+    }
+
+    // Active Hands-Free Box Preview (after Left-Click anchor, before Right-Click decision)
+    if (anchorPoint) {
+      const x1 = Math.min(anchorPoint.x, hoverPoint.x);
+      const y1 = Math.min(anchorPoint.y, hoverPoint.y);
+      const x2 = Math.max(anchorPoint.x, hoverPoint.x);
+      const y2 = Math.max(anchorPoint.y, hoverPoint.y);
+      const dW = x2 - x1;
+      const dH = y2 - y1;
+
+      const p1 = lambdaToScreen(x1, y2);
+      const p2 = lambdaToScreen(x2, y1);
+      const sw = p2.sx - p1.sx;
+      const sh = p2.sy - p1.sy;
+
+      const anchorScreen = lambdaToScreen(anchorPoint.x, anchorPoint.y);
+
+      ctx.save();
+      // Highlight the Left-Clicked anchor point
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(anchorScreen.sx, anchorScreen.sy, 5, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (activeTool === 'draw') {
+        const lDef = tech.layers[activeLayer];
+        ctx.fillStyle = lDef.color + '66';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.fillRect(p1.sx, p1.sy, sw, sh);
+        ctx.strokeRect(p1.sx, p1.sy, sw, sh);
+      } else if (activeTool === 'erase') {
+        ctx.fillStyle = 'rgba(239, 68, 68, 0.25)';
+        ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([4, 4]);
+        ctx.fillRect(p1.sx, p1.sy, sw, sh);
+        ctx.strokeRect(p1.sx, p1.sy, sw, sh);
+      } else if (activeTool === 'select') {
+        ctx.fillStyle = 'rgba(250, 204, 21, 0.15)';
+        ctx.strokeStyle = '#facc15';
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 4]);
+        ctx.fillRect(p1.sx, p1.sy, sw, sh);
+        ctx.strokeRect(p1.sx, p1.sy, sw, sh);
+      }
+
+      const wUm = (dW * tech.lambdaUm).toFixed(2);
+      const hUm = (dH * tech.lambdaUm).toFixed(2);
+      const hint =
+        lang === 'en'
+          ? 'Left-Click: Finish • Right-Click: Cancel'
+          : 'Sol-Tık: Bitir • Sağ-Tık: İptal';
+      const dimLabel = `${dW}λ × ${dH}λ (${wUm}µm × ${hUm}µm) • [${hint}]`;
+      ctx.font = 'bold 12px monospace';
+      const tw = ctx.measureText(dimLabel).width;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.94)';
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.roundRect(p2.sx + 8, p2.sy - 28, tw + 14, 24, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillText(dimLabel, p2.sx + 15, p2.sy - 12);
+      ctx.restore();
+    }
+
+    // Hierarchical Instance Frames (Expanded subtle outline / BBox architectural block + selection glow!)
+    if (instances.length > 0) {
+      ctx.save();
+      for (const inst of instances) {
+        const master = cellLibrary[inst.cellId];
+        if (!master) continue;
+        const ib = computeInstanceBounds(inst, cellLibrary);
+        if (!ib) continue;
+        const isSelInst = selectedInstanceIds.includes(inst.id);
+        const p1 = lambdaToScreen(ib.x1, ib.y2);
+        const p2 = lambdaToScreen(ib.x2, ib.y1);
+        const sw = p2.sx - p1.sx;
+        const sh = p2.sy - p1.sy;
+        const cols = Math.max(1, inst.cols ?? 1);
+        const rows = Math.max(1, inst.rows ?? 1);
+        const isArray = cols > 1 || rows > 1;
+        const tag = `${inst.name} : ${master.name}${isArray ? ` [${cols}×${rows}]` : ''}`;
+
+        if (hierarchyDisplayMode === 'bbox') {
+          // Hierarchy Ctrl+F Bounding Box Mode: sleek architectural block per tile + edge port ticks!
+          const localB = computeCellLocalBounds(master, cellLibrary);
+          for (let r = 0; r < rows; r++) {
+            for (let c = 0; c < cols; c++) {
+              const t = buildInstanceTransform(inst, c, r);
+              const tb = transformRect(localB, t);
+              const tp1 = lambdaToScreen(tb.x1, tb.y2);
+              const tp2 = lambdaToScreen(tb.x2, tb.y1);
+              ctx.fillStyle = isSelInst
+                ? 'rgba(6, 182, 212, 0.28)'
+                : 'rgba(14, 116, 144, 0.22)';
+              ctx.strokeStyle = isSelInst ? '#22d3ee' : '#38bdf8';
+              ctx.lineWidth = isSelInst ? 2.4 : 1.4;
+              ctx.fillRect(tp1.sx, tp1.sy, tp2.sx - tp1.sx, tp2.sy - tp1.sy);
+              ctx.strokeRect(tp1.sx, tp1.sy, tp2.sx - tp1.sx, tp2.sy - tp1.sy);
+
+              // Show master cell port pins on the BBox!
+              if (zoom >= 6) {
+                for (const ml of master.labels) {
+                  const ptW = transformPoint(ml.x, ml.y, t);
+                  const ps = lambdaToScreen(ptW.x, ptW.y);
+                  ctx.fillStyle = '#fbbf24';
+                  ctx.beginPath();
+                  ctx.arc(ps.sx, ps.sy, 2.6, 0, Math.PI * 2);
+                  ctx.fill();
+                  if (zoom >= 10) {
+                    ctx.font = 'bold 9px monospace';
+                    ctx.fillStyle = '#fef08a';
+                    ctx.fillText(ml.text, ps.sx + 4, ps.sy + 3);
+                  }
+                }
+              }
+            }
+          }
+          // Centered bold cell title
+          ctx.font = 'bold 11.5px monospace';
+          const tw = ctx.measureText(tag).width;
+          const cx = p1.sx + sw / 2;
+          const cy = p1.sy + sh / 2;
+          ctx.fillStyle = 'rgba(2, 6, 23, 0.9)';
+          ctx.strokeStyle = isSelInst ? '#22d3ee' : '#0284c7';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.roundRect(cx - tw / 2 - 6, cy - 10, tw + 12, 20, 4);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#cffafe';
+          ctx.fillText(tag, cx - tw / 2, cy + 4);
+        } else {
+          // Hierarchy Shift+F Expanded Mode: crisp subtle cyan dashed instance outline + corner badge
+          ctx.strokeStyle = isSelInst ? '#22d3ee' : 'rgba(56, 189, 248, 0.55)';
+          ctx.lineWidth = isSelInst ? 2.5 : 1.2;
+          ctx.setLineDash(isSelInst ? [] : [5, 4]);
+          ctx.strokeRect(p1.sx, p1.sy, sw, sh);
+          ctx.setLineDash([]);
+
+          if (isSelInst || zoom >= 7) {
+            ctx.font = 'bold 9.5px monospace';
+            const tw = ctx.measureText(tag).width;
+            ctx.fillStyle = isSelInst ? 'rgba(8, 145, 178, 0.95)' : 'rgba(2, 6, 23, 0.82)';
+            ctx.strokeStyle = isSelInst ? '#67e8f9' : 'rgba(56, 189, 248, 0.55)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.roundRect(p1.sx + 2, p1.sy - 16, tw + 8, 15, 3);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = isSelInst ? '#ffffff' : '#7dd3fc';
+            ctx.fillText(tag, p1.sx + 6, p1.sy - 5);
+          }
+        }
+      }
+      ctx.restore();
+    }
+
+    // Ultra-Fast 120 FPS Ghost Wireframe Preview when dragging large multi-unit blocks (>40 items)
+    if (dragPreviewDelta && (dragPreviewDelta.dx !== 0 || dragPreviewDelta.dy !== 0)) {
+      const { dx, dy } = dragPreviewDelta;
+      const moveBoxSet =
+        dragMoveTargetRef.current.boxIds.size > 0
+          ? dragMoveTargetRef.current.boxIds
+          : new Set(selectedBoxIds);
+      const moveInstSet =
+        dragMoveTargetRef.current.instIds.size > 0
+          ? dragMoveTargetRef.current.instIds
+          : new Set(selectedInstanceIds);
+
+      let gx1 = Infinity;
+      let gy1 = Infinity;
+      let gx2 = -Infinity;
+      let gy2 = -Infinity;
+
+      ctx.save();
+      // Draw shifted translucent outlines of every moved cell instance
+      ctx.fillStyle = 'rgba(250, 204, 21, 0.14)';
+      ctx.strokeStyle = 'rgba(250, 204, 21, 0.78)';
+      ctx.lineWidth = 1.2;
+      for (const inst of instances) {
+        if (!moveInstSet.has(inst.id)) continue;
+        const ib = computeInstanceBounds(inst, cellLibrary);
+        if (!ib) continue;
+        const sx1 = ib.x1 + dx;
+        const sy1 = ib.y1 + dy;
+        const sx2 = ib.x2 + dx;
+        const sy2 = ib.y2 + dy;
+        gx1 = Math.min(gx1, sx1);
+        gy1 = Math.min(gy1, sy1);
+        gx2 = Math.max(gx2, sx2);
+        gy2 = Math.max(gy2, sy2);
+        const p1 = lambdaToScreen(sx1, sy2);
+        const p2 = lambdaToScreen(sx2, sy1);
+        ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+        ctx.strokeRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+      }
+
+      for (const b of boxes) {
+        if (!moveBoxSet.has(b.id)) continue;
+        const bx1 = Math.min(b.x1, b.x2) + dx;
+        const by1 = Math.min(b.y1, b.y2) + dy;
+        const bx2 = Math.max(b.x1, b.x2) + dx;
+        const by2 = Math.max(b.y1, b.y2) + dy;
+        gx1 = Math.min(gx1, bx1);
+        gy1 = Math.min(gy1, by1);
+        gx2 = Math.max(gx2, bx2);
+        gy2 = Math.max(gy2, by2);
+      }
+
+      if (Number.isFinite(gx1)) {
+        const gp1 = lambdaToScreen(gx1, gy2);
+        const gp2 = lambdaToScreen(gx2, gy1);
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.08)';
+        ctx.fillRect(gp1.sx, gp1.sy, gp2.sx - gp1.sx, gp2.sy - gp1.sy);
+        ctx.strokeStyle = '#facc15';
+        ctx.lineWidth = 2.4;
+        ctx.setLineDash([8, 4]);
+        ctx.strokeRect(gp1.sx, gp1.sy, gp2.sx - gp1.sx, gp2.sy - gp1.sy);
+        ctx.setLineDash([]);
+
+        const signX = dx >= 0 ? `+${dx}` : `${dx}`;
+        const signY = dy >= 0 ? `+${dy}` : `${dy}`;
+        const badge =
+          lang === 'en'
+            ? `Move ${moveInstSet.size > 0 ? `${moveInstSet.size} cells + ` : ''}${moveBoxSet.size} shapes (ΔX=${signX}λ, ΔY=${signY}λ)`
+            : `Taşı: ${moveInstSet.size > 0 ? `${moveInstSet.size} hücre + ` : ''}${moveBoxSet.size} kutu (ΔX=${signX}λ, ΔY=${signY}λ)`;
+        ctx.font = 'bold 11px monospace';
+        const tw = ctx.measureText(badge).width;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.94)';
+        ctx.strokeStyle = '#facc15';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.roundRect(gp1.sx, gp1.sy - 26, tw + 14, 21, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#fef08a';
+        ctx.fillText(badge, gp1.sx + 7, gp1.sy - 11);
+      }
+      ctx.restore();
+    }
+
+    // Physical Sign-Off Canvas Heatmap Overlays (Latch-Up Tap-Distance OR CMP Metal Density!)
+    if (signoffReport && signoffHeatmapMode === 'density') {
+      ctx.save();
+      const m1Tiles = signoffReport.densityTiles.filter((t) => t.layer === 'metal1');
+      const tilesToShow = m1Tiles.length > 0 ? m1Tiles : signoffReport.densityTiles;
+      for (const tile of tilesToShow) {
+        const rt = worldRectToLocal(tile);
+        const p1 = lambdaToScreen(rt.x1, rt.y2);
+        const p2 = lambdaToScreen(rt.x2, rt.y1);
+        const sw = p2.sx - p1.sx;
+        const sh = p2.sy - p1.sy;
+        const col =
+          tile.status === 'ok'
+            ? 'rgba(16, 185, 129, 0.16)'
+            : tile.status === 'low'
+            ? 'rgba(245, 158, 11, 0.22)'
+            : 'rgba(244, 63, 94, 0.28)';
+        const stroke =
+          tile.status === 'ok' ? '#10b981' : tile.status === 'low' ? '#f59e0b' : '#f43f5e';
+        ctx.fillStyle = col;
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = 1;
+        ctx.fillRect(p1.sx, p1.sy, sw, sh);
+        ctx.strokeRect(p1.sx, p1.sy, sw, sh);
+        if (sw >= 28 && sh >= 18) {
+          ctx.font = 'bold 10px monospace';
+          ctx.fillStyle = stroke;
+          ctx.fillText(`${tile.densityPct.toFixed(0)}%`, p1.sx + 4, p1.sy + 13);
+        }
+      }
+      ctx.restore();
+    } else if (signoffReport && signoffHeatmapMode === 'latchup') {
+      ctx.save();
+      for (const lm of signoffReport.latchupMetrics) {
+        const lb = worldRectToLocal(lm.bbox);
+        const mcx = (lb.x1 + lb.x2) / 2;
+        const mcy = (lb.y1 + lb.y2) / 2;
+        const mp = lambdaToScreen(mcx, mcy);
+        const col =
+          lm.status === 'pass' ? '#34d399' : lm.status === 'warn' ? '#fbbf24' : '#fb7185';
+        ctx.fillStyle = col + '33';
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(mp.sx, mp.sy, Math.max(10, zoom * 1.6), 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        if (lm.nearestTapPt) {
+          const lt = worldPtToLocal(lm.nearestTapPt.x, lm.nearestTapPt.y);
+          const tp = lambdaToScreen(lt.x, lt.y);
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.moveTo(mp.sx, mp.sy);
+          ctx.lineTo(tp.sx, tp.sy);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          const mx = (mp.sx + tp.sx) / 2;
+          const my = (mp.sy + tp.sy) / 2;
+          ctx.font = 'bold 9.5px monospace';
+          const lbl = `${lm.distanceUm.toFixed(2)}µm`;
+          const tw = ctx.measureText(lbl).width;
+          ctx.fillStyle = 'rgba(2, 6, 23, 0.9)';
+          ctx.fillRect(mx - tw / 2 - 3, my - 7, tw + 6, 13);
+          ctx.fillStyle = col;
+          ctx.fillText(lbl, mx - tw / 2, my + 3);
+        }
+      }
+      ctx.restore();
+    }
+
+    // Live DRC Spacing Halo (shows minSpacing keep-out around nearby same-layer shapes!)
+    if (
+      showDrcHalo &&
+      (activeTool === 'draw' || activeTool === 'wire') &&
+      zoom >= 7
+    ) {
+      const targetLayer = activeTool === 'wire' ? wireLayer : activeLayer;
+      const minSp = tech.layers[targetLayer]?.minSpacingLambda ?? 0;
+      if (minSp > 0) {
+        ctx.save();
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.48)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        const searchR = 16;
+        for (const b of boxes) {
+          if (b.layer !== targetLayer || !visibleLayers[b.layer]) continue;
+          const bx1 = Math.min(b.x1, b.x2);
+          const bx2 = Math.max(b.x1, b.x2);
+          const by1 = Math.min(b.y1, b.y2);
+          const by2 = Math.max(b.y1, b.y2);
+          if (
+            hoverPoint.x < bx1 - searchR ||
+            hoverPoint.x > bx2 + searchR ||
+            hoverPoint.y < by1 - searchR ||
+            hoverPoint.y > by2 + searchR
+          ) {
+            continue;
+          }
+          const hp1 = lambdaToScreen(bx1 - minSp, by2 + minSp);
+          const hp2 = lambdaToScreen(bx2 + minSp, by1 - minSp);
+          ctx.strokeRect(hp1.sx, hp1.sy, hp2.sx - hp1.sx, hp2.sy - hp1.sy);
+        }
+        ctx.restore();
+      }
+    }
+
+    // Persistent Multi-Rulers (K to place, Shift+K to clear all)
+    if (persistentRulers.length > 0) {
+      ctx.save();
+      for (const pr of persistentRulers) {
+        const p1 = lambdaToScreen(pr.x1, pr.y1);
+        const p2 = lambdaToScreen(pr.x2, pr.y2);
+        const dx = Math.abs(pr.x2 - pr.x1);
+        const dy = Math.abs(pr.y2 - pr.y1);
+        const dist = Number(Math.hypot(dx, dy).toFixed(2));
+        const distUm = Number((dist * tech.lambdaUm).toFixed(3));
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.moveTo(p1.sx, p1.sy);
+        ctx.lineTo(p2.sx, p2.sy);
+        ctx.stroke();
+        for (const ep of [p1, p2]) {
+          ctx.fillStyle = '#fbbf24';
+          ctx.beginPath();
+          ctx.arc(ep.sx, ep.sy, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        const midX = (p1.sx + p2.sx) / 2;
+        const midY = (p1.sy + p2.sy) / 2;
+        const rText =
+          dx === 0
+            ? `${dy}λ (${(dy * tech.lambdaUm).toFixed(2)}µm)`
+            : dy === 0
+            ? `${dx}λ (${(dx * tech.lambdaUm).toFixed(2)}µm)`
+            : `${dx}×${dy}λ (${distUm}µm)`;
+        ctx.font = 'bold 10.5px monospace';
+        const tw = ctx.measureText(rText).width;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(midX - tw / 2 - 4, midY - 9, tw + 8, 17, 3);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#fef08a';
+        ctx.fillText(rText, midX - tw / 2, midY + 3);
+      }
+      ctx.restore();
+    }
+
+    // Interactive 2D Silicon Cross-Section Cut Line (A ── B) with draggable handles!
+    if (crossSectionCut) {
+      const ca = worldPtToLocal(crossSectionCut.x1, crossSectionCut.y1);
+      const cb = worldPtToLocal(crossSectionCut.x2, crossSectionCut.y2);
+      const pa = lambdaToScreen(ca.x, ca.y);
+      const pb = lambdaToScreen(cb.x, cb.y);
+      ctx.save();
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.35)';
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      ctx.moveTo(pa.sx, pa.sy);
+      ctx.lineTo(pb.sx, pb.sy);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 2.4;
+      ctx.setLineDash([8, 4]);
+      ctx.beginPath();
+      ctx.moveTo(pa.sx, pa.sy);
+      ctx.lineTo(pb.sx, pb.sy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      for (const [ptS, lbl] of [
+        [pa, 'A'],
+        [pb, 'B'],
+      ] as const) {
+        ctx.fillStyle = '#0891b2';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(ptS.sx, ptS.sy, 9, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.font = 'bold 10.5px monospace';
+        ctx.fillStyle = '#ffffff';
+        ctx.fillText(lbl, ptS.sx - 3.5, ptS.sy + 3.5);
+      }
+      ctx.restore();
+    }
+
+    // Live Interactive Via Array Placement Ghost Preview (Interactive "O" Mode!)
+    if (viaArrayMode) {
+      const preview = buildMultiViaArrayAtPoint(hoverPoint, boxes, visibleLayers, tech);
+      const curS = lambdaToScreen(hoverPoint.x, hoverPoint.y);
+      ctx.save();
+      if (preview && preview.cuts.length > 0) {
+        const lDef = tech.layers[preview.viaLayer];
+        for (const c of preview.cuts) {
+          const p1 = lambdaToScreen(c.x1, c.y2);
+          const p2 = lambdaToScreen(c.x2, c.y1);
+          ctx.fillStyle = 'rgba(250, 204, 21, 0.55)';
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2;
+          ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+          ctx.strokeRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+          // Classic X mark inside via cut
+          ctx.strokeStyle = lDef?.borderColor || '#fde047';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(p1.sx, p1.sy);
+          ctx.lineTo(p2.sx, p2.sy);
+          ctx.moveTo(p2.sx, p1.sy);
+          ctx.lineTo(p1.sx, p2.sy);
+          ctx.stroke();
+        }
+        const tag =
+          lang === 'en'
+            ? `Click to stamp ${preview.cols}×${preview.rows} ${preview.viaLayer.toUpperCase()} (${preview.cuts.length} cuts)`
+            : `Tıkla: ${preview.cols}×${preview.rows} ${preview.viaLayer.toUpperCase()} (${preview.cuts.length} kesik)`;
+        ctx.font = 'bold 11.5px monospace';
+        const tw = ctx.measureText(tag).width;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
+        ctx.strokeStyle = '#facc15';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.roundRect(curS.sx + 12, curS.sy - 26, tw + 12, 22, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#fef08a';
+        ctx.fillText(tag, curS.sx + 18, curS.sy - 11);
+      } else {
+        const hint =
+          lang === 'en'
+            ? 'Via Array Mode: Hover over a Metal/Poly/Diff overlap (≥ 4×4λ)'
+            : 'Via Dizisi Modu: Metal/Poly/Difüzyon kesişimine (≥ 4×4λ) gelin';
+        ctx.font = 'bold 11px monospace';
+        const tw = ctx.measureText(hint).width;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+        ctx.strokeStyle = '#818cf8';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.roundRect(curS.sx + 12, curS.sy - 24, tw + 12, 20, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#c7d2fe';
+        ctx.fillText(hint, curS.sx + 18, curS.sy - 10);
+      }
+      ctx.restore();
+    }
+
+    if (rulerRect) {
+      const p1 = lambdaToScreen(rulerRect.x1, rulerRect.y1);
+      const p2 = lambdaToScreen(rulerRect.x2, rulerRect.y2);
+      const dx = Math.abs(rulerRect.x2 - rulerRect.x1);
+      const dy = Math.abs(rulerRect.y2 - rulerRect.y1);
+      const dist = Number(Math.hypot(dx, dy).toFixed(2));
+      const distUm = Number((dist * tech.lambdaUm).toFixed(3));
+
+      ctx.save();
+      ctx.strokeStyle = '#fde047';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(p1.sx, p1.sy);
+      ctx.lineTo(p2.sx, p2.sy);
+      ctx.stroke();
+
+      const midX = (p1.sx + p2.sx) / 2;
+      const midY = (p1.sy + p2.sy) / 2;
+      const rText = `ΔX=${dx}λ, ΔY=${dy}λ | L=${dist}λ (${distUm}µm)`;
+      ctx.font = 'bold 12px monospace';
+      const tw = ctx.measureText(rText).width;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
+      ctx.strokeStyle = '#fde047';
+      ctx.beginPath();
+      ctx.roundRect(midX - tw / 2 - 6, midY - 14, tw + 12, 24, 4);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#fde047';
+      ctx.fillText(rText, midX - tw / 2, midY + 2);
+      ctx.restore();
+    }
+
+    // Draw Interactive Subcircuit Ghost Preview (when placing a cell from the library or imported .mag/.json)
+    let activeGuides = smartGuides;
+    if (placingCell) {
+      const ghost = buildSubcircuitInstanceAt(
+        placingCell,
+        hoverPoint.x,
+        hoverPoint.y,
+        placeTransform,
+        boxes,
+        {
+          asGroup: placingOptions.asGroup,
+          labelMode: placingOptions.labelMode,
+          isPreview: true,
+        }
+      );
+
+      // Compute live smart alignment guides for the ghost cell against existing boxes!
+      const combinedForGuides = [...boxes, ...ghost.boxes];
+      const ghostIds = ghost.boxes.map((b) => b.id);
+      activeGuides = computeSmartGuides(combinedForGuides, ghostIds, visibleLayers);
+
+      ctx.save();
+      ctx.globalAlpha = 0.65;
+      for (const gb of ghost.boxes) {
+        const lDef = tech.layers[gb.layer];
+        const p1 = lambdaToScreen(gb.x1, gb.y2);
+        const p2 = lambdaToScreen(gb.x2, gb.y1);
+        ctx.fillStyle = lDef?.color || '#38bdf8';
+        ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+      }
+
+      // Outer ghost bounding box & label
+      const gBounds = computeBoxesBounds(ghost.boxes);
+      if (gBounds) {
+        const p1 = lambdaToScreen(gBounds.x1, gBounds.y2);
+        const p2 = lambdaToScreen(gBounds.x2, gBounds.y1);
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 2.2;
+        ctx.setLineDash([6, 4]);
+        ctx.strokeRect(
+          p1.sx - 2,
+          p1.sy - 2,
+          p2.sx - p1.sx + 4,
+          p2.sy - p1.sy + 4
+        );
+        ctx.setLineDash([]);
+
+        const gTag = `${ghost.instanceName} (${ghost.widthLambda}λ×${ghost.heightLambda}λ) @ (${hoverPoint.x}λ, ${hoverPoint.y}λ)`;
+        ctx.font = 'bold 11.5px monospace';
+        const tw = ctx.measureText(gTag).width;
+        ctx.fillStyle = 'rgba(8, 47, 73, 0.95)';
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.roundRect(p1.sx - 2, p1.sy - 24, tw + 12, 19, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#a5f3fc';
+        ctx.fillText(gTag, p1.sx + 4, p1.sy - 11);
+      }
+
+      // Ghost labels
+      ctx.globalAlpha = 0.85;
+      ctx.font = 'bold 10.5px monospace';
+      for (const gl of ghost.labels) {
+        const lp = lambdaToScreen(gl.x, gl.y);
+        ctx.fillStyle = '#e0f2fe';
+        ctx.fillText(gl.text, lp.sx + 4, lp.sy + 3);
+      }
+      ctx.restore();
+    }
+
+    // Draw Smart Alignment Guides (cyan for aligned edges, fuchsia for aligned centers)
+    if (activeGuides.length > 0) {
+      ctx.save();
+      for (const g of activeGuides) {
+        ctx.strokeStyle = g.kind === 'center' ? '#e879f9' : '#22d3ee';
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash(g.kind === 'center' ? [3, 3] : [6, 3]);
+        ctx.beginPath();
+        if (g.axis === 'x') {
+          const pA = lambdaToScreen(g.coord, g.spanStart);
+          const pB = lambdaToScreen(g.coord, g.spanEnd);
+          ctx.moveTo(pA.sx, pA.sy);
+          ctx.lineTo(pB.sx, pB.sy);
+        } else {
+          const pA = lambdaToScreen(g.spanStart, g.coord);
+          const pB = lambdaToScreen(g.spanEnd, g.coord);
+          ctx.moveTo(pA.sx, pA.sy);
+          ctx.lineTo(pB.sx, pB.sy);
+        }
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+  }, [
+    lang,
+    boxes,
+    labels,
+    tech,
+    activeLayer,
+    visibleLayers,
+    activeTool,
+    mosfets,
+    nets,
+    drcViolations,
+    highlightedNetId,
+    highlightedMosfetId,
+    highlightedDrcId,
+    showTransistorOverlay,
+    showDrcOverlay,
+    showGridNumbers,
+    canvasColors,
+    magicBox,
+    placingCell,
+    placingOptions,
+    placeTransform,
+    smartGuides,
+    pan,
+    zoom,
+    anchorPoint,
+    wireAnchor,
+    wireStartFlush,
+    wireLayer,
+    wireWidthLambda,
+    wireBendMode,
+    wireAutoPick,
+    findContinuableBoxAt,
+    snapWireTargetPoint,
+    flylines,
+    showFlylines,
+    highlightedFlylineId,
+    selectedLabelIds,
+    viaArrayMode,
+    hoverPoint,
+    selectedBoxIds,
+    hoveredResizeHandle,
+    activeResizeHandle,
+    hoveredStretchEdge,
+    activeStretchEdge,
+    getMultiSelectionBounds,
+    getMultiStretchHandles,
+    rulerRect,
+    persistentRulers,
+    instances,
+    cellLibrary,
+    dimmedContextBoxes,
+    hierarchyDisplayMode,
+    selectedInstanceId,
+    selectedInstanceIds,
+    selectedGroupIds,
+    dragPreviewDelta,
+    signoffReport,
+    signoffHeatmapMode,
+    crossSectionCut,
+    showDrcHalo,
+    editInvTransform,
+    worldRectToLocal,
+    worldPtToLocal,
+    canvasSize,
+    lambdaToScreen,
+    getResizeHandlesForBox,
+    createHatchPattern,
+  ]);
+
+  const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    // Middle click or Alt+Left click -> Pan camera
+    if (e.button === 1 || (e.button === 0 && e.altKey)) {
+      e.preventDefault();
+      setIsPanning(true);
+      setPanStart({ x: e.clientX - pan.x, y: e.clientY - pan.y });
+      return;
+    }
+
+    const pt = screenToLambda(e.clientX, e.clientY, true);
+    const rawPt = screenToLambda(e.clientX, e.clientY, false);
+
+    // RIGHT CLICK (button === 2): Cancel placement, current drawing, wire run, ruler, or selection
+    if (e.button === 2) {
+      e.preventDefault();
+      if (viaArrayMode) {
+        setViaArrayMode(false);
+        return;
+      }
+      if (placingCell) {
+        onCancelPlaceCell();
+        return;
+      }
+      setAnchorPoint(null);
+      setWireAnchor(null);
+      setMouseDownPoint(null);
+      setRulerRect(null);
+      setActiveResizeHandle(null);
+      setSelectedBoxIds([]);
+      syncSelectedInstances([]);
+      setSelectedLabelIds([]);
+      setDraggingLabelId(null);
+      setOverlappingBoxIds([]);
+      setSmartGuides([]);
+      setShowArrayPopover(false);
+      onMagicBoxChange(null);
+      return;
+    }
+
+    if (e.button !== 0) return;
+
+    // LEFT CLICK (button === 0)
+    // -1. Interactive Via Array Placement Mode: click any overlap to stamp maximum DRC-clean via array!
+    if (viaArrayMode) {
+      const res = buildMultiViaArrayAtPoint(pt, boxes, visibleLayers, tech);
+      if (res && res.cuts.length > 0) {
+        onCommitBoxesMove(boxes, [...boxes, ...res.cuts]);
+        showToast(
+          lang === 'en'
+            ? `Stamped ${res.cols}×${res.rows} ${res.viaLayer.toUpperCase()} array (${res.cuts.length} cuts) — Click another overlap or Esc to exit`
+            : `${res.cols}×${res.rows} ${res.viaLayer.toUpperCase()} dizisi eklendi (${res.cuts.length} kesik) — Devam edin veya Esc ile çıkın`
+        );
+      } else {
+        showToast(
+          lang === 'en'
+            ? 'No ≥ 4×4λ adjacent-layer overlap here (e.g. Metal1 ∩ Metal2 or Poly/Diff ∩ Metal1)'
+            : 'Burada ≥ 4×4λ komşu katman kesişimi yok (örn. Metal1 ∩ Metal2 veya Poly/Diff ∩ Metal1)'
+        );
+      }
+      return;
+    }
+
+    // 0. If placing a subcircuit from the Cell Library / Import, stamp it at pt!
+    if (placingCell) {
+      if (placingOptions.asGroup && onPlaceHierarchicalSubcell) {
+        onPlaceHierarchicalSubcell(
+          placingCell,
+          pt.x,
+          pt.y,
+          placeTransform,
+          placingOptions.labelMode
+        );
+        showToast(
+          lang === 'en'
+            ? `Instantiated live SREF ${placingCell.name} at (${pt.x}λ, ${pt.y}λ) — Double-click to Edit-in-Place!`
+            : `Canlı SREF ${placingCell.name} (${pt.x}λ, ${pt.y}λ) konumuna eklendi — Yerinde düzenlemek için çift tıklayın!`
+        );
+        if (!e.shiftKey) {
+          onCancelPlaceCell();
+        }
+        return;
+      }
+
+      const placed = buildSubcircuitInstanceAt(
+        placingCell,
+        pt.x,
+        pt.y,
+        placeTransform,
+        boxes,
+        {
+          asGroup: placingOptions.asGroup,
+          labelMode: placingOptions.labelMode,
+          isPreview: false,
+        }
+      );
+      const nextBoxes = [...boxes, ...placed.boxes];
+      const nextLabels = [...labels, ...placed.labels];
+      onCommitBoxesMove(boxes, nextBoxes, labels, nextLabels);
+      setSelectedBoxIds(placed.boxes.map((b) => b.id));
+      showToast(
+        lang === 'en'
+          ? `Placed ${placed.instanceName} at (${pt.x}λ, ${pt.y}λ)`
+          : `${placed.instanceName} (${pt.x}λ, ${pt.y}λ) konumuna yerleştirildi`
+      );
+      // Holding Shift allows stamping multiple copies rapidly; otherwise exit placement mode
+      if (!e.shiftKey) {
+        onCancelPlaceCell();
+      }
+      return;
+    }
+
+    // 0B. Interactive Cross-Section Cut Line Handle Drag (grab A or B endpoint in Select or Cut mode!)
+    if (crossSectionCut && (activeTool === 'select' || activeTool === 'cut')) {
+      const canvas = canvasRef.current;
+      if (canvas) {
+        const rect = canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+        const ca = worldPtToLocal(crossSectionCut.x1, crossSectionCut.y1);
+        const cb = worldPtToLocal(crossSectionCut.x2, crossSectionCut.y2);
+        const pa = lambdaToScreen(ca.x, ca.y);
+        const pb = lambdaToScreen(cb.x, cb.y);
+        if (Math.hypot(mx - pa.sx, my - pa.sy) <= 13) {
+          setDraggingCutHandle('a');
+          return;
+        }
+        if (Math.hypot(mx - pb.sx, my - pb.sy) <= 13) {
+          setDraggingCutHandle('b');
+          return;
+        }
+      }
+    }
+
+    // 0C. Active Cut Line Tool ('cut'): drag A -> B to slice live 2D Silicon Cross-Section!
+    if (activeTool === 'cut') {
+      setDraggingCutHandle('new');
+      const wp1 = localPtToWorld(pt.x, pt.y);
+      const wp2 = localPtToWorld(pt.x + 1, pt.y);
+      onChangeCrossSectionCut?.({ x1: wp1.x, y1: wp1.y, x2: wp2.x, y2: wp2.y });
+      return;
+    }
+
+    // 1. Check if clicking one of the 8 resize handles on a selected rectangle
+    if (selectedBoxIds.length === 1 && !anchorPoint) {
+      const handle = hitTestResizeHandle(e.clientX, e.clientY);
+      if (handle) {
+        setActiveResizeHandle(handle);
+        setMoveStartLambda(pt);
+        setMoveInitialBoxes(boxes);
+        setMoveInitialLabels(labels);
+        setCycleOnMouseUpId(null);
+        return;
+      }
+    }
+
+    // 1B. Multi-Box Partial-Edge Stretch handle hit-test (loose ungrouped shapes only)
+    if (
+      selectedBoxIds.length >= 2 &&
+      selectedInstanceIds.length === 0 &&
+      selectedGroupIds.length === 0 &&
+      !anchorPoint
+    ) {
+      const stretchEdge = hitTestMultiStretchHandle(e.clientX, e.clientY);
+      if (stretchEdge) {
+        const mb = getMultiSelectionBounds();
+        if (mb) {
+          const selBoxes = boxes.filter((b) => selectedBoxIds.includes(b.id));
+          const assocIds = new Set<string>([
+            ...selectedLabelIds,
+            ...findAssociatedLabels(selBoxes, labels).map((l) => l.id),
+          ]);
+          setActiveStretchEdge(stretchEdge);
+          setStretchInitBounds(mb);
+          setMoveStartLambda(pt);
+          setMoveInitialBoxes(boxes);
+          setMoveInitialLabels(labels);
+          setMoveAssocLabelIds(assocIds);
+          setCycleOnMouseUpId(null);
+          return;
+        }
+      }
+    }
+
+    // Interactive Multi-Layer Wire Routing Tool (Click-to-Continue + Manhattan chain + Auto-Via!)
+    if (activeTool === 'wire') {
+      if (!wireAnchor) {
+        if (wireAutoPick) {
+          const hitBox = findContinuableBoxAt(pt, activeLayer);
+          if (hitBox) {
+            startContinuingBox(hitBox, pt);
+            setHoverPoint(pt);
+            return;
+          }
+        }
+        setWireAnchor(pt);
+        setWireStartFlush(wireWidthLambda > 8);
+        setHoverPoint(pt);
+        return;
+      }
+      const { snappedPt } = snapWireTargetPoint(pt);
+      if (snappedPt.x === wireAnchor.x && snappedPt.y === wireAnchor.y) {
+        setWireAnchor(null);
+        setWireStartFlush(false);
+        return;
+      }
+      const segBoxes = buildManhattanWireBoxes(
+        wireAnchor,
+        snappedPt,
+        wireLayer,
+        wireWidthLambda,
+        wireBendMode,
+        `wire-${Date.now().toString(36)}`,
+        wireStartFlush
+      );
+      if (segBoxes.length > 0) {
+        onCommitBoxesMove(boxes, [...boxes, ...segBoxes]);
+      }
+      setWireAnchor(snappedPt);
+      setWireStartFlush(false);
+      return;
+    }
+
+    if (activeTool === 'label') {
+      const hitLabel = getHitLabelAtScreen(e.clientX, e.clientY);
+      if (hitLabel && e.shiftKey) {
+        onDeleteLabel(hitLabel.id);
+        showToast(
+          lang === 'en'
+            ? `Deleted port "${hitLabel.text}"`
+            : `"${hitLabel.text}" portu silindi`
+        );
+        return;
+      }
+      onAddLabel(pt.x, pt.y, activeLayer);
+      return;
+    }
+
+    if (activeTool === 'erase' && !anchorPoint) {
+      const hitLabel = getHitLabelAtScreen(e.clientX, e.clientY);
+      if (hitLabel) {
+        onDeleteLabel(hitLabel.id);
+        setSelectedLabelIds((prev) => prev.filter((id) => id !== hitLabel.id));
+        showToast(
+          lang === 'en'
+            ? `Deleted port "${hitLabel.text}"`
+            : `"${hitLabel.text}" portu silindi`
+        );
+        return;
+      }
+    }
+
+    if (activeTool === 'probe') {
+      const probePt = localPtToWorld(rawPt.x, rawPt.y);
+      const hitNet = nets.find((n) =>
+        n.tiles.some(
+          (t) =>
+            probePt.x >= t.x1 &&
+            probePt.x <= t.x2 &&
+            probePt.y >= t.y1 &&
+            probePt.y <= t.y2
+        )
+      );
+      onSelectNet(hitNet ? hitNet.id : null);
+      return;
+    }
+
+    if (activeTool === 'select' && !anchorPoint) {
+      const startUnifiedDrag = (
+        nextBoxSel: string[],
+        nextInstSel: string[],
+        extraLabelIds: string[]
+      ) => {
+        const bSet = new Set(nextBoxSel);
+        const iSet = new Set(nextInstSel);
+        const selBoxObjs = boxes.filter((b) => bSet.has(b.id));
+        const selInstObjs = instances.filter((i) => iSet.has(i.id));
+        const shouldMoveAssocLabels =
+          selBoxObjs.some((b) => Boolean(b.groupId)) ||
+          selInstObjs.some((i) => Boolean(i.groupId)) ||
+          selBoxObjs.length + selInstObjs.length > 1;
+        const assocLblIds = new Set<string>(extraLabelIds);
+        if (shouldMoveAssocLabels) {
+          for (const al of findAssociatedLabels(selBoxObjs, labels)) {
+            assocLblIds.add(al.id);
+          }
+          const selGroups = new Set<string>();
+          for (const b of selBoxObjs) if (b.groupId) selGroups.add(b.groupId);
+          for (const i of selInstObjs) if (i.groupId) selGroups.add(i.groupId);
+          for (const l of labels) {
+            if (l.groupId && selGroups.has(l.groupId)) assocLblIds.add(l.id);
+          }
+          if (selInstObjs.length > 0) {
+            for (const inst of selInstObjs) {
+              const ib = computeInstanceBounds(inst, cellLibrary);
+              if (!ib) continue;
+              for (const l of labels) {
+                if (l.x >= ib.x1 - 1 && l.x <= ib.x2 + 1 && l.y >= ib.y1 - 1 && l.y <= ib.y2 + 1) {
+                  assocLblIds.add(l.id);
+                }
+              }
+            }
+          }
+        }
+        dragMoveTargetRef.current = { boxIds: bSet, instIds: iSet };
+        setMoveStartLambda(pt);
+        setMoveInitialBoxes(boxes);
+        setMoveInitialInstances(instances);
+        setMoveInitialLabels(labels);
+        setMoveAssocLabelIds(assocLblIds);
+        onMagicBoxChange(null);
+      };
+
+      // First check if user clicked directly on a Port Label (crosshair or pill).
+      // If the label belongs to a logical group (and Ctrl/Cmd is NOT held), select & drag the whole group!
+      const hitLabel = getHitLabelAtScreen(e.clientX, e.clientY);
+      if (hitLabel) {
+        if (hitLabel.groupId && !(e.ctrlKey || e.metaKey)) {
+          const grp = getGroupMembers(hitLabel.groupId);
+          const alreadyInMulti =
+            !e.shiftKey &&
+            selectedBoxIds.length + selectedInstanceIds.length > 1 &&
+            (grp.boxIds.some((id) => selectedBoxIds.includes(id)) ||
+              grp.instIds.some((id) => selectedInstanceIds.includes(id)));
+          let nextBoxes = selectedBoxIds;
+          let nextInsts = selectedInstanceIds;
+          let nextLbls = selectedLabelIds;
+          if (e.shiftKey) {
+            const allIn =
+              grp.boxIds.every((id) => selectedBoxIds.includes(id)) &&
+              grp.instIds.every((id) => selectedInstanceIds.includes(id));
+            nextBoxes = allIn
+              ? selectedBoxIds.filter((id) => !grp.boxIds.includes(id))
+              : Array.from(new Set([...selectedBoxIds, ...grp.boxIds]));
+            nextInsts = allIn
+              ? selectedInstanceIds.filter((id) => !grp.instIds.includes(id))
+              : Array.from(new Set([...selectedInstanceIds, ...grp.instIds]));
+            nextLbls = allIn
+              ? selectedLabelIds.filter((id) => !grp.labelIds.includes(id))
+              : Array.from(new Set([...selectedLabelIds, ...grp.labelIds]));
+          } else if (!alreadyInMulti) {
+            nextBoxes = grp.boxIds;
+            nextInsts = grp.instIds;
+            nextLbls = grp.labelIds;
+          }
+          setSelectedBoxIds(nextBoxes);
+          syncSelectedInstances(nextInsts);
+          setSelectedLabelIds(nextLbls);
+          setOverlappingBoxIds([]);
+          setCycleOnMouseUpId(null);
+          setShowArrayPopover(false);
+          setShowInstArrayPopover(false);
+          startUnifiedDrag(nextBoxes, nextInsts, nextLbls);
+          return;
+        }
+
+        const nextLblSel = e.shiftKey
+          ? selectedLabelIds.includes(hitLabel.id)
+            ? selectedLabelIds.filter((id) => id !== hitLabel.id)
+            : [...selectedLabelIds, hitLabel.id]
+          : selectedLabelIds.includes(hitLabel.id) && selectedLabelIds.length > 1
+          ? selectedLabelIds
+          : [hitLabel.id];
+        setSelectedLabelIds(nextLblSel);
+        setDraggingLabelId(hitLabel.id);
+        if (!e.shiftKey) {
+          setSelectedBoxIds([]);
+          syncSelectedInstances([]);
+        }
+        setOverlappingBoxIds([]);
+        setShowArrayPopover(false);
+        setMoveStartLambda(pt);
+        setMoveInitialLabels(labels);
+        setMoveInitialBoxes(boxes);
+        setMoveInitialInstances(instances);
+        onMagicBoxChange(null);
+        return;
+      }
+      if (!e.shiftKey && selectedBoxIds.length === 0 && selectedInstanceIds.length === 0) {
+        setSelectedLabelIds([]);
+      }
+
+      const hitBoxes = getHitBoxesAtPoint(rawPt);
+      const hitInst = getHitInstanceAtPoint(rawPt);
+      setOverlappingBoxIds(hitBoxes.map((b) => b.id));
+
+      // If clicking on ANY box or instance that is already inside an active multi-selection
+      // (without Shift or Ctrl/Cmd), keep the ENTIRE selection intact so everything drags together!
+      const isExistingMulti = selectedBoxIds.length + selectedInstanceIds.length > 1;
+      const clickedInsideCurrentMulti =
+        !e.shiftKey &&
+        !(e.ctrlKey || e.metaKey) &&
+        isExistingMulti &&
+        (hitBoxes.some((b) => selectedBoxIds.includes(b.id)) ||
+          Boolean(hitInst && selectedInstanceIds.includes(hitInst.id)));
+
+      if (clickedInsideCurrentMulti) {
+        setCycleOnMouseUpId(null);
+        setShowArrayPopover(false);
+        setShowInstArrayPopover(false);
+        startUnifiedDrag(selectedBoxIds, selectedInstanceIds, selectedLabelIds);
+        return;
+      }
+
+      if (hitBoxes.length > 0) {
+        setShowInstArrayPopover(false);
+        const topBox = hitBoxes[0];
+        // Clicking any box inside a logical group selects the ENTIRE group (all boxes + all instances + all labels!)
+        // unless Ctrl/Cmd is held (deep-select single box inside group)
+        const grp =
+          topBox.groupId && !(e.ctrlKey || e.metaKey)
+            ? getGroupMembers(topBox.groupId)
+            : { boxIds: [topBox.id], instIds: [] as string[], labelIds: [] as string[] };
+
+        let nextBoxSel = selectedBoxIds;
+        let nextInstSel = selectedInstanceIds;
+        let nextLblSel = selectedLabelIds;
+
+        if (e.shiftKey) {
+          const allIn =
+            grp.boxIds.every((id) => selectedBoxIds.includes(id)) &&
+            grp.instIds.every((id) => selectedInstanceIds.includes(id));
+          nextBoxSel = allIn
+            ? selectedBoxIds.filter((id) => !grp.boxIds.includes(id))
+            : Array.from(new Set([...selectedBoxIds, ...grp.boxIds]));
+          nextInstSel = allIn
+            ? selectedInstanceIds.filter((id) => !grp.instIds.includes(id))
+            : Array.from(new Set([...selectedInstanceIds, ...grp.instIds]));
+          nextLblSel = allIn
+            ? selectedLabelIds.filter((id) => !grp.labelIds.includes(id))
+            : Array.from(new Set([...selectedLabelIds, ...grp.labelIds]));
+          setSelectedBoxIds(nextBoxSel);
+          syncSelectedInstances(nextInstSel);
+          setSelectedLabelIds(nextLblSel);
+          setCycleOnMouseUpId(null);
+        } else if (
+          selectedBoxIds.length === 1 &&
+          selectedInstanceIds.length === 0 &&
+          hitBoxes.some((b) => b.id === selectedBoxIds[0]) &&
+          !topBox.groupId
+        ) {
+          // Keep current box selected during mouseDown so dragging immediately moves it;
+          // if the user releases without dragging and multiple boxes overlap here, cycle to the next layer!
+          if (hitBoxes.length > 1) {
+            const curIdx = hitBoxes.findIndex((b) => b.id === selectedBoxIds[0]);
+            const nextBox = hitBoxes[(curIdx + 1) % hitBoxes.length];
+            setCycleOnMouseUpId(nextBox.id);
+          } else {
+            setCycleOnMouseUpId(null);
+          }
+          nextBoxSel = selectedBoxIds;
+          nextInstSel = [];
+          nextLblSel = [];
+        } else {
+          nextBoxSel = grp.boxIds;
+          nextInstSel = grp.instIds;
+          nextLblSel = grp.labelIds;
+          setSelectedBoxIds(nextBoxSel);
+          syncSelectedInstances(nextInstSel);
+          setSelectedLabelIds(nextLblSel);
+          setCycleOnMouseUpId(null);
+        }
+
+        startUnifiedDrag(nextBoxSel, nextInstSel, nextLblSel);
+        return;
+      } else if (hitInst) {
+        setOverlappingBoxIds([]);
+        setShowArrayPopover(false);
+        setShowInstArrayPopover(false);
+        setCycleOnMouseUpId(null);
+
+        // If this CellInstance belongs to a group (and Ctrl/Cmd is NOT held), select the ENTIRE group!
+        const grp =
+          hitInst.groupId && !(e.ctrlKey || e.metaKey)
+            ? getGroupMembers(hitInst.groupId)
+            : { boxIds: [] as string[], instIds: [hitInst.id], labelIds: [] as string[] };
+
+        let nextBoxSel = selectedBoxIds;
+        let nextInstSel = selectedInstanceIds;
+        let nextLblSel = selectedLabelIds;
+
+        if (e.shiftKey) {
+          const allIn =
+            grp.boxIds.every((id) => selectedBoxIds.includes(id)) &&
+            grp.instIds.every((id) => selectedInstanceIds.includes(id));
+          nextBoxSel = allIn
+            ? selectedBoxIds.filter((id) => !grp.boxIds.includes(id))
+            : Array.from(new Set([...selectedBoxIds, ...grp.boxIds]));
+          nextInstSel = allIn
+            ? selectedInstanceIds.filter((id) => !grp.instIds.includes(id))
+            : Array.from(new Set([...selectedInstanceIds, ...grp.instIds]));
+          nextLblSel = allIn
+            ? selectedLabelIds.filter((id) => !grp.labelIds.includes(id))
+            : Array.from(new Set([...selectedLabelIds, ...grp.labelIds]));
+        } else {
+          nextBoxSel = grp.boxIds;
+          nextInstSel = grp.instIds;
+          nextLblSel = grp.labelIds;
+        }
+
+        setSelectedBoxIds(nextBoxSel);
+        syncSelectedInstances(nextInstSel);
+        setSelectedLabelIds(nextLblSel);
+        startUnifiedDrag(nextBoxSel, nextInstSel, nextLblSel);
+        return;
+      } else {
+        // Clicked empty space in Select mode: deselect immediately!
+        // Only start a marquee drag if the user holds the mouse button down and drags.
+        syncSelectedInstances([]);
+        setShowInstArrayPopover(false);
+        setSelectedBoxIds([]);
+        setSelectedLabelIds([]);
+        setOverlappingBoxIds([]);
+        setCycleOnMouseUpId(null);
+        setShowArrayPopover(false);
+        setSmartGuides([]);
+        onMagicBoxChange(null);
+        setMouseDownPoint(pt);
+        setHoverPoint(pt);
+        return;
+      }
+    }
+
+    // If user already Left-Clicked once to set anchorPoint, a second Left-Click at a different point
+    // ALSO decides the box (so both Left->Right and Left->Left work seamlessly without holding!).
+    if (
+      anchorPoint &&
+      (pt.x !== anchorPoint.x || pt.y !== anchorPoint.y)
+    ) {
+      finalizeBoxDecision(anchorPoint, pt);
+      return;
+    }
+
+    // First Left-Click: set anchor corner at pt!
+    setAnchorPoint(pt);
+    setHoverPoint(pt);
+    setMouseDownPoint(pt);
+    if (activeTool === 'ruler') {
+      setRulerRect({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y });
+    }
+  };
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const pt = screenToLambda(e.clientX, e.clientY, true);
+    onCursorMove(pt);
+    setHoverPoint(pt);
+
+    if (isPanning) {
+      setPan({ x: e.clientX - panStart.x, y: e.clientY - panStart.y });
+      return;
+    }
+
+    if (placingCell) {
+      return;
+    }
+
+    // Live 2D Cross-Section Cut Line endpoint dragging (60fps!)
+    if (draggingCutHandle && crossSectionCut && onChangeCrossSectionCut) {
+      const wp = localPtToWorld(pt.x, pt.y);
+      if (draggingCutHandle === 'a') {
+        onChangeCrossSectionCut({ ...crossSectionCut, x1: wp.x, y1: wp.y });
+      } else {
+        onChangeCrossSectionCut({ ...crossSectionCut, x2: wp.x, y2: wp.y });
+      }
+      return;
+    }
+
+    // Live Hierarchical CellInstance drag-move
+    // Active Port Label drag in Select mode (moves all marquee/shift-selected ports together!)
+    if (draggingLabelId && moveStartLambda) {
+      const dx = pt.x - moveStartLambda.x;
+      const dy = pt.y - moveStartLambda.y;
+      if (dx === 0 && dy === 0) return;
+      const moveSet = new Set(
+        selectedLabelIds.includes(draggingLabelId)
+          ? selectedLabelIds
+          : [draggingLabelId]
+      );
+      const movedLabels = moveInitialLabels.map((l) =>
+        moveSet.has(l.id) ? { ...l, x: l.x + dx, y: l.y + dy } : l
+      );
+      onUpdateLabels(movedLabels);
+      return;
+    }
+
+    // Active corner or edge resize drag on selected rectangle
+    if (
+      activeResizeHandle &&
+      selectedBoxIds.length === 1 &&
+      moveInitialBoxes.length > 0
+    ) {
+      const targetId = selectedBoxIds[0];
+      const initBox = moveInitialBoxes.find((b) => b.id === targetId);
+      if (initBox) {
+        const ix1 = Math.min(initBox.x1, initBox.x2);
+        const iy1 = Math.min(initBox.y1, initBox.y2);
+        const ix2 = Math.max(initBox.x1, initBox.x2);
+        const iy2 = Math.max(initBox.y1, initBox.y2);
+
+        let nx1 = ix1;
+        let ny1 = iy1;
+        let nx2 = ix2;
+        let ny2 = iy2;
+
+        if (activeResizeHandle.includes('w')) {
+          nx1 = Math.min(pt.x, ix2 - 1);
+        }
+        if (activeResizeHandle.includes('e')) {
+          nx2 = Math.max(pt.x, ix1 + 1);
+        }
+        if (activeResizeHandle.includes('n')) {
+          ny2 = Math.max(pt.y, iy1 + 1);
+        }
+        if (activeResizeHandle.includes('s')) {
+          ny1 = Math.min(pt.y, iy2 - 1);
+        }
+
+        const resized = moveInitialBoxes.map((b) =>
+          b.id === targetId ? { ...b, x1: nx1, y1: ny1, x2: nx2, y2: ny2 } : b
+        );
+        onUpdateBoxes(resized);
+        setSmartGuides(computeSmartGuides(resized, [targetId], visibleLayers));
+      }
+      return;
+    }
+
+    // Multi-Box Partial-Edge Stretch live drag
+    if (
+      activeStretchEdge &&
+      stretchInitBounds &&
+      moveStartLambda &&
+      selectedBoxIds.length >= 2 &&
+      moveInitialBoxes.length > 0
+    ) {
+      const dx = pt.x - moveStartLambda.x;
+      const dy = pt.y - moveStartLambda.y;
+      const selSet = new Set(selectedBoxIds);
+      const stretched = moveInitialBoxes.map((b) => {
+        if (!selSet.has(b.id)) return b;
+        const ix1 = Math.min(b.x1, b.x2);
+        const iy1 = Math.min(b.y1, b.y2);
+        const ix2 = Math.max(b.x1, b.x2);
+        const iy2 = Math.max(b.y1, b.y2);
+        let nx1 = ix1;
+        let ny1 = iy1;
+        let nx2 = ix2;
+        let ny2 = iy2;
+
+        if (activeStretchEdge === 'e') {
+          if (ix1 >= stretchInitBounds.x2 - 4) {
+            nx1 = ix1 + dx;
+            nx2 = ix2 + dx;
+          } else if (ix2 >= stretchInitBounds.x2 - 3) {
+            nx2 = Math.max(ix1 + 1, ix2 + dx);
+          }
+        } else if (activeStretchEdge === 'w') {
+          if (ix2 <= stretchInitBounds.x1 + 4) {
+            nx1 = ix1 + dx;
+            nx2 = ix2 + dx;
+          } else if (ix1 <= stretchInitBounds.x1 + 3) {
+            nx1 = Math.min(ix2 - 1, ix1 + dx);
+          }
+        } else if (activeStretchEdge === 'n') {
+          if (iy1 >= stretchInitBounds.y2 - 4) {
+            ny1 = iy1 + dy;
+            ny2 = iy2 + dy;
+          } else if (iy2 >= stretchInitBounds.y2 - 3) {
+            ny2 = Math.max(iy1 + 1, iy2 + dy);
+          }
+        } else if (activeStretchEdge === 's') {
+          if (iy2 <= stretchInitBounds.y1 + 4) {
+            ny1 = iy1 + dy;
+            ny2 = iy2 + dy;
+          } else if (iy1 <= stretchInitBounds.y1 + 3) {
+            ny1 = Math.min(iy2 - 1, iy1 + dy);
+          }
+        }
+        return { ...b, x1: nx1, y1: ny1, x2: nx2, y2: ny2 };
+      });
+      onUpdateBoxes(stretched);
+
+      if (moveAssocLabelIds.size > 0) {
+        const stretchedLabels = moveInitialLabels.map((l) => {
+          if (!moveAssocLabelIds.has(l.id)) return l;
+          if (activeStretchEdge === 'e' && l.x >= stretchInitBounds.x2 - 4) {
+            return { ...l, x: l.x + dx };
+          }
+          if (activeStretchEdge === 'w' && l.x <= stretchInitBounds.x1 + 4) {
+            return { ...l, x: l.x + dx };
+          }
+          if (activeStretchEdge === 'n' && l.y >= stretchInitBounds.y2 - 4) {
+            return { ...l, y: l.y + dy };
+          }
+          if (activeStretchEdge === 's' && l.y <= stretchInitBounds.y1 + 4) {
+            return { ...l, y: l.y + dy };
+          }
+          return l;
+        });
+        onUpdateLabels(stretchedLabels);
+      }
+      return;
+    }
+
+    if (selectedBoxIds.length === 1 && selectedInstanceIds.length === 0 && !moveStartLambda) {
+      setHoveredResizeHandle(hitTestResizeHandle(e.clientX, e.clientY));
+      if (hoveredStretchEdge) setHoveredStretchEdge(null);
+    } else if (
+      selectedBoxIds.length >= 2 &&
+      selectedInstanceIds.length === 0 &&
+      selectedGroupIds.length === 0 &&
+      !moveStartLambda
+    ) {
+      setHoveredStretchEdge(hitTestMultiStretchHandle(e.clientX, e.clientY));
+      if (hoveredResizeHandle) setHoveredResizeHandle(null);
+    } else {
+      if (hoveredResizeHandle) setHoveredResizeHandle(null);
+      if (hoveredStretchEdge) setHoveredStretchEdge(null);
+    }
+
+    if (
+      activeTool === 'select' &&
+      moveStartLambda &&
+      (dragMoveTargetRef.current.boxIds.size > 0 ||
+        dragMoveTargetRef.current.instIds.size > 0 ||
+        selectedBoxIds.length > 0 ||
+        selectedInstanceIds.length > 0)
+    ) {
+      const dx = pt.x - moveStartLambda.x;
+      const dy = pt.y - moveStartLambda.y;
+      if (dx === 0 && dy === 0 && !dragPreviewDelta) return;
+      setCycleOnMouseUpId(null);
+
+      const moveBoxSet =
+        dragMoveTargetRef.current.boxIds.size > 0
+          ? dragMoveTargetRef.current.boxIds
+          : new Set(selectedBoxIds);
+      const moveInstSet =
+        dragMoveTargetRef.current.instIds.size > 0
+          ? dragMoveTargetRef.current.instIds
+          : new Set(selectedInstanceIds);
+
+      // For large multi-unit circuits (> 40 items, e.g. 4-Bit ALU / 16-Pad SoC),
+      // render a 120 FPS CAD ghost wireframe preview during drag and apply ONCE on mouseUp!
+      if (moveBoxSet.size + moveInstSet.size > 40) {
+        setDragPreviewDelta({ dx, dy });
+        return;
+      }
+
+      if (moveBoxSet.size > 0) {
+        const moved = moveInitialBoxes.map((b) =>
+          moveBoxSet.has(b.id)
+            ? { ...b, x1: b.x1 + dx, x2: b.x2 + dx, y1: b.y1 + dy, y2: b.y2 + dy }
+            : b
+        );
+        onUpdateBoxes(moved);
+        setSmartGuides(computeSmartGuides(moved, Array.from(moveBoxSet), visibleLayers));
+      }
+
+      if (moveInstSet.size > 0) {
+        const liveInstUpdater = onUpdateInstancesLive ?? onUpdateInstances;
+        if (liveInstUpdater) {
+          const movedInsts = moveInitialInstances.map((inst) =>
+            moveInstSet.has(inst.id) ? { ...inst, x: inst.x + dx, y: inst.y + dy } : inst
+          );
+          liveInstUpdater(movedInsts);
+        }
+      }
+
+      if (moveAssocLabelIds.size > 0) {
+        const movedLabels = moveInitialLabels.map((l) =>
+          moveAssocLabelIds.has(l.id) ? { ...l, x: l.x + dx, y: l.y + dy } : l
+        );
+        onUpdateLabels(movedLabels);
+      }
+
+      return;
+    }
+
+    if (
+      activeTool === 'select' &&
+      mouseDownPoint &&
+      !anchorPoint &&
+      (e.buttons & 1) === 1 &&
+      (Math.abs(pt.x - mouseDownPoint.x) >= 1 || Math.abs(pt.y - mouseDownPoint.y) >= 1)
+    ) {
+      setAnchorPoint(mouseDownPoint);
+    }
+
+    if (anchorPoint && activeTool === 'ruler') {
+      setRulerRect({ x1: anchorPoint.x, y1: anchorPoint.y, x2: pt.x, y2: pt.y });
+    }
+  };
+
+  const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (isPanning) {
+      setIsPanning(false);
+      return;
+    }
+
+    if (placingCell) {
+      return;
+    }
+
+    if (draggingCutHandle) {
+      setDraggingCutHandle(null);
+      return;
+    }
+
+    if (draggingLabelId) {
+      const changed =
+        moveInitialLabels.length === labels.length &&
+        moveInitialLabels.some(
+          (initL, idx) => initL.x !== labels[idx].x || initL.y !== labels[idx].y
+        );
+      if (changed) {
+        onCommitBoxesMove(boxes, boxes, moveInitialLabels, labels);
+      }
+      setDraggingLabelId(null);
+      setMoveStartLambda(null);
+      setMoveInitialLabels([]);
+      setMoveInitialBoxes([]);
+      return;
+    }
+
+    if (activeResizeHandle) {
+      const changed =
+        moveInitialBoxes.length === boxes.length &&
+        moveInitialBoxes.some((initB, idx) => {
+          const curB = boxes[idx];
+          return (
+            initB.x1 !== curB.x1 ||
+            initB.y1 !== curB.y1 ||
+            initB.x2 !== curB.x2 ||
+            initB.y2 !== curB.y2
+          );
+        });
+      if (changed) {
+        onCommitBoxesMove(moveInitialBoxes, boxes);
+      }
+      setActiveResizeHandle(null);
+      setMoveStartLambda(null);
+      setMoveInitialBoxes([]);
+      setMoveInitialLabels([]);
+      setSmartGuides([]);
+      return;
+    }
+
+    if (activeStretchEdge) {
+      const boxChanged =
+        moveInitialBoxes.length === boxes.length &&
+        moveInitialBoxes.some((initB, idx) => {
+          const curB = boxes[idx];
+          return (
+            initB.x1 !== curB.x1 ||
+            initB.y1 !== curB.y1 ||
+            initB.x2 !== curB.x2 ||
+            initB.y2 !== curB.y2
+          );
+        });
+      const lblChanged =
+        moveInitialLabels.length === labels.length &&
+        moveInitialLabels.some(
+          (initL, idx) => initL.x !== labels[idx].x || initL.y !== labels[idx].y
+        );
+      if (boxChanged || lblChanged) {
+        onCommitBoxesMove(
+          moveInitialBoxes,
+          boxes,
+          moveInitialLabels,
+          labels
+        );
+        showToast(
+          lang === 'en'
+            ? `Stretched ${selectedBoxIds.length} shapes (Edge Stretch)`
+            : `${selectedBoxIds.length} şekil kenardan esnetildi`
+        );
+      }
+      setActiveStretchEdge(null);
+      setStretchInitBounds(null);
+      setMoveStartLambda(null);
+      setMoveInitialBoxes([]);
+      setMoveInitialLabels([]);
+      setMoveAssocLabelIds(new Set());
+      return;
+    }
+
+    if (moveStartLambda) {
+      if (dragPreviewDelta && (dragPreviewDelta.dx !== 0 || dragPreviewDelta.dy !== 0)) {
+        const { dx, dy } = dragPreviewDelta;
+        const moveBoxSet =
+          dragMoveTargetRef.current.boxIds.size > 0
+            ? dragMoveTargetRef.current.boxIds
+            : new Set(selectedBoxIds);
+        const moveInstSet =
+          dragMoveTargetRef.current.instIds.size > 0
+            ? dragMoveTargetRef.current.instIds
+            : new Set(selectedInstanceIds);
+
+        const finalBoxes =
+          moveBoxSet.size > 0
+            ? moveInitialBoxes.map((b) =>
+                moveBoxSet.has(b.id)
+                  ? { ...b, x1: b.x1 + dx, x2: b.x2 + dx, y1: b.y1 + dy, y2: b.y2 + dy }
+                  : b
+              )
+            : moveInitialBoxes;
+        const finalInsts =
+          moveInstSet.size > 0
+            ? moveInitialInstances.map((inst) =>
+                moveInstSet.has(inst.id) ? { ...inst, x: inst.x + dx, y: inst.y + dy } : inst
+              )
+            : moveInitialInstances;
+        const finalLabels =
+          moveAssocLabelIds.size > 0
+            ? moveInitialLabels.map((l) =>
+                moveAssocLabelIds.has(l.id) ? { ...l, x: l.x + dx, y: l.y + dy } : l
+              )
+            : moveInitialLabels;
+
+        onCommitBoxesMove(
+          moveInitialBoxes,
+          finalBoxes,
+          moveAssocLabelIds.size > 0 ? moveInitialLabels : undefined,
+          moveAssocLabelIds.size > 0 ? finalLabels : undefined,
+          moveInstSet.size > 0 ? moveInitialInstances : undefined,
+          moveInstSet.size > 0 ? finalInsts : undefined
+        );
+        setDragPreviewDelta(null);
+      } else {
+        setDragPreviewDelta(null);
+        const boxChanged =
+          moveInitialBoxes.length === boxes.length &&
+          moveInitialBoxes.some((initB, idx) => {
+            const curB = boxes[idx];
+            return (
+              initB.x1 !== curB.x1 ||
+              initB.y1 !== curB.y1 ||
+              initB.x2 !== curB.x2 ||
+              initB.y2 !== curB.y2
+            );
+          });
+        const instChanged =
+          moveInitialInstances.length === instances.length &&
+          moveInitialInstances.some((initI, idx) => {
+            const curI = instances[idx];
+            return initI.x !== curI.x || initI.y !== curI.y;
+          });
+        const lblChanged =
+          moveInitialLabels.length === labels.length &&
+          moveInitialLabels.some(
+            (initL, idx) => initL.x !== labels[idx].x || initL.y !== labels[idx].y
+          );
+        if (boxChanged || instChanged || lblChanged) {
+          onCommitBoxesMove(
+            moveInitialBoxes,
+            boxes,
+            lblChanged || moveAssocLabelIds.size > 0 ? moveInitialLabels : undefined,
+            lblChanged || moveAssocLabelIds.size > 0 ? labels : undefined,
+            instChanged ? moveInitialInstances : undefined,
+            instChanged ? instances : undefined
+          );
+        } else if (cycleOnMouseUpId) {
+          setSelectedBoxIds([cycleOnMouseUpId]);
+        }
+      }
+      dragMoveTargetRef.current = { boxIds: new Set(), instIds: new Set() };
+      setCycleOnMouseUpId(null);
+      setMoveStartLambda(null);
+      setMoveInitialBoxes([]);
+      setMoveInitialInstances([]);
+      setMoveInitialLabels([]);
+      setMoveAssocLabelIds(new Set());
+      setSmartGuides([]);
+      return;
+    }
+
+    // In Select mode, releasing the mouse button always finishes any drag-marquee or clears empty-space click
+    if (activeTool === 'select') {
+      if (anchorPoint && mouseDownPoint) {
+        const pt = screenToLambda(e.clientX, e.clientY, true);
+        finalizeBoxDecision(anchorPoint, pt);
+      }
+      setAnchorPoint(null);
+      setMouseDownPoint(null);
+      return;
+    }
+
+    // If user single-clicked in Erase mode on a point without dragging, erase top-priority box under point
+    if (e.button === 0 && activeTool === 'erase' && mouseDownPoint) {
+      const pt = screenToLambda(e.clientX, e.clientY, true);
+      if (pt.x === mouseDownPoint.x && pt.y === mouseDownPoint.y) {
+        const rawPt = screenToLambda(e.clientX, e.clientY, false);
+        const hitBoxes = getHitBoxesAtPoint(rawPt);
+        if (hitBoxes.length > 0) {
+          onDeleteBoxIds([hitBoxes[0].id]);
+          setAnchorPoint(null);
+          setMouseDownPoint(null);
+          return;
+        }
+      }
+    }
+
+    // If the user DID hold Left-Click and dragged to a distant corner, complete on release;
+    // otherwise keep anchorPoint active so they can move the mouse freely and Left-Click to decide the box!
+    if (e.button === 0 && anchorPoint && mouseDownPoint) {
+      const pt = screenToLambda(e.clientX, e.clientY, true);
+      if (Math.abs(pt.x - mouseDownPoint.x) >= 1 && Math.abs(pt.y - mouseDownPoint.y) >= 1) {
+        finalizeBoxDecision(anchorPoint, pt);
+      }
+      setMouseDownPoint(null);
+    }
+  };
+
+  // Ensure releasing mouse over floating toolbars/sidebars or outside canvas always commits any active drag cleanly
+  const handleMouseUpRef = useRef(handleMouseUp);
+  handleMouseUpRef.current = handleMouseUp;
+  useEffect(() => {
+    const hasActiveDrag =
+      isPanning ||
+      Boolean(moveStartLambda) ||
+      Boolean(activeResizeHandle) ||
+      Boolean(activeStretchEdge) ||
+      Boolean(draggingLabelId) ||
+      Boolean(draggingCutHandle);
+    if (!hasActiveDrag) return;
+    const onWindowMouseUp = (ev: MouseEvent) => {
+      if (ev.target === canvasRef.current) return;
+      handleMouseUpRef.current(ev as unknown as React.MouseEvent<HTMLCanvasElement>);
+    };
+    window.addEventListener('mouseup', onWindowMouseUp);
+    return () => window.removeEventListener('mouseup', onWindowMouseUp);
+  }, [
+    isPanning,
+    moveStartLambda,
+    activeResizeHandle,
+    activeStretchEdge,
+    draggingLabelId,
+    draggingCutHandle,
+  ]);
+
+  const handleWheelNative = useCallback(
+    (e: WheelEvent) => {
+      e.preventDefault();
+
+      // Interactive gesture: Shift + Scroll widens/narrows wire width live!
+      if (e.shiftKey && activeTool === 'wire') {
+        const minW = Math.max(2, tech.layers[wireLayer]?.minWidthLambda || 3);
+        const dir = e.deltaY < 0 ? 1 : -1;
+        const step = wireWidthStepFor(dir < 0 ? Math.max(minW, wireWidthLambda - 1) : wireWidthLambda);
+        const nextW = Math.max(minW, Math.min(MAX_WIRE_WIDTH_LAMBDA, wireWidthLambda + dir * step));
+        setWireWidthOverride(nextW);
+        showToast(
+          lang === 'en'
+            ? `Wire Width: ${nextW}λ (${(nextW * tech.lambdaUm).toFixed(2)} µm)`
+            : `Hat Genişliği: ${nextW}λ (${(nextW * tech.lambdaUm).toFixed(2)} µm)`
+        );
+        return;
+      }
+      if (e.shiftKey && activeTool === 'select' && selectedBoxIds.length > 0) {
+        const dir = e.deltaY < 0 ? 1 : -1;
+        handleResizeSelectedWireWidth(dir, false);
+        return;
+      }
+
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const mouseX = e.clientX - rect.left;
+      const mouseY = e.clientY - rect.top;
+
+      const lx = (mouseX - pan.x) / zoom;
+      const ly = (pan.y - mouseY) / zoom;
+
+      const factor = e.deltaY < 0 ? 1.15 : 0.87;
+      const rawNext = zoom * factor;
+      const nextZoom = Math.max(
+        0.2,
+        Math.min(60, rawNext >= 1 ? Number(rawNext.toFixed(2)) : Number(rawNext.toFixed(3)))
+      );
+
+      setZoom(nextZoom);
+      setPan({
+        x: mouseX - lx * nextZoom,
+        y: mouseY + ly * nextZoom,
+      });
+    },
+    [
+      pan.x,
+      pan.y,
+      zoom,
+      activeTool,
+      wireLayer,
+      wireWidthLambda,
+      tech.layers,
+      tech.lambdaUm,
+      selectedBoxIds.length,
+      handleResizeSelectedWireWidth,
+      showToast,
+      lang,
+    ]
+  );
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    canvas.addEventListener('wheel', handleWheelNative, { passive: false });
+    return () => canvas.removeEventListener('wheel', handleWheelNative);
+  }, [handleWheelNative]);
+
+  const activeHandleForCursor =
+    activeResizeHandle || hoveredResizeHandle || activeStretchEdge || hoveredStretchEdge;
+  const resizeCursorClass =
+    activeHandleForCursor === 'nw' || activeHandleForCursor === 'se'
+      ? 'cursor-nwse-resize'
+      : activeHandleForCursor === 'ne' || activeHandleForCursor === 'sw'
+      ? 'cursor-nesw-resize'
+      : activeHandleForCursor === 'n' || activeHandleForCursor === 's'
+      ? 'cursor-ns-resize'
+      : activeHandleForCursor === 'e' || activeHandleForCursor === 'w'
+      ? 'cursor-ew-resize'
+      : null;
+
+  const selectedBox =
+    selectedBoxIds.length === 1 && selectedInstanceIds.length === 0
+      ? boxes.find((b) => b.id === selectedBoxIds[0]) || null
+      : null;
+
+  const intersectingSameLayerIds =
+    selectedBoxIds.length > 0
+      ? findIntersectingSameLayerBoxIds(boxes, selectedBoxIds)
+      : [];
+
+  const updateSelectedBoxGeometry = (
+    updater: (b: { x1: number; y1: number; x2: number; y2: number; layer: LayerId }) => {
+      x1: number;
+      y1: number;
+      x2: number;
+      y2: number;
+      layer: LayerId;
+    }
+  ) => {
+    if (!selectedBox) return;
+    const norm = {
+      x1: Math.min(selectedBox.x1, selectedBox.x2),
+      y1: Math.min(selectedBox.y1, selectedBox.y2),
+      x2: Math.max(selectedBox.x1, selectedBox.x2),
+      y2: Math.max(selectedBox.y1, selectedBox.y2),
+      layer: selectedBox.layer,
+    };
+    const next = updater(norm);
+    const updatedBoxes = boxes.map((b) =>
+      b.id === selectedBox.id
+        ? {
+            ...b,
+            layer: next.layer,
+            x1: Math.min(next.x1, next.x2),
+            y1: Math.min(next.y1, next.y2),
+            x2: Math.max(next.x1 + 1, Math.max(next.x1, next.x2)),
+            y2: Math.max(next.y1 + 1, Math.max(next.y1, next.y2)),
+          }
+        : b
+    );
+    onCommitBoxesMove(boxes, updatedBoxes);
+  };
+
+  const validOverlappingBoxes = overlappingBoxIds
+    .map((id) => boxes.find((b) => b.id === id))
+    .filter((b): b is LayoutBox => Boolean(b));
+
+  const layoutDieBounds = useMemo(() => computeBoxesBounds(boxes), [boxes]);
+  const diePhysicalW = layoutDieBounds
+    ? ((layoutDieBounds.x2 - layoutDieBounds.x1) * tech.lambdaUm).toFixed(2)
+    : '0.00';
+  const diePhysicalH = layoutDieBounds
+    ? ((layoutDieBounds.y2 - layoutDieBounds.y1) * tech.lambdaUm).toFixed(2)
+    : '0.00';
+  const lambdaNm = Math.round(tech.lambdaUm * 1000);
+  const minGateNm = Math.round(tech.layers.poly.minWidthLambda * tech.lambdaUm * 1000);
+  const activeVdd = vddVoltage ?? tech.defaultVdd ?? 1.8;
+
+  return (
+    <div className="relative flex-1 h-full overflow-hidden bg-slate-950 select-none">
+      <canvas
+        ref={canvasRef}
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onMouseUp={handleMouseUp}
+        onDoubleClick={(e) => {
+          if (activeTool === 'wire' && wireAnchor) {
+            setWireAnchor(null);
+            return;
+          }
+          // Double-click ANY hierarchical instance -> Hierarchical Edit-in-Place!
+          if (onEnterEditInPlace && instances.length > 0) {
+            const rawPt = screenToLambda(e.clientX, e.clientY, false);
+            const hitInst = getHitInstanceAtPoint(rawPt);
+            if (hitInst) {
+              const tile = findClickedArrayTile(hitInst, rawPt, cellLibrary);
+              onEnterEditInPlace(hitInst, tile.col, tile.row);
+              return;
+            }
+          }
+          if (selectedBoxIds.length > 0) {
+            handleSelectIntersectingSameLayer();
+          }
+        }}
+        onContextMenu={(e) => e.preventDefault()}
+        className={`w-full h-full block ${
+          isPanning
+            ? 'cursor-grabbing'
+            : resizeCursorClass
+            ? resizeCursorClass
+            : activeTool === 'draw' || activeTool === 'wire' || activeTool === 'ruler' || activeTool === 'cut'
+            ? 'cursor-crosshair'
+            : activeTool === 'probe'
+            ? 'cursor-pointer'
+            : 'cursor-default'
+        }`}
+      />
+
+      {/* Top-Left Placement Bar, Active PDK Physical Scale HUD, or Studio Instruction Pill */}
+      {placingCell ? (
+        <div className="absolute top-3 left-3 flex items-center gap-2 bg-cyan-950/95 border border-cyan-400/80 rounded-xl px-3 py-1.5 shadow-2xl text-xs text-cyan-100 backdrop-blur-md z-20 flex-wrap">
+          <span className="inline-block w-2.5 h-2.5 rounded-full bg-cyan-400 animate-pulse" />
+          <span className="font-bold text-cyan-200">
+            {lang === 'en' ? `Placing: ${placingCell.name}` : `Yerleştiriliyor: ${placingCell.name}`}
+          </span>
+          <span className="text-cyan-300/90 hidden xl:inline">
+            {lang === 'en'
+              ? '• Left-Click: Place (Shift+Click: Multi) • Right-Click/Esc: Done'
+              : '• Sol-Tık: Yerleştir (Shift+Tık: Çoklu) • Sağ-Tık/Esc: Bitir'}
+          </span>
+          <div className="flex items-center gap-1 ml-1">
+            <button
+              onClick={() => setPlaceTransform((t) => ({ ...t, flipX: !t.flipX }))}
+              className="px-2 py-0.5 rounded bg-cyan-900 hover:bg-cyan-800 border border-cyan-500/50 text-[11px] font-semibold flex items-center gap-1"
+              title={lang === 'en' ? 'Flip Horizontal (H)' : 'Yatay Aynala (H)'}
+            >
+              <FlipHorizontal2 className="w-3.5 h-3.5" />
+              <span>H</span>
+            </button>
+            <button
+              onClick={() => setPlaceTransform((t) => ({ ...t, flipY: !t.flipY }))}
+              className="px-2 py-0.5 rounded bg-cyan-900 hover:bg-cyan-800 border border-cyan-500/50 text-[11px] font-semibold flex items-center gap-1"
+              title={lang === 'en' ? 'Flip Vertical (V)' : 'Dikey Aynala (V)'}
+            >
+              <FlipVertical2 className="w-3.5 h-3.5" />
+              <span>V</span>
+            </button>
+            <button
+              onClick={() =>
+                setPlaceTransform((t) => ({
+                  ...t,
+                  rot90: ((t.rot90 + 1) % 4) as 0 | 1 | 2 | 3,
+                }))
+              }
+              className="px-2 py-0.5 rounded bg-cyan-900 hover:bg-cyan-800 border border-cyan-500/50 text-[11px] font-semibold flex items-center gap-1"
+              title={lang === 'en' ? 'Rotate 90° CW (R)' : '90° Döndür (R)'}
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+              <span>R</span>
+            </button>
+            <button
+              onClick={onCancelPlaceCell}
+              className="px-2 py-0.5 rounded bg-rose-600/90 hover:bg-rose-500 text-white text-[11px] font-bold ml-1"
+            >
+              {lang === 'en' ? 'Done (Esc)' : 'Bitir (Esc)'}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="absolute top-3 left-3 right-3 flex flex-col items-start gap-1.5 z-10 pointer-events-none">
+          {/* Hierarchical Edit-in-Place Breadcrumb Banner! */}
+          {editStack.length > 0 && (
+            <div className="pointer-events-auto max-w-[calc(100%-300px)] flex items-center gap-2 bg-cyan-950/95 border-2 border-cyan-400 rounded-xl px-2.5 py-1.5 shadow-2xl text-xs text-cyan-100 backdrop-blur-md">
+              <Layers className="w-4 h-4 text-cyan-300 shrink-0 animate-pulse" />
+              <div
+                className="flex items-center gap-1 font-mono font-bold min-w-0 truncate"
+                title={`TOP › ${editStack.map((fr) => `${fr.instanceName} (${fr.cellName})`).join(' › ')}`}
+              >
+                <span className="text-slate-400 shrink-0">TOP</span>
+                {editStack.map((fr, idx) => (
+                  <React.Fragment key={fr.instanceId + idx}>
+                    <span className="text-cyan-500 shrink-0">›</span>
+                    <span className={`truncate ${idx === editStack.length - 1 ? 'text-white' : 'text-cyan-300'}`}>
+                      {fr.instanceName} ({fr.cellName})
+                    </span>
+                  </React.Fragment>
+                ))}
+              </div>
+              {liveMasterInstanceCount > 1 && (
+                <span className="shrink-0 px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 text-[10px] font-bold whitespace-nowrap">
+                  {liveMasterInstanceCount}{' '}
+                  {lang === 'en' ? 'live' : 'canlı'}
+                </span>
+              )}
+              <button
+                onClick={() => onPopEditInPlace?.()}
+                className="shrink-0 ml-0.5 flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-bold text-[11px] shadow transition whitespace-nowrap"
+                title={
+                  lang === 'en'
+                    ? 'Save & Pop Up one hierarchy level (Shift+X)'
+                    : 'Kaydet ve bir üst hiyerarşi katına çık (Shift+X)'
+                }
+              >
+                <CornerLeftUp className="w-3.5 h-3.5 shrink-0" />
+                <span>{lang === 'en' ? 'Pop Up (Shift+X)' : 'Üste Çık (Shift+X)'}</span>
+              </button>
+            </div>
+          )}
+
+          {/* Live Physical PDK & Die Footprint HUD Pill (compact so it never overlaps top-right zoom controls) */}
+          <button
+            type="button"
+            onClick={() => onOpenTechModal?.()}
+            className="pointer-events-auto flex items-center gap-1.5 bg-slate-900/90 hover:bg-slate-800/95 border border-sky-500/35 rounded-lg px-2 py-1 shadow-lg text-[11px] text-slate-200 backdrop-blur-sm transition max-w-[195px] 2xl:max-w-[350px] overflow-hidden"
+            title={
+              lang === 'en'
+                ? `${tech.name} • 1λ=${lambdaNm}nm • Lmin=${minGateNm}nm • VDD=${activeVdd}V${layoutDieBounds ? ` • Die: ${diePhysicalW}×${diePhysicalH}µm` : ''} — click to edit Tech/DRC`
+                : `${tech.name} • 1λ=${lambdaNm}nm • Lmin=${minGateNm}nm • VDD=${activeVdd}V${layoutDieBounds ? ` • Alan: ${diePhysicalW}×${diePhysicalH}µm` : ''} — Teknoloji/DRC için tıklayın`
+            }
+          >
+            <span className="inline-block w-2 h-2 rounded-full bg-sky-400 shrink-0" />
+            <span className="font-bold text-sky-300 truncate max-w-[95px] 2xl:max-w-[130px]">{tech.name}</span>
+            <span className="text-slate-600 shrink-0">·</span>
+            <span className="font-mono text-slate-300 whitespace-nowrap shrink-0">
+              1λ={lambdaNm}nm
+            </span>
+            <span className="font-mono text-emerald-300 whitespace-nowrap shrink-0 hidden 2xl:inline">
+              {activeVdd}V
+            </span>
+            {layoutDieBounds && (
+              <>
+                <span className="text-slate-600 shrink-0 hidden 2xl:inline">·</span>
+                <span className="font-mono text-slate-300 whitespace-nowrap shrink-0 hidden 2xl:inline">
+                  {diePhysicalW}×{diePhysicalH}µm
+                </span>
+              </>
+            )}
+          </button>
+
+          {/* Live Interactive Wire Routing & Auto-Via HUD Bar */}
+          {activeTool === 'wire' && (
+            <div className="pointer-events-auto flex items-center gap-1.5 bg-indigo-950/95 border border-indigo-400/70 rounded-xl px-2.5 py-1.5 shadow-2xl text-[11px] text-indigo-100 backdrop-blur-md flex-wrap">
+              <span
+                className="w-3 h-3 rounded-sm border border-white/50 shrink-0"
+                style={{ backgroundColor: tech.layers[wireLayer]?.color }}
+              />
+              <span className="font-bold text-white">
+                {lang === 'en' ? 'Wire:' : 'Yol:'} {wireLayer.toUpperCase()}
+              </span>
+              <span className="text-indigo-400">|</span>
+              <span className="text-indigo-200 font-mono">W:</span>
+              <button
+                onClick={() => {
+                  const minW = Math.max(2, tech.layers[wireLayer]?.minWidthLambda || 3);
+                  const step = wireWidthStepFor(Math.max(minW, wireWidthLambda - 1));
+                  setWireWidthOverride(Math.max(minW, wireWidthLambda - step));
+                }}
+                className="px-1.5 py-0.5 rounded bg-indigo-900 hover:bg-indigo-800 font-bold"
+                title={lang === 'en' ? 'Narrow wire ([ or Shift+Scroll)' : 'Hattı daralt ([ veya Shift+Tekerlek)'}
+              >
+                -
+              </button>
+              <span
+                className="font-mono text-amber-300 font-bold whitespace-nowrap"
+                title={
+                  lang === 'en'
+                    ? `Current width: ${wireWidthLambda}λ = ${(wireWidthLambda * tech.lambdaUm).toFixed(2)} µm (EM Imax ≈ ${(wireWidthLambda * tech.lambdaUm * 1.1).toFixed(1)} mA) — Shift+Scroll or [ / ] to resize`
+                    : `Genişlik: ${wireWidthLambda}λ = ${(wireWidthLambda * tech.lambdaUm).toFixed(2)} µm (EM Imax ≈ ${(wireWidthLambda * tech.lambdaUm * 1.1).toFixed(1)} mA) — Shift+Tekerlek veya [ / ]`
+                }
+              >
+                {wireWidthLambda}λ ({(wireWidthLambda * tech.lambdaUm).toFixed(2)}µm)
+              </span>
+              <button
+                onClick={() => {
+                  const step = wireWidthStepFor(wireWidthLambda);
+                  setWireWidthOverride(Math.min(MAX_WIRE_WIDTH_LAMBDA, wireWidthLambda + step));
+                }}
+                className="px-1.5 py-0.5 rounded bg-indigo-900 hover:bg-indigo-800 font-bold"
+                title={lang === 'en' ? 'Widen wire (] or Shift+Scroll)' : 'Hattı genişlet (] veya Shift+Tekerlek)'}
+              >
+                +
+              </button>
+              {/* Quick Wire Width Presets (Min / 2x / 4x / Power Rail) */}
+              {(() => {
+                const minW = Math.max(2, tech.layers[wireLayer]?.minWidthLambda || 3);
+                const presets = [
+                  { label: 'Min', w: minW },
+                  { label: '2×', w: minW * 2 },
+                  { label: '4×', w: minW * 4 },
+                  { label: 'Rail', w: Math.max(12, minW * 5) },
+                ];
+                return (
+                  <div className="hidden xl:flex items-center gap-0.5">
+                    {presets.map((pr) => (
+                      <button
+                        key={pr.label}
+                        onClick={() => setWireWidthOverride(Math.min(MAX_WIRE_WIDTH_LAMBDA, pr.w))}
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-mono transition ${
+                          wireWidthLambda === pr.w
+                            ? 'bg-amber-500 text-slate-950 font-extrabold'
+                            : 'bg-indigo-900/80 hover:bg-indigo-800 text-indigo-200'
+                        }`}
+                        title={`${pr.label} = ${pr.w}λ (${(pr.w * tech.lambdaUm).toFixed(2)} µm)`}
+                      >
+                        {pr.label}
+                      </button>
+                    ))}
+                  </div>
+                );
+              })()}
+              <span className="hidden 2xl:inline px-1.5 py-0.5 rounded bg-indigo-950/90 border border-indigo-700/70 text-[9.5px] font-mono text-indigo-300">
+                Shift+Scroll
+              </span>
+              <span className="text-indigo-400">|</span>
+              <button
+                onClick={() => handleWireStepDelta(-1)}
+                disabled={availableRoutableLayers.indexOf(wireLayer) <= 0}
+                className="flex items-center gap-0.5 px-2 py-0.5 rounded bg-slate-900 hover:bg-indigo-800 disabled:opacity-35 border border-indigo-500/50 font-semibold"
+                title={
+                  lang === 'en'
+                    ? 'Drop Auto-Via and step DOWN one routing layer (PageDown)'
+                    : 'Otomatik Via bırak ve bir alt metal/poly katmanına in (PageDown)'
+                }
+              >
+                <ArrowDown className="w-3 h-3 text-sky-300" />
+                <span>{lang === 'en' ? 'Via Down' : 'Via İn'}</span>
+                <kbd className="ml-0.5 px-1 py-0 rounded bg-indigo-950/90 border border-indigo-600/50 text-[9px] font-mono text-sky-300">
+                  PgDn
+                </kbd>
+              </button>
+              <button
+                onClick={() => handleWireStepDelta(1)}
+                disabled={
+                  wireLayer !== 'ndiff' &&
+                  wireLayer !== 'pdiff' &&
+                  availableRoutableLayers.indexOf(wireLayer) >=
+                    availableRoutableLayers.length - 1
+                }
+                className="flex items-center gap-0.5 px-2 py-0.5 rounded bg-slate-900 hover:bg-indigo-800 disabled:opacity-35 border border-indigo-500/50 font-semibold"
+                title={
+                  lang === 'en'
+                    ? 'Drop Auto-Via and step UP one routing layer (PageUp)'
+                    : 'Otomatik Via bırak ve bir üst metal katmanına çık (PageUp)'
+                }
+              >
+                <ArrowUp className="w-3 h-3 text-emerald-300" />
+                <span>
+                  {wireLayer === 'ndiff' || wireLayer === 'pdiff'
+                    ? 'Contact → M1'
+                    : lang === 'en'
+                    ? 'Via Up'
+                    : 'Via Çık'}
+                </span>
+                <kbd className="ml-0.5 px-1 py-0 rounded bg-indigo-950/90 border border-indigo-600/50 text-[9px] font-mono text-emerald-300">
+                  PgUp
+                </kbd>
+              </button>
+              <button
+                onClick={() => setWireBendMode((m) => (m === 'hv' ? 'vh' : 'hv'))}
+                className="px-2 py-0.5 rounded bg-slate-900 hover:bg-indigo-800 border border-indigo-500/40 font-mono"
+                title={lang === 'en' ? 'Flip Manhattan corner (Space)' : 'Köşe yönünü çevir (Space)'}
+              >
+                {wireBendMode === 'hv' ? 'H→V' : 'V→H'}
+              </button>
+              <button
+                onClick={() => setWireAutoPick((v) => !v)}
+                className={`px-2 py-0.5 rounded border font-semibold transition ${
+                  wireAutoPick
+                    ? 'bg-emerald-500/20 border-emerald-400/70 text-emerald-200'
+                    : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
+                }`}
+                title={
+                  lang === 'en'
+                    ? 'Smart Wire Continue Mode: click any existing metal/poly/diff shape (or press W while selected) to auto-adopt its layer, width & centerline'
+                    : 'Akıllı Yol Devam Modu: mevcut bir metal/poly/difüzyona tıklayınca (veya seçiliyken W tuşuna basınca) katman, genişlik ve merkez eksenini otomatik alıp devam eder'
+                }
+              >
+                {lang === 'en'
+                  ? `Continue: ${wireAutoPick ? 'ON' : 'OFF'}`
+                  : `Devam: ${wireAutoPick ? 'AÇIK' : 'KAPALI'}`}
+              </button>
+              {wireAnchor && (
+                <button
+                  onClick={() => setWireAnchor(null)}
+                  className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold"
+                >
+                  {lang === 'en' ? 'Finish' : 'Bitir'}
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Live Selected Wire Width Bar (Widen / Narrow already-drawn lines with -, +, [, ], Shift+Scroll!) */}
+          {activeTool === 'select' && selectedBoxIds.length > 0 && (() => {
+            const firstBox = boxes.find((b) => b.id === selectedBoxIds[0]);
+            if (!firstBox) return null;
+            const bw = Math.abs(firstBox.x2 - firstBox.x1);
+            const bh = Math.abs(firstBox.y2 - firstBox.y1);
+            const curW = Math.round(Math.min(bw, bh));
+            const minW = Math.max(2, tech.layers[firstBox.layer]?.minWidthLambda || 3);
+            return (
+              <div className="pointer-events-auto flex items-center gap-1.5 bg-slate-900/95 border border-sky-500/60 rounded-xl px-2.5 py-1 shadow-xl text-[11px] text-slate-100 backdrop-blur-md">
+                <span
+                  className="w-2.5 h-2.5 rounded-sm border border-white/40 shrink-0"
+                  style={{ backgroundColor: tech.layers[firstBox.layer]?.color }}
+                />
+                <span className="font-bold text-sky-300">
+                  {lang === 'en' ? 'Width:' : 'Genişlik:'}
+                </span>
+                <button
+                  onClick={() => handleResizeSelectedWireWidth(-1, false)}
+                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 font-bold"
+                  title={lang === 'en' ? 'Narrow selected line ([ or Shift+Scroll)' : 'Seçili hattı daralt ([ veya Shift+Tekerlek)'}
+                >
+                  −
+                </button>
+                <span className="font-mono text-amber-300 font-bold">
+                  {curW}λ ({(curW * tech.lambdaUm).toFixed(2)}µm)
+                </span>
+                <button
+                  onClick={() => handleResizeSelectedWireWidth(1, false)}
+                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 font-bold"
+                  title={lang === 'en' ? 'Widen selected line (] or Shift+Scroll)' : 'Seçili hattı genişlet (] veya Shift+Tekerlek)'}
+                >
+                  +
+                </button>
+                <button
+                  onClick={() => handleResizeSelectedWireWidth(minW, true)}
+                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[10px] font-mono text-slate-300"
+                >
+                  Min
+                </button>
+                <button
+                  onClick={() => handleResizeSelectedWireWidth(minW * 2, true)}
+                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[10px] font-mono text-slate-300"
+                >
+                  2×
+                </button>
+                <button
+                  onClick={() => handleResizeSelectedWireWidth(Math.max(12, minW * 4), true)}
+                  className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[10px] font-mono text-slate-300"
+                >
+                  Rail
+                </button>
+                <span className="hidden xl:inline text-[10px] text-slate-400 font-mono">
+                  ([ / ] · Shift+Scroll)
+                </span>
+              </div>
+            );
+          })()}
+
+          {/* Verbose Drawing Instruction Hint — shown only in Studio UI mode to keep Clean UI uncluttered */}
+          {uiMode === 'studio' && activeTool !== 'wire' && (
+            <div className="flex items-center gap-2 bg-slate-900/85 border border-slate-700/70 rounded-lg px-3 py-1 shadow text-[11px] text-slate-300 backdrop-blur-sm pointer-events-none">
+              {activeTool === 'select' ? (
+                lang === 'en' ? (
+                  <span>
+                    <b>Click / Drag</b>: Select (<b>Shift</b>: multi) • <b>Ctrl+C/V/D</b>: Copy/Paste/Dup •{' '}
+                    <b>H / R</b>: Flip / Rotate • <b>M</b>: Merge
+                  </span>
+                ) : (
+                  <span>
+                    <b>Tıkla / Sürükle</b>: Seç (<b>Shift</b>: çoklu) • <b>Ctrl+C/V/D</b>: Kopyala/Yapıştır •{' '}
+                    <b>H / R</b>: Aynala / Döndür • <b>M</b>: Birleştir
+                  </span>
+                )
+              ) : lang === 'en' ? (
+                <span>
+                  <b>Left-Click</b>: Start Box • <b>Left-Click</b>: Stop &amp; Draw •{' '}
+                  <b>Right-Click</b>: Cancel
+                </span>
+              ) : (
+                <span>
+                  <b>Sol-Tık</b>: Kutuyu Başlat • <b>Sol-Tık</b>: Bitir ve Çiz •{' '}
+                  <b>Sağ-Tık</b>: İptal
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Floating Toast Notification (positioned cleanly below top Wire HUD) */}
+      {canvasToast && (
+        <div className="absolute top-[112px] left-1/2 -translate-x-1/2 bg-slate-900/95 border border-sky-400/70 text-sky-200 px-3.5 py-1.5 rounded-full text-xs font-semibold shadow-2xl backdrop-blur-md pointer-events-none z-20">
+          {canvasToast}
+        </div>
+      )}
+
+      {/* Top-Right Zoom, Fit, Paste & Merge Controls */}
+      <div className="absolute top-3 right-3 flex items-center gap-1 bg-slate-900/90 border border-slate-700/80 rounded-lg px-2 py-1 shadow-lg text-[11px] text-slate-200 backdrop-blur-sm z-10">
+        {clipboard && (
+          <>
+            <button
+              onClick={() => handlePasteClipboard(false)}
+              className="flex items-center gap-1 px-2 py-1 rounded bg-sky-600/90 hover:bg-sky-500 text-white font-semibold"
+              title={
+                lang === 'en'
+                  ? `Paste ${clipboard.boxes.length} copied box(es) (Ctrl+V)`
+                  : `Kopyalanan ${clipboard.boxes.length} kutuyu yapıştır (Ctrl+V)`
+              }
+            >
+              <ClipboardPaste className="w-3.5 h-3.5" />
+              <span>{lang === 'en' ? 'Paste' : 'Yapıştır'}</span>
+            </button>
+            <div className="h-4 w-px bg-slate-700 mx-0.5" />
+          </>
+        )}
+        <button
+          onClick={() => handleInsertMultiViaArray(true)}
+          className={`px-2 py-1 rounded font-semibold inline-flex items-center gap-1 transition ${
+            viaArrayMode
+              ? 'bg-amber-500 text-slate-950 shadow-lg ring-2 ring-amber-300 animate-pulse'
+              : 'bg-indigo-700/80 hover:bg-indigo-600 text-white'
+          }`}
+          title={
+            lang === 'en'
+              ? 'Smart Multi-Via Array (Shortcut: O) — click to enter interactive Via Array placement mode (or hover any overlap & press O)'
+              : 'Akıllı Çoklu Via Dizisi (Kısayol: O) — etkileşimli Via Dizisi modunu açar (veya kesişim üzerinde O tuşuna basın)'
+          }
+        >
+          <Sparkles className={`w-3 h-3 ${viaArrayMode ? 'text-slate-950' : 'text-amber-300'}`} />
+          <span>
+            {viaArrayMode
+              ? lang === 'en'
+                ? 'Via: ON'
+                : 'Via: AÇIK'
+              : lang === 'en'
+              ? 'Via (O)'
+              : 'Via (O)'}
+          </span>
+        </button>
+        {persistentRulers.length > 0 && (
+          <button
+            onClick={() => {
+              setPersistentRulers([]);
+              setRulerRect(null);
+            }}
+            className="px-2 py-1 rounded bg-amber-600/25 hover:bg-amber-600/40 border border-amber-400/60 text-amber-200 font-semibold"
+            title={
+              lang === 'en'
+                ? 'Clear all persistent rulers (Shift+K)'
+                : 'Tüm kalıcı cetvelleri temizle (Shift+K)'
+            }
+          >
+            {lang === 'en'
+              ? `Clear Rulers (${persistentRulers.length})`
+              : `Cetvel Sil (${persistentRulers.length})`}
+          </button>
+        )}
+        {instances.length > 0 && onToggleHierarchyDisplayMode && (
+          <button
+            onClick={() =>
+              onToggleHierarchyDisplayMode(
+                hierarchyDisplayMode === 'expanded' ? 'bbox' : 'expanded'
+              )
+            }
+            className="px-2 py-1 rounded bg-cyan-950/90 hover:bg-cyan-900 border border-cyan-500/50 text-cyan-200 font-semibold"
+            title={
+              lang === 'en'
+                ? 'Toggle Hierarchy Display: Expanded (Shift+F) vs. Bounding Boxes Only (Ctrl+F)'
+                : 'Hiyerarşi Görünümü: Tam Açık (Shift+F) / Çerçeve Kutusu (Ctrl+F)'
+            }
+          >
+            {hierarchyDisplayMode === 'expanded' ? 'Shift+F' : 'BBox'}
+          </button>
+        )}
+        <button
+          onClick={handleMergeSameLayer}
+          className="px-2 py-1 rounded bg-emerald-600/90 hover:bg-emerald-500 text-white font-semibold whitespace-nowrap"
+          title={
+            lang === 'en'
+              ? 'Merge intersecting/touching rectangles on the same layer (Shortcut: M)'
+              : 'Aynı katmanda kesişen/değen kutuları birleştir — Merge (Kısayol: M)'
+          }
+        >
+          {lang === 'en' ? 'Merge' : 'Birleştir'}
+        </button>
+        <div className="h-4 w-px bg-slate-700 mx-0.5" />
+        <button
+          onClick={() =>
+            setZoom((z) => {
+              const next = z * 1.25;
+              return Math.min(60, next >= 4 ? Math.round(next) : Number(next.toFixed(2)));
+            })
+          }
+          className="px-1.5 py-1 rounded bg-slate-800 hover:bg-slate-700 font-semibold"
+          title={lang === 'en' ? 'Zoom In (Scroll Wheel)' : 'Yakınlaştır (Mouse Tekerleği)'}
+        >
+          +
+        </button>
+        <span className="px-1 font-mono text-sky-400 whitespace-nowrap">
+          {zoom >= 4 ? Math.round(zoom) : zoom >= 1 ? zoom.toFixed(1) : zoom.toFixed(2)}px
+        </span>
+        <button
+          onClick={() =>
+            setZoom((z) => {
+              const next = z * 0.8;
+              return Math.max(
+                0.2,
+                next >= 4 ? Math.round(next) : next >= 1 ? Number(next.toFixed(2)) : Number(next.toFixed(3))
+              );
+            })
+          }
+          className="px-1.5 py-1 rounded bg-slate-800 hover:bg-slate-700 font-semibold"
+          title={lang === 'en' ? 'Zoom Out (Scroll Wheel)' : 'Uzaklaştır (Mouse Tekerleği)'}
+        >
+          -
+        </button>
+        <div className="h-4 w-px bg-slate-700 mx-0.5" />
+        <button
+          onClick={fitViewToLayout}
+          className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 whitespace-nowrap"
+          title={
+            lang === 'en'
+              ? 'Fit layout to screen (Shortcut: F)'
+              : 'Çizimi Ekrana Sığdır (Kısayol: F)'
+          }
+        >
+          {lang === 'en' ? 'Fit' : 'Sığdır'}
+        </button>
+      </div>
+
+      {/* Bottom Selected Rectangle / Multi-Unit Inspector, Alignment, Copy/Paste, Transform & Group Controls */}
+      {(selectedBoxIds.length > 0 ||
+        selectedInstanceIds.length > 1 ||
+        (selectedInstanceIds.length === 1 && selectedGroupIds.length > 0)) && (
+        <div className="absolute bottom-3 left-3 right-3 max-w-5xl mx-auto bg-slate-900/95 border border-amber-400/70 rounded-xl px-3.5 py-2.5 shadow-2xl text-xs text-slate-100 backdrop-blur-md flex flex-col gap-2 z-10">
+          {/* Row 0: Copy / Paste / Duplicate / Array • Transform • Align & Distribute • Group / Flatten / Save Cell */}
+          <div className="flex items-center justify-between gap-1.5 flex-wrap border-b border-slate-800 pb-2">
+            {/* Clipboard & Array + Continue Wire */}
+            <div className="flex items-center gap-1 flex-wrap">
+              {(() => {
+                const contBox = [...selectedBoxIds]
+                  .reverse()
+                  .map((id) => boxes.find((b) => b.id === id))
+                  .find((b) => b && CONTINUABLE_LAYERS.includes(b.layer));
+                if (!contBox) return null;
+                return (
+                  <button
+                    onClick={() => {
+                      const info = computeContinueFromBox(contBox, hoverPoint, tech);
+                      onActiveLayerChange?.(info.layer);
+                      setWireWidthOverride(info.width);
+                      setWireBendMode(info.bendMode);
+                      setWireAnchor(info.anchor);
+                      setSelectedBoxIds([]);
+                      setSelectedLabelIds([]);
+                      setOverlappingBoxIds([]);
+                      onActiveToolChange?.('wire');
+                      const lName = getLayerDisplayName(tech.layers[info.layer], lang);
+                      showToast(
+                        lang === 'en'
+                          ? `Continuing ${lName} (W=${info.width}λ)`
+                          : `${lName} (W=${info.width}λ) yolundan devam ediliyor`
+                      );
+                    }}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-[11px] font-bold shadow"
+                    title={
+                      lang === 'en'
+                        ? 'Extend / continue routing from this selected shape using its exact layer, width & centerline (Shortcut: W)'
+                        : 'Seçili şeklin katmanını, genişliğini ve merkez eksenini alıp yol çizmeye devam et (Kısayol: W)'
+                    }
+                  >
+                    <Route className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {lang === 'en' ? 'Continue Wire (W)' : 'Yoldan Devam Et (W)'}
+                    </span>
+                  </button>
+                );
+              })()}
+              <button
+                onClick={handleCopySelection}
+                className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-medium text-slate-100"
+                title={lang === 'en' ? 'Copy selection (Ctrl+C)' : 'Seçimi kopyala (Ctrl+C)'}
+              >
+                <Copy className="w-3.5 h-3.5 text-sky-400" />
+                <span>{lang === 'en' ? 'Copy' : 'Kopyala'}</span>
+              </button>
+              <button
+                onClick={() => handlePasteClipboard(false)}
+                disabled={!clipboard}
+                className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-35 disabled:pointer-events-none border border-slate-700 text-[11px] font-medium text-slate-100"
+                title={lang === 'en' ? 'Paste clipboard (Ctrl+V)' : 'Panodan yapıştır (Ctrl+V)'}
+              >
+                <ClipboardPaste className="w-3.5 h-3.5 text-emerald-400" />
+                <span>{lang === 'en' ? 'Paste' : 'Yapıştır'}</span>
+              </button>
+              <button
+                onClick={handleDuplicateSelection}
+                className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-medium text-slate-100"
+                title={lang === 'en' ? 'Duplicate selection (Ctrl+D)' : 'Seçimi çoğalt (Ctrl+D)'}
+              >
+                <CopyPlus className="w-3.5 h-3.5 text-amber-400" />
+                <span>{lang === 'en' ? 'Dup' : 'Çoğalt'}</span>
+              </button>
+              <div className="relative">
+                <button
+                  onClick={() => setShowArrayPopover((v) => !v)}
+                  className={`flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-medium ${
+                    showArrayPopover
+                      ? 'bg-sky-600 border-sky-400 text-white'
+                      : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-100'
+                  }`}
+                  title={
+                    lang === 'en'
+                      ? 'Create a Rows × Cols array (for contacts, vias, or multi-finger MOSFETs)'
+                      : 'Satır × Sütun dizisi oluştur (kontak/via dizileri ve çok parmaklı MOSFET için)'
+                  }
+                >
+                  <Grid2x2 className="w-3.5 h-3.5 text-sky-300" />
+                  <span>{lang === 'en' ? 'Array' : 'Dizi'}</span>
+                </button>
+                {showArrayPopover && (
+                  <div className="absolute bottom-9 left-0 bg-slate-900 border border-sky-500/70 rounded-xl p-3 shadow-2xl w-64 space-y-2 z-30">
+                    <div className="font-bold text-sky-300 text-[11px]">
+                      {lang === 'en' ? 'Array Duplicate (Cols × Rows)' : 'Dizi Çoğaltma (Sütun × Satır)'}
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 text-[11px]">
+                      <label className="flex flex-col gap-0.5">
+                        <span className="text-slate-400">{lang === 'en' ? 'Cols (X):' : 'Sütun (X):'}</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={12}
+                          value={arrayCols}
+                          onChange={(e) => setArrayCols(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                          className="bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono text-amber-300"
+                        />
+                      </label>
+                      <label className="flex flex-col gap-0.5">
+                        <span className="text-slate-400">{lang === 'en' ? 'Rows (Y):' : 'Satır (Y):'}</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={12}
+                          value={arrayRows}
+                          onChange={(e) => setArrayRows(Math.max(1, parseInt(e.target.value, 10) || 1))}
+                          className="bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono text-amber-300"
+                        />
+                      </label>
+                      <label className="flex flex-col gap-0.5">
+                        <span className="text-slate-400">{lang === 'en' ? 'Gap X (λ):' : 'Boşluk X (λ):'}</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={50}
+                          value={arrayGapX}
+                          onChange={(e) => setArrayGapX(parseInt(e.target.value, 10) || 0)}
+                          className="bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono text-sky-300"
+                        />
+                      </label>
+                      <label className="flex flex-col gap-0.5">
+                        <span className="text-slate-400">{lang === 'en' ? 'Gap Y (λ):' : 'Boşluk Y (λ):'}</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={50}
+                          value={arrayGapY}
+                          onChange={(e) => setArrayGapY(parseInt(e.target.value, 10) || 0)}
+                          className="bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono text-sky-300"
+                        />
+                      </label>
+                    </div>
+                    <div className="flex justify-end gap-1.5 pt-1">
+                      <button
+                        onClick={() => setShowArrayPopover(false)}
+                        className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
+                      >
+                        {lang === 'en' ? 'Cancel' : 'İptal'}
+                      </button>
+                      <button
+                        onClick={handleApplyArrayDuplicate}
+                        className="px-3 py-1 rounded bg-sky-600 hover:bg-sky-500 text-white font-bold"
+                      >
+                        {lang === 'en' ? 'Apply' : 'Uygula'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="h-4 w-px bg-slate-700 mx-0.5" />
+
+              {/* Transform: Flip H, Flip V, Rotate 90 */}
+              <button
+                onClick={() => handleTransform('flipX')}
+                className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200"
+                title={lang === 'en' ? 'Flip Horizontal (H)' : 'Yatay Aynala (H)'}
+              >
+                <FlipHorizontal2 className="w-3.5 h-3.5 text-sky-300" />
+              </button>
+              <button
+                onClick={() => handleTransform('flipY')}
+                className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200"
+                title={lang === 'en' ? 'Flip Vertical (Shift+V)' : 'Dikey Aynala (Shift+V)'}
+              >
+                <FlipVertical2 className="w-3.5 h-3.5 text-sky-300" />
+              </button>
+              <button
+                onClick={() => handleTransform('rotate90')}
+                className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200"
+                title={lang === 'en' ? 'Rotate 90° Clockwise (R)' : '90° Saat Yönünde Döndür (R)'}
+              >
+                <RotateCw className="w-3.5 h-3.5 text-amber-300" />
+              </button>
+            </div>
+
+            {/* Alignment (6 directions) & Distribute (2 axes) */}
+            <div className="flex items-center gap-0.5 bg-slate-950/80 border border-slate-800 rounded-lg px-1.5 py-0.5">
+              <span className="text-[10px] text-slate-400 font-semibold mr-1 hidden sm:inline">
+                {lang === 'en' ? 'Align:' : 'Hizala:'}
+              </span>
+              {(
+                [
+                  { mode: 'left', icon: AlignStartVertical, en: 'Align Left Edges', tr: 'Sola Hizala' },
+                  { mode: 'centerX', icon: AlignCenterVertical, en: 'Align Horizontal Centers', tr: 'Yatay Ortala' },
+                  { mode: 'right', icon: AlignEndVertical, en: 'Align Right Edges', tr: 'Sağa Hizala' },
+                  { mode: 'top', icon: AlignStartHorizontal, en: 'Align Top Edges', tr: 'Üste Hizala' },
+                  { mode: 'centerY', icon: AlignCenterHorizontal, en: 'Align Vertical Centers', tr: 'Dikey Ortala' },
+                  { mode: 'bottom', icon: AlignEndHorizontal, en: 'Align Bottom Edges', tr: 'Alta Hizala' },
+                ] as const
+              ).map((item) => {
+                const Icon = item.icon;
+                return (
+                  <button
+                    key={item.mode}
+                    onClick={() => handleAlign(item.mode)}
+                    disabled={selectionUnitCount < 2}
+                    className="p-1 rounded hover:bg-slate-800 disabled:opacity-30 disabled:pointer-events-none text-slate-200 hover:text-cyan-300 transition"
+                    title={lang === 'en' ? item.en : item.tr}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                  </button>
+                );
+              })}
+
+              <div className="h-3.5 w-px bg-slate-700 mx-0.5" />
+
+              <button
+                onClick={() => handleDistribute('horizontal')}
+                disabled={selectionUnitCount < 3}
+                className="p-1 rounded hover:bg-slate-800 disabled:opacity-30 disabled:pointer-events-none text-slate-200 hover:text-emerald-300 transition"
+                title={
+                  lang === 'en'
+                    ? 'Distribute Horizontally (requires 3+ selected objects)'
+                    : 'Yatay Eşit Dağıt (en az 3 nesne seçili olmalı)'
+                }
+              >
+                <AlignHorizontalDistributeCenter className="w-3.5 h-3.5" />
+              </button>
+              <button
+                onClick={() => handleDistribute('vertical')}
+                disabled={selectionUnitCount < 3}
+                className="p-1 rounded hover:bg-slate-800 disabled:opacity-30 disabled:pointer-events-none text-slate-200 hover:text-emerald-300 transition"
+                title={
+                  lang === 'en'
+                    ? 'Distribute Vertically (requires 3+ selected objects)'
+                    : 'Dikey Eşit Dağıt (en az 3 nesne seçili olmalı)'
+                }
+              >
+                <AlignVerticalDistributeCenter className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {/* Group / Ungroup / Make Hierarchical Subcell / Save Selection as Subcircuit Cell */}
+            <div className="flex items-center gap-1">
+              {selectionUnitCount >= 2 && (
+                <button
+                  onClick={handleGroupSelection}
+                  className="flex items-center gap-1 px-2 py-1 rounded bg-indigo-600/90 hover:bg-indigo-500 text-white text-[11px] font-semibold shadow-sm"
+                  title={
+                    lang === 'en'
+                      ? 'Group all selected cells, shapes & ports into a single movable unit (Ctrl+G)'
+                      : 'Seçili tüm hücre, şekil ve portları tek parça hareket eden grup yap (Ctrl+G)'
+                  }
+                >
+                  <Group className="w-3.5 h-3.5" />
+                  <span>{lang === 'en' ? 'Group' : 'Grupla'}</span>
+                </button>
+              )}
+
+              {selectedGroupIds.length > 0 && (
+                <button
+                  onClick={handleFlattenSelection}
+                  className="flex items-center gap-1 px-2 py-1 rounded bg-violet-600/80 hover:bg-violet-500 text-white text-[11px] font-semibold"
+                  title={
+                    lang === 'en'
+                      ? 'Ungroup / dissolve group so cells & shapes can be moved individually (Ctrl+Shift+G)'
+                      : 'Grubu çöz ve birimleri tekrar tekil olarak hareket ettir (Ctrl+Shift+G)'
+                  }
+                >
+                  <Ungroup className="w-3.5 h-3.5" />
+                  <span>{lang === 'en' ? 'Ungroup' : 'Grubu Çöz'}</span>
+                </button>
+              )}
+
+              {onMakeSubcellFromSelection &&
+                (selectedBoxIds.length >= 1 || selectedInstanceIds.length >= 1) && (
+                  <div className="relative">
+                    <button
+                      onClick={() => setShowMakeCellPopover((v) => !v)}
+                      className="flex items-center gap-1 px-2 py-1 rounded bg-emerald-700/85 hover:bg-emerald-600 text-white text-[11px] font-bold shadow"
+                      title={
+                        lang === 'en'
+                          ? 'Convert selected shapes & child cells into a true hierarchical subcell instance (SREF) with Edit-in-Place'
+                          : 'Seçili şekil ve alt hücreleri gerçek hiyerarşik alt hücre örneğine (SREF) dönüştür'
+                      }
+                    >
+                      <Boxes className="w-3.5 h-3.5" />
+                      <span>{lang === 'en' ? 'Make Subcell' : 'Alt Hücre Yap'}</span>
+                    </button>
+                    {showMakeCellPopover && (
+                      <div className="absolute bottom-9 right-0 bg-slate-900 border border-emerald-500/70 rounded-xl p-3 shadow-2xl w-60 space-y-2 z-30">
+                        <div className="font-bold text-emerald-300 text-[11px]">
+                          {lang === 'en'
+                            ? 'Create Hierarchical Subcell (SREF)'
+                            : 'Hiyerarşik Alt Hücre Oluştur (SREF)'}
+                        </div>
+                        <input
+                          type="text"
+                          value={makeCellName}
+                          onChange={(e) => setMakeCellName(e.target.value)}
+                          className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono text-xs text-white"
+                          placeholder="MY_SUBCELL"
+                        />
+                        <div className="flex gap-1.5">
+                          <button
+                            onClick={() => {
+                              onMakeSubcellFromSelection(
+                                selectedBoxIds,
+                                makeCellName,
+                                selectedInstanceIds,
+                                selectedLabelIds
+                              );
+                              setSelectedBoxIds([]);
+                              syncSelectedInstances([]);
+                              setSelectedLabelIds([]);
+                              setShowMakeCellPopover(false);
+                            }}
+                            className="flex-1 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px]"
+                          >
+                            {lang === 'en' ? 'Create' : 'Oluştur'}
+                          </button>
+                          <button
+                            onClick={() => setShowMakeCellPopover(false)}
+                            className="px-2 py-1 rounded bg-slate-800 text-slate-300 text-[11px]"
+                          >
+                            {lang === 'en' ? 'Cancel' : 'İptal'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+              {onSaveSelectionAsCell && selectedBoxIds.length >= 1 && (
+                <button
+                  onClick={() => {
+                    const idSet = new Set(selectedBoxIds);
+                    const selBoxes = boxes.filter((b) => idSet.has(b.id));
+                    const selLabels = findAssociatedLabels(selBoxes, labels);
+                    onSaveSelectionAsCell(selBoxes, selLabels);
+                  }}
+                  className="flex items-center gap-1 px-2 py-1 rounded bg-cyan-700/80 hover:bg-cyan-600 text-white text-[11px] font-semibold"
+                  title={
+                    lang === 'en'
+                      ? 'Save selected geometry as a reusable cell in the Subcircuit Library'
+                      : 'Seçili alanı Alt Devre Kütüphanesine yeniden kullanılabilir hücre olarak kaydet'
+                  }
+                >
+                  <BookmarkPlus className="w-3.5 h-3.5" />
+                  <span className="hidden xl:inline">
+                    {lang === 'en' ? 'Save Cell' : 'Hücre Kaydet'}
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {selectedBox && validOverlappingBoxes.length > 1 && (
+            <div className="flex items-center gap-1.5 flex-wrap border-b border-slate-800 pb-2">
+              <span className="text-[11px] font-semibold text-amber-300 mr-1">
+                {lang === 'en'
+                  ? `Overlapping at click (${validOverlappingBoxes.length} layers — Click or Tab):`
+                  : `Tıklanan noktadaki katmanlar (${validOverlappingBoxes.length} — Tıkla veya Tab):`}
+              </span>
+              {validOverlappingBoxes.map((ob) => {
+                const lDef = tech.layers[ob.layer];
+                const isCur = ob.id === selectedBox.id;
+                const ow = Math.abs(ob.x2 - ob.x1);
+                const oh = Math.abs(ob.y2 - ob.y1);
+                return (
+                  <button
+                    key={ob.id}
+                    onClick={() => setSelectedBoxIds([ob.id])}
+                    className={`flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] transition-all ${
+                      isCur
+                        ? 'bg-amber-500/25 border-amber-400 text-amber-200 font-bold shadow-sm'
+                        : 'bg-slate-800/90 border-slate-700 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    <span
+                      className="inline-block w-2.5 h-2.5 rounded-sm border border-white/40"
+                      style={{ backgroundColor: lDef.color }}
+                    />
+                    <span>{getLayerDisplayName(lDef, lang)}</span>
+                    <span className="font-mono text-[10px] opacity-80">
+                      ({ow}×{oh}λ)
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            {selectedBox ? (
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-bold text-amber-400 flex items-center gap-1.5">
+                  <span
+                    className="inline-block w-3 h-3 rounded-sm border border-white/40"
+                    style={{ backgroundColor: tech.layers[selectedBox.layer].color }}
+                  />
+                  {lang === 'en' ? 'Selected Box:' : 'Seçili Kutu:'}
+                </span>
+
+                {/* Layer Switcher */}
+                <label className="flex items-center gap-1 text-slate-300">
+                  <span>{lang === 'en' ? 'Layer' : 'Katman'}:</span>
+                  <select
+                    value={selectedBox.layer}
+                    onChange={(e) =>
+                      updateSelectedBoxGeometry((b) => ({
+                        ...b,
+                        layer: e.target.value as LayerId,
+                      }))
+                    }
+                    className="bg-slate-800 border border-slate-700 rounded px-1.5 py-0.5 text-xs text-slate-100 focus:outline-none focus:border-amber-400"
+                  >
+                    {getActiveLayersForTech(tech).map((lid) => (
+                      <option key={lid} value={lid}>
+                        {getLayerDisplayName(tech.layers[lid], lang)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                {/* Width (W), Height (H), X1 & Y1 in lambda */}
+                {(() => {
+                  const bx1 = Math.min(selectedBox.x1, selectedBox.x2);
+                  const by1 = Math.min(selectedBox.y1, selectedBox.y2);
+                  const bw = Math.max(1, Math.abs(selectedBox.x2 - selectedBox.x1));
+                  const bh = Math.max(1, Math.abs(selectedBox.y2 - selectedBox.y1));
+                  return (
+                    <>
+                      <div className="flex items-center gap-1 bg-slate-800/90 border border-slate-700 rounded px-1.5 py-0.5">
+                        <span className="text-slate-400 font-mono">W:</span>
+                        <button
+                          onClick={() =>
+                            updateSelectedBoxGeometry((b) => ({
+                              ...b,
+                              x2: Math.max(b.x1 + 1, b.x2 - 1),
+                            }))
+                          }
+                          className="px-1 rounded hover:bg-slate-700 text-slate-300 font-bold"
+                          title="-1λ Width"
+                        >
+                          -
+                        </button>
+                        <input
+                          type="number"
+                          min={1}
+                          value={bw}
+                          onChange={(e) => {
+                            const val = Math.max(1, parseInt(e.target.value, 10) || 1);
+                            updateSelectedBoxGeometry((b) => ({
+                              ...b,
+                              x2: b.x1 + val,
+                            }));
+                          }}
+                          className="w-11 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-center font-mono text-amber-300"
+                        />
+                        <button
+                          onClick={() =>
+                            updateSelectedBoxGeometry((b) => ({
+                              ...b,
+                              x2: b.x2 + 1,
+                            }))
+                          }
+                          className="px-1 rounded hover:bg-slate-700 text-slate-300 font-bold"
+                          title="+1λ Width"
+                        >
+                          +
+                        </button>
+                        <span className="text-slate-400 font-mono">λ</span>
+                      </div>
+
+                      <div className="flex items-center gap-1 bg-slate-800/90 border border-slate-700 rounded px-1.5 py-0.5">
+                        <span className="text-slate-400 font-mono">H:</span>
+                        <button
+                          onClick={() =>
+                            updateSelectedBoxGeometry((b) => ({
+                              ...b,
+                              y2: Math.max(b.y1 + 1, b.y2 - 1),
+                            }))
+                          }
+                          className="px-1 rounded hover:bg-slate-700 text-slate-300 font-bold"
+                          title="-1λ Height"
+                        >
+                          -
+                        </button>
+                        <input
+                          type="number"
+                          min={1}
+                          value={bh}
+                          onChange={(e) => {
+                            const val = Math.max(1, parseInt(e.target.value, 10) || 1);
+                            updateSelectedBoxGeometry((b) => ({
+                              ...b,
+                              y2: b.y1 + val,
+                            }));
+                          }}
+                          className="w-11 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-center font-mono text-amber-300"
+                        />
+                        <button
+                          onClick={() =>
+                            updateSelectedBoxGeometry((b) => ({
+                              ...b,
+                              y2: b.y2 + 1,
+                            }))
+                          }
+                          className="px-1 rounded hover:bg-slate-700 text-slate-300 font-bold"
+                          title="+1λ Height"
+                        >
+                          +
+                        </button>
+                        <span className="text-slate-400 font-mono">λ</span>
+                      </div>
+
+                      <div className="flex items-center gap-1 bg-slate-800/90 border border-slate-700 rounded px-1.5 py-0.5">
+                        <span className="text-slate-400 font-mono">X:</span>
+                        <input
+                          type="number"
+                          value={bx1}
+                          onChange={(e) => {
+                            const newX1 = parseInt(e.target.value, 10);
+                            if (Number.isNaN(newX1)) return;
+                            updateSelectedBoxGeometry((b) => ({
+                              ...b,
+                              x1: newX1,
+                              x2: newX1 + bw,
+                            }));
+                          }}
+                          className="w-12 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-center font-mono text-slate-200"
+                        />
+                        <span className="text-slate-400 font-mono ml-1">Y:</span>
+                        <input
+                          type="number"
+                          value={by1}
+                          onChange={(e) => {
+                            const newY1 = parseInt(e.target.value, 10);
+                            if (Number.isNaN(newY1)) return;
+                            updateSelectedBoxGeometry((b) => ({
+                              ...b,
+                              y1: newY1,
+                              y2: newY1 + bh,
+                            }));
+                          }}
+                          className="w-12 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-center font-mono text-slate-200"
+                        />
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-bold text-amber-400">
+                  {(() => {
+                    const parts: string[] = [];
+                    if (selectedInstanceIds.length > 0) {
+                      parts.push(
+                        lang === 'en'
+                          ? `${selectedInstanceIds.length} Cell${selectedInstanceIds.length > 1 ? 's' : ''}`
+                          : `${selectedInstanceIds.length} Hücre`
+                      );
+                    }
+                    if (selectedBoxIds.length > 0) {
+                      parts.push(
+                        lang === 'en'
+                          ? `${selectedBoxIds.length} Shape${selectedBoxIds.length > 1 ? 's' : ''}`
+                          : `${selectedBoxIds.length} Kutu`
+                      );
+                    }
+                    const suffix =
+                      selectedGroupIds.length === 1 && selectionUnitCount === 1
+                        ? lang === 'en'
+                          ? ' · 1 Group'
+                          : ' · 1 Grup'
+                        : '';
+                    return `${parts.join(' + ')} ${
+                      lang === 'en' ? 'Selected' : 'Seçili'
+                    }${suffix}`;
+                  })()}
+                </span>
+                <span className="text-slate-400">
+                  {lang === 'en'
+                    ? '(Drag anywhere on selection to move all together · Ctrl+G to Group)'
+                    : '(Topluca taşımak için seçimin herhangi bir yerinden sürükleyin · Ctrl+G Grupla)'}
+                </span>
+              </div>
+            )}
+
+            {/* Select Intersecting (I) & Merge Same-Layer (M) + Delete */}
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {intersectingSameLayerIds.length > selectedBoxIds.length && (
+                <button
+                  onClick={handleSelectIntersectingSameLayer}
+                  className="px-2.5 py-1 rounded bg-sky-600/90 hover:bg-sky-500 text-white font-semibold shadow-sm"
+                  title={
+                    lang === 'en'
+                      ? 'Select all rectangles on the same layer that intersect or touch this box (Shortcut: I or Double-Click)'
+                      : 'Aynı katmanda bu kutuyla kesişen veya değen tüm kutuları seç (Kısayol: I veya Çift-Tık)'
+                  }
+                >
+                  {lang === 'en'
+                    ? `Select Intersecting (${intersectingSameLayerIds.length}) [I]`
+                    : `Kesişenleri Seç (${intersectingSameLayerIds.length}) [I]`}
+                </button>
+              )}
+
+              {intersectingSameLayerIds.length > 1 && (
+                <button
+                  onClick={handleMergeSameLayer}
+                  className="px-2.5 py-1 rounded bg-emerald-600/90 hover:bg-emerald-500 text-white font-semibold shadow-sm"
+                  title={
+                    lang === 'en'
+                      ? 'Merge intersecting/touching same-layer rectangles into unified non-overlapping polygon (Shortcut: M)'
+                      : 'Kesişen/değen aynı katman kutularını birleştir — Merge (Kısayol: M)'
+                  }
+                >
+                  {lang === 'en' ? 'Merge Same-Layer (M)' : 'Katmanı Birleştir / Merge (M)'}
+                </button>
+              )}
+
+              {selectedLabelIds.length > 0 && (
+                <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/60 text-amber-200 font-mono text-[10.5px] font-bold flex items-center gap-1">
+                  <Tag className="w-3 h-3" />
+                  <span>
+                    +{selectedLabelIds.length}{' '}
+                    {lang === 'en' ? 'Port(s)' : 'Port'}
+                  </span>
+                </span>
+              )}
+
+              <button
+                onClick={() => {
+                  if (onDeleteSelection) {
+                    onDeleteSelection(selectedBoxIds, selectedLabelIds, selectedInstanceIds);
+                  } else {
+                    if (selectedBoxIds.length > 0) onDeleteBoxIds(selectedBoxIds);
+                    if (selectedInstanceIds.length > 0 && onUpdateInstances) {
+                      const delSet = new Set(selectedInstanceIds);
+                      onUpdateInstances(instances.filter((i) => !delSet.has(i.id)));
+                    }
+                    for (const lid of selectedLabelIds) onDeleteLabel(lid);
+                  }
+                  setSelectedBoxIds([]);
+                  syncSelectedInstances([]);
+                  setSelectedLabelIds([]);
+                  setOverlappingBoxIds([]);
+                }}
+                className="px-2.5 py-1 rounded bg-rose-600/90 hover:bg-rose-500 text-white font-semibold"
+                title={
+                  lang === 'en'
+                    ? 'Delete selected cells, shapes & ports (Delete)'
+                    : 'Seçili hücre, kutu ve portları sil (Delete)'
+                }
+              >
+                {selectedLabelIds.length > 0 || selectedInstanceIds.length > 0
+                  ? lang === 'en'
+                    ? `Delete (${selectedBoxIds.length + selectedInstanceIds.length}${
+                        selectedLabelIds.length > 0 ? ` + ${selectedLabelIds.length}P` : ''
+                      })`
+                    : `Sil (${selectedBoxIds.length + selectedInstanceIds.length}${
+                        selectedLabelIds.length > 0 ? ` + ${selectedLabelIds.length}P` : ''
+                      })`
+                  : lang === 'en'
+                  ? 'Delete'
+                  : 'Sil'}
+              </button>
+              <button
+                onClick={() => {
+                  setSelectedBoxIds([]);
+                  syncSelectedInstances([]);
+                  setSelectedLabelIds([]);
+                  setOverlappingBoxIds([]);
+                }}
+                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom Selected Port / Node Label Inspector (Supports 1 Port OR Multi-Port Selection Box!) */}
+      {selectedLabelIds.length > 0 &&
+        selectedBoxIds.length === 0 &&
+        selectedInstanceIds.length === 0 && (() => {
+        const selLabels = labels.filter((l) => selectedLabelIds.includes(l.id));
+        if (selLabels.length === 0) return null;
+        if (selLabels.length === 1) {
+          const selLbl = selLabels[0];
+          return (
+            <div className="absolute bottom-3 left-1/2 -translate-x-1/2 bg-slate-900/95 border border-amber-400/80 rounded-xl px-3.5 py-2 shadow-2xl text-xs text-slate-100 backdrop-blur-md flex items-center gap-2.5 flex-wrap z-20">
+              <span className="font-bold text-amber-300 flex items-center gap-1.5">
+                <Tag className="w-3.5 h-3.5" />
+                <span>{lang === 'en' ? 'Selected Port:' : 'Seçili Port:'}</span>
+              </span>
+
+              <input
+                type="text"
+                value={selLbl.text}
+                onChange={(e) => {
+                  const nextLabels = labels.map((l) =>
+                    l.id === selLbl.id ? { ...l, text: e.target.value } : l
+                  );
+                  onUpdateLabels(nextLabels);
+                }}
+                onBlur={() => onCommitBoxesMove(boxes, boxes, labels, labels)}
+                className="w-24 bg-slate-950 border border-slate-700 rounded px-2 py-0.5 font-mono font-bold text-white focus:outline-none focus:border-amber-400"
+              />
+
+              <select
+                value={selLbl.layer}
+                onChange={(e) => {
+                  const nextLabels = labels.map((l) =>
+                    l.id === selLbl.id ? { ...l, layer: e.target.value as LayerId } : l
+                  );
+                  onCommitBoxesMove(boxes, boxes, labels, nextLabels);
+                }}
+                className="bg-slate-800 border border-slate-700 rounded px-2 py-0.5 text-xs text-slate-100 focus:outline-none focus:border-amber-400"
+              >
+                {getActiveLayersForTech(tech).map((lid) => (
+                  <option key={lid} value={lid}>
+                    {getLayerDisplayName(tech.layers[lid], lang)}
+                  </option>
+                ))}
+              </select>
+
+              <span className="font-mono text-[11px] text-slate-400">
+                ({selLbl.x}λ, {selLbl.y}λ)
+              </span>
+
+              <button
+                onClick={() => {
+                  onDeleteLabel(selLbl.id);
+                  setSelectedLabelIds([]);
+                  showToast(
+                    lang === 'en'
+                      ? `Deleted port "${selLbl.text}"`
+                      : `"${selLbl.text}" portu silindi`
+                  );
+                }}
+                className="flex items-center gap-1 px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold"
+                title={lang === 'en' ? 'Delete Port Label (Delete)' : 'Port Etiketini Sil (Delete)'}
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{lang === 'en' ? 'Delete Port' : 'Portu Sil'}</span>
+              </button>
+
+              <button
+                onClick={() => setSelectedLabelIds([])}
+                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
+              >
+                ✕
+              </button>
+            </div>
+          );
+        }
+
+        // Multiple ports selected via Marquee Selection Box or Shift+Click!
+        return (
+          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 bg-slate-900/95 border border-amber-400/80 rounded-xl px-3.5 py-2 shadow-2xl text-xs text-slate-100 backdrop-blur-md flex items-center gap-2.5 flex-wrap z-20">
+            <span className="font-bold text-amber-300 flex items-center gap-1.5">
+              <Tag className="w-3.5 h-3.5" />
+              <span>
+                {lang === 'en'
+                  ? `${selLabels.length} Ports Selected:`
+                  : `${selLabels.length} Port Seçili:`}
+              </span>
+            </span>
+            <span className="font-mono text-[11px] text-sky-300 max-w-xs truncate">
+              {selLabels.map((l) => l.text).join(', ')}
+            </span>
+            <span className="text-[10.5px] text-slate-400 hidden sm:inline">
+              {lang === 'en' ? '(Drag any port to move all)' : '(Birlikte taşımak için sürükleyin)'}
+            </span>
+            <button
+              onClick={() => {
+                if (onDeleteSelection) {
+                  onDeleteSelection([], selectedLabelIds);
+                } else {
+                  for (const lid of selectedLabelIds) onDeleteLabel(lid);
+                }
+                setSelectedLabelIds([]);
+                showToast(
+                  lang === 'en'
+                    ? `Deleted ${selLabels.length} ports`
+                    : `${selLabels.length} port silindi`
+                );
+              }}
+              className="flex items-center gap-1 px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>
+                {lang === 'en'
+                  ? `Delete ${selLabels.length} Ports (Del)`
+                  : `${selLabels.length} Portu Sil (Del)`}
+              </span>
+            </button>
+            <button
+              onClick={() => setSelectedLabelIds([])}
+              className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
+            >
+              ✕
+            </button>
+          </div>
+        );
+      })()}
+
+      {/* Bottom Selected Hierarchical Instance Inspector Bar (Edit-in-Place, AREF Array, Transform, Make Unique, Flatten!) */}
+      {selectedInstanceIds.length === 1 &&
+        selectedBoxIds.length === 0 &&
+        selectedLabelIds.length === 0 &&
+        selectedGroupIds.length === 0 && (() => {
+          const selInst = instances.find((i) => i.id === selectedInstanceIds[0]);
+        if (!selInst) return null;
+        const master = cellLibrary[selInst.cellId];
+        if (!master) return null;
+        const localB = computeCellLocalBounds(master, cellLibrary);
+        const defPitchX = Math.max(4, localB.x2 - localB.x1);
+        const defPitchY = Math.max(4, localB.y2 - localB.y1);
+        const cols = Math.max(1, selInst.cols ?? 1);
+        const rows = Math.max(1, selInst.rows ?? 1);
+        const updateInst = (patch: Partial<CellInstance>) => {
+          if (!onUpdateInstances) return;
+          onUpdateInstances(
+            instances.map((i) => (i.id === selInst.id ? { ...i, ...patch } : i))
+          );
+        };
+        return (
+          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 bg-slate-900/95 border-2 border-cyan-400/80 rounded-xl px-3.5 py-2 shadow-2xl text-xs text-slate-100 backdrop-blur-md flex items-center gap-2 flex-wrap max-w-[96%] z-10">
+            <span className="font-bold text-cyan-300 flex items-center gap-1.5">
+              <Boxes className="w-3.5 h-3.5 text-cyan-400" />
+              <span>{master.name}</span>
+            </span>
+
+            <input
+              type="text"
+              value={selInst.name}
+              onChange={(e) => updateInst({ name: e.target.value })}
+              className="w-24 bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono font-bold text-white text-[11px] focus:outline-none focus:border-cyan-400"
+              title={lang === 'en' ? 'Instance Name' : 'Örnek Adı'}
+            />
+
+            <span className="font-mono text-[10.5px] text-slate-400">
+              ({selInst.x}λ, {selInst.y}λ)
+            </span>
+
+            {onEnterEditInPlace && (
+              <button
+                onClick={() => onEnterEditInPlace(selInst, 0, 0)}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gradient-to-r from-cyan-600 to-sky-600 hover:from-cyan-500 hover:to-sky-500 text-white font-bold text-[11px] shadow"
+                title={
+                  lang === 'en'
+                    ? 'Edit master cell in-place — live edits update every instance! (Double-click or X)'
+                    : 'Ana hücreyi yerinde düzenle — değişiklikler tüm örneklere anında yansır! (Çift tık veya X)'
+                }
+              >
+                <ArrowUpRight className="w-3.5 h-3.5" />
+                <span>{lang === 'en' ? 'Edit in Place (X)' : 'Yerinde Düzenle (X)'}</span>
+              </button>
+            )}
+
+            <button
+              onClick={() =>
+                updateInst({ rot90: (((selInst.rot90 ?? 0) + 1) % 4) as 0 | 1 | 2 | 3 })
+              }
+              className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200"
+              title={lang === 'en' ? 'Rotate 90° CW (R)' : '90° Döndür (R)'}
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => updateInst({ flipX: !selInst.flipX })}
+              className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200"
+              title={lang === 'en' ? 'Flip Horizontal (H)' : 'Yatay Aynala (H)'}
+            >
+              <FlipHorizontal2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => updateInst({ flipY: !selInst.flipY })}
+              className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200"
+              title={lang === 'en' ? 'Flip Vertical (Shift+V)' : 'Dikey Aynala (Shift+V)'}
+            >
+              <FlipVertical2 className="w-3.5 h-3.5" />
+            </button>
+
+            {/* Live AREF Array Configurator (Cols × Rows / Pitch) */}
+            <div className="relative">
+              <button
+                onClick={() => setShowInstArrayPopover((v) => !v)}
+                className={`flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-bold ${
+                  cols > 1 || rows > 1
+                    ? 'bg-emerald-600/25 border-emerald-400 text-emerald-200'
+                    : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
+                }`}
+                title={
+                  lang === 'en'
+                    ? 'Convert to GDSII AREF Array (Cols × Rows)'
+                    : 'GDSII AREF Dizisine Dönüştür (Sütun × Satır)'
+                }
+              >
+                <Grid2x2 className="w-3.5 h-3.5 text-emerald-400" />
+                <span>
+                  {cols > 1 || rows > 1 ? `AREF ${cols}×${rows}` : 'AREF'}
+                </span>
+              </button>
+              {showInstArrayPopover && (
+                <div className="absolute bottom-9 left-0 bg-slate-900 border border-emerald-500/70 rounded-xl p-3 shadow-2xl w-64 space-y-2 z-30">
+                  <div className="font-bold text-emerald-300 text-[11px]">
+                    {lang === 'en'
+                      ? 'Hierarchical AREF Array (GDSII)'
+                      : 'Hiyerarşik AREF Dizisi (GDSII)'}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 text-[11px]">
+                    <label className="flex flex-col gap-0.5">
+                      <span className="text-slate-400">Cols (X):</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={32}
+                        value={cols}
+                        onChange={(e) => {
+                          const nc = Math.max(1, Math.min(32, parseInt(e.target.value, 10) || 1));
+                          updateInst({
+                            cols: nc,
+                            pitchX: selInst.pitchX ?? defPitchX,
+                            pitchY: selInst.pitchY ?? defPitchY + 6,
+                          });
+                        }}
+                        className="bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono text-amber-300"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-0.5">
+                      <span className="text-slate-400">Rows (Y):</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={32}
+                        value={rows}
+                        onChange={(e) => {
+                          const nr = Math.max(1, Math.min(32, parseInt(e.target.value, 10) || 1));
+                          updateInst({
+                            rows: nr,
+                            pitchX: selInst.pitchX ?? defPitchX,
+                            pitchY: selInst.pitchY ?? defPitchY + 6,
+                          });
+                        }}
+                        className="bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono text-amber-300"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-0.5">
+                      <span className="text-slate-400">Pitch X (λ):</span>
+                      <input
+                        type="number"
+                        value={selInst.pitchX ?? defPitchX}
+                        onChange={(e) =>
+                          updateInst({ pitchX: parseInt(e.target.value, 10) || defPitchX })
+                        }
+                        className="bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono text-sky-300"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-0.5">
+                      <span className="text-slate-400">Pitch Y (λ):</span>
+                      <input
+                        type="number"
+                        value={selInst.pitchY ?? defPitchY + 6}
+                        onChange={(e) =>
+                          updateInst({ pitchY: parseInt(e.target.value, 10) || defPitchY + 6 })
+                        }
+                        className="bg-slate-950 border border-slate-700 rounded px-2 py-1 font-mono text-sky-300"
+                      />
+                    </label>
+                  </div>
+                  <button
+                    onClick={() => setShowInstArrayPopover(false)}
+                    className="w-full py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px]"
+                  >
+                    {lang === 'en' ? 'Done' : 'Tamam'}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {onMakeInstanceUnique && (
+              <button
+                onClick={() => onMakeInstanceUnique(selInst.id)}
+                className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-200 font-semibold text-[11px]"
+                title={
+                  lang === 'en'
+                    ? 'Clone master cell so this instance can be customized independently'
+                    : 'Ana hücreyi klonlayıp bu örneği bağımsızlaştır'
+                }
+              >
+                {lang === 'en' ? 'Make Unique' : 'Bağımsızlaştır'}
+              </button>
+            )}
+
+            {onFlattenInstance && (
+              <button
+                onClick={() => onFlattenInstance(selInst.id)}
+                className="flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold text-[11px]"
+                title={
+                  lang === 'en'
+                    ? 'Flatten this instance into editable local rectangles'
+                    : 'Bu örneği yerel kutulara düzleştir (Flatten)'
+                }
+              >
+                <Ungroup className="w-3.5 h-3.5 text-amber-400" />
+                <span>{lang === 'en' ? 'Flatten' : 'Düzleştir'}</span>
+              </button>
+            )}
+
+            {onUpdateInstances && (
+              <button
+                onClick={() => {
+                  onUpdateInstances(instances.filter((i) => i.id !== selInst.id));
+                  syncSelectedInstances([]);
+                }}
+                className="p-1.5 rounded bg-rose-600/85 hover:bg-rose-500 text-white"
+                title={lang === 'en' ? 'Delete Instance (Del)' : 'Örneği Sil (Del)'}
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            )}
+
+            <button
+              onClick={() => syncSelectedInstances([])}
+              className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
+            >
+              ✕
+            </button>
+          </div>
+        );
+      })()}
+
+      {highlightedNetId &&
+        selectedBoxIds.length === 0 &&
+        selectedLabelIds.length === 0 &&
+        selectedInstanceIds.length === 0 && (
+        <div className="absolute bottom-3 left-3 bg-slate-900/95 border border-sky-500/80 rounded-lg px-3.5 py-2 shadow-xl text-xs text-slate-100 flex items-center gap-3">
+          {(() => {
+            const net = nets.find(
+              (n) => n.id === highlightedNetId || n.name === highlightedNetId
+            );
+            if (!net) return null;
+            return (
+              <>
+                <span className="inline-block w-2.5 h-2.5 rounded-full bg-sky-400 animate-pulse" />
+                <div>
+                  <span className="font-bold text-sky-300">
+                    {lang === 'en' ? 'Selected Net:' : 'Seçili Düğüm (Net):'} {net.name}
+                  </span>
+                  <span className="ml-3 text-slate-300">
+                    {lang === 'en' ? 'Parasitic Cap:' : 'Parazitik Kap.:'}{' '}
+                    <b>{net.totalCapFf.toFixed(3)} fF</b>
+                  </span>
+                  {net.connectedTerminals.length > 0 && (
+                    <span className="ml-3 text-emerald-300">
+                      {lang === 'en' ? 'Terminals:' : 'Uçlar:'}{' '}
+                      {net.connectedTerminals.join(', ')}
+                    </span>
+                  )}
+                </div>
+                <button
+                  onClick={() => onSelectNet(null)}
+                  className="ml-2 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
+                >
+                  {lang === 'en' ? 'Close' : 'Kapat'}
+                </button>
+              </>
+            );
+          })()}
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,50 @@
+EEENHUB Open Web Labs (VLSI Studio & EM Studio)
+Copyright 2026 Baykal Sarıoğlu
+Department of Electrical & Electronics Engineering, Istanbul Bilgi University
+Santralİstanbul Campus · https://eeenhub.com/
+
+===============================================================================
+EDUCATIONAL PURPOSE, AI-ASSISTED DEVELOPMENT & NON-AFFILIATION NOTICE
+===============================================================================
+
+1. Educational & Academic Software (AI-Assisted Engineering):
+   This repository contains independent, first-principles educational browser
+   simulators developed with AI-assisted engineering for university teaching
+   and research in microelectronics, VLSI design, RF engineering, and
+   computational electromagnetics.
+
+2. Domain-Expert Review Required for Professional Use:
+   IC design, SPICE/RF modeling, and computational electromagnetics are
+   specialized professional disciplines. Even though these tools implement
+   first-principles physics solvers, accurate real-world engineering results
+   always require review, calibration, and verification by qualified domain
+   experts. Skilled engineers and researchers are welcome to fork and evolve
+   this codebase into production-grade tools under Apache-2.0, on their own
+   responsibility.
+
+3. Open-Source PDK References Only (Zero Proprietary Foundry NDA Data):
+   All technology presets in VLSI Studio are simplified educational lambda-rule
+   models inspired solely by publicly available, open-source academic and
+   Apache-2.0 PDK documentation (SkyWater SKY130, GlobalFoundries GF180MCU,
+   IHP SG13G2, FreePDK45, and generic MOSIS SCMOS). This repository contains
+   NO proprietary foundry design rules, NO confidential PDK decks, and NO
+   NDA-protected silicon characterization data from any commercial foundry.
+
+4. Not for Unverified Production Tape-Out Sign-Off:
+   The built-in DRC, LVS, SPICE, S/Z-parameter, noise, and FDTD solvers are
+   educational modeling tools. Always run foundry-certified sign-off decks and
+   qualification flows prior to commercial silicon or hardware fabrication.
+
+5. Trademarks & Non-Affiliation:
+   This project is not affiliated with, endorsed by, or sponsored by any
+   commercial EDA vendor or semiconductor foundry. All third-party open-source
+   project names (SkyWater, GF180MCU, IHP, ngspice, KLayout, Magic, scikit-rf,
+   etc.) remain the property of their respective owners and are cited solely
+   for factual interoperability and educational reference.
+
+6. Forks & Derivative Works (Apache-2.0 Section 4(b), 6, 7 & 8):
+   Anyone modifying or redistributing this software assumes sole responsibility
+   for their modifications, must clearly indicate any changes made to the
+   files, and may not use the names "EEENHUB", "Istanbul Bilgi University",
+   "Santralİstanbul", or "Baykal Sarıoğlu" to imply endorsement of modified
+   forks or derivative works.

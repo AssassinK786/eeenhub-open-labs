@@ -1,0 +1,224 @@
+<div align="center">
+
+# EEENHUB Open Web Labs
+
+### Zero-Install, Browser-Based Engineering & Physics Studios for Microelectronics, RF & Computational Electromagnetics
+
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![EEENHUB Portal](https://img.shields.io/badge/EEENHUB_Portal-eeenhub.com-8b1e2d)](https://eeenhub.com/)
+[![VLSI Studio v1.6.0](https://img.shields.io/badge/VLSI_Studio-v1.6.0_Live-0284c7)](https://eeenhub.com/vlsi/)
+[![EM Studio v1.2](https://img.shields.io/badge/EM_Studio-v1.2_Live-e11d48)](https://eeenhub.com/em/)
+[![100% Client-Side](https://img.shields.io/badge/Runtime-100%25_Client--Side_Browser-10b981)](SECURITY.md)
+
+**Department of Electrical & Electronics Engineering (EEEN)**  
+**Istanbul Bilgi University · Santralİstanbul Campus, Istanbul**  
+Created by **Assoc. Prof. Baykal Sarıoğlu** · **[eeenhub.com](https://eeenhub.com/)**
+
+</div>
+
+---
+
+## Welcome to Santralİstanbul — Istanbul Bilgi University EEEN
+
+<table>
+  <tr>
+    <td width="46%" valign="middle">
+      <img src="docs/screenshots/santralistanbul-campus.jpg" alt="Historic Santralİstanbul Power Station Control Room — Istanbul Bilgi University" />
+      <p align="center"><sub><i>Santralİstanbul — Istanbul's historic 1914 power station, now home to Istanbul Bilgi University's engineering campus.</i></sub></p>
+    </td>
+    <td width="54%" valign="top">
+      <p><b>Welcome to <a href="https://eeenhub.com/">EEENHUB</a></b>, the open educational engineering platform of the <a href="https://www.bilgi.edu.tr/en/academic/faculty-of-engineering-and-natural-sciences/electrical-and-electronics-engineering/"><b>Department of Electrical &amp; Electronics Engineering</b></a> at <b>Istanbul Bilgi University</b>.</p>
+      <p>Located at the historic <b>Santralİstanbul Campus</b> — the very power station that first electrified Istanbul over a century ago — our department brings together hands-on teaching laboratories, Senior Design (<code>EEEN 490 / 491 / 492</code>), and <b>eight active faculty research groups</b> spanning integrated circuits, MEMS, RF/antennas, biomedical instrumentation, biosensors, robotics, communications, and power systems.</p>
+      <p><b>We warmly welcome students, educators, researchers, and engineers to visit us at Santralİstanbul!</b><br/>
+      <i>Herkesi İstanbul Bilgi Üniversitesi <b>Santralİstanbul</b> Kampüsü’ne, Elektrik-Elektronik Mühendisliği Bölümümüze bekliyoruz!</i></p>
+      <p>
+        <a href="https://eeenhub.com/"><b>EEENHUB Department Portal ↗</b></a> ·
+        <a href="https://www.bilgi.edu.tr/en/academic/faculty-of-engineering-and-natural-sciences/electrical-and-electronics-engineering/"><b>Official Department Page ↗</b></a> ·
+        <a href="https://www.bilgi.edu.tr/en/academic/faculty-of-engineering-and-natural-sciences/electrical-and-electronics-engineering/academic-staff/"><b>Faculty Directory ↗</b></a>
+      </p>
+    </td>
+  </tr>
+</table>
+
+### Our Eight Faculty Research Tracks
+
+| # | Research Group | Focus Areas |
+| :-: | :--- | :--- |
+| **01** | **MEMS & Microsensors** | Micro-machined transducers, acoustic/inertial devices, cleanroom fabrication |
+| **02** | **VLSI & Integrated Circuits** | Analog/mixed-signal CMOS IC design, open-source EDA flows, physical verification |
+| **03** | **RF, Microwave & Antennas** | Planar antennas, waveguides, phased arrays, computational electromagnetics |
+| **04** | **Biomedical Instrumentation** | Physiological signal acquisition, low-noise analog front-ends, wearable sensors |
+| **05** | **Biosensors & Bioelectronics** | Electrochemical/optical biosensing, lab-on-a-chip instrumentation |
+| **06** | **Control, Robotics & Mechatronics** | Autonomous systems, feedback control, embedded real-time actuation |
+| **07** | **Signal Processing & Communications** | Wireless links, DSP, statistical inference, smart sensing |
+| **08** | **Power Electronics & Energy Systems** | Power conversion, grid integration, high-efficiency drive electronics |
+
+---
+
+## Educational Mission, AI-Assisted Development & Domain-Expert Review
+
+> [!IMPORTANT]
+> **Built primarily for education — domain-expert review is essential for professional accuracy.**
+>
+> - **Primary Purpose:** **VLSI Studio** and **EM Studio** are created primarily for **university teaching, interactive visual intuition, and lowering the barrier to entry** in IC design and electromagnetics — 100% client-side in any browser with zero installs and bilingual (EN / TR) interactive textbooks.
+> - **AI-Assisted Engineering & Expert Validation:** These studios were developed rapidly with **AI-assisted software engineering** on top of first-principles physics equations. Because IC design, SPICE/RF modeling, and full-wave Maxwell solvers are deep professional disciplines, **accurate engineering results always require validation, calibration, and feedback from subject-matter experts** — even when built with AI assistance.
+> - **Open Path to Professional Tools:** Nothing stops experienced IC designers, RF engineers, or academic researchers from forking this codebase, refining the physical models, and evolving these studios into production-grade engineering tools under the **Apache-2.0** license. We genuinely welcome and encourage that!
+
+---
+
+## Included Open Web Labs
+
+| Lab | Version | Live Browser Demo | Source Directory | Core Capabilities |
+| :--- | :---: | :---: | :--- | :--- |
+| **VLSI Studio** | `v1.6.0` | [**Launch ↗**](https://eeenhub.com/vlsi/) | [`labs/vlsi-studio/`](labs/vlsi-studio/) | CMOS IC Layout, Hierarchical Edit-in-Place, Bidirectional Schematic Composer, DRC/LVS/Sign-Off, SPICE (`.TRAN`/`.DC`/`.AC`/PVT/MC), 2-Port S/Z-Param + Smith Chart + `.NOISE`, PCells, GDSII, 3D Silicon & Packaging, 8-Chapter VLSI 101 Textbook |
+| **EM Studio** | `v1.2.0` | [**Launch ↗**](https://eeenhub.com/em/) | [`labs/em-studio/`](labs/em-studio/) | Real-Time 2D/3D Maxwell Yee-Grid FDTD (CPML), 24 Curated Antenna/Waveguide/Optics/RF Labs, Beam-Steered Phased Arrays, 50 Ω VNA ($S_{11}/S_{21}$ + Smith Chart + `.s1p`/`.s2p`), 8-Chapter EM 101 Textbook |
+| **FEM Studio** | *Planned* | *Coming Soon* | [`labs/fem-studio/`](labs/fem-studio/) | Unstructured-mesh 2D/3D Finite Element Method (Electrostatics, Magnetostatics, Thermal & MEMS Structural/Modal Multiphysics) |
+
+---
+
+## 1. VLSI Studio (`v1.6.0`)
+
+> **Live Demo:** **[eeenhub.com/vlsi](https://eeenhub.com/vlsi/)** · **Source:** [`labs/vlsi-studio/`](labs/vlsi-studio/)
+
+A browser-based CMOS IC layout, schematic, verification, and RF/analog simulation studio built from first principles:
+
+- **Physical Mask Layout & Hierarchy:** Multi-layer CMOS canvas (`N-Well`, `N+/P+ Diff`, `N/P-Tap`, `Poly`, `Contact`, `M1–M5`, `Via1–Via4`), live hierarchical `SREF`/`AREF` instances, **Edit-in-Place**, smart wide-bus routing (`Shift+Scroll` / `[` `]` width control, `PgUp`/`PgDn` auto-vias), partial-edge stretch, and binary **GDSII (`.gds`)** import/export.
+- **Bidirectional Layout ↔ Schematic Composer (ECO):** Full-screen schematic capture with orthogonal wire-segment sliding, live ERC, topology-aware **Auto-Tidy**, multi-finger folding (`m=N`), off-state lithography dummy filtering, and non-destructive incremental sync in **both directions** (MOSFETs, Poly Resistors, MIM & MOM Capacitors).
+- **Real-Time Extraction, DRC, LVS & Sign-Off:** Live union-find netlist extraction (MOSFETs + physical on-chip Poly Resistors and MIM/MOM Capacitors), interactive DRC with 1-click Auto-Fix, graph-based LVS with rubber-band flylines, Latch-Up tap-distance & CMP metal density heatmaps, and 2D Silicon Cross-Section slicer.
+- **Parametric Cells (PCells) & Open Educational Tech Decks:** Multi-finger MOSFETs (with DRC-clean dummy ties & guard rings), ABBA / 2D Quad Common-Centroid Differential Pairs, interdigitated Current Mirrors, serpentine Poly Resistors, and MIM/MOM Capacitors — with educational lambda-rule decks inspired by Apache-2.0 open PDKs (**Sky130A**, **GF180MCU**, **IHP SG13G2**, **FreePDK45**, **SCMOS**).
+- **Built-In SPICE, RF 2-Port S/Z-Param & Adjoint `.NOISE` Engine:** `.TRAN`, `.DC`, `.AC` Bode, PVT Corners, Monte Carlo mismatch, 2-Port MNA **S-Parameters + Smith Chart + $f_T$/$f_{\max}$ + Rollett $K$/$\mu$ + Touchstone `.s2p`**, **Z-Matrix**, and **Adjoint-MNA `.NOISE`** ($4kTR$ thermal + $1/f$ flicker + per-device noise breakdown + IEEE Noise Figure).
+- **3D Silicon, JEDEC Packaging, PCB & Interactive Textbook:** Live 3D die stackup, QFN/TQFP/BGA wirebond package visualizer, 4-layer FR-4 evaluation PCB view, RTL → GDS synthesis demo, and a **side-by-side 8-chapter bilingual (EN/TR) VLSI 101 → Tape-Out Interactive Textbook**.
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/vlsi-studio-rf-noise.png" alt="VLSI Studio RF S-Parameters, Smith Chart, Noise & Interactive Textbook" />
+      <p align="center"><sub><b>RF S-Parameters, Smith Chart, Adjoint .NOISE & Side-by-Side Textbook</b></sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/vlsi-studio-opamp.png" alt="VLSI Studio Two-Stage Miller Op-Amp Layout & .AC Bode Simulation" />
+      <p align="center"><sub><b>Two-Stage Miller CMOS Op-Amp (OTA + Poly Rz + MIM Cc) & Live .AC Bode</b></sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/vlsi-studio-pkg.png" alt="VLSI Studio 3D Silicon & JEDEC Wirebond Package View" />
+      <p align="center"><sub><b>3D Silicon Stackup & JEDEC Wirebond Package Visualizer</b></sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/vlsi-studio-pcb.png" alt="VLSI Studio 4-Layer FR-4 Evaluation PCB View" />
+      <p align="center"><sub><b>4-Layer FR-4 Evaluation PCB & Signal Integrity View</b></sub></p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 2. EM Studio (`v1.2.0`)
+
+> **Live Demo:** **[eeenhub.com/em](https://eeenhub.com/em/)** · **Source:** [`labs/em-studio/`](labs/em-studio/)
+
+A real-time full-wave Maxwell electromagnetic simulator and RF laboratory running directly in the browser:
+
+- **2D TMz / TEz & 3D Maxwell Yee-Grid FDTD Engine:** Unsplit Convolutional PML (CPML) absorbing boundaries, dispersive/dielectric/PEC media, Poynting power-flow vectors, and live time-harmonic & Gaussian pulse excitation.
+- **24 Curated Electromagnetics & RF Labs:** Half-wave Dipole, Yagi-Uda, Microstrip Patch, Horn, Parabolic Dish, Beam-Steered Phased Array, Rectangular Waveguide ($TE_{10}/TE_{20}$ cutoff), Dielectric Slab & Photonic Crystal, Metamaterial Cloaking, Double-Slit Interference, Fabry-Pérot Cavity, and Microstrip Stub Matching.
+- **Live 50 Ω Vector Network Analyzer (VNA):** Broadband FFT $S_{11}/S_{21}$ (dB), VSWR, interactive **Smith Chart**, far-field radiation pattern (polar dBi + HPBW), and standard Touchstone `.s1p`/`.s2p` export.
+- **Interactive EM 101 Textbook:** 8-chapter bilingual (EN/TR) side-by-side textbook covering Maxwell's equations, reflection/refraction, transmission lines, waveguides, antennas, phased arrays, and Smith Chart matching with 1-click live sandboxes.
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/em-studio-phased.png" alt="EM Studio Beam-Steered Phased Array FDTD & Live VNA" />
+      <p align="center"><sub><b>Real-Time Maxwell FDTD Phased Array Beam-Steering & Far-Field Pattern</b></sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/em-studio-textbook.png" alt="EM Studio Interactive EM 101 Side-by-Side Textbook" />
+      <p align="center"><sub><b>EM 101 Side-by-Side Interactive Textbook & Live Wave Sandbox</b></sub></p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Quick Local Run
+
+Each lab inside `labs/` is a completely self-contained **React + TypeScript + Vite** static web app (requires Node.js 18+):
+
+### Run VLSI Studio locally
+```bash
+cd labs/vlsi-studio
+npm install
+npm run dev
+```
+
+### Run EM Studio locally
+```bash
+cd labs/em-studio
+npm install
+npm run dev
+```
+
+### Build static production bundles (for GitHub Pages, Netlify, Apache/Nginx, or cPanel)
+```bash
+# Outputs standalone static files to dist/
+npm run build
+```
+
+---
+
+## Repository Structure
+
+```text
+eeenhub-open-labs/
+├── LICENSE                 # Apache License 2.0 (copyright, patent, trademark & liability terms)
+├── NOTICE                  # Educational independence, AI-assisted & expert-review notice
+├── CITATION.cff            # Academic citation metadata (GitHub "Cite this repository")
+├── CONTRIBUTING.md         # "Open Source, Fork Freely" read-only release mirror policy
+├── SECURITY.md             # 100% client-side privacy & zero-telemetry statement
+├── docs/screenshots/       # Santralİstanbul campus & studio preview plates
+└── labs/
+    ├── vlsi-studio/        # VLSI Studio v1.6.0 (CMOS IC Layout, Schematic, DRC/LVS, SPICE, RF/Noise)
+    ├── em-studio/          # EM Studio v1.2.0 (2D/3D FDTD, Antennas, Waveguides, VNA Smith Chart)
+    └── fem-studio/         # Roadmap placeholder for upcoming Multiphysics FEM Lab
+```
+
+---
+
+## Academic Citation
+
+If you use **VLSI Studio** or **EM Studio** in your university courses, laboratory manuals, or publications, please cite this project (or click **"Cite this repository"** on GitHub):
+
+```bibtex
+@software{sarioglu2026eeenhub,
+  author       = {Sar{\i}o{\u{g}}lu, Baykal},
+  title        = {{EEENHUB Open Web Labs: Browser-Based VLSI Studio and EM \& RF Studio}},
+  year         = {2026},
+  version      = {2026.1},
+  publisher    = {Department of Electrical \& Electronics Engineering, Istanbul Bilgi University},
+  url          = {https://eeenhub.com/},
+  license      = {Apache-2.0}
+}
+```
+
+---
+
+## Fork Freely & Zero-Overhead Release Model
+
+We will continue developing and publishing new official milestones (including **FEM Studio**) right here and at **[eeenhub.com](https://eeenhub.com/)**. However, to keep our focus on teaching, research, and building new labs rather than repository administration:
+
+- **This repository is published as a read-only release mirror — we do not review or merge external Pull Requests** (see [`CONTRIBUTING.md`](CONTRIBUTING.md)).
+- **Take the code and build freely!** You are completely welcome to fork this repo, experiment, adapt it for your courses, or collaborate with domain experts to turn it into a specialized professional tool in your own repository under **Apache-2.0**.
+
+---
+
+## License, Open-PDK & Legal Notice
+
+- Licensed under the **[Apache License, Version 2.0](LICENSE)** (full text in [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
+- **Independent Educational Software:** All solvers and editors were developed from first-principles textbooks and publicly available Apache-2.0 open-PDK documentation (SkyWater SKY130, GlobalFoundries GF180MCU, IHP SG13G2, FreePDK45, and generic MOSIS SCMOS). This repository contains **zero proprietary foundry NDA files or confidential design rules**.
+- **No Warranty, No Liability & No Commercial Affiliation:** Provided strictly *"AS IS"* without warranty of any kind (Apache-2.0 Sections 7–8), and not affiliated with or endorsed by any commercial EDA vendor or semiconductor foundry. Anyone modifying or redistributing a fork assumes sole responsibility for their modifications and must clearly mark changed files per Apache-2.0 Section 4(b). Always validate designs with domain experts and foundry-certified sign-off tools prior to commercial fabrication.
+
+---
+
+<div align="center">
+  <sub>Built at <b>Istanbul Bilgi University · Department of Electrical &amp; Electronics Engineering (EEEN)</b> · Santralİstanbul Campus · <a href="https://eeenhub.com/">eeenhub.com</a></sub>
+</div>

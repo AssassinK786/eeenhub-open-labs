@@ -1,0 +1,3760 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  FlipHorizontal2,
+  GitCompare,
+  Layers,
+  Maximize2,
+  MousePointer2,
+  Plus,
+  Redo2,
+  RotateCw,
+  Sparkles,
+  Trash2,
+  Undo2,
+  Wand2,
+  Waypoints,
+  Wrench,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { ExtractedMosfet, ExtractedPassive, Language, TechFile } from '../types/vlsi';
+import {
+  getPdkPassiveCatalog,
+  parseSpiceEngValue,
+  pickDefaultCapacitorModel,
+  pickDefaultResistorModel,
+  solveCapacitorGeometry,
+  solveResistorGeometry,
+} from '../data/pdkDeviceCatalog';
+import {
+  AutoLayoutSummary,
+  CompKind,
+  CompPinDef,
+  SchematicComp,
+  SchematicSnapshot,
+  SchematicWire,
+  appendLayoutMosfetsToSchematic,
+  autoTidySchematic,
+  buildCleanSchematicFromMosfets,
+  computeLayoutMosfetSignature,
+  diffLayoutAgainstSchematic,
+  getLocalPins,
+  getWorldPins,
+  ptKey,
+} from '../engine/schematicAutoLayout';
+import { buildComposerPublicationSvg } from '../engine/svgPublicationExport';
+
+export type { CompKind, CompPinDef, SchematicComp, SchematicWire };
+
+const GRID = 20;
+const snap = (v: number) => Math.round(v / GRID) * GRID;
+
+/** Check if point (px, py) lies on an orthogonal wire segment (ax, ay)-(bx, by). */
+function pointOnOrthoSeg(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  tol = 2
+): boolean {
+  if (Math.abs(ax - bx) <= tol) {
+    return Math.abs(px - ax) <= tol && py >= Math.min(ay, by) - tol && py <= Math.max(ay, by) + tol;
+  }
+  if (Math.abs(ay - by) <= tol) {
+    return Math.abs(py - ay) <= tol && px >= Math.min(ax, bx) - tol && px <= Math.max(ax, bx) + tol;
+  }
+  return false;
+}
+
+function makeManhattanPoints(
+  a: { x: number; y: number },
+  b: { x: number; y: number },
+  bend: 'hv' | 'vh'
+): Array<{ x: number; y: number }> {
+  if (a.x === b.x || a.y === b.y) return [a, b];
+  if (bend === 'hv') return [a, { x: b.x, y: a.y }, b];
+  return [a, { x: a.x, y: b.y }, b];
+}
+
+function simplifyOrthoPoints(
+  pts: Array<{ x: number; y: number }>,
+  pinnedKeys?: Set<string>
+): Array<{ x: number; y: number }> {
+  const dedup: Array<{ x: number; y: number }> = [];
+  for (const p of pts) {
+    const last = dedup[dedup.length - 1];
+    if (!last || last.x !== p.x || last.y !== p.y) {
+      dedup.push({ x: p.x, y: p.y });
+    }
+  }
+  if (dedup.length <= 2) return dedup;
+  const out: Array<{ x: number; y: number }> = [dedup[0]];
+  for (let i = 1; i < dedup.length - 1; i++) {
+    const prev = out[out.length - 1];
+    const cur = dedup[i];
+    const next = dedup[i + 1];
+    if (pinnedKeys?.has(ptKey(cur.x, cur.y))) {
+      out.push(cur);
+      continue;
+    }
+    const colX =
+      prev.x === cur.x &&
+      cur.x === next.x &&
+      ((prev.y <= cur.y && cur.y <= next.y) || (prev.y >= cur.y && cur.y >= next.y));
+    const colY =
+      prev.y === cur.y &&
+      cur.y === next.y &&
+      ((prev.x <= cur.x && cur.x <= next.x) || (prev.x >= cur.x && cur.x >= next.x));
+    if (!colX && !colY) {
+      out.push(cur);
+    }
+  }
+  out.push(dedup[dedup.length - 1]);
+  return out;
+}
+
+/**
+ * Industrial EDA-style Orthogonal Rubber-Band Wire Stretching!
+ * When the user drags one or more schematic components (ports, MOSFETs, passives, supplies),
+ * any wire connected to their pins stretches smoothly & orthogonally while preserving T-junctions.
+ */
+export function stretchSchematicWiresForDrag(
+  initialComps: SchematicComp[],
+  initialWires: SchematicWire[],
+  movingIds: Set<string>,
+  dx: number,
+  dy: number
+): SchematicWire[] {
+  if (dx === 0 && dy === 0) return initialWires;
+
+  const movedPinCoords: Array<{ x: number; y: number; key: string; comp: SchematicComp }> = [];
+  const movedPinKeys = new Set<string>();
+  const fixedPinKeys = new Set<string>();
+
+  for (const c of initialComps) {
+    const isMoving = movingIds.has(c.id);
+    for (const wp of getWorldPins(c)) {
+      const k = ptKey(wp.x, wp.y);
+      if (isMoving) {
+        movedPinKeys.add(k);
+        movedPinCoords.push({ x: wp.x, y: wp.y, key: k, comp: c });
+      } else {
+        fixedPinKeys.add(k);
+      }
+    }
+  }
+
+  // Detect vertices shared by >=2 wires or hit by a T-junction from another wire
+  const vertexWireCount = new Map<string, number>();
+  for (const w of initialWires) {
+    const seenInWire = new Set<string>();
+    for (const p of w.points) {
+      const k = ptKey(p.x, p.y);
+      if (!seenInWire.has(k)) {
+        seenInWire.add(k);
+        vertexWireCount.set(k, (vertexWireCount.get(k) ?? 0) + 1);
+      }
+    }
+  }
+  const sharedJunctionKeys = new Set<string>();
+  for (const [k, cnt] of vertexWireCount.entries()) {
+    if (cnt >= 2) sharedJunctionKeys.add(k);
+  }
+  for (const wA of initialWires) {
+    for (let i = 0; i < wA.points.length - 1; i++) {
+      const a = wA.points[i];
+      const b = wA.points[i + 1];
+      for (const wB of initialWires) {
+        if (wB.id === wA.id) continue;
+        for (const q of wB.points) {
+          if (pointOnOrthoSeg(q.x, q.y, a.x, a.y, b.x, b.y)) {
+            sharedJunctionKeys.add(ptKey(q.x, q.y));
+          }
+        }
+      }
+    }
+  }
+
+  // Pre-split wire segments at interior T-junctions & fixed pins so dragging a device
+  // NEVER tears a wire off a mid-segment tap (e.g. Current Mirror diode tie or OTA VOUT tap)!
+  const splitAnchorPts: Array<{ x: number; y: number }> = [];
+  const addedSplitKeys = new Set<string>();
+  const registerSplitAnchor = (k: string) => {
+    if (!addedSplitKeys.has(k)) {
+      addedSplitKeys.add(k);
+      const [ax, ay] = k.split(',').map(Number);
+      splitAnchorPts.push({ x: ax, y: ay });
+    }
+  };
+  for (const k of sharedJunctionKeys) registerSplitAnchor(k);
+  for (const k of fixedPinKeys) registerSplitAnchor(k);
+
+  const splitAtAnchors = (pts: Array<{ x: number; y: number }>): Array<{ x: number; y: number }> => {
+    const out: Array<{ x: number; y: number }> = [pts[0]];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      const ak = ptKey(a.x, a.y);
+      const bk = ptKey(b.x, b.y);
+      const mids = splitAnchorPts.filter((q) => {
+        const qk = ptKey(q.x, q.y);
+        return qk !== ak && qk !== bk && pointOnOrthoSeg(q.x, q.y, a.x, a.y, b.x, b.y);
+      });
+      mids.sort((p1, p2) => Math.hypot(p1.x - a.x, p1.y - a.y) - Math.hypot(p2.x - a.x, p2.y - a.y));
+      for (const m of mids) out.push({ x: m.x, y: m.y });
+      out.push(b);
+    }
+    return out;
+  };
+
+  const endpointTouchedPins = new Set<string>();
+  const stretchedWires: SchematicWire[] = [];
+
+  const stretchOneEnd = (
+    wireId: string,
+    pts: Array<{ x: number; y: number }>,
+    isStart: boolean
+  ): Array<{ x: number; y: number }> => {
+    const splitPts = splitAtAnchors(pts);
+    const work = isStart ? splitPts.map((p) => ({ ...p })) : [...splitPts].reverse().map((p) => ({ ...p }));
+    const origEnd = work[0];
+    const origAdj = work[1];
+    const newEnd = { x: origEnd.x + dx, y: origEnd.y + dy };
+    const origEndKey = ptKey(origEnd.x, origEnd.y);
+    const adjKey = ptKey(origAdj.x, origAdj.y);
+
+    // If origEnd sits on the INTERIOR of another wire (a T-junction!), e.g. dragging a net_label
+    // sitting on a bus junction, keep origEnd pinned on that wire so the T-junction NEVER disconnects!
+    let origEndOnOtherWireInterior = false;
+    for (const wOther of initialWires) {
+      if (wOther.id === wireId) continue;
+      for (let i = 0; i < wOther.points.length - 1; i++) {
+        const a = wOther.points[i];
+        const b = wOther.points[i + 1];
+        if (
+          pointOnOrthoSeg(origEnd.x, origEnd.y, a.x, a.y, b.x, b.y) &&
+          origEndKey !== ptKey(a.x, a.y) &&
+          origEndKey !== ptKey(b.x, b.y)
+        ) {
+          origEndOnOtherWireInterior = true;
+          break;
+        }
+      }
+      if (origEndOnOtherWireInterior) break;
+    }
+
+    const wasHoriz = origEnd.y === origAdj.y && origEnd.x !== origAdj.x;
+    const wasVert = origEnd.x === origAdj.x && origEnd.y !== origAdj.y;
+    const adjIsFreeCorner =
+      work.length >= 3 && !fixedPinKeys.has(adjKey) && !sharedJunctionKeys.has(adjKey);
+
+    let updated: Array<{ x: number; y: number }>;
+    if (origEndOnOtherWireInterior) {
+      updated =
+        newEnd.x === origEnd.x || newEnd.y === origEnd.y
+          ? [newEnd, origEnd, ...work.slice(1)]
+          : [newEnd, { x: origEnd.x, y: newEnd.y }, origEnd, ...work.slice(1)];
+    } else if ((wasHoriz && dy === 0) || (wasVert && dx === 0)) {
+      // Pure axial stretch/shrink along existing wire direction
+      updated = [newEnd, ...work.slice(1)];
+    } else if (adjIsFreeCorner && wasHoriz) {
+      // Slide adjacent free corner vertically to keep first segment purely horizontal
+      updated = [newEnd, { x: origAdj.x, y: newEnd.y }, ...work.slice(2)];
+    } else if (adjIsFreeCorner && wasVert) {
+      // Slide adjacent free corner horizontally to keep first segment purely vertical
+      updated = [newEnd, { x: newEnd.x, y: origAdj.y }, ...work.slice(2)];
+    } else if (wasHoriz) {
+      // Keep origAdj anchored (pinned terminal or T-junction); exit horizontally then bend 90°
+      updated =
+        newEnd.x === origAdj.x || newEnd.y === origAdj.y
+          ? [newEnd, ...work.slice(1)]
+          : [newEnd, { x: origAdj.x, y: newEnd.y }, ...work.slice(1)];
+    } else if (wasVert) {
+      // Keep origAdj anchored; exit vertically then bend 90°
+      updated =
+        newEnd.x === origAdj.x || newEnd.y === origAdj.y
+          ? [newEnd, ...work.slice(1)]
+          : [newEnd, { x: newEnd.x, y: origAdj.y }, ...work.slice(1)];
+    } else {
+      updated = [newEnd, { x: origAdj.x, y: newEnd.y }, ...work.slice(1)];
+    }
+
+    const restored = isStart ? updated : updated.reverse();
+    return simplifyOrthoPoints(restored, sharedJunctionKeys);
+  };
+
+  for (const w of initialWires) {
+    if (w.points.length < 2) {
+      stretchedWires.push({ id: w.id, points: w.points.map((p) => ({ ...p })) });
+      continue;
+    }
+    const startKey = ptKey(w.points[0].x, w.points[0].y);
+    const endKey = ptKey(w.points[w.points.length - 1].x, w.points[w.points.length - 1].y);
+    const startMoved = movedPinKeys.has(startKey);
+    const endMoved = movedPinKeys.has(endKey);
+
+    if (startMoved) endpointTouchedPins.add(startKey);
+    if (endMoved) endpointTouchedPins.add(endKey);
+
+    if (startMoved && endMoved) {
+      stretchedWires.push({
+        id: w.id,
+        points: w.points.map((p) => ({ x: p.x + dx, y: p.y + dy })),
+      });
+    } else if (startMoved) {
+      const nextPts = stretchOneEnd(w.id, w.points, true);
+      if (nextPts.length >= 2) {
+        stretchedWires.push({ id: w.id, points: nextPts });
+      }
+    } else if (endMoved) {
+      const nextPts = stretchOneEnd(w.id, w.points, false);
+      if (nextPts.length >= 2) {
+        stretchedWires.push({ id: w.id, points: nextPts });
+      }
+    } else {
+      stretchedWires.push({ id: w.id, points: w.points.map((p) => ({ ...p })) });
+    }
+  }
+
+  // Mid-segment T-junction attachment: if a dragged pin (e.g. a port/supply sitting directly on a bus)
+  // was touching the interior of a wire segment, pull a clean orthogonal stub wire from that junction!
+  let stubIdx = 0;
+  for (const mp of movedPinCoords) {
+    if (endpointTouchedPins.has(mp.key) || mp.comp.kind === 'net_label') continue;
+    let sitsOnWire = false;
+    for (const w of initialWires) {
+      for (let i = 0; i < w.points.length - 1; i++) {
+        if (
+          pointOnOrthoSeg(
+            mp.x,
+            mp.y,
+            w.points[i].x,
+            w.points[i].y,
+            w.points[i + 1].x,
+            w.points[i + 1].y
+          )
+        ) {
+          sitsOnWire = true;
+          break;
+        }
+      }
+      if (sitsOnWire) break;
+    }
+    if (sitsOnWire) {
+      const target = { x: mp.x + dx, y: mp.y + dy };
+      const stubPts = makeManhattanPoints({ x: mp.x, y: mp.y }, target, 'hv');
+      stretchedWires.push({
+        id: `w_rb_${mp.comp.id}_${stubIdx++}`,
+        points: stubPts,
+      });
+    }
+  }
+
+  return stretchedWires;
+}
+
+interface ErcWarning {
+  severity: 'error' | 'warn';
+  message: string;
+}
+
+/**
+ * Direct Orthogonal Wire Segment Sliding (interactive orthogonal schematic routing):
+ * Drag a vertical wire segment left/right or a horizontal segment up/down while keeping
+ * every component pin & T-junction 100% electrically connected via clean orthogonal jogs.
+ */
+export function slideSchematicWireSegment(
+  comps: SchematicComp[],
+  initialWires: SchematicWire[],
+  wireId: string,
+  segIdx: number,
+  dx: number,
+  dy: number
+): SchematicWire[] {
+  const target = initialWires.find((w) => w.id === wireId);
+  if (!target || segIdx < 0 || segIdx >= target.points.length - 1) return initialWires;
+
+  const A = target.points[segIdx];
+  const B = target.points[segIdx + 1];
+  const isVertical = A.x === B.x && A.y !== B.y;
+  const isHorizontal = A.y === B.y && A.x !== B.x;
+  if (!isVertical && !isHorizontal) return initialWires;
+  if (isVertical && dx === 0) return initialWires;
+  if (isHorizontal && dy === 0) return initialWires;
+
+  // Build set of component pin locations and other-wire vertex keys
+  const pinKeys = new Set<string>();
+  for (const c of comps) {
+    for (const wp of getWorldPins(c)) {
+      pinKeys.add(ptKey(wp.x, wp.y));
+    }
+  }
+  const otherWireKeys = new Set<string>();
+  for (const w of initialWires) {
+    if (w.id === wireId) continue;
+    for (const p of w.points) otherWireKeys.add(ptKey(p.x, p.y));
+  }
+  const isPointPinned = (p: { x: number; y: number }): boolean => {
+    const k = ptKey(p.x, p.y);
+    if (pinKeys.has(k) || otherWireKeys.has(k)) return true;
+    for (const w of initialWires) {
+      if (w.id === wireId) continue;
+      for (let i = 0; i < w.points.length - 1; i++) {
+        if (pointOnOrthoSeg(p.x, p.y, w.points[i].x, w.points[i].y, w.points[i + 1].x, w.points[i + 1].y, 0.5)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const aPinned = isPointPinned(A);
+  const bPinned = isPointPinned(B);
+  const minY = Math.min(A.y, B.y);
+  const maxY = Math.max(A.y, B.y);
+  const minX = Math.min(A.x, B.x);
+  const maxX = Math.max(A.x, B.x);
+
+  return initialWires.map((w) => {
+    if (w.id === wireId) {
+      const pts = w.points.map((p) => ({ ...p }));
+      if (isVertical) {
+        const newX = A.x + dx;
+        const canSlideA = !aPinned && segIdx > 0 && pts[segIdx - 1].y === A.y;
+        const canSlideB = !bPinned && segIdx + 1 < pts.length - 1 && pts[segIdx + 2].y === B.y;
+        const nextPts: Array<{ x: number; y: number }> = [];
+        for (let i = 0; i < pts.length; i++) {
+          if (i === segIdx) {
+            if (canSlideA) {
+              nextPts.push({ x: newX, y: A.y });
+            } else {
+              nextPts.push({ x: A.x, y: A.y });
+              nextPts.push({ x: newX, y: A.y });
+            }
+          } else if (i === segIdx + 1) {
+            if (canSlideB) {
+              nextPts.push({ x: newX, y: B.y });
+            } else {
+              nextPts.push({ x: newX, y: B.y });
+              nextPts.push({ x: B.x, y: B.y });
+            }
+          } else {
+            nextPts.push(pts[i]);
+          }
+        }
+        return { id: w.id, points: simplifyOrthoPoints(nextPts, pinKeys) };
+      } else {
+        const newY = A.y + dy;
+        const canSlideA = !aPinned && segIdx > 0 && pts[segIdx - 1].x === A.x;
+        const canSlideB = !bPinned && segIdx + 1 < pts.length - 1 && pts[segIdx + 2].x === B.x;
+        const nextPts: Array<{ x: number; y: number }> = [];
+        for (let i = 0; i < pts.length; i++) {
+          if (i === segIdx) {
+            if (canSlideA) {
+              nextPts.push({ x: A.x, y: newY });
+            } else {
+              nextPts.push({ x: A.x, y: A.y });
+              nextPts.push({ x: A.x, y: newY });
+            }
+          } else if (i === segIdx + 1) {
+            if (canSlideB) {
+              nextPts.push({ x: B.x, y: newY });
+            } else {
+              nextPts.push({ x: B.x, y: newY });
+              nextPts.push({ x: B.x, y: B.y });
+            }
+          } else {
+            nextPts.push(pts[i]);
+          }
+        }
+        return { id: w.id, points: simplifyOrthoPoints(nextPts, pinKeys) };
+      }
+    }
+
+    // Keep any T-junction wire landing strictly on the moved segment glued cleanly!
+    const pts = w.points.map((p) => ({ ...p }));
+    if (pts.length >= 2) {
+      if (isVertical) {
+        const newX = A.x + dx;
+        const pStart = pts[0];
+        const pEnd = pts[pts.length - 1];
+        if (pStart.x === A.x && pStart.y > minY && pStart.y < maxY) {
+          if (pts[1].y === pStart.y) pts[0] = { x: newX, y: pStart.y };
+          else pts.unshift({ x: newX, y: pStart.y });
+        }
+        if (pEnd.x === A.x && pEnd.y > minY && pEnd.y < maxY) {
+          if (pts[pts.length - 2].y === pEnd.y) pts[pts.length - 1] = { x: newX, y: pEnd.y };
+          else pts.push({ x: newX, y: pEnd.y });
+        }
+      } else {
+        const newY = A.y + dy;
+        const pStart = pts[0];
+        const pEnd = pts[pts.length - 1];
+        if (pStart.y === A.y && pStart.x > minX && pStart.x < maxX) {
+          if (pts[1].x === pStart.x) pts[0] = { x: pStart.x, y: newY };
+          else pts.unshift({ x: pStart.x, y: newY });
+        }
+        if (pEnd.y === A.y && pEnd.x > minX && pEnd.x < maxX) {
+          if (pts[pts.length - 2].x === pEnd.x) pts[pts.length - 1] = { x: pEnd.x, y: newY };
+          else pts.push({ x: pEnd.x, y: newY });
+        }
+      }
+    }
+    return { id: w.id, points: simplifyOrthoPoints(pts, pinKeys) };
+  });
+}
+
+/**
+ * Full Connectivity Extractor (Union-Find over pins + wire vertices + T-junctions + global rail/port labels)
+ * + SPICE Netlist Generator + Electrical Rule Check (ERC)!
+ */
+function analyzeSchematic(
+  comps: SchematicComp[],
+  wires: SchematicWire[],
+  cellName: string,
+  tech: TechFile
+): {
+  nodeNetMap: Map<string, string>; // ptKey -> netName
+  wireNetMap: Map<string, string>; // wireId -> netName
+  junctionDots: Array<{ x: number; y: number; net: string }>;
+  distinctNets: string[];
+  spiceText: string;
+  ercWarnings: ErcWarning[];
+  mosCount: number;
+  passiveCount: number;
+  deviceCount: number;
+} {
+  const parent = new Map<string, string>();
+  const ensure = (k: string) => {
+    if (!parent.has(k)) parent.set(k, k);
+  };
+  const find = (k: string): string => {
+    ensure(k);
+    let r = k;
+    while (parent.get(r) !== r) r = parent.get(r)!;
+    let c = k;
+    while (c !== r) {
+      const n = parent.get(c)!;
+      parent.set(c, r);
+      c = n;
+    }
+    return r;
+  };
+  const unite = (a: string, b: string) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent.set(ra, rb);
+  };
+
+  // Register all pin points
+  const allPinPts: Array<{ key: string; x: number; y: number; comp: SchematicComp; pin: CompPinDef }> = [];
+  for (const c of comps) {
+    for (const wp of getWorldPins(c)) {
+      const k = ptKey(wp.x, wp.y);
+      ensure(k);
+      allPinPts.push({ key: k, x: wp.x, y: wp.y, comp: c, pin: wp });
+    }
+  }
+
+  // Register all wire points & connect segments along each wire
+  const allWireEndpoints: Array<{ x: number; y: number; key: string; wireId: string }> = [];
+  for (const w of wires) {
+    if (w.points.length < 2) continue;
+    for (let i = 0; i < w.points.length; i++) {
+      const k = ptKey(w.points[i].x, w.points[i].y);
+      ensure(k);
+      allWireEndpoints.push({ x: w.points[i].x, y: w.points[i].y, key: k, wireId: w.id });
+      if (i > 0) {
+        unite(ptKey(w.points[i - 1].x, w.points[i - 1].y), k);
+      }
+    }
+  }
+
+  // T-junction detection: unite any pin or wire vertex lying directly on any wire segment!
+  const degreeAtPt = new Map<string, number>();
+  const bumpDeg = (k: string, inc = 1) => degreeAtPt.set(k, (degreeAtPt.get(k) ?? 0) + inc);
+  for (const w of wires) {
+    for (let i = 0; i < w.points.length - 1; i++) {
+      const a = w.points[i];
+      const b = w.points[i + 1];
+      bumpDeg(ptKey(a.x, a.y), 1);
+      bumpDeg(ptKey(b.x, b.y), 1);
+    }
+  }
+
+  const tJunctionKeys = new Set<string>();
+  for (const w of wires) {
+    for (let i = 0; i < w.points.length - 1; i++) {
+      const a = w.points[i];
+      const b = w.points[i + 1];
+      const segKey = ptKey(a.x, a.y);
+
+      for (const p of allPinPts) {
+        if (pointOnOrthoSeg(p.x, p.y, a.x, a.y, b.x, b.y)) {
+          unite(p.key, segKey);
+          if (p.key !== ptKey(a.x, a.y) && p.key !== ptKey(b.x, b.y)) {
+            tJunctionKeys.add(p.key);
+          }
+        }
+      }
+      for (const we of allWireEndpoints) {
+        if (we.wireId === w.id) continue;
+        if (pointOnOrthoSeg(we.x, we.y, a.x, a.y, b.x, b.y)) {
+          unite(we.key, segKey);
+          if (we.key !== ptKey(a.x, a.y) && we.key !== ptKey(b.x, b.y)) {
+            tJunctionKeys.add(we.key);
+          }
+        }
+      }
+    }
+  }
+
+  // Unite matching global named labels / supply rails / ports automatically!
+  const namedAnchors = new Map<string, string>();
+  let vddGndShort = false;
+  let vddRoot: string | null = null;
+  let gndRoot: string | null = null;
+
+  for (const c of comps) {
+    if (
+      c.kind === 'vdd' ||
+      c.kind === 'gnd' ||
+      c.kind === 'port_in' ||
+      c.kind === 'port_out' ||
+      c.kind === 'net_label'
+    ) {
+      const wp = getWorldPins(c)[0];
+      const k = ptKey(wp.x, wp.y);
+      const upper = (
+        c.kind === 'vdd' ? 'VDD' : c.kind === 'gnd' ? 'GND' : c.name.trim().toUpperCase()
+      ) || 'NET';
+      if (namedAnchors.has(upper)) {
+        unite(k, namedAnchors.get(upper)!);
+      } else {
+        namedAnchors.set(upper, k);
+      }
+    }
+  }
+
+  if (namedAnchors.has('VDD')) vddRoot = find(namedAnchors.get('VDD')!);
+  if (namedAnchors.has('GND')) gndRoot = find(namedAnchors.get('GND')!);
+  if (vddRoot && gndRoot && vddRoot === gndRoot) vddGndShort = true;
+
+  // Assign canonical net names per root
+  const rootName = new Map<string, string>();
+  const rootPrio = new Map<string, number>();
+
+  for (const c of comps) {
+    if (
+      c.kind === 'vdd' ||
+      c.kind === 'gnd' ||
+      c.kind === 'port_in' ||
+      c.kind === 'port_out' ||
+      c.kind === 'net_label'
+    ) {
+      const wp = getWorldPins(c)[0];
+      const r = find(ptKey(wp.x, wp.y));
+      const prio = c.kind === 'vdd' || c.kind === 'gnd' ? 4 : c.kind === 'net_label' ? 3 : 2;
+      const nm =
+        c.kind === 'vdd'
+          ? 'VDD'
+          : c.kind === 'gnd'
+          ? 'GND'
+          : c.name.trim().toUpperCase() || 'NET';
+      if ((rootPrio.get(r) ?? 0) < prio) {
+        rootPrio.set(r, prio);
+        rootName.set(r, nm);
+      }
+    }
+  }
+
+  const usedRootNames = new Set<string>(rootName.values());
+  let autoNetIdx = 1;
+  const nextAutoNetName = (): string => {
+    while (usedRootNames.has(`N${autoNetIdx}`)) autoNetIdx++;
+    const nm = `N${autoNetIdx++}`;
+    usedRootNames.add(nm);
+    return nm;
+  };
+  const nodeNetMap = new Map<string, string>();
+  const distinctSet = new Set<string>();
+  for (const k of parent.keys()) {
+    const r = find(k);
+    if (!rootName.has(r)) rootName.set(r, nextAutoNetName());
+    const nm = rootName.get(r)!;
+    nodeNetMap.set(k, nm);
+    distinctSet.add(nm);
+  }
+
+  const wireNetMap = new Map<string, string>();
+  for (const w of wires) {
+    if (w.points.length > 0) {
+      wireNetMap.set(w.id, nodeNetMap.get(ptKey(w.points[0].x, w.points[0].y)) || 'NC');
+    }
+  }
+
+  // Compute solder junction dots (where >= 3 segments meet OR a T-junction lands mid-segment)
+  const junctionDots: Array<{ x: number; y: number; net: string }> = [];
+  const addedDots = new Set<string>();
+  for (const [k, deg] of degreeAtPt.entries()) {
+    if (deg >= 3 || tJunctionKeys.has(k)) {
+      if (!addedDots.has(k)) {
+        addedDots.add(k);
+        const [sx, sy] = k.split(',').map(Number);
+        junctionDots.push({ x: sx, y: sy, net: nodeNetMap.get(k) || '' });
+      }
+    }
+  }
+  for (const k of tJunctionKeys) {
+    if (!addedDots.has(k)) {
+      addedDots.add(k);
+      const [sx, sy] = k.split(',').map(Number);
+      junctionDots.push({ x: sx, y: sy, net: nodeNetMap.get(k) || '' });
+    }
+  }
+
+  // Count how many pins touch each net (for ERC floating pin check!)
+  const netPinCount = new Map<string, number>();
+  for (const p of allPinPts) {
+    const nm = nodeNetMap.get(p.key)!;
+    netPinCount.set(nm, (netPinCount.get(nm) ?? 0) + 1);
+  }
+
+  // Generate SPICE Netlist & ERC
+  const lines: string[] = [
+    `* VLSI Studio v1.6.0 Schematic Composer — ${cellName}`,
+    `* PDK: ${tech.name} (1λ = ${tech.lambdaUm}µm)`,
+  ];
+  const ercWarnings: ErcWarning[] = [];
+  if (vddGndShort) {
+    ercWarnings.push({
+      severity: 'error',
+      message: 'SHORT CIRCUIT: VDD supply rail is directly shorted to GND!',
+    });
+  }
+
+  let mosCount = 0;
+  let passiveCount = 0;
+  for (const c of comps) {
+    const wps = getWorldPins(c);
+    const pinNet = (pid: string) => {
+      const found = wps.find((p) => p.id === pid);
+      if (!found) return 'NC';
+      return nodeNetMap.get(ptKey(found.x, found.y)) || 'NC';
+    };
+
+    if (c.kind === 'pmos' || c.kind === 'nmos') {
+      mosCount++;
+      const dN = pinNet('D');
+      const gN = pinNet('G');
+      const sN = pinNet('S');
+      const bN = (c.bulkNet || (c.kind === 'pmos' ? 'VDD' : 'GND')).toUpperCase();
+      const wL = Math.max(2, Math.round(c.wLambda ?? (c.kind === 'pmos' ? 8 : 6)));
+      const lL = Math.max(2, Math.round(c.lLambda ?? 2));
+      const m = Math.max(1, Math.round(c.mult ?? 1));
+      const cleanName = (c.name || `M${mosCount}`).replace(/[^A-Za-z0-9_]/g, '');
+      const mId = cleanName.toUpperCase().startsWith('M') ? cleanName : `M${cleanName}`;
+      lines.push(
+        `${mId} ${dN} ${gN} ${sN} ${bN} ${c.kind.toUpperCase()} W=${wL} L=${lL}${m > 1 ? ` M=${m}` : ''}`
+      );
+
+      for (const [term, n] of [
+        ['Gate', gN],
+        ['Drain', dN],
+        ['Source', sN],
+      ] as const) {
+        if ((netPinCount.get(n) ?? 0) < 2) {
+          ercWarnings.push({
+            severity: 'warn',
+            message: `${mId}.${term} (${n}) appears floating (unconnected pin).`,
+          });
+        }
+      }
+      if (dN === sN && (netPinCount.get(dN) ?? 0) >= 2) {
+        ercWarnings.push({
+          severity: 'warn',
+          message: `${mId} Drain and Source are tied to the same net (${dN}).`,
+        });
+      }
+    } else if (c.kind === 'res') {
+      passiveCount++;
+      const aN = pinNet('A');
+      const bN = pinNet('B');
+      const rName = c.name.toUpperCase().startsWith('R') ? c.name : `R${c.name}`;
+      const valStr = c.value || '10k';
+      const targetOhms = parseSpiceEngValue(valStr, 10000);
+      const rModel = pickDefaultResistorModel(targetOhms, tech, c.pdkModel);
+      lines.push(`${rName} ${aN} ${bN} ${valStr} ${rModel.pdkModelName}`);
+    } else if (c.kind === 'cap') {
+      passiveCount++;
+      const aN = pinNet('A');
+      const bN = pinNet('B');
+      const cName = c.name.toUpperCase().startsWith('C') ? c.name : `C${c.name}`;
+      const valStr = c.value || '100f';
+      const cModel = pickDefaultCapacitorModel(tech, c.pdkModel);
+      lines.push(`${cName} ${aN} ${bN} ${valStr} ${cModel.pdkModelName}`);
+    } else if (c.kind === 'vdc') {
+      const pN = pinNet('POS');
+      const nN = pinNet('NEG');
+      const vName = c.name.toUpperCase().startsWith('V') ? c.name : `V${c.name}`;
+      lines.push(`${vName} ${pN} ${nN} DC ${c.value || '1.8'}`);
+    } else if (c.kind === 'vpulse') {
+      const pN = pinNet('POS');
+      const nN = pinNet('NEG');
+      const vName = c.name.toUpperCase().startsWith('V') ? c.name : `V${c.name}`;
+      lines.push(
+        `${vName} ${pN} ${nN} PULSE(0 ${c.value || '1.8'} 0.2n 0.05n 0.05n 1n 2n)`
+      );
+    }
+  }
+
+  const deviceCount = mosCount + passiveCount;
+  if (deviceCount === 0) {
+    ercWarnings.push({
+      severity: 'warn',
+      message: 'No devices placed yet. Add MOSFETs, Resistors, or Capacitors from the left palette.',
+    });
+  }
+
+  return {
+    nodeNetMap,
+    wireNetMap,
+    junctionDots,
+    distinctNets: Array.from(distinctSet).sort(),
+    spiceText: lines.join('\n'),
+    ercWarnings,
+    mosCount,
+    passiveCount,
+    deviceCount,
+  };
+}
+
+interface SchematicTemplate {
+  id: string;
+  label: string;
+  cellName: string;
+  comps: SchematicComp[];
+  wires: SchematicWire[];
+}
+
+const SCHEMATIC_TEMPLATES: SchematicTemplate[] = [
+  {
+    id: 'inv',
+    label: 'CMOS Inverter',
+    cellName: 'SCH_INVERTER',
+    comps: [
+      { id: 'c_vdd', kind: 'vdd', name: 'VDD', x: 360, y: 80, rot90: 0, flipX: false },
+      { id: 'c_gnd', kind: 'gnd', name: 'GND', x: 360, y: 420, rot90: 0, flipX: false },
+      { id: 'c_in', kind: 'port_in', name: 'IN', x: 160, y: 240, rot90: 0, flipX: false },
+      { id: 'c_out', kind: 'port_out', name: 'OUT', x: 540, y: 240, rot90: 0, flipX: false },
+      { id: 'c_p1', kind: 'pmos', name: 'MP1', x: 360, y: 160, rot90: 0, flipX: false, wLambda: 8, lLambda: 2, bulkNet: 'VDD' },
+      { id: 'c_n1', kind: 'nmos', name: 'MN1', x: 360, y: 320, rot90: 0, flipX: false, wLambda: 6, lLambda: 2, bulkNet: 'GND' },
+    ],
+    wires: [
+      { id: 'w1', points: [{ x: 360, y: 100 }, { x: 360, y: 120 }] },
+      { id: 'w2', points: [{ x: 360, y: 200 }, { x: 360, y: 280 }] },
+      { id: 'w3', points: [{ x: 360, y: 360 }, { x: 360, y: 400 }] },
+      { id: 'w4', points: [{ x: 200, y: 240 }, { x: 280, y: 240 }, { x: 280, y: 160 }, { x: 320, y: 160 }] },
+      { id: 'w5', points: [{ x: 280, y: 240 }, { x: 280, y: 320 }, { x: 320, y: 320 }] },
+      { id: 'w6', points: [{ x: 360, y: 240 }, { x: 500, y: 240 }] },
+    ],
+  },
+  {
+    id: 'nand2',
+    label: '2-Input NAND',
+    cellName: 'SCH_NAND2',
+    comps: [
+      { id: 'c_vdd', kind: 'vdd', name: 'VDD', x: 380, y: 60, rot90: 0, flipX: false },
+      { id: 'c_gnd', kind: 'gnd', name: 'GND', x: 380, y: 480, rot90: 0, flipX: false },
+      { id: 'c_a', kind: 'port_in', name: 'A', x: 120, y: 160, rot90: 0, flipX: false },
+      { id: 'c_b', kind: 'port_in', name: 'B', x: 120, y: 380, rot90: 0, flipX: false },
+      { id: 'c_out', kind: 'port_out', name: 'OUT', x: 600, y: 240, rot90: 0, flipX: false },
+      { id: 'c_p1', kind: 'pmos', name: 'MP1', x: 300, y: 160, rot90: 0, flipX: false, wLambda: 8, lLambda: 2, bulkNet: 'VDD' },
+      { id: 'c_p2', kind: 'pmos', name: 'MP2', x: 460, y: 160, rot90: 0, flipX: false, wLambda: 8, lLambda: 2, bulkNet: 'VDD' },
+      { id: 'c_n1', kind: 'nmos', name: 'MN1', x: 380, y: 300, rot90: 0, flipX: false, wLambda: 8, lLambda: 2, bulkNet: 'GND' },
+      { id: 'c_n2', kind: 'nmos', name: 'MN2', x: 380, y: 400, rot90: 0, flipX: false, wLambda: 8, lLambda: 2, bulkNet: 'GND' },
+    ],
+    wires: [
+      { id: 'w1', points: [{ x: 300, y: 120 }, { x: 300, y: 80 }, { x: 460, y: 80 }, { x: 460, y: 120 }] },
+      { id: 'w2', points: [{ x: 300, y: 200 }, { x: 300, y: 240 }, { x: 460, y: 240 }, { x: 460, y: 200 }] },
+      { id: 'w3', points: [{ x: 380, y: 240 }, { x: 380, y: 260 }] },
+      { id: 'w4', points: [{ x: 460, y: 240 }, { x: 560, y: 240 }] },
+      { id: 'w5', points: [{ x: 380, y: 340 }, { x: 380, y: 360 }] },
+      { id: 'w6', points: [{ x: 380, y: 440 }, { x: 380, y: 460 }] },
+      { id: 'w7', points: [{ x: 160, y: 160 }, { x: 260, y: 160 }] },
+      { id: 'w8', points: [{ x: 220, y: 160 }, { x: 220, y: 300 }, { x: 340, y: 300 }] },
+      { id: 'w9', points: [{ x: 160, y: 380 }, { x: 300, y: 380 }, { x: 300, y: 400 }, { x: 340, y: 400 }] },
+      { id: 'w10', points: [{ x: 420, y: 160 }, { x: 400, y: 160 }, { x: 400, y: 220 }, { x: 260, y: 220 }, { x: 260, y: 380 }] },
+    ],
+  },
+  {
+    id: 'nor2',
+    label: '2-Input NOR',
+    cellName: 'SCH_NOR2',
+    comps: [
+      { id: 'c_vdd', kind: 'vdd', name: 'VDD', x: 380, y: 40, rot90: 0, flipX: false },
+      { id: 'c_gnd', kind: 'gnd', name: 'GND', x: 380, y: 480, rot90: 0, flipX: false },
+      { id: 'c_a', kind: 'port_in', name: 'A', x: 120, y: 120, rot90: 0, flipX: false },
+      { id: 'c_b', kind: 'port_in', name: 'B', x: 120, y: 220, rot90: 0, flipX: false },
+      { id: 'c_out', kind: 'port_out', name: 'OUT', x: 600, y: 300, rot90: 0, flipX: false },
+      { id: 'c_p1', kind: 'pmos', name: 'MP1', x: 380, y: 120, rot90: 0, flipX: false, wLambda: 10, lLambda: 2, bulkNet: 'VDD' },
+      { id: 'c_p2', kind: 'pmos', name: 'MP2', x: 380, y: 220, rot90: 0, flipX: false, wLambda: 10, lLambda: 2, bulkNet: 'VDD' },
+      { id: 'c_n1', kind: 'nmos', name: 'MN1', x: 300, y: 380, rot90: 0, flipX: false, wLambda: 6, lLambda: 2, bulkNet: 'GND' },
+      { id: 'c_n2', kind: 'nmos', name: 'MN2', x: 460, y: 380, rot90: 0, flipX: false, wLambda: 6, lLambda: 2, bulkNet: 'GND' },
+    ],
+    wires: [
+      { id: 'w1', points: [{ x: 380, y: 60 }, { x: 380, y: 80 }] },
+      { id: 'w2', points: [{ x: 380, y: 160 }, { x: 380, y: 180 }] },
+      { id: 'w3', points: [{ x: 380, y: 260 }, { x: 380, y: 300 }, { x: 560, y: 300 }] },
+      { id: 'w4', points: [{ x: 300, y: 340 }, { x: 300, y: 300 }, { x: 460, y: 300 }, { x: 460, y: 340 }] },
+      { id: 'w5', points: [{ x: 300, y: 420 }, { x: 300, y: 460 }, { x: 460, y: 460 }, { x: 460, y: 420 }] },
+      { id: 'w6', points: [{ x: 160, y: 120 }, { x: 340, y: 120 }] },
+      { id: 'w7', points: [{ x: 220, y: 120 }, { x: 220, y: 380 }, { x: 260, y: 380 }] },
+      { id: 'w8', points: [{ x: 160, y: 220 }, { x: 340, y: 220 }] },
+      { id: 'w9', points: [{ x: 260, y: 220 }, { x: 260, y: 280 }, { x: 420, y: 280 }, { x: 420, y: 380 }] },
+    ],
+  },
+  {
+    id: 'mirror',
+    label: 'Current Mirror (1:2)',
+    cellName: 'SCH_CURR_MIRROR',
+    comps: [
+      { id: 'c_gnd', kind: 'gnd', name: 'GND', x: 360, y: 420, rot90: 0, flipX: false },
+      { id: 'c_iref', kind: 'port_in', name: 'IREF', x: 160, y: 160, rot90: 0, flipX: false },
+      { id: 'c_iout', kind: 'port_out', name: 'IOUT', x: 560, y: 160, rot90: 0, flipX: false },
+      { id: 'c_n1', kind: 'nmos', name: 'MN1', x: 280, y: 280, rot90: 0, flipX: true, wLambda: 8, lLambda: 4, bulkNet: 'GND' },
+      { id: 'c_n2', kind: 'nmos', name: 'MN2', x: 440, y: 280, rot90: 0, flipX: false, wLambda: 16, lLambda: 4, bulkNet: 'GND' },
+    ],
+    wires: [
+      { id: 'w1', points: [{ x: 200, y: 160 }, { x: 280, y: 160 }, { x: 280, y: 240 }] },
+      { id: 'w2', points: [{ x: 320, y: 280 }, { x: 400, y: 280 }] },
+      { id: 'w3', points: [{ x: 280, y: 200 }, { x: 360, y: 200 }, { x: 360, y: 280 }] },
+      { id: 'w4', points: [{ x: 440, y: 240 }, { x: 440, y: 160 }, { x: 520, y: 160 }] },
+      { id: 'w5', points: [{ x: 280, y: 320 }, { x: 280, y: 400 }, { x: 440, y: 400 }, { x: 440, y: 320 }] },
+    ],
+  },
+  {
+    id: 'ota5t',
+    label: '5T Diff Pair OTA',
+    cellName: 'SCH_5T_OTA',
+    comps: [
+      { id: 'c_vdd', kind: 'vdd', name: 'VDD', x: 400, y: 40, rot90: 0, flipX: false },
+      { id: 'c_gnd', kind: 'gnd', name: 'GND', x: 400, y: 480, rot90: 0, flipX: false },
+      { id: 'c_vip', kind: 'port_in', name: 'VIP', x: 100, y: 260, rot90: 0, flipX: false },
+      { id: 'c_vin', kind: 'port_in', name: 'VIN', x: 700, y: 260, rot90: 0, flipX: true },
+      { id: 'c_vb', kind: 'port_in', name: 'VBIAS', x: 180, y: 400, rot90: 0, flipX: false },
+      { id: 'c_vo', kind: 'port_out', name: 'VOUT', x: 700, y: 180, rot90: 0, flipX: false },
+      { id: 'c_p1', kind: 'pmos', name: 'MP1', x: 260, y: 120, rot90: 0, flipX: true, wLambda: 10, lLambda: 2, bulkNet: 'VDD' },
+      { id: 'c_p2', kind: 'pmos', name: 'MP2', x: 540, y: 120, rot90: 0, flipX: false, wLambda: 10, lLambda: 2, bulkNet: 'VDD' },
+      { id: 'c_n1', kind: 'nmos', name: 'MN1', x: 260, y: 260, rot90: 0, flipX: false, wLambda: 10, lLambda: 2, bulkNet: 'GND' },
+      { id: 'c_n2', kind: 'nmos', name: 'MN2', x: 540, y: 260, rot90: 0, flipX: true, wLambda: 10, lLambda: 2, bulkNet: 'GND' },
+      { id: 'c_nt', kind: 'nmos', name: 'MTAIL', x: 400, y: 400, rot90: 0, flipX: false, wLambda: 12, lLambda: 2, bulkNet: 'GND' },
+    ],
+    wires: [
+      { id: 'w1', points: [{ x: 260, y: 80 }, { x: 260, y: 60 }, { x: 540, y: 60 }, { x: 540, y: 80 }] },
+      { id: 'w2', points: [{ x: 300, y: 120 }, { x: 500, y: 120 }] },
+      { id: 'w3', points: [{ x: 260, y: 160 }, { x: 260, y: 220 }] },
+      { id: 'w4', points: [{ x: 260, y: 180 }, { x: 360, y: 180 }, { x: 360, y: 120 }] },
+      { id: 'w5', points: [{ x: 540, y: 160 }, { x: 540, y: 220 }] },
+      { id: 'w6', points: [{ x: 540, y: 180 }, { x: 660, y: 180 }] },
+      { id: 'w7', points: [{ x: 140, y: 260 }, { x: 220, y: 260 }] },
+      { id: 'w8', points: [{ x: 660, y: 260 }, { x: 580, y: 260 }] },
+      { id: 'w9', points: [{ x: 260, y: 300 }, { x: 260, y: 340 }, { x: 540, y: 340 }, { x: 540, y: 300 }] },
+      { id: 'w10', points: [{ x: 400, y: 340 }, { x: 400, y: 360 }] },
+      { id: 'w11', points: [{ x: 220, y: 400 }, { x: 360, y: 400 }] },
+      { id: 'w12', points: [{ x: 400, y: 440 }, { x: 400, y: 460 }] },
+    ],
+  },
+  {
+    id: 'sram6t',
+    label: '6T SRAM Bitcell',
+    cellName: 'SCH_6T_SRAM',
+    comps: [
+      { id: 'c_vdd', kind: 'vdd', name: 'VDD', x: 440, y: 40, rot90: 0, flipX: false },
+      { id: 'c_gnd', kind: 'gnd', name: 'GND', x: 440, y: 440, rot90: 0, flipX: false },
+      { id: 'c_bl', kind: 'port_in', name: 'BL', x: 40, y: 240, rot90: 0, flipX: false },
+      { id: 'c_blb', kind: 'port_out', name: 'BLB', x: 840, y: 240, rot90: 0, flipX: false },
+      { id: 'c_wl', kind: 'port_in', name: 'WL', x: 40, y: 140, rot90: 0, flipX: false },
+      { id: 'c_pl', kind: 'pmos', name: 'MPL', x: 320, y: 140, rot90: 0, flipX: true, wLambda: 6, lLambda: 2, bulkNet: 'VDD' },
+      { id: 'c_nl', kind: 'nmos', name: 'MNL', x: 320, y: 340, rot90: 0, flipX: true, wLambda: 8, lLambda: 2, bulkNet: 'GND' },
+      { id: 'c_pr', kind: 'pmos', name: 'MPR', x: 560, y: 140, rot90: 0, flipX: false, wLambda: 6, lLambda: 2, bulkNet: 'VDD' },
+      { id: 'c_nr', kind: 'nmos', name: 'MNR', x: 560, y: 340, rot90: 0, flipX: false, wLambda: 8, lLambda: 2, bulkNet: 'GND' },
+      { id: 'c_al', kind: 'nmos', name: 'MAL', x: 180, y: 240, rot90: 1, flipX: false, wLambda: 6, lLambda: 2, bulkNet: 'GND' },
+      { id: 'c_ar', kind: 'nmos', name: 'MAR', x: 700, y: 240, rot90: 1, flipX: false, wLambda: 6, lLambda: 2, bulkNet: 'GND' },
+      { id: 'c_q', kind: 'net_label', name: 'Q', x: 320, y: 240, rot90: 0, flipX: false },
+      { id: 'c_qb', kind: 'net_label', name: 'QB', x: 560, y: 240, rot90: 0, flipX: false },
+    ],
+    wires: [
+      { id: 'w1', points: [{ x: 320, y: 100 }, { x: 320, y: 60 }, { x: 560, y: 60 }, { x: 560, y: 100 }] },
+      { id: 'w2', points: [{ x: 320, y: 380 }, { x: 320, y: 420 }, { x: 560, y: 420 }, { x: 560, y: 380 }] },
+      { id: 'w3', points: [{ x: 320, y: 180 }, { x: 320, y: 300 }] },
+      { id: 'w4', points: [{ x: 560, y: 180 }, { x: 560, y: 300 }] },
+      // Cross-coupled inverter feedback Q -> right gates, QB -> left gates
+      { id: 'w5', points: [{ x: 320, y: 220 }, { x: 480, y: 220 }, { x: 480, y: 140 }, { x: 520, y: 140 }] },
+      { id: 'w6', points: [{ x: 480, y: 220 }, { x: 480, y: 340 }, { x: 520, y: 340 }] },
+      { id: 'w7', points: [{ x: 560, y: 260 }, { x: 400, y: 260 }, { x: 400, y: 140 }, { x: 360, y: 140 }] },
+      { id: 'w8', points: [{ x: 400, y: 260 }, { x: 400, y: 340 }, { x: 360, y: 340 }] },
+      // Access transistors BL -> Q, QB -> BLB, WL -> both access gates
+      { id: 'w9', points: [{ x: 80, y: 240 }, { x: 140, y: 240 }] },
+      { id: 'w10', points: [{ x: 220, y: 240 }, { x: 320, y: 240 }] },
+      { id: 'w11', points: [{ x: 560, y: 240 }, { x: 660, y: 240 }] },
+      { id: 'w12', points: [{ x: 740, y: 240 }, { x: 800, y: 240 }] },
+      { id: 'w13', points: [{ x: 80, y: 140 }, { x: 180, y: 140 }, { x: 180, y: 200 }] },
+      { id: 'w14', points: [{ x: 180, y: 140 }, { x: 180, y: 20 }, { x: 700, y: 20 }, { x: 700, y: 200 }] },
+    ],
+  },
+  {
+    id: 'miller_opamp',
+    label: '2-Stage Miller Op-Amp',
+    cellName: 'SCH_MILLER_OPAMP',
+    comps: [
+      { id: 'c_vdd', kind: 'vdd', name: 'VDD', x: 440, y: 40, rot90: 0, flipX: false },
+      { id: 'c_gnd', kind: 'gnd', name: 'GND', x: 440, y: 500, rot90: 0, flipX: false },
+      { id: 'c_vip', kind: 'port_in', name: 'VIP', x: 80, y: 280, rot90: 0, flipX: false },
+      { id: 'c_vin', kind: 'port_in', name: 'VIN', x: 560, y: 280, rot90: 0, flipX: true },
+      { id: 'c_vb', kind: 'port_in', name: 'VBIAS', x: 140, y: 400, rot90: 0, flipX: false },
+      { id: 'c_vb2', kind: 'net_label', name: 'VBIAS', x: 700, y: 400, rot90: 0, flipX: false },
+      { id: 'c_vo', kind: 'port_out', name: 'VOUT', x: 880, y: 260, rot90: 0, flipX: false },
+      // Stage 1: 5T Differential Pair OTA
+      { id: 'c_p1', kind: 'pmos', name: 'MP1', x: 200, y: 120, rot90: 0, flipX: true, wLambda: 10, lLambda: 2, bulkNet: 'VDD' },
+      { id: 'c_p2', kind: 'pmos', name: 'MP2', x: 440, y: 120, rot90: 0, flipX: false, wLambda: 10, lLambda: 2, bulkNet: 'VDD' },
+      { id: 'c_n1', kind: 'nmos', name: 'MN1', x: 200, y: 280, rot90: 0, flipX: false, wLambda: 10, lLambda: 2, bulkNet: 'GND' },
+      { id: 'c_n2', kind: 'nmos', name: 'MN2', x: 440, y: 280, rot90: 0, flipX: true, wLambda: 10, lLambda: 2, bulkNet: 'GND' },
+      { id: 'c_nt', kind: 'nmos', name: 'MTAIL', x: 320, y: 400, rot90: 0, flipX: false, wLambda: 12, lLambda: 2, bulkNet: 'GND' },
+      // Stage 2: Common-Source Output Gain Stage
+      { id: 'c_p3', kind: 'pmos', name: 'MP3', x: 780, y: 140, rot90: 0, flipX: false, wLambda: 12, lLambda: 2, bulkNet: 'VDD' },
+      { id: 'c_n3', kind: 'nmos', name: 'MN3', x: 780, y: 400, rot90: 0, flipX: false, wLambda: 12, lLambda: 2, bulkNet: 'GND' },
+      // Miller Compensation Network (Nulling Resistor Rz + MIM Capacitor Cc)
+      { id: 'c_rz', kind: 'res', name: 'RZ', x: 560, y: 200, rot90: 1, flipX: false, value: '2k' },
+      { id: 'c_cc', kind: 'cap', name: 'CC', x: 660, y: 200, rot90: 1, flipX: false, value: '200f' },
+      { id: 'c_v1', kind: 'net_label', name: 'V1', x: 380, y: 200, rot90: 0, flipX: false },
+    ],
+    wires: [
+      // VDD & GND distribution buses
+      { id: 'w1', points: [{ x: 200, y: 80 }, { x: 200, y: 60 }, { x: 780, y: 60 }, { x: 780, y: 100 }] },
+      { id: 'w2', points: [{ x: 440, y: 60 }, { x: 440, y: 80 }] },
+      { id: 'w3', points: [{ x: 320, y: 440 }, { x: 320, y: 480 }, { x: 780, y: 480 }, { x: 780, y: 440 }] },
+      // Active PMOS load mirror + diode tie
+      { id: 'w4', points: [{ x: 240, y: 120 }, { x: 400, y: 120 }] },
+      { id: 'w5', points: [{ x: 200, y: 160 }, { x: 200, y: 240 }] },
+      { id: 'w6', points: [{ x: 200, y: 180 }, { x: 300, y: 180 }, { x: 300, y: 120 }] },
+      // Stage 1 output V1 -> MP3 gate & Miller Rz-Cc branch
+      { id: 'w7', points: [{ x: 440, y: 160 }, { x: 440, y: 240 }] },
+      { id: 'w8', points: [{ x: 440, y: 200 }, { x: 520, y: 200 }] },
+      { id: 'w20', points: [{ x: 380, y: 200 }, { x: 440, y: 200 }] },
+      { id: 'w9', points: [{ x: 480, y: 200 }, { x: 480, y: 140 }, { x: 740, y: 140 }] },
+      { id: 'w10', points: [{ x: 600, y: 200 }, { x: 620, y: 200 }] },
+      { id: 'w11', points: [{ x: 700, y: 200 }, { x: 780, y: 200 }] },
+      // Diff pair inputs + tail node
+      { id: 'w12', points: [{ x: 120, y: 280 }, { x: 160, y: 280 }] },
+      { id: 'w13', points: [{ x: 520, y: 280 }, { x: 480, y: 280 }] },
+      { id: 'w14', points: [{ x: 200, y: 320 }, { x: 200, y: 340 }, { x: 440, y: 340 }, { x: 440, y: 320 }] },
+      { id: 'w15', points: [{ x: 320, y: 340 }, { x: 320, y: 360 }] },
+      { id: 'w16', points: [{ x: 180, y: 400 }, { x: 280, y: 400 }] },
+      // Stage 2 bias + output VOUT
+      { id: 'w17', points: [{ x: 700, y: 400 }, { x: 740, y: 400 }] },
+      { id: 'w18', points: [{ x: 780, y: 180 }, { x: 780, y: 360 }] },
+      { id: 'w19', points: [{ x: 780, y: 260 }, { x: 840, y: 260 }] },
+    ],
+  },
+];
+
+function buildFromLayoutMosfets(
+  mosfets: ExtractedMosfet[],
+  passives: ExtractedPassive[] = []
+): SchematicSnapshot {
+  return buildCleanSchematicFromMosfets(mosfets, passives);
+}
+
+interface SchematicEditorModalProps {
+  lang: Language;
+  tech: TechFile;
+  extractedMosfets: ExtractedMosfet[];
+  extractedPassives?: ExtractedPassive[];
+  currentCellName: string;
+  hasExistingLayout: boolean;
+  onPushSchematicToLayout: (
+    spiceNetlist: string,
+    autoRoute: boolean,
+    suggestedCellName: string
+  ) => void;
+  onAppendSchematicDevices: (
+    spiceNetlist: string,
+    suggestedCellName: string
+  ) => void;
+  onSetGoldenLvsNetlist: (spiceNetlist: string) => void;
+  onClose: () => void;
+}
+
+// Persist active schematic sheet across Schematic <-> Layout view switches!
+let persistedSchematicDraft: {
+  cellName: string;
+  comps: SchematicComp[];
+  wires: SchematicWire[];
+  /** Signature of layout MOSFETs & R/C Passives when this schematic was last synced/acknowledged. */
+  lastSyncedLayoutSignature?: string;
+} | null = null;
+
+/**
+ * Records that the persisted schematic draft is already in sync with the given layout
+ * (called after pushing Schematic -> Layout so re-opening Schematic won't spuriously re-prompt).
+ */
+export function markPersistedSchematicSyncedWithLayout(
+  extractedMosfets: ExtractedMosfet[],
+  extractedPassives: ExtractedPassive[] = []
+): void {
+  const sig = computeLayoutMosfetSignature(extractedMosfets, extractedPassives);
+  if (persistedSchematicDraft) {
+    persistedSchematicDraft = {
+      ...persistedSchematicDraft,
+      lastSyncedLayoutSignature: sig,
+    };
+  }
+}
+
+/**
+ * Synchronizes the Schematic Composer's persisted sheet whenever the user switches
+ * Examples or synthesizes a fresh design, so Layout, Schematic & LVS never drift apart!
+ */
+export function syncPersistedSchematicDraft(
+  exampleIdOrEmpty: string | null,
+  cellName: string,
+  extractedMosfets: ExtractedMosfet[],
+  extractedPassives: ExtractedPassive[] = []
+): void {
+  const layoutSig = computeLayoutMosfetSignature(extractedMosfets, extractedPassives);
+  const exampleToTemplateId: Record<string, string> = {
+    cmos_inverter: 'inv',
+    cmos_nand2: 'nand2',
+    sram_6t: 'sram6t',
+    current_mirror_1to2: 'mirror',
+    ota_5t_diff: 'ota5t',
+    miller_opamp_2stg: 'miller_opamp',
+  };
+  const mappedTplId = exampleIdOrEmpty ? exampleToTemplateId[exampleIdOrEmpty] : undefined;
+  if (mappedTplId) {
+    const tpl = SCHEMATIC_TEMPLATES.find((t) => t.id === mappedTplId);
+    if (tpl) {
+      persistedSchematicDraft = {
+        cellName: cellName || tpl.cellName,
+        comps: JSON.parse(JSON.stringify(tpl.comps)),
+        wires: JSON.parse(JSON.stringify(tpl.wires)),
+        lastSyncedLayoutSignature: layoutSig,
+      };
+      return;
+    }
+  }
+  if (
+    exampleIdOrEmpty === 'empty_cell' ||
+    (extractedMosfets.length === 0 && extractedPassives.length === 0)
+  ) {
+    persistedSchematicDraft = {
+      cellName: cellName || 'CUSTOM_CELL',
+      comps: [],
+      wires: [],
+      lastSyncedLayoutSignature: layoutSig,
+    };
+    return;
+  }
+  const built = buildFromLayoutMosfets(extractedMosfets, extractedPassives);
+  persistedSchematicDraft = {
+    cellName: cellName || 'SYNCED_SCH',
+    comps: built.comps,
+    wires: built.wires,
+    lastSyncedLayoutSignature: layoutSig,
+  };
+}
+
+export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
+  lang,
+  tech,
+  extractedMosfets,
+  extractedPassives = [],
+  currentCellName,
+  hasExistingLayout,
+  onPushSchematicToLayout,
+  onAppendSchematicDevices,
+  onSetGoldenLvsNetlist,
+  onClose,
+}) => {
+  const hasAnyLayoutDevices = extractedMosfets.length > 0 || extractedPassives.length > 0;
+  const initialLayoutSignature = useMemo(
+    () => computeLayoutMosfetSignature(extractedMosfets, extractedPassives),
+    [extractedMosfets, extractedPassives]
+  );
+  const [cellName, setCellName] = useState<string>(
+    () => persistedSchematicDraft?.cellName ?? SCHEMATIC_TEMPLATES[0].cellName
+  );
+  const [comps, setComps] = useState<SchematicComp[]>(() =>
+    JSON.parse(JSON.stringify(persistedSchematicDraft?.comps ?? SCHEMATIC_TEMPLATES[0].comps))
+  );
+  const [wires, setWires] = useState<SchematicWire[]>(() =>
+    JSON.parse(JSON.stringify(persistedSchematicDraft?.wires ?? SCHEMATIC_TEMPLATES[0].wires))
+  );
+  const [lastSyncedLayoutSig, setLastSyncedLayoutSig] = useState<string | undefined>(
+    () => persistedSchematicDraft?.lastSyncedLayoutSignature
+  );
+
+  useEffect(() => {
+    persistedSchematicDraft = {
+      cellName,
+      comps: JSON.parse(JSON.stringify(comps)),
+      wires: JSON.parse(JSON.stringify(wires)),
+      lastSyncedLayoutSignature: lastSyncedLayoutSig,
+    };
+  }, [cellName, comps, wires, lastSyncedLayoutSig]);
+  const [past, setPast] = useState<SchematicSnapshot[]>([]);
+  const [future, setFuture] = useState<SchematicSnapshot[]>([]);
+
+  const [tool, setTool] = useState<'select' | 'wire' | 'place'>('select');
+  const [placingKind, setPlacingKind] = useState<CompKind | null>(null);
+  const [placeRot, setPlaceRot] = useState<0 | 1 | 2 | 3>(0);
+  const [placeFlipX, setPlaceFlipX] = useState<boolean>(false);
+
+  const [selectedCompIds, setSelectedCompIds] = useState<string[]>([]);
+  const [selectedWireId, setSelectedWireId] = useState<string | null>(null);
+  const [highlightedNet, setHighlightedNet] = useState<string | null>(null);
+
+  // Wiring state
+  const [wireDraftPts, setWireDraftPts] = useState<Array<{ x: number; y: number }>>([]);
+  const [wireBend, setWireBend] = useState<'hv' | 'vh'>('hv');
+  const [cursorWorld, setCursorWorld] = useState<{ x: number; y: number }>({ x: 300, y: 200 });
+
+  // Viewport Pan & Zoom
+  const [zoom, setZoom] = useState<number>(1.05);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 40, y: 25 });
+  const [isPanning, setIsPanning] = useState<boolean>(false);
+  const [panStart, setPanStart] = useState<{ mx: number; my: number; px: number; py: number }>({
+    mx: 0,
+    my: 0,
+    px: 0,
+    py: 0,
+  });
+
+  // Component Dragging + Orthogonal Rubber-Band Wire Stretching
+  const [rubberBandWires, setRubberBandWires] = useState<boolean>(true);
+  const [tidyNotice, setTidyNotice] = useState<string | null>(null);
+  const [dragState, setDragState] = useState<{
+    startWorld: { x: number; y: number };
+    initialComps: SchematicComp[];
+    initialWires: SchematicWire[];
+    movingIds: string[];
+  } | null>(null);
+
+  // Direct Orthogonal Wire Segment Sliding state (drag vertical wire left/right, horizontal up/down!)
+  const [wireDragState, setWireDragState] = useState<{
+    wireId: string;
+    segIdx: number;
+    startWorld: { x: number; y: number };
+    initialComps: SchematicComp[];
+    initialWires: SchematicWire[];
+  } | null>(null);
+  const [hoveredWireSeg, setHoveredWireSeg] = useState<{ wireId: string; segIdx: number } | null>(null);
+
+  const [copiedSpice, setCopiedSpice] = useState<boolean>(false);
+  const [showSyncPrompt, setShowSyncPrompt] = useState<boolean>(false);
+  const [showLayoutSyncPrompt, setShowLayoutSyncPrompt] = useState<boolean>(() => {
+    if (extractedMosfets.length === 0 && extractedPassives.length === 0) return false;
+    const initComps: SchematicComp[] =
+      persistedSchematicDraft?.comps ?? SCHEMATIC_TEMPLATES[0].comps;
+    const curSig = computeLayoutMosfetSignature(extractedMosfets, extractedPassives);
+    const savedSig = persistedSchematicDraft?.lastSyncedLayoutSignature;
+    if (savedSig !== undefined) {
+      return savedSig !== curSig;
+    }
+    return diffLayoutAgainstSchematic(extractedMosfets, initComps, extractedPassives)
+      .hasDeviceDiff;
+  });
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const lastSyncedSpiceRef = useRef<string | null>(null);
+
+  const layoutDiff = useMemo(
+    () => diffLayoutAgainstSchematic(extractedMosfets, comps, extractedPassives),
+    [extractedMosfets, comps, extractedPassives]
+  );
+  const hasUnsyncedLayoutChanges =
+    hasAnyLayoutDevices &&
+    (layoutDiff.hasDeviceDiff ||
+      (lastSyncedLayoutSig !== undefined && lastSyncedLayoutSig !== initialLayoutSignature));
+
+  const commitChange = useCallback(
+    (nextComps: SchematicComp[], nextWires: SchematicWire[]) => {
+      setPast((p) => [
+        ...p.slice(-60),
+        {
+          comps: JSON.parse(JSON.stringify(comps)),
+          wires: JSON.parse(JSON.stringify(wires)),
+        },
+      ]);
+      setFuture([]);
+      setComps(nextComps);
+      setWires(nextWires);
+    },
+    [comps, wires]
+  );
+
+  const handleUndo = useCallback(() => {
+    if (past.length === 0) return;
+    const prev = past[past.length - 1];
+    setPast((p) => p.slice(0, -1));
+    setFuture((f) => [
+      { comps: JSON.parse(JSON.stringify(comps)), wires: JSON.parse(JSON.stringify(wires)) },
+      ...f,
+    ]);
+    setComps(prev.comps);
+    setWires(prev.wires);
+  }, [past, comps, wires]);
+
+  const handleRedo = useCallback(() => {
+    if (future.length === 0) return;
+    const nxt = future[0];
+    setFuture((f) => f.slice(1));
+    setPast((p) => [
+      ...p,
+      { comps: JSON.parse(JSON.stringify(comps)), wires: JSON.parse(JSON.stringify(wires)) },
+    ]);
+    setComps(nxt.comps);
+    setWires(nxt.wires);
+  }, [future, comps, wires]);
+
+  const analysis = useMemo(
+    () => analyzeSchematic(comps, wires, cellName, tech),
+    [comps, wires, cellName, tech]
+  );
+
+  // Capture initial schematic snapshot on modal open so we know if user added/edited devices!
+  useEffect(() => {
+    if (lastSyncedSpiceRef.current === null) {
+      lastSyncedSpiceRef.current = analysis.spiceText;
+    }
+  }, [analysis.spiceText]);
+
+  const hasUnsyncedChanges =
+    analysis.deviceCount > 0 &&
+    lastSyncedSpiceRef.current !== null &&
+    analysis.spiceText !== lastSyncedSpiceRef.current;
+
+  const handleRequestSwitchToLayout = () => {
+    if (hasUnsyncedChanges) {
+      setShowSyncPrompt(true);
+    } else {
+      onClose();
+    }
+  };
+
+  const selectedComp = useMemo(
+    () => (selectedCompIds.length === 1 ? comps.find((c) => c.id === selectedCompIds[0]) || null : null),
+    [comps, selectedCompIds]
+  );
+
+  const fitViewFor = useCallback((targetComps: SchematicComp[]) => {
+    if (targetComps.length === 0) {
+      setZoom(1.05);
+      setPan({ x: 40, y: 25 });
+      return;
+    }
+    let minX = Infinity,
+      minY = Infinity,
+      maxX = -Infinity,
+      maxY = -Infinity;
+    for (const c of targetComps) {
+      minX = Math.min(minX, c.x - 75);
+      maxX = Math.max(maxX, c.x + 75);
+      minY = Math.min(minY, c.y - 60);
+      maxY = Math.max(maxY, c.y + 60);
+    }
+    const svg = svgRef.current;
+    const rect = svg ? svg.getBoundingClientRect() : null;
+    const vw = rect && rect.width > 120 ? rect.width : 800;
+    const vh = rect && rect.height > 120 ? rect.height : 600;
+    const spanX = Math.max(200, maxX - minX);
+    const spanY = Math.max(200, maxY - minY);
+    const nextZ = Math.max(0.14, Math.min(1.4, Math.min((vw * 0.86) / spanX, (vh * 0.86) / spanY)));
+    setZoom(Number(nextZ.toFixed(2)));
+    setPan({
+      x: vw / 2 - ((minX + maxX) / 2) * nextZ,
+      y: vh / 2 - ((minY + maxY) / 2) * nextZ,
+    });
+  }, []);
+
+  // Non-destructive Layout -> Schematic ECO Append (keeps all existing schematic wires/devices!)
+  const handleAppendFromLayout = useCallback(() => {
+    if (layoutDiff.addedDevices.length === 0 && layoutDiff.addedPassives.length === 0) {
+      setShowLayoutSyncPrompt(false);
+      setLastSyncedLayoutSig(initialLayoutSignature);
+      return;
+    }
+    const eco = appendLayoutMosfetsToSchematic(
+      comps,
+      wires,
+      layoutDiff.addedDevices,
+      layoutDiff.addedPassives
+    );
+    const nextCellName = comps.length === 0 ? currentCellName || cellName : cellName;
+    if (nextCellName !== cellName) setCellName(nextCellName);
+    commitChange(eco.snapshot.comps, eco.snapshot.wires);
+    setSelectedCompIds(eco.addedMosIds);
+    setSelectedWireId(null);
+    setShowLayoutSyncPrompt(false);
+    setLastSyncedLayoutSig(initialLayoutSignature);
+    lastSyncedSpiceRef.current = analyzeSchematic(
+      eco.snapshot.comps,
+      eco.snapshot.wires,
+      nextCellName,
+      tech
+    ).spiceText;
+    const parts: string[] = [];
+    if (layoutDiff.addedDevices.length > 0) {
+      parts.push(
+        lang === 'en'
+          ? `+${layoutDiff.addedDevices.length} MOS${layoutDiff.addedFingerCount > layoutDiff.addedDevices.length ? ` (${layoutDiff.addedFingerCount}f)` : ''}`
+          : `+${layoutDiff.addedDevices.length} MOS${layoutDiff.addedFingerCount > layoutDiff.addedDevices.length ? ` (${layoutDiff.addedFingerCount} parmak)` : ''}`
+      );
+    }
+    if (layoutDiff.addedResCount > 0) parts.push(`+${layoutDiff.addedResCount} R`);
+    if (layoutDiff.addedCapCount > 0) parts.push(`+${layoutDiff.addedCapCount} C`);
+    setTidyNotice(
+      lang === 'en'
+        ? `Synced from Layout: ${parts.join(', ')} appended — existing schematic preserved!`
+        : `Layout’tan aktarıldı: ${parts.join(', ')} eklendi — mevcut şema korundu!`
+    );
+    window.setTimeout(() => setTidyNotice(null), 5000);
+    window.setTimeout(() => fitViewFor(eco.snapshot.comps), 25);
+  }, [
+    layoutDiff,
+    comps,
+    wires,
+    currentCellName,
+    cellName,
+    commitChange,
+    initialLayoutSignature,
+    tech,
+    lang,
+    fitViewFor,
+  ]);
+
+  // Full Layout -> Schematic Rebuild (replaces sheet with topology-aware folded schematic!)
+  const handleRebuildFromLayout = useCallback(() => {
+    if (!hasAnyLayoutDevices) {
+      setShowLayoutSyncPrompt(false);
+      return;
+    }
+    const imp = buildFromLayoutMosfets(extractedMosfets, extractedPassives);
+    const nextCellName = currentCellName || 'SCH_FROM_LAYOUT';
+    setCellName(nextCellName);
+    commitChange(imp.comps, imp.wires);
+    setSelectedCompIds([]);
+    setSelectedWireId(null);
+    setShowLayoutSyncPrompt(false);
+    setLastSyncedLayoutSig(initialLayoutSignature);
+    lastSyncedSpiceRef.current = analyzeSchematic(
+      imp.comps,
+      imp.wires,
+      nextCellName,
+      tech
+    ).spiceText;
+    const mosCount = imp.comps.filter((c) => c.kind === 'pmos' || c.kind === 'nmos').length;
+    const pasCount = imp.comps.filter((c) => c.kind === 'res' || c.kind === 'cap').length;
+    setTidyNotice(
+      lang === 'en'
+        ? `Rebuilt schematic from Layout: ${mosCount} MOS${pasCount > 0 ? ` + ${pasCount} R/C` : ''}!`
+        : `Şema Layout’tan sıfırdan kuruldu: ${mosCount} MOS${pasCount > 0 ? ` + ${pasCount} R/C` : ''}!`
+    );
+    window.setTimeout(() => setTidyNotice(null), 5000);
+    window.setTimeout(() => fitViewFor(imp.comps), 25);
+  }, [
+    hasAnyLayoutDevices,
+    extractedMosfets,
+    extractedPassives,
+    currentCellName,
+    commitChange,
+    initialLayoutSignature,
+    tech,
+    lang,
+    fitViewFor,
+  ]);
+
+  const handleDismissLayoutSyncPrompt = useCallback(() => {
+    setShowLayoutSyncPrompt(false);
+    setLastSyncedLayoutSig(initialLayoutSignature);
+  }, [initialLayoutSignature]);
+
+  const fitView = useCallback(() => fitViewFor(comps), [fitViewFor, comps]);
+
+  const formatAutoTidySummary = (s: AutoLayoutSummary, language: Language): string => {
+    const parts: string[] = [];
+    if (s.millerCount > 0) parts.push(language === 'en' ? `${s.millerCount} Miller Op-Amp` : `${s.millerCount} Miller Op-Amp`);
+    if (s.otaCount > 0) parts.push(language === 'en' ? `${s.otaCount} 5T OTA` : `${s.otaCount} 5T OTA`);
+    if (s.mirrorCount > 0) parts.push(language === 'en' ? `${s.mirrorCount} Current Mirror (facing)` : `${s.mirrorCount} Akım Aynası (karşılıklı)`);
+    if (s.diffPairCount > 0) parts.push(language === 'en' ? `${s.diffPairCount} Diff Pair (facing)` : `${s.diffPairCount} Fark Çifti (karşılıklı)`);
+    if (s.sramCount > 0) parts.push(language === 'en' ? `${s.sramCount} 6T SRAM Latch` : `${s.sramCount} 6T SRAM Hücresi`);
+    if (s.gateCount > 0) parts.push(language === 'en' ? `${s.gateCount} CMOS Gates` : `${s.gateCount} CMOS Kapı`);
+    if (s.standaloneCount > 0) parts.push(language === 'en' ? `${s.standaloneCount} Standalone` : `${s.standaloneCount} Tekil Eleman`);
+    if (parts.length === 0) return language === 'en' ? 'Sheet already clean' : 'Şema zaten düzenli';
+    return `${language === 'en' ? 'Auto-Tidy:' : 'Oto-Düzen:'} ${parts.join(' · ')} (Ctrl+Z)`;
+  };
+
+  const handleAutoTidy = useCallback(() => {
+    const { snapshot, summary } = autoTidySchematic(comps, wires, analysis.nodeNetMap);
+    commitChange(snapshot.comps, snapshot.wires);
+    setSelectedCompIds([]);
+    setSelectedWireId(null);
+    setWireDraftPts([]);
+    setTidyNotice(formatAutoTidySummary(summary, lang));
+    window.setTimeout(() => fitViewFor(snapshot.comps), 20);
+    window.setTimeout(() => setTidyNotice(null), 5500);
+  }, [comps, wires, analysis.nodeNetMap, commitChange, fitViewFor, lang]);
+
+  // Auto-fit active schematic cleanly on initial open (React 18 StrictMode-safe!)
+  const initialCompsRef = useRef<SchematicComp[]>(comps);
+  initialCompsRef.current = comps;
+  useEffect(() => {
+    const t = window.setTimeout(() => fitViewFor(initialCompsRef.current), 30);
+    return () => window.clearTimeout(t);
+  }, [fitViewFor]);
+
+  const startPlaceComponent = (kind: CompKind) => {
+    setTool('place');
+    setPlacingKind(kind);
+    setPlaceRot(0);
+    setPlaceFlipX(false);
+    setWireDraftPts([]);
+    setSelectedCompIds([]);
+    setSelectedWireId(null);
+  };
+
+  const makeNewComp = useCallback(
+    (kind: CompKind, x: number, y: number, rot90: 0 | 1 | 2 | 3, flipX: boolean): SchematicComp => {
+      const count = comps.filter((c) => c.kind === kind).length + 1;
+      const prefixMap: Record<CompKind, string> = {
+        pmos: `MP${count}`,
+        nmos: `MN${count}`,
+        res: `R${count}`,
+        cap: `C${count}`,
+        vdc: `V${count}`,
+        vpulse: `VP${count}`,
+        vdd: 'VDD',
+        gnd: 'GND',
+        port_in: count === 1 ? 'IN' : `IN${count}`,
+        port_out: count === 1 ? 'OUT' : `OUT${count}`,
+        net_label: `NET${count}`,
+      };
+      return {
+        id: `c_${Date.now().toString(36)}_${Math.floor(Math.random() * 9999)}`,
+        kind,
+        name: prefixMap[kind],
+        x,
+        y,
+        rot90,
+        flipX,
+        ...(kind === 'pmos' ? { wLambda: 8, lLambda: 2, mult: 1, bulkNet: 'VDD' } : {}),
+        ...(kind === 'nmos' ? { wLambda: 6, lLambda: 2, mult: 1, bulkNet: 'GND' } : {}),
+        ...(kind === 'res'
+          ? {
+              value: '10k',
+              pdkModel: pickDefaultResistorModel(10000, tech).pdkModelName,
+            }
+          : {}),
+        ...(kind === 'cap'
+          ? {
+              value: '100f',
+              pdkModel: pickDefaultCapacitorModel(tech).pdkModelName,
+            }
+          : {}),
+        ...(kind === 'vdc' || kind === 'vpulse' ? { value: String(tech.defaultVdd ?? 1.8) } : {}),
+      };
+    },
+    [comps, tech]
+  );
+
+  const handleDeleteSelected = useCallback(() => {
+    if (selectedCompIds.length > 0) {
+      const s = new Set(selectedCompIds);
+      commitChange(
+        comps.filter((c) => !s.has(c.id)),
+        wires
+      );
+      setSelectedCompIds([]);
+    } else if (selectedWireId) {
+      commitChange(
+        comps,
+        wires.filter((w) => w.id !== selectedWireId)
+      );
+      setSelectedWireId(null);
+    }
+  }, [selectedCompIds, selectedWireId, comps, wires, commitChange]);
+
+  const handleRotateSelected = useCallback(() => {
+    if (tool === 'place') {
+      setPlaceRot((r) => ((r + 1) % 4) as 0 | 1 | 2 | 3);
+      return;
+    }
+    if (selectedCompIds.length === 0) return;
+    const s = new Set(selectedCompIds);
+    commitChange(
+      comps.map((c) =>
+        s.has(c.id) ? { ...c, rot90: ((c.rot90 + 1) % 4) as 0 | 1 | 2 | 3 } : c
+      ),
+      wires
+    );
+  }, [tool, selectedCompIds, comps, wires, commitChange]);
+
+  const handleFlipSelected = useCallback(() => {
+    if (tool === 'place') {
+      setPlaceFlipX((f) => !f);
+      return;
+    }
+    if (selectedCompIds.length === 0) return;
+    const s = new Set(selectedCompIds);
+    commitChange(
+      comps.map((c) => (s.has(c.id) ? { ...c, flipX: !c.flipX } : c)),
+      wires
+    );
+  }, [tool, selectedCompIds, comps, wires, commitChange]);
+
+  const handleDuplicateSelected = useCallback(() => {
+    if (selectedCompIds.length === 0) return;
+    const s = new Set(selectedCompIds);
+    const clones = comps
+      .filter((c) => s.has(c.id))
+      .map((c, idx) => ({
+        ...c,
+        id: `c_${Date.now().toString(36)}_${idx}`,
+        name: c.kind === 'vdd' || c.kind === 'gnd' ? c.name : `${c.name}_2`,
+        x: c.x + 80,
+        y: c.y,
+      }));
+    commitChange([...comps, ...clones], wires);
+    setSelectedCompIds(clones.map((c) => c.id));
+  }, [selectedCompIds, comps, wires, commitChange]);
+
+  // Keyboard shortcuts inside Full-Screen Schematic Composer!
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        document.activeElement &&
+        ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)
+      ) {
+        return;
+      }
+      const mod = e.ctrlKey || e.metaKey;
+      const k = e.key.toLowerCase();
+
+      if (mod && k === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if (mod && k === 'y') {
+        e.preventDefault();
+        handleRedo();
+        return;
+      }
+      if (mod && k === 'd') {
+        e.preventDefault();
+        handleDuplicateSelected();
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (wireDraftPts.length > 0) setWireDraftPts([]);
+        else if (tool === 'place') {
+          setTool('select');
+          setPlacingKind(null);
+        } else {
+          setSelectedCompIds([]);
+          setSelectedWireId(null);
+        }
+        return;
+      }
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        handleDeleteSelected();
+        return;
+      }
+      if (mod) return;
+      if (k === 'w') {
+        e.preventDefault();
+        setTool('wire');
+        setPlacingKind(null);
+      } else if (k === 'v') {
+        e.preventDefault();
+        setTool('select');
+        setPlacingKind(null);
+        setWireDraftPts([]);
+      } else if (k === 'r') {
+        e.preventDefault();
+        handleRotateSelected();
+      } else if (k === 'h') {
+        e.preventDefault();
+        handleFlipSelected();
+      } else if (k === 'f') {
+        e.preventDefault();
+        fitView();
+      } else if (k === ' ' && tool === 'wire') {
+        e.preventDefault();
+        setWireBend((b) => (b === 'hv' ? 'vh' : 'hv'));
+      } else if (k === 'p') {
+        e.preventDefault();
+        startPlaceComponent('pmos');
+      } else if (k === 'n') {
+        e.preventDefault();
+        startPlaceComponent('nmos');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    tool,
+    wireDraftPts.length,
+    handleUndo,
+    handleRedo,
+    handleDeleteSelected,
+    handleRotateSelected,
+    handleFlipSelected,
+    handleDuplicateSelected,
+    fitView,
+  ]);
+
+  const screenToWorld = (clientX: number, clientY: number): { x: number; y: number } => {
+    const svg = svgRef.current;
+    if (!svg) return { x: 0, y: 0 };
+    const rect = svg.getBoundingClientRect();
+    const wx = (clientX - rect.left - pan.x) / zoom;
+    const wy = (clientY - rect.top - pan.y) / zoom;
+    return { x: snap(wx), y: snap(wy) };
+  };
+
+  // Check if a snapped world point hits a pin or an existing wire segment (auto-finish wire!)
+  const isConnectionTarget = (pt: { x: number; y: number }): boolean => {
+    for (const c of comps) {
+      for (const wp of getWorldPins(c)) {
+        if (wp.x === pt.x && wp.y === pt.y) return true;
+      }
+    }
+    for (const w of wires) {
+      for (let i = 0; i < w.points.length - 1; i++) {
+        if (
+          pointOnOrthoSeg(
+            pt.x,
+            pt.y,
+            w.points[i].x,
+            w.points[i].y,
+            w.points[i + 1].x,
+            w.points[i + 1].y
+          )
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  const handleCanvasMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (e.button === 1 || (e.button === 0 && e.altKey)) {
+      e.preventDefault();
+      setIsPanning(true);
+      setPanStart({ mx: e.clientX, my: e.clientY, px: pan.x, py: pan.y });
+      return;
+    }
+    if (e.button === 2) {
+      e.preventDefault();
+      setWireDraftPts([]);
+      if (tool === 'place') {
+        setTool('select');
+        setPlacingKind(null);
+      }
+      return;
+    }
+    const pt = screenToWorld(e.clientX, e.clientY);
+
+    if (tool === 'place' && placingKind) {
+      const nc = makeNewComp(placingKind, pt.x, pt.y, placeRot, placeFlipX);
+      commitChange([...comps, nc], wires);
+      setSelectedCompIds([nc.id]);
+      return;
+    }
+
+    if (tool === 'wire') {
+      if (wireDraftPts.length === 0) {
+        setWireDraftPts([pt]);
+        return;
+      }
+      const prev = wireDraftPts[wireDraftPts.length - 1];
+      if (prev.x === pt.x && prev.y === pt.y) {
+        // Double click / same point ends wire if >= 2 pts
+        if (wireDraftPts.length >= 2) {
+          commitChange(comps, [
+            ...wires,
+            { id: `w_${Date.now().toString(36)}`, points: wireDraftPts },
+          ]);
+        }
+        setWireDraftPts([]);
+        return;
+      }
+      const seg = makeManhattanPoints(prev, pt, wireBend);
+      const nextPts = [...wireDraftPts, ...seg.slice(1)];
+      if (isConnectionTarget(pt)) {
+        commitChange(comps, [
+          ...wires,
+          { id: `w_${Date.now().toString(36)}`, points: nextPts },
+        ]);
+        setWireDraftPts([]);
+      } else {
+        setWireDraftPts(nextPts);
+      }
+      return;
+    }
+
+    // Select mode clicked empty canvas
+    setSelectedCompIds([]);
+    setSelectedWireId(null);
+  };
+
+  const handleCanvasMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (isPanning) {
+      setPan({
+        x: panStart.px + (e.clientX - panStart.mx),
+        y: panStart.py + (e.clientY - panStart.my),
+      });
+      return;
+    }
+    const pt = screenToWorld(e.clientX, e.clientY);
+    setCursorWorld(pt);
+
+    if (dragState) {
+      const dx = pt.x - dragState.startWorld.x;
+      const dy = pt.y - dragState.startWorld.y;
+      const s = new Set(dragState.movingIds);
+      setComps(
+        dragState.initialComps.map((c) =>
+          s.has(c.id) ? { ...c, x: c.x + dx, y: c.y + dy } : c
+        )
+      );
+      if (rubberBandWires) {
+        setWires(
+          stretchSchematicWiresForDrag(
+            dragState.initialComps,
+            dragState.initialWires,
+            s,
+            dx,
+            dy
+          )
+        );
+      }
+    } else if (wireDragState) {
+      const dx = pt.x - wireDragState.startWorld.x;
+      const dy = pt.y - wireDragState.startWorld.y;
+      setWires(
+        slideSchematicWireSegment(
+          wireDragState.initialComps,
+          wireDragState.initialWires,
+          wireDragState.wireId,
+          wireDragState.segIdx,
+          dx,
+          dy
+        )
+      );
+    }
+  };
+
+  const handleCanvasMouseUp = () => {
+    if (isPanning) {
+      setIsPanning(false);
+      return;
+    }
+    if (wireDragState) {
+      const changed = JSON.stringify(wires) !== JSON.stringify(wireDragState.initialWires);
+      if (changed) {
+        setPast((p) => [
+          ...p.slice(-60),
+          {
+            comps: wireDragState.initialComps,
+            wires: wireDragState.initialWires,
+          },
+        ]);
+        setFuture([]);
+      }
+      setWireDragState(null);
+      return;
+    }
+    if (dragState) {
+      const changed = dragState.initialComps.some((ic, i) => {
+        const cur = comps[i];
+        return cur && (cur.x !== ic.x || cur.y !== ic.y);
+      });
+      if (changed) {
+        setPast((p) => [
+          ...p.slice(-60),
+          {
+            comps: dragState.initialComps,
+            wires: dragState.initialWires,
+          },
+        ]);
+        setFuture([]);
+      }
+      setDragState(null);
+    }
+  };
+
+  const handleWheel = (e: React.WheelEvent<SVGSVGElement>) => {
+    e.preventDefault();
+    const svg = svgRef.current;
+    if (!svg) return;
+    const rect = svg.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+    const nextZ = Math.max(0.12, Math.min(2.6, Number((zoom * factor).toFixed(3))));
+    setPan({
+      x: mx - ((mx - pan.x) / zoom) * nextZ,
+      y: my - ((my - pan.y) / zoom) * nextZ,
+    });
+    setZoom(nextZ);
+  };
+
+  const handleLoadTemplate = (tpl: SchematicTemplate) => {
+    const nextComps: SchematicComp[] = JSON.parse(JSON.stringify(tpl.comps));
+    commitChange(nextComps, JSON.parse(JSON.stringify(tpl.wires)));
+    setCellName(tpl.cellName);
+    setSelectedCompIds([]);
+    setSelectedWireId(null);
+    setWireDraftPts([]);
+    setHighlightedNet(null);
+    fitViewFor(nextComps);
+  };
+
+  const handleExportSvg = () => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const svgString = buildComposerPublicationSvg(svg, comps, wires, cellName);
+    const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${cellName.toLowerCase()}_schematic.svg`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleExportCir = () => {
+    const blob = new Blob([analysis.spiceText], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${cellName.toLowerCase()}.cir`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const renderComponentSymbol = (c: SchematicComp, isGhost = false) => {
+    const isSel = !isGhost && selectedCompIds.includes(c.id);
+    const transformStr = `translate(${c.x}, ${c.y}) rotate(${c.rot90 * 90}) scale(${c.flipX ? -1 : 1}, 1)`;
+    const worldPins = getWorldPins(c);
+
+    const onCompMouseDown = (e: React.MouseEvent) => {
+      if (isGhost) return;
+      if (tool === 'wire') return; // let pin or wire handler fire
+      e.stopPropagation();
+      const pt = screenToWorld(e.clientX, e.clientY);
+      const nextSel = e.shiftKey
+        ? selectedCompIds.includes(c.id)
+          ? selectedCompIds.filter((id) => id !== c.id)
+          : [...selectedCompIds, c.id]
+        : selectedCompIds.includes(c.id)
+        ? selectedCompIds
+        : [c.id];
+      setSelectedCompIds(nextSel);
+      setSelectedWireId(null);
+      setDragState({
+        startWorld: pt,
+        initialComps: JSON.parse(JSON.stringify(comps)),
+        initialWires: JSON.parse(JSON.stringify(wires)),
+        movingIds: nextSel,
+      });
+    };
+
+    const drawBody = () => {
+      if (c.kind === 'pmos' || c.kind === 'nmos') {
+        const isP = c.kind === 'pmos';
+        const col = isP ? '#fb923c' : '#34d399';
+        return (
+          <g>
+            {/* Gate bar & oxide channel */}
+            <line x1={-16} y1={-20} x2={-16} y2={20} stroke={col} strokeWidth={2.6} />
+            <line x1={-10} y1={-22} x2={-10} y2={22} stroke={col} strokeWidth={2.2} />
+            {/* Drain/Source leads */}
+            <line x1={-10} y1={-16} x2={0} y2={-16} stroke={col} strokeWidth={2.2} />
+            <line x1={0} y1={-16} x2={0} y2={-40} stroke={col} strokeWidth={2.2} />
+            <line x1={-10} y1={16} x2={0} y2={16} stroke={col} strokeWidth={2.2} />
+            <line x1={0} y1={16} x2={0} y2={40} stroke={col} strokeWidth={2.2} />
+            {/* Body tie arrow */}
+            <line x1={-10} y1={0} x2={12} y2={0} stroke="#94a3b8" strokeWidth={1.5} />
+            {isP ? (
+              <polygon points="4,0 -4,-4 -4,4" fill={col} />
+            ) : (
+              <polygon points="-9,0 -1,-4 -1,4" fill={col} />
+            )}
+            {/* Gate lead + PMOS inversion bubble */}
+            {isP ? (
+              <>
+                <circle cx={-21} cy={0} r={4.5} fill="#020617" stroke={col} strokeWidth={2.2} />
+                <line x1={-40} y1={0} x2={-25.5} y2={0} stroke={col} strokeWidth={2.2} />
+              </>
+            ) : (
+              <line x1={-40} y1={0} x2={-16} y2={0} stroke={col} strokeWidth={2.2} />
+            )}
+          </g>
+        );
+      }
+      if (c.kind === 'res') {
+        return (
+          <g>
+            <line x1={0} y1={-40} x2={0} y2={-22} stroke="#f472b6" strokeWidth={2.2} />
+            <polyline
+              points="0,-22 9,-17 -9,-10 9,-3 -9,4 9,11 -9,17 0,22"
+              fill="none"
+              stroke="#f472b6"
+              strokeWidth={2.2}
+              strokeLinejoin="round"
+            />
+            <line x1={0} y1={22} x2={0} y2={40} stroke="#f472b6" strokeWidth={2.2} />
+          </g>
+        );
+      }
+      if (c.kind === 'cap') {
+        return (
+          <g>
+            <line x1={0} y1={-40} x2={0} y2={-6} stroke="#38bdf8" strokeWidth={2.2} />
+            <line x1={-16} y1={-6} x2={16} y2={-6} stroke="#38bdf8" strokeWidth={3} />
+            <line x1={-16} y1={6} x2={16} y2={6} stroke="#38bdf8" strokeWidth={3} />
+            <line x1={0} y1={6} x2={0} y2={40} stroke="#38bdf8" strokeWidth={2.2} />
+          </g>
+        );
+      }
+      if (c.kind === 'vdc' || c.kind === 'vpulse') {
+        return (
+          <g>
+            <line x1={0} y1={-40} x2={0} y2={-18} stroke="#a78bfa" strokeWidth={2.2} />
+            <circle cx={0} cy={0} r={18} fill="#0f172a" stroke="#a78bfa" strokeWidth={2.2} />
+            <line x1={0} y1={18} x2={0} y2={40} stroke="#a78bfa" strokeWidth={2.2} />
+            {c.kind === 'vdc' ? (
+              <>
+                <text x={0} y={-4} textAnchor="middle" fill="#e9d5ff" fontSize="12" fontWeight="bold">+</text>
+                <text x={0} y={13} textAnchor="middle" fill="#a78bfa" fontSize="13" fontWeight="bold">−</text>
+              </>
+            ) : (
+              <polyline
+                points="-10,6 -5,6 -5,-6 5,-6 5,6 10,6"
+                fill="none"
+                stroke="#e9d5ff"
+                strokeWidth={2}
+              />
+            )}
+          </g>
+        );
+      }
+      if (c.kind === 'vdd') {
+        return (
+          <g>
+            <line x1={-18} y1={0} x2={18} y2={0} stroke="#f87171" strokeWidth={3.5} />
+            <line x1={0} y1={0} x2={0} y2={20} stroke="#f87171" strokeWidth={2.2} />
+          </g>
+        );
+      }
+      if (c.kind === 'gnd') {
+        return (
+          <g>
+            <line x1={0} y1={-20} x2={0} y2={0} stroke="#60a5fa" strokeWidth={2.2} />
+            <line x1={-16} y1={0} x2={16} y2={0} stroke="#60a5fa" strokeWidth={2.6} />
+            <line x1={-10} y1={6} x2={10} y2={6} stroke="#60a5fa" strokeWidth={2.2} />
+            <line x1={-4} y1={12} x2={4} y2={12} stroke="#60a5fa" strokeWidth={1.8} />
+          </g>
+        );
+      }
+      if (c.kind === 'port_in') {
+        return (
+          <polygon
+            points="-26,-12 24,-12 40,0 24,12 -26,12"
+            fill="#0c4a6e"
+            stroke="#38bdf8"
+            strokeWidth={2}
+          />
+        );
+      }
+      if (c.kind === 'port_out') {
+        return (
+          <polygon
+            points="-40,0 -24,-12 26,-12 26,12 -24,12"
+            fill="#3b0764"
+            stroke="#c084fc"
+            strokeWidth={2}
+          />
+        );
+      }
+      // net_label
+      return (
+        <g>
+          <rect x={-26} y={-10} width={52} height={20} rx={4} fill="#064e3b" stroke="#34d399" strokeWidth={1.6} />
+        </g>
+      );
+    };
+
+    const wUm = ((c.wLambda ?? 6) * tech.lambdaUm).toFixed(2);
+    const lUm = ((c.lLambda ?? 2) * tech.lambdaUm).toFixed(2);
+
+    return (
+      <g key={c.id} opacity={isGhost ? 0.55 : 1} data-export-ignore={isGhost ? 'true' : undefined}>
+        <g
+          transform={transformStr}
+          onMouseDown={onCompMouseDown}
+          className={isGhost ? 'pointer-events-none' : tool === 'select' ? 'cursor-move' : ''}
+        >
+          {/* Invisible hit target */}
+          <rect x={-36} y={-36} width={72} height={72} fill="transparent" data-export-ignore="true" />
+          {isSel && (
+            <rect
+              x={-44}
+              y={-44}
+              width={88}
+              height={88}
+              rx={8}
+              fill="rgba(56,189,248,0.12)"
+              stroke="#38bdf8"
+              strokeWidth={1.5}
+              strokeDasharray="4 3"
+              data-export-ignore="true"
+            />
+          )}
+          {drawBody()}
+        </g>
+
+        {/* Crisp Upright Text Labels (smart placement for horizontal rotated FETs & mirrored pairs!) */}
+        {c.kind === 'pmos' || c.kind === 'nmos' ? (
+          c.rot90 === 1 || c.rot90 === 3 ? (
+            <g className="pointer-events-none font-mono">
+              <text
+                x={c.x}
+                y={c.y + 28}
+                textAnchor="middle"
+                fill={c.kind === 'pmos' ? '#fdba74' : '#6ee7b7'}
+                fontSize="10.5"
+                fontWeight="bold"
+              >
+                {c.name}
+              </text>
+              <text
+                x={c.x}
+                y={c.y + 40}
+                textAnchor="middle"
+                fill="#cbd5e1"
+                fontSize="9"
+              >
+                {c.wLambda}/{c.lLambda}λ ({wUm}/{lUm}µm)
+              </text>
+            </g>
+          ) : (
+            <g className="pointer-events-none font-mono">
+              <text
+                x={c.x + (c.flipX ? -16 : 16)}
+                y={c.y - 6}
+                textAnchor={c.flipX ? 'end' : 'start'}
+                fill={c.kind === 'pmos' ? '#fdba74' : '#6ee7b7'}
+                fontSize="10.5"
+                fontWeight="bold"
+              >
+                {c.name}
+              </text>
+              <text
+                x={c.x + (c.flipX ? -16 : 16)}
+                y={c.y + 7}
+                textAnchor={c.flipX ? 'end' : 'start'}
+                fill="#cbd5e1"
+                fontSize="9"
+              >
+                {c.wLambda}/{c.lLambda}λ ({wUm}/{lUm}µm)
+              </text>
+              {(c.mult ?? 1) > 1 && (
+                <text
+                  x={c.x + (c.flipX ? -16 : 16)}
+                  y={c.y + 19}
+                  textAnchor={c.flipX ? 'end' : 'start'}
+                  fill="#fde047"
+                  fontSize="8.5"
+                >
+                  m={c.mult}
+                </text>
+              )}
+            </g>
+          )
+        ) : c.kind === 'vdd' ? (
+          <text
+            x={c.x}
+            y={c.y - 8}
+            textAnchor="middle"
+            fill="#fca5a5"
+            fontSize="11"
+            fontWeight="bold"
+            className="pointer-events-none font-mono"
+          >
+            {c.name}
+          </text>
+        ) : c.kind === 'gnd' ? (
+          <text
+            x={c.x}
+            y={c.y + 25}
+            textAnchor="middle"
+            fill="#93c5fd"
+            fontSize="10"
+            fontWeight="bold"
+            className="pointer-events-none font-mono"
+          >
+            GND
+          </text>
+        ) : c.kind === 'port_in' || c.kind === 'port_out' || c.kind === 'net_label' ? (
+          <text
+            x={c.x + (c.kind === 'port_in' ? -2 : c.kind === 'port_out' ? 2 : 0)}
+            y={c.y + 4}
+            textAnchor="middle"
+            fill="#f8fafc"
+            fontSize="10.5"
+            fontWeight="bold"
+            className="pointer-events-none font-mono"
+          >
+            {c.name}
+          </text>
+        ) : c.rot90 === 1 || c.rot90 === 3 ? (
+          <g className="pointer-events-none font-mono">
+            <text
+              x={c.x}
+              y={c.y - 26}
+              textAnchor="middle"
+              fill="#e2e8f0"
+              fontSize="10.5"
+              fontWeight="bold"
+            >
+              {c.name}
+            </text>
+            <text
+              x={c.x}
+              y={c.y - 14}
+              textAnchor="middle"
+              fill="#94a3b8"
+              fontSize="9.5"
+            >
+              {c.value}
+            </text>
+          </g>
+        ) : (
+          <g className="pointer-events-none font-mono">
+            <text x={c.x + 22} y={c.y - 3} fill="#e2e8f0" fontSize="10.5" fontWeight="bold">
+              {c.name}
+            </text>
+            <text x={c.x + 22} y={c.y + 11} fill="#94a3b8" fontSize="9.5">
+              {c.value}
+            </text>
+          </g>
+        )}
+
+        {/* World-Transformed Clickable Pin Terminals (hidden in clean print SVG export) */}
+        {!isGhost &&
+          worldPins.map((wp) => {
+            const netNm = analysis.nodeNetMap.get(ptKey(wp.x, wp.y)) || '';
+            const isHiNet = highlightedNet && netNm === highlightedNet;
+            return (
+              <g
+                key={wp.id}
+                data-export-ignore="true"
+                onMouseDown={(e) => {
+                  e.stopPropagation();
+                  if (tool !== 'wire') {
+                    setTool('wire');
+                    setPlacingKind(null);
+                    setWireDraftPts([{ x: wp.x, y: wp.y }]);
+                    return;
+                  }
+                  if (wireDraftPts.length === 0) {
+                    setWireDraftPts([{ x: wp.x, y: wp.y }]);
+                  } else {
+                    const prev = wireDraftPts[wireDraftPts.length - 1];
+                    const seg = makeManhattanPoints(prev, { x: wp.x, y: wp.y }, wireBend);
+                    commitChange(comps, [
+                      ...wires,
+                      { id: `w_${Date.now().toString(36)}`, points: [...wireDraftPts, ...seg.slice(1)] },
+                    ]);
+                    setWireDraftPts([]);
+                  }
+                }}
+                className="cursor-crosshair"
+              >
+                <circle cx={wp.x} cy={wp.y} r={10} fill="transparent" />
+                {(c.kind !== 'net_label' || isHiNet) && (
+                  <circle
+                    cx={wp.x}
+                    cy={wp.y}
+                    r={isHiNet ? 5.5 : 3.6}
+                    fill={isHiNet ? '#fde047' : '#020617'}
+                    stroke={isHiNet ? '#ffffff' : '#38bdf8'}
+                    strokeWidth={2}
+                  />
+                )}
+                <title>{`${c.name}.${wp.id} (Net: ${netNm})`}</title>
+              </g>
+            );
+          })}
+      </g>
+    );
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950 flex flex-col text-xs text-slate-200 select-none">
+      {/* ==================== TOP INDUSTRIAL SCHEMATIC TOOLBAR ==================== */}
+      <header className="h-12 px-4 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center shadow shrink-0">
+            <Waypoints className="w-4 h-4 text-white" />
+          </div>
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="font-bold text-sm text-white whitespace-nowrap">
+              {lang === 'en' ? 'Schematic Composer' : 'Şema Editörü (Composer)'}
+            </span>
+            <input
+              type="text"
+              value={cellName}
+              onChange={(e) => setCellName(e.target.value.toUpperCase())}
+              className="bg-slate-950 border border-slate-700 rounded-md px-2 py-1 font-mono text-xs font-bold text-emerald-300 w-36 focus:outline-none focus:border-emerald-400"
+              title={lang === 'en' ? 'Schematic Cell Name' : 'Şema Hücre Adı'}
+            />
+            <span className="hidden xl:inline text-[10.5px] font-mono text-slate-400 bg-slate-950 px-2 py-0.5 rounded border border-slate-800 whitespace-nowrap truncate max-w-[200px]">
+              {tech.name} (1λ={tech.lambdaUm}µm)
+            </span>
+          </div>
+        </div>
+
+        {/* Center Editing Tools */}
+        <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800 shrink-0">
+          <button
+            onClick={() => {
+              setTool('select');
+              setPlacingKind(null);
+              setWireDraftPts([]);
+            }}
+            className={`px-2.5 py-1 rounded-md font-bold flex items-center gap-1 whitespace-nowrap shrink-0 transition ${
+              tool === 'select'
+                ? 'bg-sky-600 text-white shadow'
+                : 'text-slate-300 hover:bg-slate-800'
+            }`}
+            title="Select & Move (V)"
+          >
+            <MousePointer2 className="w-3.5 h-3.5 shrink-0" />
+            <span>{lang === 'en' ? 'Select (V)' : 'Seç (V)'}</span>
+          </button>
+          <button
+            onClick={() => {
+              setTool('wire');
+              setPlacingKind(null);
+            }}
+            className={`px-2.5 py-1 rounded-md font-bold flex items-center gap-1 whitespace-nowrap shrink-0 transition ${
+              tool === 'wire'
+                ? 'bg-amber-500 text-slate-950 shadow'
+                : 'text-slate-300 hover:bg-slate-800'
+            }`}
+            title="Orthogonal Wire (W — Space flips bend)"
+          >
+            <Waypoints className="w-3.5 h-3.5 shrink-0" />
+            <span>{lang === 'en' ? 'Wire (W)' : 'Kablo (W)'}</span>
+          </button>
+          <button
+            onClick={() => setRubberBandWires((r) => !r)}
+            className={`px-2 py-1 rounded-md font-bold text-[10.5px] flex items-center gap-1 whitespace-nowrap shrink-0 transition border ${
+              rubberBandWires
+                ? 'bg-emerald-950/80 border-emerald-500/60 text-emerald-300'
+                : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+            }`}
+            title={
+              lang === 'en'
+                ? 'Rubber-Band Wires (Stretch Mode): connected wires stretch orthogonally when dragging ports/devices'
+                : 'Esnek Kablo Takibi (Stretch): port/eleman sürüklerken bağlı kablolar dik açıyla birlikte gelir'
+            }
+          >
+            <span>{rubberBandWires ? '⛓ Stretch' : '⛓ Detach'}</span>
+          </button>
+          <button
+            onClick={handleAutoTidy}
+            disabled={comps.length === 0}
+            className="px-2 py-1 rounded-md font-bold text-[10.5px] flex items-center gap-1 whitespace-nowrap shrink-0 transition border bg-fuchsia-950/70 hover:bg-fuchsia-900/70 border-fuchsia-500/50 text-fuchsia-200 disabled:opacity-30"
+            title={
+              lang === 'en'
+                ? 'Topology-Aware Auto-Tidy: auto-faces Current Mirrors, Diff Pairs, 5T OTA / Miller Op-Amp, 6T SRAM & CMOS Gates cleanly (Undoable with Ctrl+Z)'
+                : 'Topoloji Odaklı Oto-Düzen: Akım Aynaları, Fark Çiftleri, 5T OTA / Miller Op-Amp, 6T SRAM ve CMOS Kapılarını karşılıklı ve çakışmasız dizer (Ctrl+Z ile geri alınır)'
+            }
+          >
+            <Sparkles className="w-3 h-3 text-fuchsia-300 shrink-0" />
+            <span>{lang === 'en' ? 'Auto-Tidy' : 'Oto-Düzen'}</span>
+          </button>
+
+          <div className="w-px h-4 bg-slate-800 mx-0.5" />
+
+          <button
+            onClick={handleRotateSelected}
+            className="p-1.5 rounded hover:bg-slate-800 text-slate-300 hover:text-white"
+            title="Rotate 90° (R)"
+          >
+            <RotateCw className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={handleFlipSelected}
+            className="p-1.5 rounded hover:bg-slate-800 text-slate-300 hover:text-white"
+            title="Mirror Horizontal (H)"
+          >
+            <FlipHorizontal2 className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={handleDuplicateSelected}
+            disabled={selectedCompIds.length === 0}
+            className="p-1.5 rounded hover:bg-slate-800 disabled:opacity-30 text-slate-300 hover:text-white"
+            title="Duplicate (Ctrl+D)"
+          >
+            <Copy className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={handleDeleteSelected}
+            disabled={selectedCompIds.length === 0 && !selectedWireId}
+            className="p-1.5 rounded hover:bg-rose-900/60 disabled:opacity-30 text-rose-300"
+            title="Delete (Del)"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
+
+          <div className="w-px h-4 bg-slate-800 mx-0.5" />
+
+          <button
+            onClick={handleUndo}
+            disabled={past.length === 0}
+            className="p-1.5 rounded hover:bg-slate-800 disabled:opacity-30 text-sky-400"
+            title="Undo (Ctrl+Z)"
+          >
+            <Undo2 className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={handleRedo}
+            disabled={future.length === 0}
+            className="p-1.5 rounded hover:bg-slate-800 disabled:opacity-30 text-sky-400"
+            title="Redo (Ctrl+Y)"
+          >
+            <Redo2 className="w-3.5 h-3.5" />
+          </button>
+
+          <div className="w-px h-4 bg-slate-800 mx-0.5" />
+
+          <button
+            onClick={() => setZoom((z) => Math.max(0.12, Number((z - 0.15).toFixed(2))))}
+            className="p-1.5 rounded hover:bg-slate-800 text-slate-300"
+            title="Zoom Out"
+          >
+            <ZoomOut className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={fitView}
+            className="px-2 py-1 rounded hover:bg-slate-800 text-slate-300 font-mono text-[10.5px]"
+            title="Fit View (F)"
+          >
+            Fit
+          </button>
+          <button
+            onClick={() => setZoom((z) => Math.min(2.6, Number((z + 0.15).toFixed(2))))}
+            className="p-1.5 rounded hover:bg-slate-800 text-slate-300"
+            title="Zoom In"
+          >
+            <ZoomIn className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        {/* Right Exports & Close */}
+        <div className="flex items-center gap-1.5">
+          {hasAnyLayoutDevices && (
+            <button
+              onClick={() => setShowLayoutSyncPrompt(true)}
+              data-testid="sync-from-layout-btn"
+              className={`px-2.5 py-1.5 rounded-lg font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 border transition ${
+                hasUnsyncedLayoutChanges
+                  ? 'bg-teal-600/25 hover:bg-teal-600/40 border-teal-400/70 text-teal-100 shadow shadow-teal-950/50'
+                  : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-teal-300'
+              }`}
+              title={
+                lang === 'en'
+                  ? 'Import or ECO-append newly added MOSFETs, Resistors & Capacitors from Layout into Schematic'
+                  : 'Layout’a eklenen yeni MOSFET, Direnç ve Kapasitörleri Şematiğe aktar'
+              }
+            >
+              <Sparkles className="w-3.5 h-3.5 text-teal-300 shrink-0" />
+              <span>{lang === 'en' ? 'From Layout' : 'Layout’tan Al'}</span>
+              {layoutDiff.totalAddedSymbolCount > 0 ? (
+                <span className="px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 text-[10px] font-extrabold font-mono leading-tight">
+                  +{layoutDiff.totalAddedSymbolCount}
+                </span>
+              ) : hasUnsyncedLayoutChanges ? (
+                <span className="w-2 h-2 rounded-full bg-amber-300 animate-pulse" />
+              ) : null}
+            </button>
+          )}
+          <button
+            onClick={handleExportSvg}
+            className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-semibold flex items-center gap-1"
+            title={
+              lang === 'en'
+                ? 'Export print-ready Black-on-White IEEE Vector SVG (auto-cropped)'
+                : 'Baskıya hazır Beyaz Üzerine Siyah IEEE Vektör SVG indir (otomatik kırpılmış)'
+            }
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>SVG</span>
+          </button>
+          <button
+            onClick={handleExportCir}
+            className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-emerald-300 font-semibold flex items-center gap-1"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>.cir</span>
+          </button>
+          <button
+            onClick={handleRequestSwitchToLayout}
+            className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow transition relative"
+            title={
+              lang === 'en'
+                ? 'Close Schematic Composer and switch back to Layout View'
+                : 'Şema Editörünü kapat ve Layout görünümüne dön'
+            }
+          >
+            <Layers className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              {lang === 'en' ? 'Switch to Layout View' : 'Layout Görünümüne Dön'}
+            </span>
+            {hasUnsyncedChanges && (
+              <span
+                className="w-2 h-2 rounded-full bg-amber-300 animate-pulse"
+                title={
+                  lang === 'en'
+                    ? 'Unsynced schematic changes'
+                    : 'Layout’a aktarılmamış şema değişiklikleri var'
+                }
+              />
+            )}
+          </button>
+        </div>
+      </header>
+
+      {/* ==================== 3-PANE WORKSPACE ==================== */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        {/* LEFT PALETTE: COMPONENTS & TEMPLATES */}
+        <aside className="w-60 bg-slate-900 border-r border-slate-800 p-3 flex flex-col gap-3 overflow-y-auto shrink-0">
+          {/* Active Devices */}
+          <div className="space-y-1.5">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-400">
+              {lang === 'en' ? 'CMOS Transistors' : 'CMOS Transistörler'}
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                onClick={() => startPlaceComponent('pmos')}
+                className={`p-2 rounded-lg border font-bold text-left transition ${
+                  tool === 'place' && placingKind === 'pmos'
+                    ? 'bg-orange-600 text-white border-orange-300 shadow'
+                    : 'bg-orange-950/40 hover:bg-orange-900/50 text-orange-200 border-orange-500/40'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span>PMOS</span>
+                  <span className="text-[9px] font-mono opacity-75">P</span>
+                </div>
+                <div className="text-[9.5px] font-normal opacity-80">4-Term FET</div>
+              </button>
+              <button
+                onClick={() => startPlaceComponent('nmos')}
+                className={`p-2 rounded-lg border font-bold text-left transition ${
+                  tool === 'place' && placingKind === 'nmos'
+                    ? 'bg-emerald-600 text-white border-emerald-300 shadow'
+                    : 'bg-emerald-950/40 hover:bg-emerald-900/50 text-emerald-200 border-emerald-500/40'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span>NMOS</span>
+                  <span className="text-[9px] font-mono opacity-75">N</span>
+                </div>
+                <div className="text-[9.5px] font-normal opacity-80">4-Term FET</div>
+              </button>
+            </div>
+          </div>
+
+          {/* Passives & Sources */}
+          <div className="space-y-1.5">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-sky-400">
+              {lang === 'en' ? 'Passives & Sources' : 'Pasifler & Kaynaklar'}
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {(
+                [
+                  { kind: 'res', label: 'Resistor', sub: 'R (Ω)' },
+                  { kind: 'cap', label: 'Capacitor', sub: 'C (fF)' },
+                  { kind: 'vdc', label: 'DC Source', sub: 'VDC' },
+                  { kind: 'vpulse', label: 'Pulse Src', sub: 'VPULSE' },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.kind}
+                  onClick={() => startPlaceComponent(item.kind)}
+                  className={`p-2 rounded-lg border text-left transition ${
+                    tool === 'place' && placingKind === item.kind
+                      ? 'bg-sky-600 text-white border-sky-300'
+                      : 'bg-slate-950 hover:bg-slate-800 text-slate-200 border-slate-800'
+                  }`}
+                >
+                  <div className="font-bold text-[11px]">{item.label}</div>
+                  <div className="text-[9.5px] text-slate-400 font-mono">{item.sub}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Power Rails & Ports */}
+          <div className="space-y-1.5">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-amber-400">
+              {lang === 'en' ? 'Power Rails & I/O Ports' : 'Güç Baraları & Portlar'}
+            </div>
+            <div className="grid grid-cols-2 gap-1.5">
+              {(
+                [
+                  { kind: 'vdd', label: 'VDD Rail', cls: 'text-rose-300 border-rose-500/35 bg-rose-950/30' },
+                  { kind: 'gnd', label: 'GND', cls: 'text-blue-300 border-blue-500/35 bg-blue-950/30' },
+                  { kind: 'port_in', label: 'Input Port', cls: 'text-sky-300 border-sky-500/35 bg-sky-950/30' },
+                  { kind: 'port_out', label: 'Output Port', cls: 'text-purple-300 border-purple-500/35 bg-purple-950/30' },
+                  { kind: 'net_label', label: 'Net Label', cls: 'text-emerald-300 border-emerald-500/35 bg-emerald-950/30 col-span-2' },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.kind}
+                  onClick={() => startPlaceComponent(item.kind)}
+                  className={`px-2 py-1.5 rounded-lg border font-bold text-[11px] flex items-center justify-center gap-1 transition ${
+                    tool === 'place' && placingKind === item.kind
+                      ? 'bg-amber-500 text-slate-950 border-amber-300'
+                      : `${item.cls} hover:brightness-125`
+                  }`}
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>{item.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="border-t border-slate-800 pt-2.5 space-y-1.5">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-indigo-400 flex items-center gap-1">
+              <Layers className="w-3 h-3" />
+              <span>{lang === 'en' ? 'Circuit Templates' : 'Hazır Devre Şemaları'}</span>
+            </div>
+            <div className="space-y-1">
+              {SCHEMATIC_TEMPLATES.map((tpl) => (
+                <button
+                  key={tpl.id}
+                  onClick={() => handleLoadTemplate(tpl)}
+                  className={`w-full px-2.5 py-1.5 rounded-lg text-left font-semibold text-[11px] border transition ${
+                    cellName === tpl.cellName
+                      ? 'bg-indigo-600/30 border-indigo-400 text-indigo-100'
+                      : 'bg-slate-950 border-slate-800 text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  {tpl.label}
+                </button>
+              ))}
+              {hasAnyLayoutDevices && (
+                <button
+                  onClick={() => setShowLayoutSyncPrompt(true)}
+                  className="w-full px-2.5 py-1.5 rounded-lg text-left font-bold text-[11px] bg-teal-950/60 hover:bg-teal-900/70 border border-teal-500/40 text-teal-200 flex items-center justify-between gap-1.5"
+                >
+                  <span className="flex items-center gap-1.5 min-w-0 truncate">
+                    <Sparkles className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+                    <span className="truncate">
+                      {lang === 'en'
+                        ? `Sync from Layout (${layoutDiff.layoutFoldedCount}M${extractedPassives.length > 0 ? `+${extractedPassives.length}RC` : ''})`
+                        : `Layout’tan Aktar (${layoutDiff.layoutFoldedCount}M${extractedPassives.length > 0 ? `+${extractedPassives.length}RC` : ''})`}
+                    </span>
+                  </span>
+                  {layoutDiff.totalAddedSymbolCount > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 text-[9.5px] font-extrabold font-mono shrink-0">
+                      +{layoutDiff.totalAddedSymbolCount}
+                    </span>
+                  )}
+                </button>
+              )}
+              <button
+                onClick={() => {
+                  commitChange([], []);
+                  setCellName('CUSTOM_SCH');
+                  setSelectedCompIds([]);
+                  setSelectedWireId(null);
+                }}
+                className="w-full px-2.5 py-1.5 rounded-lg text-left text-[11px] bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-400"
+              >
+                {lang === 'en' ? 'Blank Schematic Sheet' : 'Boş Şema Sayfası'}
+              </button>
+            </div>
+          </div>
+        </aside>
+
+        {/* CENTER INFINITE DRAFTING CANVAS */}
+        <main className="flex-1 relative bg-[#030712] overflow-hidden">
+          <svg
+            ref={svgRef}
+            className="w-full h-full block"
+            style={{
+              cursor: isPanning
+                ? 'grabbing'
+                : tool === 'wire' || tool === 'place'
+                ? 'crosshair'
+                : 'default',
+            }}
+            onMouseDown={handleCanvasMouseDown}
+            onMouseMove={handleCanvasMouseMove}
+            onMouseUp={handleCanvasMouseUp}
+            onMouseLeave={handleCanvasMouseUp}
+            onWheel={handleWheel}
+            onContextMenu={(e) => e.preventDefault()}
+          >
+            <defs>
+              <pattern
+                id="schMinorGrid"
+                width={GRID * zoom}
+                height={GRID * zoom}
+                x={pan.x % (GRID * zoom)}
+                y={pan.y % (GRID * zoom)}
+                patternUnits="userSpaceOnUse"
+              >
+                <path
+                  d={`M ${GRID * zoom} 0 L 0 0 0 ${GRID * zoom}`}
+                  fill="none"
+                  stroke="#0f172a"
+                  strokeWidth="1"
+                />
+              </pattern>
+              <pattern
+                id="schMajorGrid"
+                width={GRID * 5 * zoom}
+                height={GRID * 5 * zoom}
+                x={pan.x % (GRID * 5 * zoom)}
+                y={pan.y % (GRID * 5 * zoom)}
+                patternUnits="userSpaceOnUse"
+              >
+                <path
+                  d={`M ${GRID * 5 * zoom} 0 L 0 0 0 ${GRID * 5 * zoom}`}
+                  fill="none"
+                  stroke="#1e293b"
+                  strokeWidth="1.2"
+                />
+              </pattern>
+            </defs>
+
+            <rect width="100%" height="100%" fill="url(#schMinorGrid)" />
+            <rect width="100%" height="100%" fill="url(#schMajorGrid)" />
+
+            <g data-schematic-world="true" transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
+              {/* Drawn Orthogonal Wires */}
+              {wires.map((w) => {
+                if (w.points.length < 2) return null;
+                const d = w.points
+                  .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x} ${p.y}`)
+                  .join(' ');
+                const netNm = analysis.wireNetMap.get(w.id) || '';
+                const isSel = selectedWireId === w.id;
+                const isHi = highlightedNet === netNm;
+                const stroke = isSel
+                  ? '#facc15'
+                  : isHi
+                  ? '#fde047'
+                  : netNm === 'VDD'
+                  ? '#f87171'
+                  : netNm === 'GND'
+                  ? '#60a5fa'
+                  : '#38bdf8';
+                return (
+                  <g key={w.id}>
+                    {/* Visible wire path */}
+                    <path
+                      d={d}
+                      fill="none"
+                      stroke={stroke}
+                      strokeWidth={isSel || isHi ? 3.5 : 2.3}
+                      strokeLinejoin="round"
+                      strokeLinecap="round"
+                      className="pointer-events-none"
+                    />
+                    {/* Per-Segment Interactive Drag Handles (slide vertical wires left/right, horizontal up/down!) */}
+                    {w.points.slice(0, -1).map((pa, sIdx) => {
+                      const pb = w.points[sIdx + 1];
+                      const isVert = pa.x === pb.x && pa.y !== pb.y;
+                      const isHoriz = pa.y === pb.y && pa.x !== pb.x;
+                      const isSegHovered =
+                        tool === 'select' &&
+                        ((hoveredWireSeg?.wireId === w.id && hoveredWireSeg?.segIdx === sIdx) ||
+                          (wireDragState?.wireId === w.id && wireDragState?.segIdx === sIdx));
+                      const segCursor =
+                        tool !== 'select'
+                          ? ''
+                          : isVert
+                          ? 'cursor-ew-resize'
+                          : isHoriz
+                          ? 'cursor-ns-resize'
+                          : 'cursor-pointer';
+                      return (
+                        <g key={`${w.id}_seg_${sIdx}`}>
+                          {isSegHovered && (
+                            <line
+                              x1={pa.x}
+                              y1={pa.y}
+                              x2={pb.x}
+                              y2={pb.y}
+                              stroke="#fde047"
+                              strokeWidth={5.5}
+                              strokeOpacity={0.55}
+                              strokeLinecap="round"
+                              className="pointer-events-none"
+                            />
+                          )}
+                          <line
+                            x1={pa.x}
+                            y1={pa.y}
+                            x2={pb.x}
+                            y2={pb.y}
+                            stroke="transparent"
+                            strokeWidth={14}
+                            className={segCursor}
+                            onMouseEnter={() => {
+                              if (tool === 'select') setHoveredWireSeg({ wireId: w.id, segIdx: sIdx });
+                            }}
+                            onMouseLeave={() => {
+                              setHoveredWireSeg((cur) =>
+                                cur && cur.wireId === w.id && cur.segIdx === sIdx ? null : cur
+                              );
+                            }}
+                            onMouseDown={(e) => {
+                              if (tool === 'wire') return;
+                              e.stopPropagation();
+                              const pt = screenToWorld(e.clientX, e.clientY);
+                              setSelectedWireId(w.id);
+                              setSelectedCompIds([]);
+                              setHighlightedNet(netNm);
+                              if (tool === 'select' && (isVert || isHoriz)) {
+                                setWireDragState({
+                                  wireId: w.id,
+                                  segIdx: sIdx,
+                                  startWorld: pt,
+                                  initialComps: JSON.parse(JSON.stringify(comps)),
+                                  initialWires: JSON.parse(JSON.stringify(wires)),
+                                });
+                              }
+                            }}
+                          />
+                        </g>
+                      );
+                    })}
+                  </g>
+                );
+              })}
+
+              {/* Solder Junction Dots (3-way / T-junctions) */}
+              {analysis.junctionDots.map((dot, idx) => (
+                <circle
+                  key={idx}
+                  cx={dot.x}
+                  cy={dot.y}
+                  r={4.2}
+                  fill={
+                    dot.net === 'VDD'
+                      ? '#f87171'
+                      : dot.net === 'GND'
+                      ? '#60a5fa'
+                      : '#38bdf8'
+                  }
+                  stroke="#020617"
+                  strokeWidth={1.2}
+                />
+              ))}
+
+              {/* Wire Mode Precision Crosshair + Live Pin Alignment Lasers & Target Snap Ring */}
+              {tool === 'wire' && (() => {
+                const alignedX: Array<{ x: number; y: number; tag: string }> = [];
+                const alignedY: Array<{ x: number; y: number; tag: string }> = [];
+                let exactPinHit: { x: number; y: number; tag: string } | null = null;
+
+                for (const c of comps) {
+                  for (const wp of getWorldPins(c)) {
+                    const tag = wp.label ? `${c.name}.${wp.label}` : c.name;
+                    if (wp.x === cursorWorld.x && wp.y === cursorWorld.y) {
+                      exactPinHit = { x: wp.x, y: wp.y, tag };
+                    } else if (wp.x === cursorWorld.x) {
+                      alignedX.push({ x: wp.x, y: wp.y, tag });
+                    } else if (wp.y === cursorWorld.y) {
+                      alignedY.push({ x: wp.x, y: wp.y, tag });
+                    }
+                  }
+                }
+                const onWireOrPin = Boolean(exactPinHit) || isConnectionTarget(cursorWorld);
+
+                return (
+                  <g className="pointer-events-none" data-export-ignore="true">
+                    {/* Subtle full-sheet hairline crosshair */}
+                    <line
+                      x1={-4000}
+                      y1={cursorWorld.y}
+                      x2={4000}
+                      y2={cursorWorld.y}
+                      stroke="#38bdf8"
+                      strokeOpacity={0.22}
+                      strokeWidth={1}
+                      strokeDasharray="4 4"
+                    />
+                    <line
+                      x1={cursorWorld.x}
+                      y1={-4000}
+                      x2={cursorWorld.x}
+                      y2={4000}
+                      stroke="#38bdf8"
+                      strokeOpacity={0.22}
+                      strokeWidth={1}
+                      strokeDasharray="4 4"
+                    />
+
+                    {/* Vertical Pin-Alignment Lasers */}
+                    {alignedX.map((p, idx) => (
+                      <g key={`ax-${idx}`}>
+                        <line
+                          x1={cursorWorld.x}
+                          y1={cursorWorld.y}
+                          x2={p.x}
+                          y2={p.y}
+                          stroke="#e879f9"
+                          strokeWidth={1.6}
+                          strokeDasharray="4 3"
+                        />
+                        <circle
+                          cx={p.x}
+                          cy={p.y}
+                          r={7}
+                          fill="none"
+                          stroke="#e879f9"
+                          strokeWidth={2}
+                        />
+                      </g>
+                    ))}
+
+                    {/* Horizontal Pin-Alignment Lasers */}
+                    {alignedY.map((p, idx) => (
+                      <g key={`ay-${idx}`}>
+                        <line
+                          x1={cursorWorld.x}
+                          y1={cursorWorld.y}
+                          x2={p.x}
+                          y2={p.y}
+                          stroke="#22d3ee"
+                          strokeWidth={1.6}
+                          strokeDasharray="4 3"
+                        />
+                        <circle
+                          cx={p.x}
+                          cy={p.y}
+                          r={7}
+                          fill="none"
+                          stroke="#22d3ee"
+                          strokeWidth={2}
+                        />
+                      </g>
+                    ))}
+
+                    {/* Crisp Cursor Target Marker (Emerald Snap Ring when locked on Pin / Wire!) */}
+                    <circle
+                      cx={cursorWorld.x}
+                      cy={cursorWorld.y}
+                      r={onWireOrPin ? 8 : 4.5}
+                      fill={onWireOrPin ? 'rgba(52, 211, 153, 0.25)' : 'rgba(56, 189, 248, 0.2)'}
+                      stroke={onWireOrPin ? '#34d399' : '#38bdf8'}
+                      strokeWidth={onWireOrPin ? 2.2 : 1.4}
+                    />
+                    {exactPinHit && (
+                      <g transform={`translate(${cursorWorld.x + 12}, ${cursorWorld.y - 18})`}>
+                        <rect
+                          x={0}
+                          y={0}
+                          width={Math.max(46, exactPinHit.tag.length * 7.2 + 12)}
+                          height={18}
+                          rx={4}
+                          fill="#022c22"
+                          stroke="#34d399"
+                          strokeWidth={1.2}
+                        />
+                        <text
+                          x={6}
+                          y={12.5}
+                          fill="#a7f3d0"
+                          fontSize="10"
+                          fontWeight="bold"
+                          className="font-mono"
+                        >
+                          {exactPinHit.tag} ✓
+                        </text>
+                      </g>
+                    )}
+                  </g>
+                );
+              })()}
+
+              {/* Live Wire Rubber-Band Preview */}
+              {tool === 'wire' && wireDraftPts.length > 0 && (() => {
+                const last = wireDraftPts[wireDraftPts.length - 1];
+                const previewSeg = makeManhattanPoints(last, cursorWorld, wireBend);
+                const fullPts = [...wireDraftPts, ...previewSeg.slice(1)];
+                const d = fullPts
+                  .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x} ${p.y}`)
+                  .join(' ');
+                return (
+                  <path
+                    d={d}
+                    fill="none"
+                    stroke="#facc15"
+                    strokeWidth={2.5}
+                    strokeDasharray="6 4"
+                    data-export-ignore="true"
+                  />
+                );
+              })()}
+
+              {/* Placed Symbols */}
+              {comps.map((c) => renderComponentSymbol(c, false))}
+
+              {/* Live Placement Ghost Symbol */}
+              {tool === 'place' &&
+                placingKind &&
+                renderComponentSymbol(
+                  makeNewComp(placingKind, cursorWorld.x, cursorWorld.y, placeRot, placeFlipX),
+                  true
+                )}
+            </g>
+          </svg>
+
+          {/* Auto-Tidy Feedback Toast Pill */}
+          {tidyNotice && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 bg-fuchsia-950/95 border border-fuchsia-400/60 text-fuchsia-100 rounded-lg px-3.5 py-1.5 text-[11px] font-bold shadow-xl backdrop-blur-sm flex items-center gap-2 z-20">
+              <Sparkles className="w-3.5 h-3.5 text-fuchsia-300 shrink-0" />
+              <span>{tidyNotice}</span>
+            </div>
+          )}
+
+          {/* Floating Mode & Shortcut HUD */}
+          <div className="absolute bottom-3 left-3 bg-slate-900/90 border border-slate-700/80 rounded-lg px-3 py-1.5 text-[10.5px] text-slate-300 backdrop-blur-sm flex items-center gap-3 pointer-events-none">
+            <span className="font-mono text-sky-400 font-bold">
+              ({cursorWorld.x}, {cursorWorld.y})
+            </span>
+            <span>|</span>
+            <span>
+              {tool === 'wire'
+                ? lang === 'en'
+                  ? 'Wire Mode: Click pin/wire to connect • Space: Flip H-V bend • Right-Click/Esc: Cancel'
+                  : 'Kablo Modu: Pine/kabloya tıklayın • Space: Dirsek yönü • Sağ-Tık/Esc: İptal'
+                : tool === 'place'
+                ? lang === 'en'
+                  ? 'Place Mode: Left-Click to stamp • R: Rotate 90° • H: Mirror • Esc: Done'
+                  : 'Yerleştirme: Sol-Tık ile koyun • R: Döndür • H: Aynala • Esc: Çık'
+                : lang === 'en'
+                ? 'Drag components • Click any blue pin to wire • R: Rotate • H: Mirror • Alt+Drag: Pan • Wheel: Zoom'
+                : 'Elemanları sürükleyin • Kablo için mavi pine tıklayın • R: Döndür • H: Aynala • Alt+Sürükle: Kaydır'}
+            </span>
+          </div>
+        </main>
+
+        {/* RIGHT INSPECTOR: PROPERTIES, ERC, NETS, LIVE SPICE & PUSH TO LAYOUT */}
+        <aside className="w-88 bg-slate-900 border-l border-slate-800 p-3.5 flex flex-col gap-3 overflow-y-auto shrink-0">
+          {/* 1. Selected Component Properties */}
+          <div className="bg-slate-950/75 border border-slate-800 rounded-xl p-3 space-y-2">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-sky-400">
+              {selectedComp
+                ? `${lang === 'en' ? 'Component Inspector' : 'Eleman Özellikleri'} — ${selectedComp.kind.toUpperCase()}`
+                : lang === 'en'
+                ? 'Schematic Overview'
+                : 'Şema Özeti'}
+            </div>
+
+            {selectedComp ? (
+              <div className="space-y-2">
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="space-y-0.5">
+                    <span className="text-[10px] text-slate-400">Instance / Name</span>
+                    <input
+                      type="text"
+                      value={selectedComp.name}
+                      onChange={(e) =>
+                        setComps((prev) =>
+                          prev.map((c) =>
+                            c.id === selectedComp.id ? { ...c, name: e.target.value } : c
+                          )
+                        )
+                      }
+                      className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-white"
+                    />
+                  </label>
+                  {(selectedComp.kind === 'pmos' || selectedComp.kind === 'nmos') && (
+                    <label className="space-y-0.5">
+                      <span className="text-[10px] text-slate-400">Bulk Node (B)</span>
+                      <input
+                        type="text"
+                        value={selectedComp.bulkNet ?? (selectedComp.kind === 'pmos' ? 'VDD' : 'GND')}
+                        onChange={(e) =>
+                          setComps((prev) =>
+                            prev.map((c) =>
+                              c.id === selectedComp.id ? { ...c, bulkNet: e.target.value } : c
+                            )
+                          )
+                        }
+                        className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-amber-300"
+                      />
+                    </label>
+                  )}
+                  {(selectedComp.kind === 'res' ||
+                    selectedComp.kind === 'cap' ||
+                    selectedComp.kind === 'vdc' ||
+                    selectedComp.kind === 'vpulse') && (
+                    <label className="space-y-0.5">
+                      <span className="text-[10px] text-slate-400">Value</span>
+                      <input
+                        type="text"
+                        value={selectedComp.value ?? ''}
+                        onChange={(e) =>
+                          setComps((prev) =>
+                            prev.map((c) =>
+                              c.id === selectedComp.id ? { ...c, value: e.target.value } : c
+                            )
+                          )
+                        }
+                        className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-sky-300"
+                      />
+                    </label>
+                  )}
+                </div>
+
+                {/* Real Open-Source PDK Device Model Selector & Live Physical Geometry Calculation for R / C! */}
+                {selectedComp.kind === 'res' && (() => {
+                  const catalog = getPdkPassiveCatalog(tech);
+                  const targetOhms = parseSpiceEngValue(selectedComp.value || '10k', 10000);
+                  const activeModel = pickDefaultResistorModel(targetOhms, tech, selectedComp.pdkModel);
+                  const solved = solveResistorGeometry(targetOhms, activeModel, tech);
+                  const actTxt =
+                    solved.actualOhms >= 1000
+                      ? `${(solved.actualOhms / 1000).toFixed(2)} kΩ`
+                      : `${Math.round(solved.actualOhms)} Ω`;
+                  return (
+                    <div className="space-y-1.5 pt-1 border-t border-slate-800">
+                      <label className="space-y-0.5 block">
+                        <span className="text-[10px] text-amber-300 font-semibold">
+                          PDK Resistor Model ({catalog.pdkLabel})
+                        </span>
+                        <select
+                          value={activeModel.pdkModelName}
+                          onChange={(e) =>
+                            setComps((prev) =>
+                              prev.map((c) =>
+                                c.id === selectedComp.id ? { ...c, pdkModel: e.target.value } : c
+                              )
+                            )
+                          }
+                          className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-[10.5px] font-mono text-white"
+                        >
+                          {catalog.resistors.map((rm) => (
+                            <option key={rm.id} value={rm.pdkModelName}>
+                              {rm.pdkModelName} — {rm.displayName}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <div className="p-2 rounded-lg bg-slate-900/90 border border-slate-800 font-mono text-[10px] space-y-0.5 text-slate-300">
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">R_sh / R_cnt:</span>
+                          <span className="text-amber-300 font-bold">
+                            {activeModel.sheetResOhmPerSq} Ω/□ · 2×{activeModel.contactResOhm}Ω
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Geometry:</span>
+                          <span className="text-sky-300 font-bold">
+                            {solved.strips}×{solved.stripLengthLambda}λ (W={solved.stripWidthLambda}λ · {solved.effectiveSquares}□)
+                          </span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Solved R_act:</span>
+                          <span className="text-emerald-300 font-bold">
+                            {actTxt} ({solved.errorPct >= 0 ? '+' : ''}{solved.errorPct}%)
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {selectedComp.kind === 'cap' && (() => {
+                  const catalog = getPdkPassiveCatalog(tech);
+                  const targetF = parseSpiceEngValue(selectedComp.value || '100f', 100e-15);
+                  const targetFf = targetF > 1e-6 ? targetF : targetF * 1e15;
+                  const activeModel = pickDefaultCapacitorModel(tech, selectedComp.pdkModel);
+                  const solved = solveCapacitorGeometry(targetFf, activeModel, tech);
+                  return (
+                    <div className="space-y-1.5 pt-1 border-t border-slate-800">
+                      <label className="space-y-0.5 block">
+                        <span className="text-[10px] text-sky-300 font-semibold">
+                          PDK Capacitor Model ({catalog.pdkLabel})
+                        </span>
+                        <select
+                          value={activeModel.pdkModelName}
+                          onChange={(e) =>
+                            setComps((prev) =>
+                              prev.map((c) =>
+                                c.id === selectedComp.id ? { ...c, pdkModel: e.target.value } : c
+                              )
+                            )
+                          }
+                          className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-[10.5px] font-mono text-white"
+                        >
+                          {catalog.capacitors.map((cm) => (
+                            <option key={cm.id} value={cm.pdkModelName}>
+                              {cm.pdkModelName} — {cm.displayName}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <div className="p-2 rounded-lg bg-slate-900/90 border border-slate-800 font-mono text-[10px] space-y-0.5 text-slate-300">
+                        {solved.topology === 'mim' ? (
+                          <>
+                            <div className="flex justify-between">
+                              <span className="text-slate-400">C_area / C_p:</span>
+                              <span className="text-sky-300 font-bold">
+                                {activeModel.areaCapFfPerUm2} fF/µm² · {activeModel.perimCapFfPerUm} fF/µm
+                              </span>
+                            </div>
+                            <div className="flex justify-between">
+                              <span className="text-slate-400">MIM Plate:</span>
+                              <span className="text-amber-300 font-bold">
+                                {solved.widthLambda}×{solved.lengthLambda}λ ({solved.areaUm2} µm²)
+                              </span>
+                            </div>
+                          </>
+                        ) : (
+                          <div className="flex justify-between">
+                            <span className="text-slate-400">MOM Array:</span>
+                            <span className="text-amber-300 font-bold">
+                              {solved.fingers}F × {solved.fingerLengthLambda}λ (M1–M{solved.metalLevels})
+                            </span>
+                          </div>
+                        )}
+                        <div className="flex justify-between">
+                          <span className="text-slate-400">Solved C_act:</span>
+                          <span className="text-emerald-300 font-bold">
+                            {solved.actualFf} fF ({solved.errorPct >= 0 ? '+' : ''}{solved.errorPct}%)
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {(selectedComp.kind === 'pmos' || selectedComp.kind === 'nmos') && (
+                  <div className="grid grid-cols-3 gap-2">
+                    <label className="space-y-0.5">
+                      <span className="text-[10px] text-slate-400">
+                        W ({((selectedComp.wLambda ?? 6) * tech.lambdaUm).toFixed(2)}µm)
+                      </span>
+                      <input
+                        type="number"
+                        min={2}
+                        max={80}
+                        value={selectedComp.wLambda ?? 6}
+                        onChange={(e) =>
+                          setComps((prev) =>
+                            prev.map((c) =>
+                              c.id === selectedComp.id
+                                ? { ...c, wLambda: Math.max(2, Number(e.target.value) || 2) }
+                                : c
+                            )
+                          )
+                        }
+                        className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-white"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-[10px] text-slate-400">
+                        L ({((selectedComp.lLambda ?? 2) * tech.lambdaUm).toFixed(2)}µm)
+                      </span>
+                      <input
+                        type="number"
+                        min={2}
+                        max={24}
+                        value={selectedComp.lLambda ?? 2}
+                        onChange={(e) =>
+                          setComps((prev) =>
+                            prev.map((c) =>
+                              c.id === selectedComp.id
+                                ? { ...c, lLambda: Math.max(2, Number(e.target.value) || 2) }
+                                : c
+                            )
+                          )
+                        }
+                        className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-white"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-[10px] text-slate-400">Mult (m)</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={16}
+                        value={selectedComp.mult ?? 1}
+                        onChange={(e) =>
+                          setComps((prev) =>
+                            prev.map((c) =>
+                              c.id === selectedComp.id
+                                ? { ...c, mult: Math.max(1, Number(e.target.value) || 1) }
+                                : c
+                            )
+                          )
+                        }
+                        className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-white"
+                      />
+                    </label>
+                  </div>
+                )}
+
+                <div className="flex items-center gap-1.5 pt-1">
+                  <button
+                    onClick={handleRotateSelected}
+                    className="flex-1 py-1 px-2 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-semibold flex items-center justify-center gap-1"
+                  >
+                    <RotateCw className="w-3 h-3" /> Rotate (R)
+                  </button>
+                  <button
+                    onClick={handleFlipSelected}
+                    className="flex-1 py-1 px-2 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-semibold flex items-center justify-center gap-1"
+                  >
+                    <FlipHorizontal2 className="w-3 h-3" /> Mirror (H)
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-3 gap-1.5 font-mono text-[10.5px]">
+                <div className="bg-slate-900 p-2 rounded border border-slate-800">
+                  <div className="text-slate-400 text-[9.5px]">MOSFETs</div>
+                  <div className="text-emerald-300 font-bold text-sm">{analysis.mosCount}</div>
+                </div>
+                <div className="bg-slate-900 p-2 rounded border border-slate-800">
+                  <div className="text-slate-400 text-[9.5px]">NETS</div>
+                  <div className="text-sky-300 font-bold text-sm">{analysis.distinctNets.length}</div>
+                </div>
+                <div className="bg-slate-900 p-2 rounded border border-slate-800">
+                  <div className="text-slate-400 text-[9.5px]">WIRES</div>
+                  <div className="text-amber-300 font-bold text-sm">{wires.length}</div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* 2. Electrical Rule Check (ERC) */}
+          <div
+            className={`rounded-xl p-2.5 border space-y-1.5 ${
+              analysis.ercWarnings.length === 0
+                ? 'bg-emerald-950/35 border-emerald-500/40'
+                : 'bg-amber-950/35 border-amber-500/45'
+            }`}
+          >
+            <div className="font-bold text-[11px] flex items-center gap-1.5">
+              {analysis.ercWarnings.length === 0 ? (
+                <>
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                  <span className="text-emerald-300">
+                    {lang === 'en' ? 'ERC CLEAN — All Pins Connected' : 'ERC TEMİZ — Tüm Pinler Bağlı'}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                  <span className="text-amber-200">
+                    ERC: {analysis.ercWarnings.length}{' '}
+                    {lang === 'en' ? 'Warning(s)' : 'Uyarı'}
+                  </span>
+                </>
+              )}
+            </div>
+            {analysis.ercWarnings.slice(0, 4).map((w, i) => (
+              <div
+                key={i}
+                className={`text-[10.5px] leading-snug ${
+                  w.severity === 'error' ? 'text-rose-300 font-bold' : 'text-amber-200/90'
+                }`}
+              >
+                • {w.message}
+              </div>
+            ))}
+          </div>
+
+          {/* 3. Interactive Net Cross-Highlight Pills */}
+          <div className="space-y-1.5">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+              {lang === 'en' ? 'Nets (Click to Highlight):' : 'Düğümler (Aydınlatmak İçin Tıklayın):'}
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {analysis.distinctNets.map((nm) => (
+                <button
+                  key={nm}
+                  onClick={() => setHighlightedNet((cur) => (cur === nm ? null : nm))}
+                  className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold border transition ${
+                    highlightedNet === nm
+                      ? 'bg-amber-400 text-slate-950 border-amber-200'
+                      : 'bg-slate-950 text-sky-300 border-slate-800 hover:border-sky-500'
+                  }`}
+                >
+                  {nm}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* 4. Live SPICE Netlist */}
+          <div className="space-y-1 flex-1 flex flex-col min-h-[110px]">
+            <div className="flex items-center justify-between text-[10px]">
+              <span className="font-bold uppercase tracking-wider text-emerald-400">
+                {lang === 'en' ? 'Live SPICE Netlist' : 'Canlı SPICE Netlist'}
+              </span>
+              <button
+                onClick={() => {
+                  navigator.clipboard?.writeText(analysis.spiceText);
+                  setCopiedSpice(true);
+                  setTimeout(() => setCopiedSpice(false), 1800);
+                }}
+                className="text-sky-300 hover:text-white flex items-center gap-1"
+              >
+                {copiedSpice ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                <span>{copiedSpice ? 'Copied' : 'Copy'}</span>
+              </button>
+            </div>
+            <pre className="flex-1 p-2.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[10px] text-emerald-200 overflow-auto leading-relaxed select-text">
+              {analysis.spiceText}
+            </pre>
+          </div>
+
+          {/* 5. Push-to-Layout Actions (Non-Destructive ECO + Full Rebuild!) */}
+          <div className="space-y-2 pt-1 border-t border-slate-800 shrink-0">
+            {hasExistingLayout && (
+              <button
+                disabled={analysis.deviceCount === 0}
+                onClick={() => {
+                  lastSyncedSpiceRef.current = analysis.spiceText;
+                  onAppendSchematicDevices(analysis.spiceText, cellName);
+                  onClose();
+                }}
+                className="w-full py-2.5 px-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-40 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-lg shadow-emerald-950/60"
+                title={
+                  lang === 'en'
+                    ? 'Non-destructive ECO: keeps 100% of your existing layout & routing, appends only newly added devices!'
+                    : 'Mevcut layout ve routing’e dokunmadan sadece yeni eklenen elemanları ekler!'
+                }
+              >
+                <Plus className="w-4 h-4" />
+                <span>
+                  {lang === 'en'
+                    ? 'Add New Devices (Keep Existing Routing)'
+                    : 'Yeni Elemanları Ekle (Routing Korunur)'}
+                </span>
+              </button>
+            )}
+            <button
+              disabled={analysis.deviceCount === 0}
+              onClick={() => {
+                lastSyncedSpiceRef.current = analysis.spiceText;
+                onPushSchematicToLayout(analysis.spiceText, true, cellName);
+                onClose();
+              }}
+              className={`w-full py-2 px-3 rounded-xl disabled:opacity-40 font-bold text-[11px] flex items-center justify-center gap-1.5 transition ${
+                hasExistingLayout
+                  ? 'bg-slate-800 hover:bg-slate-700 border border-emerald-500/40 text-emerald-200'
+                  : 'bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white shadow-lg shadow-emerald-950/60'
+              }`}
+            >
+              <Wand2 className="w-3.5 h-3.5" />
+              <span>
+                {hasExistingLayout
+                  ? lang === 'en'
+                    ? 'Rebuild & Auto-Route Full Layout (Replaces)'
+                    : 'Tüm Layout’u Sıfırdan Kur & Otomatik Bağla'
+                  : lang === 'en'
+                  ? 'Push & Auto-Route to Layout (0 DRC)'
+                  : 'Layout’a Aktar & Otomatik Bağla (0 DRC)'}
+              </span>
+            </button>
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                disabled={analysis.deviceCount === 0}
+                onClick={() => {
+                  lastSyncedSpiceRef.current = analysis.spiceText;
+                  onAppendSchematicDevices(analysis.spiceText, cellName);
+                  onClose();
+                }}
+                className="py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-sky-200 font-semibold text-[10.5px] flex items-center justify-center gap-1"
+              >
+                <Wrench className="w-3.5 h-3.5 text-sky-400" />
+                <span>{lang === 'en' ? 'Place Devices (Safe)' : 'Eleman Koy (Güvenli)'}</span>
+              </button>
+              <button
+                disabled={analysis.deviceCount === 0}
+                onClick={() => {
+                  lastSyncedSpiceRef.current = analysis.spiceText;
+                  onSetGoldenLvsNetlist(analysis.spiceText);
+                  onClose();
+                }}
+                className="py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-amber-200 font-semibold text-[10.5px] flex items-center justify-center gap-1"
+              >
+                <GitCompare className="w-3.5 h-3.5 text-amber-400" />
+                <span>{lang === 'en' ? 'Set LVS Golden' : 'LVS Referans Yap'}</span>
+              </button>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      {/* Non-Destructive ECO Layout -> Schematic Sync Confirmation Prompt */}
+      {showLayoutSyncPrompt && hasAnyLayoutDevices && (
+        <div
+          data-testid="layout-to-schematic-sync-modal"
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) handleDismissLayoutSyncPrompt();
+          }}
+        >
+          <div className="w-full max-w-md bg-slate-900 border border-teal-500/50 rounded-2xl shadow-2xl overflow-hidden text-xs text-slate-200">
+            <div className="px-5 py-3.5 bg-slate-950 border-b border-slate-800 flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-teal-500/20 border border-teal-400/40 flex items-center justify-center shrink-0">
+                <Sparkles className="w-4 h-4 text-teal-300" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-white">
+                  {lang === 'en'
+                    ? 'Sync Layout Devices to Schematic?'
+                    : 'Layout’taki Elemanlar Şematiğe Aktarılsın mı?'}
+                </h3>
+                <p className="text-[11px] text-slate-400 leading-snug mt-0.5">
+                  {layoutDiff.totalAddedSymbolCount > 0
+                    ? lang === 'en'
+                      ? `Layout has ${layoutDiff.layoutFoldedCount} MOSFET(s) & ${layoutDiff.layoutPassiveCount} R/C passive(s) (+${layoutDiff.totalAddedSymbolCount} new symbol${layoutDiff.totalAddedSymbolCount > 1 ? 's' : ''}${layoutDiff.addedFingerCount > layoutDiff.addedDevices.length ? ` · ${layoutDiff.addedFingerCount} fingers folded` : ''}).`
+                      : `Layout’ta ${layoutDiff.layoutFoldedCount} MOSFET ve ${layoutDiff.layoutPassiveCount} R/C pasif var (+${layoutDiff.totalAddedSymbolCount} yeni sembol${layoutDiff.addedFingerCount > layoutDiff.addedDevices.length ? ` · ${layoutDiff.addedFingerCount} parmak katlandı` : ''}).`
+                    : layoutDiff.removedFingerCount > 0 || layoutDiff.removedPassiveCount > 0
+                    ? lang === 'en'
+                      ? `Layout now has ${layoutDiff.layoutFoldedCount} MOSFET(s) & ${layoutDiff.layoutPassiveCount} R/C — some devices were removed or resized on Layout.`
+                      : `Layout’ta artık ${layoutDiff.layoutFoldedCount} MOSFET ve ${layoutDiff.layoutPassiveCount} R/C var — bazı elemanlar silinmiş veya boyutu değişmiş.`
+                    : lang === 'en'
+                    ? `Layout has ${layoutDiff.layoutFoldedCount} MOSFET(s) & ${layoutDiff.layoutPassiveCount} R/C — connections or labels were updated.`
+                    : `Layout’ta ${layoutDiff.layoutFoldedCount} MOSFET ve ${layoutDiff.layoutPassiveCount} R/C var — bağlantılar veya etiketler güncellenmiş.`}
+                </p>
+              </div>
+            </div>
+
+            <div className="p-4 space-y-2">
+              {layoutDiff.totalAddedSymbolCount > 0 && comps.length > 0 && (
+                <button
+                  onClick={handleAppendFromLayout}
+                  data-testid="layout-sync-append-btn"
+                  className="w-full py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center justify-center gap-2 shadow transition"
+                >
+                  <Plus className="w-4 h-4 shrink-0" />
+                  <span>
+                    {lang === 'en'
+                      ? `Yes — Add Only New Devices (+${layoutDiff.totalAddedSymbolCount}, Keep Schematic ✓)`
+                      : `Evet — Sadece Yeni Elemanları Ekle (+${layoutDiff.totalAddedSymbolCount}, Şema Korunur ✓)`}
+                  </span>
+                </button>
+              )}
+
+              <button
+                onClick={handleRebuildFromLayout}
+                data-testid="layout-sync-rebuild-btn"
+                className={`w-full py-2.5 px-3 rounded-xl font-bold flex items-center justify-center gap-2 transition ${
+                  comps.length === 0 || layoutDiff.totalAddedSymbolCount === 0
+                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow'
+                    : 'bg-sky-600/20 hover:bg-sky-600/35 border border-sky-500/45 text-sky-200 font-semibold'
+                }`}
+              >
+                <Wand2 className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {comps.length === 0
+                    ? lang === 'en'
+                      ? `Yes — Build Schematic from Layout (${layoutDiff.layoutFoldedCount + layoutDiff.layoutPassiveCount} devices ✓)`
+                      : `Evet — Layout’tan Şematiği Oluştur (${layoutDiff.layoutFoldedCount + layoutDiff.layoutPassiveCount} eleman ✓)`
+                    : lang === 'en'
+                    ? 'Rebuild Entire Schematic from Layout (Replaces Sheet)'
+                    : 'Tüm Şematiği Layout’tan Sıfırdan Kur (Mevcut Sayfa Değişir)'}
+                </span>
+              </button>
+
+              {layoutDiff.totalAddedSymbolCount > 0 && (
+                <div className="px-2.5 py-2 rounded-lg bg-slate-950/90 border border-slate-800 text-[10.5px] text-slate-400 space-y-1">
+                  <div className="font-semibold text-teal-300">
+                    {lang === 'en'
+                      ? 'New devices detected on Layout:'
+                      : 'Layout’ta tespit edilen yeni elemanlar:'}
+                  </div>
+                  <div className="font-mono text-slate-300 flex flex-wrap gap-1.5 pt-0.5">
+                    {layoutDiff.addedDevices.slice(0, 6).map((d) => (
+                      <span
+                        key={d.id}
+                        className={`px-1.5 py-0.5 rounded border ${
+                          d.type === 'pmos'
+                            ? 'bg-orange-950/50 border-orange-500/35 text-orange-200'
+                            : 'bg-emerald-950/50 border-emerald-500/35 text-emerald-200'
+                        }`}
+                      >
+                        {d.type.toUpperCase()} {d.wLambda}λ/{d.lLambda}λ
+                        {d.mult > 1 ? ` ×${d.mult}` : ''}
+                      </span>
+                    ))}
+                    {layoutDiff.addedPassives.slice(0, 6).map((p) => (
+                      <span
+                        key={p.id}
+                        className={`px-1.5 py-0.5 rounded border ${
+                          p.kind === 'res'
+                            ? 'bg-amber-950/50 border-amber-500/40 text-amber-200'
+                            : 'bg-cyan-950/50 border-cyan-500/40 text-cyan-200'
+                        }`}
+                      >
+                        {p.kind === 'res' ? 'RES' : p.topology.toUpperCase()} {p.valueText}
+                      </span>
+                    ))}
+                    {layoutDiff.totalAddedSymbolCount > 12 && (
+                      <span className="px-1.5 py-0.5 text-slate-400">
+                        +{layoutDiff.totalAddedSymbolCount - 12}…
+                      </span>
+                    )}
+                  </div>
+                  {layoutDiff.ignoredDummyFingerCount > 0 && (
+                    <div className="text-[10px] text-slate-500 pt-0.5">
+                      {lang === 'en'
+                        ? `• ${layoutDiff.ignoredDummyFingerCount} off-state lithography dummy finger(s) auto-filtered.`
+                        : `• ${layoutDiff.ignoredDummyFingerCount} kapalı (off-state) litografi dummy parmağı otomatik filtrelendi.`}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <button
+                onClick={handleDismissLayoutSyncPrompt}
+                data-testid="layout-sync-keep-btn"
+                className="w-full py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-semibold transition"
+              >
+                {lang === 'en' ? 'No, Keep Current Schematic' : 'Hayır, Mevcut Şemayı Koru'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Non-Destructive ECO Sync Confirmation Prompt on Switch to Layout View */}
+      {showSyncPrompt && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setShowSyncPrompt(false);
+          }}
+        >
+          <div className="w-full max-w-md bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl overflow-hidden text-xs text-slate-200">
+            <div className="px-5 py-3.5 bg-slate-950 border-b border-slate-800 flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center shrink-0">
+                <Layers className="w-4 h-4 text-emerald-300" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-white">
+                  {lang === 'en'
+                    ? 'Add Schematic Components to Layout?'
+                    : 'Şemadaki Elemanlar Layout’a Eklensin mi?'}
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  {lang === 'en'
+                    ? `${analysis.mosCount} MOSFET(s) and ${analysis.passiveCount} R/C passive(s) in "${cellName}".`
+                    : `"${cellName}" şemasında ${analysis.mosCount} MOSFET ve ${analysis.passiveCount} R/C eleman var.`}
+                </p>
+              </div>
+            </div>
+
+            <div className="p-4 space-y-2">
+              <button
+                onClick={() => {
+                  lastSyncedSpiceRef.current = analysis.spiceText;
+                  setShowSyncPrompt(false);
+                  onAppendSchematicDevices(analysis.spiceText, cellName);
+                  onClose();
+                }}
+                className="w-full py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center justify-center gap-2 shadow transition"
+              >
+                <Plus className="w-4 h-4" />
+                <span>
+                  {hasExistingLayout
+                    ? lang === 'en'
+                      ? 'Yes — Add Only New Devices (Keep Existing Routing ✓)'
+                      : 'Evet — Sadece Yeni Elemanları Ekle (Routing Korunur ✓)'
+                    : lang === 'en'
+                    ? 'Yes — Place Devices on Layout (0 DRC)'
+                    : 'Evet — Elemanları Layout’a Koy (0 DRC)'}
+                </span>
+              </button>
+
+              <button
+                onClick={() => {
+                  lastSyncedSpiceRef.current = analysis.spiceText;
+                  setShowSyncPrompt(false);
+                  onPushSchematicToLayout(analysis.spiceText, true, cellName);
+                  onClose();
+                }}
+                className="w-full py-2 px-3 rounded-xl bg-sky-600/20 hover:bg-sky-600/35 border border-sky-500/45 text-sky-200 font-semibold flex items-center justify-center gap-2 transition"
+              >
+                <Wand2 className="w-3.5 h-3.5" />
+                <span>
+                  {hasExistingLayout
+                    ? lang === 'en'
+                      ? 'Rebuild & Auto-Route Whole Layout (Replaces Current)'
+                      : 'Tüm Layout’u Sıfırdan Kur & Otomatik Bağla (Mevcut Silinir)'
+                    : lang === 'en'
+                    ? 'Place & Auto-Route Everything (0 DRC)'
+                    : 'Yerleştir & Otomatik Bağla (0 DRC)'}
+                </span>
+              </button>
+
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <button
+                  onClick={() => {
+                    setShowSyncPrompt(false);
+                    onClose();
+                  }}
+                  className="py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-semibold transition"
+                >
+                  {lang === 'en' ? 'No, Keep Current Layout' : 'Hayır, Değiştirme'}
+                </button>
+                <button
+                  onClick={() => setShowSyncPrompt(false)}
+                  className="py-2 px-3 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-400 font-semibold transition"
+                >
+                  {lang === 'en' ? 'Cancel (Stay Here)' : 'İptal (Şemada Kal)'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

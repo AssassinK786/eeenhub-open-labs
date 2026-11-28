@@ -1,0 +1,282 @@
+export const APP_VERSION = '1.6.0';
+export const SEEN_VERSION_STORAGE_KEY = 'vlsi-studio-seen-version';
+
+export interface ReleaseHighlight {
+  tagEn: string;
+  tagTr: string;
+  titleEn: string;
+  titleTr: string;
+  detailEn: string;
+  detailTr: string;
+  /** Optional 1-click example loader id */
+  tryExampleId?: string;
+  tryLabelEn?: string;
+  tryLabelTr?: string;
+}
+
+export interface ReleaseEntry {
+  version: string;
+  dateEn: string;
+  dateTr: string;
+  headlineEn: string;
+  headlineTr: string;
+  highlights: ReleaseHighlight[];
+}
+
+export const RELEASE_NOTES: ReleaseEntry[] = [
+  {
+    version: '1.6.0',
+    dateEn: 'Latest Release',
+    dateTr: 'Son Sürüm',
+    headlineEn: '2-Port S/Z-Parameters & Smith Chart, Adjoint-MNA .NOISE, VLSI 101 Side-by-Side Textbook & Live Wire Width Control',
+    headlineTr: '2-Port S/Z-Parametre & Smith Diyagramı, Adjoint-MNA .NOISE, VLSI 101 Ders Kitabı & Canlı Yol Genişliği Kontrolü',
+    highlights: [
+      {
+        tagEn: 'RF & Noise',
+        tagTr: 'RF & Gürültü',
+        titleEn: 'Professional 2-Port S-Parameter, Smith Chart, Z-Parameter & Adjoint-MNA .NOISE Engine',
+        titleTr: 'Profesyonel 2-Port S-Parametre, Smith Diyagramı, Z-Parametre & Adjoint-MNA .NOISE Motoru',
+        detailEn:
+          'Genuine complex small-signal MNA extraction linearized at exact DC .OP: S11/S21/S12/S22 with Smith Chart, Rollett K & μ stability, MSG/MAG, f_T/f_max, Touchstone .s2p export, Z11..Z22 impedance matrix, and Adjoint-MNA .NOISE (Thermal + 1/f Flicker + Poly Gate Rg + PEX Wire Noise, IEEE Noise Figure & Per-Device % Breakdown).',
+        detailTr:
+          'Gerçek DC .OP noktasında doğrusallaştırılmış karmaşık MNA çözümü: S11/S21/S12/S22, Smith Diyagramı, Rollett K & μ kararlılık, f_T/f_max, Touchstone .s2p indirme, Z11..Z22 empedans matrisi ve Adjoint-MNA .NOISE (Termal + 1/f + Poly Gate Rg + Hat Gürültüsü, IEEE NF ve Eleman Bazlı % Dağılım).',
+        tryExampleId: 'miller_opamp_2stg',
+        tryLabelEn: 'Test RF & .NOISE on Miller Op-Amp',
+        tryLabelTr: 'Miller Op-Amp’ta RF & .NOISE Dene',
+      },
+      {
+        tagEn: 'Textbook',
+        tagTr: 'Ders Kitabı',
+        titleEn: 'Interactive VLSI 101 → Tape-Out Side-by-Side Textbook (8 Bilingual Chapters)',
+        titleTr: 'Etkileşimli VLSI 101 → Tape-Out Yan Yana Ders Kitabı (8 Bölüm, EN/TR)',
+        detailEn:
+          'Learn from "What is a MOSFET?" to full-chip GDSII tape-out with everyday analogies, custom vector diagrams, 1-click live circuit launchers that keep the book docked side-by-side (Left, Right, or Expanded), optional university equations, and self-check quizzes.',
+        detailTr:
+          '"MOSFET Nedir?"den tam-çip GDSII tape-out’a kadar günlük benzetmeler, özel vektör diyagramlar, kitabı kapatmadan devreyi açan 1-tık deney butonları (Sola/Sağa sabitlenebilir), isteğe bağlı üniversite denklemleri ve bölüm testleri.',
+      },
+      {
+        tagEn: 'Routing UX',
+        tagTr: 'Çizim UX',
+        titleEn: 'Full-Width Bus Inherit (up to 64λ), Shift+Scroll Live Wire Width & Draggable Schematic Wires',
+        titleTr: 'Kalın Hat Genişliği Devralma (64λ), Shift+Scroll Canlı Genişlik & Sürüklenebilir Şematik Telleri',
+        detailEn:
+          'Starting a wire on wide power rails now inherits the full bus width up to 64λ; adjust wire width live in Wire or Select mode using Shift+Mouse Wheel, [ / ], or quick presets (Min/2×/4×/Rail). In the Schematic Editor, grab any horizontal or vertical wire segment and slide it smoothly while keeping all pins & T-junctions glued!',
+        detailTr:
+          'Kalın güç baralarından yol çekerken genişlik 64λ’ya kadar otomatik devralınır; Shift+Fare Tekerleği, [ / ] tuşları veya Min/2×/4×/Rail düğmeleriyle genişliği anında değiştirin. Şematik Editöründe dikey/yatay telleri bağlantılar kopmadan sağa-sola / yukarı-aşağı sürükleyin!',
+      },
+    ],
+  },
+  {
+    version: '1.5.4',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
+    headlineEn: 'Unified Multi-Unit Grouping (Ctrl+G), 120 FPS Big-Chip Drag, FR-4 PCB Eval Board & 3D Labels ON/OFF',
+    headlineTr: 'Çoklu-Ünite Gruplama (Ctrl+G), 120 FPS Büyük Çip Taşıma, FR-4 PCB Kartı & 3B Etiket AÇ/KAPAT',
+    highlights: [
+      {
+        tagEn: 'Grouping',
+        tagTr: 'Gruplama',
+        titleEn: 'Unified Multi-Unit Grouping (Cells + Wires + Ports) & 120 FPS Big-Chip Dragging',
+        titleTr: 'Birleşik Çoklu-Ünite Gruplama (Hücre + Yol + Port) & 120 FPS Büyük Çip Taşıma',
+        detailEn:
+          'Marquee select, Ctrl+A, Group (Ctrl+G), Ungroup (Ctrl+Shift+G), Make Subcell, and Copy/Paste now include hierarchical subcell instances alongside routing shapes & ports — clicking any unit moves the entire group together smoothly, with 120 FPS ghost-wireframe preview on large chips.',
+        detailTr:
+          'Seçim kutusu, Ctrl+A, Grupla (Ctrl+G), Grubu Çöz (Ctrl+Shift+G), Alt Hücre Yap ve Kopyala/Yapıştır artık hiyerarşik alt hücreleri, yolları ve portları birlikte kapsar. Gruplanmış devrede tek bir birime tıklayıp tüm devreyi 120 FPS hayalet çerçeveyle kasmadan taşıyabilirsiniz.',
+        tryExampleId: 'alu4_risc_core',
+        tryLabelEn: 'Try Grouping 4-Bit ALU',
+        tryLabelTr: '4-Bit ALU’da Gruplamayı Dene',
+      },
+      {
+        tagEn: 'PCB Board',
+        tagTr: 'PCB Kartı',
+        titleEn: 'Transistor → Silicon Die → JEDEC Package → 4-Layer FR-4 PCB Eval Board',
+        titleTr: 'Transistör → Silisyum Zar → JEDEC Paket → 4-Katman FR-4 PCB Değerlendirme Kartı',
+        detailEn:
+          'Inside Full Chip, switch to "PCB Eval Board" to view your packaged IC soldered onto a 4-layer FR-4 board with X-Ray die cutaway, 4 solder-mask colors, 45° copper traces, 50Ω SMA probe, USB-C + LDO + glowing LED & clickable J1/J2 pin headers.',
+        detailTr:
+          'Tam Çip penceresindeki yeni "PCB Kartı" sekmesiyle çipinizi 4 katmanlı FR-4 değerlendirme kartında (X-Ray zar penceresi, 4 lehim maskesi rengi, 45° bakır yollar, 50Ω SMA prob, USB-C + LDO + LED ve tıklanabilir J1/J2 pinler) inceleyin.',
+      },
+      {
+        tagEn: '3D View',
+        tagTr: '3B Görünüm',
+        titleEn: '1-Click "Labels: ON / OFF" in 3D Silicon View, 3D JEDEC Package & PCB',
+        titleTr: '3B Silisyum, 3B JEDEC Paket & PCB’de Tek Tıkla "Etiket: AÇIK / KAPALI"',
+        detailEn:
+          'Cleanly hide or restore all floating 3D port flags, MOSFET channel badges, tox / Cj / xj callouts, JEDEC mm dimension bars, and PCB silkscreen labels with a single top-bar toggle.',
+        detailTr:
+          '3B Silisyum sahnesindeki tüm port bayrakları, MOSFET rozetleri, tox / Cj / xj etiketleri, 3B paket mm ölçüleri ve PCB yazılarını üst bardaki tek düğmeyle gizleyip açın.',
+      },
+    ],
+  },
+  {
+    version: '1.5.3',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
+    headlineEn: 'Full-MNA Analog SPICE (SIN/DC/IDC & Miller CC), Node Probe Picker, Auto-Tidy & Print-Ready SVG',
+    headlineTr: 'Tam MNA Analog SPICE (SIN/DC/IDC & Miller CC), Pin Prob Seçici, Oto-Düzen & Baskı SVG',
+    highlights: [
+      {
+        tagEn: 'Analog SPICE',
+        tagTr: 'Analog SPICE',
+        titleEn: 'Full-Matrix MNA Analog Solver: SIN/DC/IDC, Unity-Gain Feedback & Live Miller C_C / R_Z',
+        titleTr: 'Tam Matrisli MNA Analog Çözücü: SİNÜS/DC/IDC, Birim-Kazanç Tampon & Canlı Miller C_C / R_Z',
+        detailEn:
+          'Simulate 5T OTAs, 2-Stage Miller Op-Amps & Current Mirrors with true sinusoidal stimuli (SIN), analog DC bias (VBIAS/VCM), DC current sources (IDC), unity-gain feedback, Auto-Y scope scaling, and live Miller pole-splitting Phase Margin in .AC Bode.',
+        detailTr:
+          '5T OTA, 2-Katlı Miller Op-Amp ve Akım Aynalarını gerçek sinüs (SİNÜS), analog DC öngerilim (VBIAS/VCM), akım kaynağı (IDC), birim kazançlı geri besleme, Auto-Y osiloskop ölçekleme ve .AC Bode üzerinde canlı Miller faz payı analiziyle simüle edin.',
+        tryExampleId: 'miller_opamp_2stg',
+        tryLabelEn: 'Try 2-Stage Miller Op-Amp',
+        tryLabelTr: '2-Katlı Miller Op-Amp’i Dene',
+      },
+      {
+        tagEn: 'Probes',
+        tagTr: 'Problar',
+        titleEn: 'Interactive Pin & Internal Node Probe Picker (.TRAN, .DC & .AC)',
+        titleTr: 'Etkileşimli Pin & İç Düğüm Prob Seçici (.TRAN, .DC & .AC)',
+        detailEn:
+          'Click "+ Add Pin / Node" above the oscilloscope to search and add any output, input, internal node (V1, TAIL, C1, Q...) or power rail, and choose any X/Y probe pair in .DC Sweep and .AC Bode.',
+        detailTr:
+          'Osiloskop üzerindeki "+ Pin / Düğüm Ekle" ile tüm çıkış, giriş, iç düğüm (V1, TAIL, C1, Q...) ve güç hatlarını arayıp grafiğe ekleyin; .DC ve .AC analizlerinde istediğiniz giriş/çıkış probunu seçin.',
+      },
+      {
+        tagEn: 'Schematics',
+        tagTr: 'Şematik',
+        titleEn: 'Hierarchical Big-Chip Views, Topology-Aware Auto-Tidy & Black-on-White IEEE SVG Export',
+        titleTr: 'Büyük Çip Blok/Kapı Şemaları, Topoloji Odaklı Oto-Düzen & Siyah-Beyaz IEEE SVG Çıktısı',
+        detailEn:
+          'Big chips (ALU4, 16-Pad SoC) now show clean Block, IEEE Gate, and Grouped-MOS views. Schematic Composer adds 1-click Auto-Tidy (mirroring Current Mirrors, Diff Pairs, OTAs & SRAMs) and auto-cropped black-on-white publication SVG export.',
+        detailTr:
+          'Büyük çipler (ALU4, 16-Pad SoC) artık temiz Blok, IEEE Kapı ve Gruplu MOS görünümleriyle açılır. Şema Editörü’ne karşılıklı analog aynalama yapan Oto-Düzen (Auto-Tidy) ve makale/rapor için otomatik kırpılmış siyah-beyaz SVG çıktısı eklendi.',
+        tryExampleId: 'alu4_risc_core',
+        tryLabelEn: 'Inspect 4-Bit ALU Schematic',
+        tryLabelTr: '4-Bit ALU Şemasını İncele',
+      },
+    ],
+  },
+  {
+    version: '1.5.2',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
+    headlineEn: '8 Layer-Safe Developer Themes, Canvas Contrast Guard & Academic/Pro Sign-Off Reports',
+    headlineTr: '8 Katman-Dostu Geliştirici Teması, Tuval Kontrast Koruması & Akademik/Pro Sign-Off Raporları',
+    highlights: [
+      {
+        tagEn: 'Themes',
+        tagTr: 'Temalar',
+        titleEn: '8 Studio & Developer IDE Themes in Settings (⚙️)',
+        titleTr: 'Ayarlar’da (⚙️) 8 Stüdyo & Geliştirici IDE Teması',
+        detailEn:
+          'Switch live between Midnight Obsidian, Cosmic Nebula, Tokyo Night, Dracula, Catppuccin Mocha, Monokai Pro, Nord & Gruvbox — with protected CMOS layer colors and independent Pitch Black / Light Drafting Paper (Projector) canvas modes.',
+        detailTr:
+          'Gece Obsidyen, Kozmik Nebula, Tokyo Night, Dracula, Catppuccin Mocha, Monokai Pro, Nord ve Gruvbox temaları — CMOS katman renklerini koruyan özel tuval kontrastı ve Projektör (Açık Kağıt) moduyla.',
+      },
+      {
+        tagEn: 'Wire Routing',
+        tagTr: 'Yol Çizimi',
+        titleEn: 'Live Wire Alignment Guides & Pin-Snap Crosshairs (Layout + Schematic)',
+        titleTr: 'Canlı Kablo Hizalama Kılavuzları & Hedef Nişangahı (Layout + Şema)',
+        detailEn:
+          'Wire Mode (W) now projects full-viewport crosshairs, glowing center-to-center & flush-edge alignment lasers to contacts/vias/ports, and live pin-snap rings in both Layout and Schematic.',
+        detailTr:
+          'Kablo/Yol Modu (W) artık hem Layout’ta hem Şemada tam ekran hizalama nişangahı, kontak/via/port merkez ve kenar lazerleri ile canlı pin yakalama halkaları gösterir.',
+      },
+      {
+        tagEn: 'Sign-Off',
+        tagTr: 'Raporlama',
+        titleEn: 'Customizable Academic & Professional Sign-Off Reports',
+        titleTr: 'Özelleştirilebilir Akademik & Profesyonel Sign-Off Raporları',
+        detailEn:
+          'Enter Instructor/Professor or Technical Reviewer names, University or Company headers, engineering notes, custom PDF accent palette, selectable report sections, and dual signature/approval blocks.',
+        detailTr:
+          'Ders hocası / teknik onaylayan adı, üniversite veya şirket başlığı, mühendislik notları, seçilebilir rapor bölümleri, PDF vurgu rengi ve çift imza onay bloğu.',
+      },
+    ],
+  },
+  {
+    version: '1.5.1',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
+    headlineEn: 'RISC CPU ALU Core, 16-Pad Full-Chip Pad-Ring, Textbook Analog ICs & Schematic Stretch',
+    headlineTr: 'RISC CPU ALU Çekirdeği, 16-Padli Tam Çip Pad-Ring, Ders Kitabı Analog Devreleri & Esnek Şema Kabloları',
+    highlights: [
+      {
+        tagEn: 'Full Chip',
+        tagTr: 'Tam Çip',
+        titleEn: '16-Pad Perimeter Pad-Ring ASIC (0 DRC · LVS Clean)',
+        titleTr: '16-Padli Çevresel Pad-Ring ASIC (0 DRC · LVS Temiz)',
+        detailEn:
+          'Authentic foundry die with 16 M1–M5 bond pads, 4 corner power-ring cells, dual VDD/GND rings, dual-diode ESD clamps, and a live hierarchical 2-bit RISC ALU core.',
+        detailTr:
+          '16 adet M1–M5 bond pad, 4 köşe güç halkası hücresi, çift VDD/GND halkaları, çift diyotlu ESD koruma kelepçeleri ve ortada canlı hiyerarşik 2-bit RISC ALU çekirdeği.',
+        tryExampleId: 'soc_pad_ring_chip',
+        tryLabelEn: 'Load Pad-Ring Chip',
+        tryLabelTr: 'Pad-Ring Çipi Aç',
+      },
+      {
+        tagEn: 'CPU Core',
+        tagTr: 'CPU Çekirdeği',
+        titleEn: 'Open-Source 4-Bit RISC CPU ALU Core (90 Gates · 338 MOS)',
+        titleTr: 'Açık Kaynak 4-Bit RISC CPU ALU Çekirdeği (90 Kapı · 338 MOS)',
+        detailEn:
+          '5-row hierarchical standard-cell macro supporting ADD, AND, OR, XOR + COUT & ZERO flags — Edit-in-Place any gate and run live binary simulation directly on silicon.',
+        detailTr:
+          'ADD, AND, OR, XOR + COUT ve ZERO bayraklarını destekleyen 5 satırlı hiyerarşik standart hücre makrosu — canlı silisyum simülasyonu ve yerinde düzenleme hazır.',
+        tryExampleId: 'alu4_risc_core',
+        tryLabelEn: 'Load 4-Bit ALU',
+        tryLabelTr: '4-Bit ALU Aç',
+      },
+      {
+        tagEn: 'Analog & SRAM',
+        tagTr: 'Analog & Bellek',
+        titleEn: 'Textbook Razavi Analog ICs & 6T CMOS SRAM Bitcell',
+        titleTr: 'Razavi Ders Kitabı Analog Devreleri & 6T CMOS SRAM',
+        detailEn:
+          'Two-Stage Miller CMOS Op-Amp (with physical Sky130 MIM Cc + High-R Poly Rz), 5T Diff-Pair OTA, Matched 1:2 Current Mirror, and symmetric 6T SRAM bitcell.',
+        detailTr:
+          'İki Katlı Miller CMOS Op-Amp (fiziksel Sky130 MIM Cc + Poly Rz ile), 5T Diferansiyel OTA, Eşleşik 1:2 Akım Aynası ve simetrik 6T SRAM hücresi.',
+        tryExampleId: 'miller_opamp_2stg',
+        tryLabelEn: 'Load Miller Op-Amp',
+        tryLabelTr: 'Miller Op-Amp Aç',
+      },
+      {
+        tagEn: 'Schematic',
+        tagTr: 'Şema Editörü',
+        titleEn: 'Orthogonal Wire Stretch (Rubber-Band) & Auto-Fit',
+        titleTr: 'Dik Açılı Esnek Kablo Takibi (Stretch) & Otomatik Sığdırma',
+        detailEn:
+          'Dragging ports or devices now rubber-bands connected wires orthogonally while keeping T-junctions intact, plus auto-fit on open and a new 2-Stage Miller Op-Amp template.',
+        detailTr:
+          'Port veya elemanları sürüklerken bağlı kablolar T-kavşakları kopmadan 90° dik açıyla birlikte esner; şemalar açılışta ekrana otomatik sığar.',
+      },
+    ],
+  },
+  {
+    version: '1.5.0',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
+    headlineEn: 'Full Schematic Composer, Real PDK Passives, RTL→GDS & JEDEC Packages',
+    headlineTr: 'Tam Ekran Şema Editörü, Gerçek PDK Pasifleri, RTL→GDS & JEDEC Paketler',
+    highlights: [
+      {
+        tagEn: 'Schematic',
+        tagTr: 'Şema',
+        titleEn: 'Full-Screen Schematic Composer & Non-Destructive ECO Sync',
+        titleTr: 'Tam Ekran Şema Editörü & Mevcut Routing Koruyan ECO Senkronizasyon',
+        detailEn:
+          'Draw schematics with live ERC & SPICE extraction, append new devices without erasing routed wires, and verify R/C passives with ratsnest flylines in LVS.',
+        detailTr:
+          'Canlı ERC ve SPICE çıkaran şema editörü, mevcut yolları silmeden yeni eleman ekleme (ECO) ve pasif direnç/kapasitör LVS + kılavuz çizgi doğrulaması.',
+      },
+      {
+        tagEn: 'PDK & RTL',
+        tagTr: 'PDK & RTL',
+        titleEn: 'Authentic Sky130 / GF180 / IHP Passives, RTL→GDS & 6 JEDEC Packages',
+        titleTr: 'Gerçek Sky130 / GF180 / IHP Pasifleri, RTL→GDS & 6 JEDEC Paket',
+        detailEn:
+          'Analytical PDK resistor/MIM capacitor solvers, Verilog-to-GDS standard-cell synthesizer, 1-Click DRC Auto-Fix, and true-mm QFN/SOIC/DIP/TQFP package viewer.',
+        detailTr:
+          'Analitik PDK direnç/MIM kapasitör çözücüleri, Verilog→GDS sentezleyici, Tek-Tık DRC Oto-Düzeltme ve gerçek mm ölçekli 6 JEDEC çip paketi.',
+      },
+    ],
+  },
+];

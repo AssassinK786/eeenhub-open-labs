@@ -1,0 +1,1045 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Maximize2, Compass } from 'lucide-react';
+import { MATERIALS } from '../data/materials';
+import { CanvasSurfaceColors } from '../data/themes';
+import { colormapGradientCss, getColormapLut } from '../engine/colormaps';
+import { C0, ETA0, Fdtd2DSolver } from '../engine/fdtd2d';
+import {
+  ColormapId,
+  EditorTool,
+  EmPort,
+  EmProbe,
+  EmShape,
+  FieldQuantity,
+  LabAction,
+  LangMode,
+  MaterialId,
+  NtffBox,
+  PhasedArrayConfig,
+  SimDomain,
+  ThemeMode,
+} from '../types/em';
+
+interface EmCanvasProps {
+  solverRef: React.MutableRefObject<Fdtd2DSolver | null>;
+  renderTick: number;
+  domain: SimDomain;
+  isPlanar?: boolean;
+  shapes: EmShape[];
+  ports: EmPort[];
+  probes: EmProbe[];
+  ntffBox: NtffBox;
+  phasedArray?: PhasedArrayConfig;
+  quickActions?: LabAction[];
+  onQuickAction?: (action: LabAction) => void;
+  activeTool: EditorTool;
+  activeMaterial: MaterialId;
+  selectedShapeId: string | null;
+  fieldQuantity: FieldQuantity;
+  colormap: ColormapId;
+  fieldGain: number;
+  showGeometry: boolean;
+  showGrid: boolean;
+  showPml: boolean;
+  theme: ThemeMode;
+  canvasColors?: CanvasSurfaceColors;
+  lang: LangMode;
+  onSelectShape: (id: string | null) => void;
+  onAddShape: (shape: EmShape) => void;
+  onUpdateShape: (id: string, patch: Partial<EmShape>, commitHistory?: boolean) => void;
+  onAddPort: (port: EmPort) => void;
+  onAddProbe: (probe: EmProbe) => void;
+  onSteeringChange: (deg: number) => void;
+  canvasExportRef: React.MutableRefObject<HTMLCanvasElement | null>;
+}
+
+interface ViewTransform {
+  zoom: number;
+  panX: number;
+  panY: number;
+}
+
+export const EmCanvas: React.FC<EmCanvasProps> = ({
+  solverRef,
+  renderTick,
+  domain,
+  isPlanar = false,
+  shapes,
+  ports,
+  probes,
+  ntffBox,
+  phasedArray,
+  quickActions,
+  onQuickAction,
+  activeTool,
+  activeMaterial,
+  selectedShapeId,
+  fieldQuantity,
+  colormap,
+  fieldGain,
+  showGeometry,
+  showGrid,
+  showPml,
+  theme,
+  canvasColors,
+  lang,
+  onSelectShape,
+  onAddShape,
+  onUpdateShape,
+  onAddPort,
+  onAddProbe,
+  onSteeringChange,
+  canvasExportRef,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const offscreenRef = useRef<HTMLCanvasElement | null>(null);
+  const imgDataRef = useRef<ImageData | null>(null);
+  const emaPeakRef = useRef<number>(0);
+  const lastSolverRef = useRef<Fdtd2DSolver | null>(null);
+
+  const [size, setSize] = useState({ w: 800, h: 560 });
+  const [view, setView] = useState<ViewTransform>({ zoom: 1, panX: 0, panY: 0 });
+  const [cursorInfo, setCursorInfo] = useState<{
+    xMm: number;
+    yMm: number;
+    epsR: number;
+    isPec: boolean;
+    ez: number;
+    hMag: number;
+    poynting: number;
+  } | null>(null);
+
+  // Interactive drag state (draw shape / move shape / pan / measure)
+  const dragRef = useRef<{
+    mode: 'none' | 'pan' | 'move' | 'draw' | 'measure' | 'port';
+    startScreenX: number;
+    startScreenY: number;
+    startMmX: number;
+    startMmY: number;
+    curMmX: number;
+    curMmY: number;
+    origPanX: number;
+    origPanY: number;
+    origShape?: EmShape;
+  }>({
+    mode: 'none',
+    startScreenX: 0,
+    startScreenY: 0,
+    startMmX: 0,
+    startMmY: 0,
+    curMmX: 0,
+    curMmY: 0,
+    origPanX: 0,
+    origPanY: 0,
+  });
+
+  const [draftOverlay, setDraftOverlay] = useState<{
+    mode: 'draw' | 'measure' | 'port';
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+  } | null>(null);
+
+  const isLight = canvasColors ? canvasColors.isLightPaper : theme === 'light';
+  const outerBg = canvasColors ? canvasColors.outerBg : isLight ? '#eef2f6' : '#070b14';
+  const domainBg = canvasColors ? canvasColors.domainBg : isLight ? '#ffffff' : '#0c1222';
+  const gridCol = canvasColors ? canvasColors.grid : isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(148, 163, 184, 0.11)';
+  const borderCol = canvasColors ? canvasColors.border : isLight ? '#94a3b8' : '#334155';
+  const lambda0Mm = (C0 / (Math.max(domain.freqGHz, 0.1) * 1e9)) * 1000;
+
+  // Observe container resize
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const cr = entry.contentRect;
+        if (cr.width > 10 && cr.height > 10) {
+          setSize({ w: Math.floor(cr.width), h: Math.floor(cr.height) });
+        }
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Reset pan/zoom when domain size changes dramatically
+  useEffect(() => {
+    setView({ zoom: 1, panX: 0, panY: 0 });
+  }, [domain.widthMm, domain.heightMm]);
+
+  // Compute physical domain -> canvas pixel transform
+  const getLayoutRect = () => {
+    const pad = 28;
+    const availW = Math.max(100, size.w - pad * 2);
+    const availH = Math.max(100, size.h - pad * 2);
+    const baseScale = Math.min(availW / domain.widthMm, availH / domain.heightMm);
+    const scale = baseScale * view.zoom;
+    const drawW = domain.widthMm * scale;
+    const drawH = domain.heightMm * scale;
+    const originX = (size.w - drawW) * 0.5 + view.panX;
+    const originY = (size.h - drawH) * 0.5 + view.panY;
+    return { scale, drawW, drawH, originX, originY };
+  };
+
+  const screenToMm = (clientX: number, clientY: number) => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect) return { x: 0, y: 0 };
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    const { scale, originX, originY } = getLayoutRect();
+    return {
+      x: (sx - originX) / scale,
+      y: (sy - originY) / scale,
+    };
+  };
+
+  const snapMm = (val: number) => {
+    const step = domain.widthMm > 180 ? 1.0 : 0.5;
+    return Math.round(val / step) * step;
+  };
+
+  const hitTestShape = (xMm: number, yMm: number): EmShape | null => {
+    for (let i = shapes.length - 1; i >= 0; i--) {
+      const s = shapes[i];
+      if (s.visible === false || s.locked) continue;
+      if (s.type === 'rect') {
+        const x0 = Math.min(s.x ?? 0, (s.x ?? 0) + (s.w ?? 0));
+        const x1 = Math.max(s.x ?? 0, (s.x ?? 0) + (s.w ?? 0));
+        const y0 = Math.min(s.y ?? 0, (s.y ?? 0) + (s.h ?? 0));
+        const y1 = Math.max(s.y ?? 0, (s.y ?? 0) + (s.h ?? 0));
+        if (xMm >= x0 && xMm <= x1 && yMm >= y0 && yMm <= y1) return s;
+      } else if (s.type === 'circle' || s.type === 'ring') {
+        const d = Math.hypot(xMm - (s.cx ?? 0), yMm - (s.cy ?? 0));
+        if (d <= (s.r ?? 0)) return s;
+      } else if (s.type === 'polygon' && s.points && s.points.length >= 3) {
+        let inside = false;
+        const pts = s.points;
+        for (let a = 0, b = pts.length - 1; a < pts.length; b = a++) {
+          if (
+            pts[a].y > yMm !== pts[b].y > yMm &&
+            xMm < ((pts[b].x - pts[a].x) * (yMm - pts[a].y)) / (pts[b].y - pts[a].y + 1e-12) + pts[a].x
+          ) {
+            inside = !inside;
+          }
+        }
+        if (inside) return s;
+      }
+    }
+    return null;
+  };
+
+  // Main 60 FPS Render Effect
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    canvasExportRef.current = canvas;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (canvas.width !== Math.floor(size.w * dpr) || canvas.height !== Math.floor(size.h * dpr)) {
+      canvas.width = Math.floor(size.w * dpr);
+      canvas.height = Math.floor(size.h * dpr);
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+
+    // 1. Layer-Safe Background workspace fill
+    ctx.fillStyle = outerBg;
+    ctx.fillRect(0, 0, size.w, size.h);
+
+    const { scale, drawW, drawH, originX, originY } = getLayoutRect();
+
+    // Outer domain shadow/frame
+    ctx.fillStyle = domainBg;
+    ctx.fillRect(originX, originY, drawW, drawH);
+
+    // 2. Render live FDTD field bitmap via offscreen canvas
+    const solver = solverRef.current;
+    if (solver) {
+      if (!offscreenRef.current) {
+        offscreenRef.current = document.createElement('canvas');
+      }
+      const off = offscreenRef.current;
+      if (off.width !== solver.nx || off.height !== solver.ny) {
+        off.width = solver.nx;
+        off.height = solver.ny;
+        imgDataRef.current = null;
+      }
+      const offCtx = off.getContext('2d');
+      if (offCtx) {
+        if (!imgDataRef.current) {
+          imgDataRef.current = offCtx.createImageData(solver.nx, solver.ny);
+        }
+        const img = imgDataRef.current;
+        const data = img.data;
+        const lut = getColormapLut(colormap, isLight);
+        const { nx, ny, ez, hx, hy, avgIntensity, avgPoynting, pecMask, pmlCells } = solver;
+
+        // Smart RMS Auto-Exposure: uses spatial RMS instead of single-pixel feed peak
+        // so point/gap-fed antennas (ESP32 IFA, LoRa Meander, Dipole) glow vividly across the whole domain!
+        if (lastSolverRef.current !== solver) {
+          lastSolverRef.current = solver;
+          emaPeakRef.current = 0;
+        }
+        let sumSq = 0;
+        let sampleCount = 0;
+        const x0 = Math.min(nx - 2, pmlCells + 2);
+        const x1 = Math.max(x0 + 1, nx - pmlCells - 2);
+        const y0 = Math.min(ny - 2, pmlCells + 2);
+        const y1 = Math.max(y0 + 1, ny - pmlCells - 2);
+        for (let jj = y0; jj < y1; jj += 3) {
+          const row = jj * nx;
+          for (let ii = x0; ii < x1; ii += 3) {
+            if (pecMask[row + ii] === 1) continue;
+            const v = ez[row + ii];
+            sumSq += v * v;
+            sampleCount++;
+          }
+        }
+        const rmsVal = sampleCount > 0 ? Math.sqrt(sumSq / sampleCount) : 0;
+        const targetRef = rmsVal * 2.6;
+        if (targetRef > 1e-6) {
+          emaPeakRef.current =
+            emaPeakRef.current === 0
+              ? targetRef
+              : targetRef > emaPeakRef.current
+              ? emaPeakRef.current * 0.78 + targetRef * 0.22
+              : emaPeakRef.current * 0.96 + targetRef * 0.04;
+        }
+        const refPeak = Math.max(emaPeakRef.current, 1e-4);
+        const normScale = (fieldGain * 0.95) / refPeak;
+
+        for (let idx = 0; idx < nx * ny; idx++) {
+          const p = idx * 4;
+          if (pecMask[idx] === 1 && showGeometry) {
+            // Leave PEC metallic cells slightly translucent so crisp vector copper draws cleanly on top
+            data[p] = isLight ? 215 : 28;
+            data[p + 1] = isLight ? 200 : 34;
+            data[p + 2] = isLight ? 175 : 46;
+            data[p + 3] = 255;
+            continue;
+          }
+
+          let norm = 0;
+          if (fieldQuantity === 'Ez') {
+            const v = Math.tanh(ez[idx] * normScale);
+            norm = 0.5 + 0.5 * v;
+          } else if (fieldQuantity === 'E_mag') {
+            norm = Math.min(1, Math.tanh(Math.abs(ez[idx]) * normScale));
+          } else if (fieldQuantity === 'H_mag') {
+            const hm = Math.sqrt(hx[idx] * hx[idx] + hy[idx] * hy[idx]) * ETA0;
+            norm = Math.min(1, Math.tanh(hm * normScale));
+          } else if (fieldQuantity === 'Poynting') {
+            norm = Math.min(1, Math.tanh(Math.sqrt(Math.max(0, avgPoynting[idx])) * normScale * 1.4));
+          } else if (fieldQuantity === 'Intensity') {
+            norm = Math.min(1, Math.tanh(Math.sqrt(Math.max(0, avgIntensity[idx])) * normScale * 1.6));
+          } else {
+            // dB Power scale (-40 dB to 0 dB normalized to peak)
+            const val = (Math.sqrt(Math.max(0, avgIntensity[idx])) * fieldGain) / refPeak;
+            const db = 20 * Math.log10(Math.max(val, 1e-4));
+            norm = Math.max(0, Math.min(1, (db + 40) / 40));
+          }
+
+          const cIdx = Math.max(0, Math.min(255, Math.round(norm * 255))) * 3;
+          data[p] = lut[cIdx];
+          data[p + 1] = lut[cIdx + 1];
+          data[p + 2] = lut[cIdx + 2];
+          data[p + 3] = 255;
+        }
+        offCtx.putImageData(img, 0, 0);
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(off, originX, originY, drawW, drawH);
+      }
+    }
+
+    // 3. Coordinate mm grid overlay
+    if (showGrid) {
+      const gridStepMm = domain.widthMm > 180 ? 20 : domain.widthMm > 90 ? 10 : 5;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(originX, originY, drawW, drawH);
+      ctx.clip();
+      ctx.strokeStyle = gridCol;
+      ctx.lineWidth = 1;
+      for (let x = gridStepMm; x < domain.widthMm; x += gridStepMm) {
+        const px = originX + x * scale;
+        ctx.beginPath();
+        ctx.moveTo(px, originY);
+        ctx.lineTo(px, originY + drawH);
+        ctx.stroke();
+      }
+      for (let y = gridStepMm; y < domain.heightMm; y += gridStepMm) {
+        const py = originY + y * scale;
+        ctx.beginPath();
+        ctx.moveTo(originX, py);
+        ctx.lineTo(originX + drawW, py);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 4. Vector Geometry Overlay (Substrates, Copper/PEC Metals, Dielectrics, SRRs, Lenses)
+    if (showGeometry) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(originX, originY, drawW, drawH);
+      ctx.clip();
+
+      for (const s of shapes) {
+        if (s.visible === false) continue;
+        const mat = MATERIALS[s.materialId] || MATERIALS.air;
+        const isSel = s.id === selectedShapeId;
+
+        ctx.fillStyle = mat.isPec
+          ? isPlanar
+            ? isLight
+              ? 'rgba(217, 119, 6, 0.24)'
+              : 'rgba(245, 158, 11, 0.22)'
+            : isLight
+            ? 'rgba(217, 119, 6, 0.78)'
+            : 'rgba(245, 158, 11, 0.74)'
+          : isPlanar && mat.role === 'substrate'
+          ? isLight
+            ? 'rgba(16, 185, 129, 0.14)'
+            : 'rgba(16, 185, 129, 0.12)'
+          : mat.color;
+        ctx.strokeStyle = isSel ? '#38bdf8' : mat.isPec && isPlanar ? '#fbbf24' : mat.stroke;
+        ctx.lineWidth = isSel ? 2.4 : mat.isPec ? (isPlanar ? 2.0 : 1.5) : 1.2;
+
+        if (s.type === 'rect') {
+          const rx = originX + (s.x ?? 0) * scale;
+          const ry = originY + (s.y ?? 0) * scale;
+          const rw = (s.w ?? 0) * scale;
+          const rh = (s.h ?? 0) * scale;
+          ctx.fillRect(rx, ry, rw, rh);
+          ctx.strokeRect(rx, ry, rw, rh);
+          if (isSel) {
+            ctx.fillStyle = '#38bdf8';
+            ctx.fillRect(rx - 3, ry - 3, 6, 6);
+            ctx.fillRect(rx + rw - 3, ry + rh - 3, 6, 6);
+          }
+        } else if (s.type === 'circle') {
+          const cx = originX + (s.cx ?? 0) * scale;
+          const cy = originY + (s.cy ?? 0) * scale;
+          const r = Math.max(1, (s.r ?? 0) * scale);
+          ctx.beginPath();
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        } else if (s.type === 'ring') {
+          const cx = originX + (s.cx ?? 0) * scale;
+          const cy = originY + (s.cy ?? 0) * scale;
+          const rO = Math.max(2, (s.r ?? 5) * scale);
+          const rI = Math.max(1, (s.innerR ?? (s.r ?? 5) * 0.65) * scale);
+          const gapW = ((s.gapWidthDeg ?? 0) * Math.PI) / 180;
+          const gapC = ((s.gapAngleDeg ?? 0) * Math.PI) / 180;
+          const startA = gapW > 0 ? gapC + gapW * 0.5 : 0;
+          const endA = gapW > 0 ? gapC + Math.PI * 2 - gapW * 0.5 : Math.PI * 2;
+          ctx.beginPath();
+          ctx.arc(cx, cy, rO, startA, endA, false);
+          ctx.arc(cx, cy, rI, endA, startA, true);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        } else if (s.type === 'polygon' && s.points && s.points.length >= 3) {
+          ctx.beginPath();
+          ctx.moveTo(originX + s.points[0].x * scale, originY + s.points[0].y * scale);
+          for (let k = 1; k < s.points.length; k++) {
+            ctx.lineTo(originX + s.points[k].x * scale, originY + s.points[k].y * scale);
+          }
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+
+    // 5. CPML Absorbing Boundary Strip Indicator
+    if (showPml && domain.boundary === 'CPML' && domain.pmlCells > 0) {
+      const pmlW = (domain.pmlCells / domain.nx) * drawW;
+      const pmlH = (domain.pmlCells / domain.ny) * drawH;
+      ctx.save();
+      ctx.strokeStyle = isLight ? 'rgba(100, 116, 139, 0.45)' : 'rgba(148, 163, 184, 0.35)';
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1;
+      ctx.strokeRect(originX + pmlW, originY + pmlH, drawW - pmlW * 2, drawH - pmlH * 2);
+      ctx.setLineDash([]);
+      ctx.font = '600 9.5px "JetBrains Mono", monospace';
+      ctx.fillStyle = isLight ? 'rgba(71, 85, 105, 0.72)' : 'rgba(148, 163, 184, 0.65)';
+      ctx.fillText(`CPML (${domain.pmlCells} cells)`, originX + 6, originY + 13);
+      ctx.restore();
+    }
+
+    // 6. Huygens NTFF Far-Field Box
+    if (ntffBox.enabled) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.55)';
+      ctx.setLineDash([4, 4]);
+      ctx.lineWidth = 1.1;
+      const bx = originX + ntffBox.x * scale;
+      const by = originY + ntffBox.y * scale;
+      const bw = ntffBox.w * scale;
+      const bh = ntffBox.h * scale;
+      ctx.strokeRect(bx, by, bw, bh);
+      ctx.setLineDash([]);
+      ctx.font = '600 9.5px "JetBrains Mono", monospace';
+      ctx.fillStyle = 'rgba(34, 211, 238, 0.85)';
+      ctx.fillText('NTFF HUYGENS BOX', bx + 4, by - 4);
+      ctx.restore();
+    }
+
+    // 7. Ports & Sources
+    for (const p of ports) {
+      const x1 = originX + p.x1 * scale;
+      const y1 = originY + p.y1 * scale;
+      const x2 = originX + p.x2 * scale;
+      const y2 = originY + p.y2 * scale;
+      const col = p.active ? '#ef4444' : '#38bdf8';
+
+      ctx.save();
+      ctx.strokeStyle = col;
+      ctx.fillStyle = col;
+      ctx.lineWidth = 3;
+      if (p.kind === 'point' || Math.hypot(x2 - x1, y2 - y1) < 3) {
+        ctx.beginPath();
+        ctx.arc(x1, y1, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(x1, y1, 3.2, 0, Math.PI * 2);
+        ctx.arc(x2, y2, 3.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Crisp Port badge
+      const lx = 0.5 * (x1 + x2) + 6;
+      const ly = Math.min(y1, y2) - 6;
+      const label = p.active
+        ? `P${p.portNumber}${p.phaseDeg !== 0 ? ` (${Math.round(p.phaseDeg)}°)` : ''}`
+        : `P${p.portNumber} RX`;
+      ctx.font = '700 10px "JetBrains Mono", monospace';
+      const tw = ctx.measureText(label).width;
+      ctx.fillStyle = isLight ? 'rgba(255,255,255,0.9)' : 'rgba(15,23,42,0.88)';
+      ctx.fillRect(lx - 3, ly - 10, tw + 6, 14);
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(lx - 3, ly - 10, tw + 6, 14);
+      ctx.fillStyle = col;
+      ctx.fillText(label, lx, ly);
+      ctx.restore();
+    }
+
+    // 8. Field Probes
+    for (const pr of probes) {
+      const px = originX + pr.x * scale;
+      const py = originY + pr.y * scale;
+      ctx.save();
+      ctx.strokeStyle = pr.color;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(px, py, 5, 0, Math.PI * 2);
+      ctx.moveTo(px - 8, py);
+      ctx.lineTo(px + 8, py);
+      ctx.moveTo(px, py - 8);
+      ctx.lineTo(px, py + 8);
+      ctx.stroke();
+      ctx.font = '600 9.5px "JetBrains Mono", monospace';
+      const tw = ctx.measureText(pr.name).width;
+      ctx.fillStyle = isLight ? 'rgba(15, 23, 42, 0.84)' : 'rgba(2, 6, 23, 0.68)';
+      ctx.fillRect(px + 7, py - 6.5, tw + 6, 13);
+      ctx.fillStyle = pr.color;
+      ctx.fillText(pr.name, px + 10, py + 3);
+      ctx.restore();
+    }
+
+    // 9. Draft drawing / Ruler Measurement overlay
+    if (draftOverlay) {
+      const x1 = originX + draftOverlay.x1 * scale;
+      const y1 = originY + draftOverlay.y1 * scale;
+      const x2 = originX + draftOverlay.x2 * scale;
+      const y2 = originY + draftOverlay.y2 * scale;
+      ctx.save();
+      if (draftOverlay.mode === 'measure') {
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 3]);
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        const distMm = Math.hypot(draftOverlay.x2 - draftOverlay.x1, draftOverlay.y2 - draftOverlay.y1);
+        const distLam = distMm / lambda0Mm;
+        const txt = `${distMm.toFixed(2)} mm (${distLam.toFixed(2)} λ₀)`;
+        ctx.font = '700 11px "JetBrains Mono", monospace';
+        const tw = ctx.measureText(txt).width;
+        const mx = 0.5 * (x1 + x2) - tw * 0.5;
+        const my = 0.5 * (y1 + y2) - 10;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+        ctx.fillRect(mx - 6, my - 13, tw + 12, 19);
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(mx - 6, my - 13, tw + 12, 19);
+        ctx.fillStyle = '#fde68a';
+        ctx.fillText(txt, mx, my);
+      } else if (draftOverlay.mode === 'port') {
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+      } else {
+        ctx.strokeStyle = '#38bdf8';
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.18)';
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash([4, 3]);
+        if (activeTool === 'circle' || activeTool === 'ring') {
+          const r = Math.hypot(x2 - x1, y2 - y1);
+          ctx.beginPath();
+          ctx.arc(x1, y1, r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        } else {
+          ctx.fillRect(Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1));
+          ctx.strokeRect(Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1));
+        }
+      }
+      ctx.restore();
+    }
+
+    // 10. Crisp Domain Border & Scale Bar
+    ctx.strokeStyle = borderCol;
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(originX, originY, drawW, drawH);
+
+    // Millimeter dimension ticks on top/left edge
+    ctx.font = '500 10px "JetBrains Mono", monospace';
+    ctx.fillStyle = isLight ? '#475569' : '#94a3b8';
+    ctx.fillText(`0 mm`, originX, originY - 7);
+    const wLabel = `${domain.widthMm} mm (λ₀ = ${lambda0Mm.toFixed(1)} mm)`;
+    ctx.fillText(wLabel, originX + drawW - ctx.measureText(wLabel).width, originY - 7);
+
+    ctx.restore();
+  }, [
+    renderTick,
+    size,
+    view,
+    domain,
+    shapes,
+    ports,
+    probes,
+    ntffBox,
+    selectedShapeId,
+    fieldQuantity,
+    colormap,
+    fieldGain,
+    showGeometry,
+    showGrid,
+    showPml,
+    isLight,
+    outerBg,
+    domainBg,
+    gridCol,
+    borderCol,
+    draftOverlay,
+    activeTool,
+    lambda0Mm,
+  ]);
+
+  // Mouse handlers
+  const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const mm = screenToMm(e.clientX, e.clientY);
+    const sx = snapMm(mm.x);
+    const sy = snapMm(mm.y);
+
+    // Middle click or Alt+click -> Pan
+    if (e.button === 1 || e.altKey) {
+      dragRef.current = {
+        mode: 'pan',
+        startScreenX: e.clientX,
+        startScreenY: e.clientY,
+        startMmX: sx,
+        startMmY: sy,
+        curMmX: sx,
+        curMmY: sy,
+        origPanX: view.panX,
+        origPanY: view.panY,
+      };
+      return;
+    }
+
+    if (activeTool === 'select') {
+      const hit = hitTestShape(mm.x, mm.y);
+      onSelectShape(hit ? hit.id : null);
+      if (hit) {
+        dragRef.current = {
+          mode: 'move',
+          startScreenX: e.clientX,
+          startScreenY: e.clientY,
+          startMmX: mm.x,
+          startMmY: mm.y,
+          curMmX: mm.x,
+          curMmY: mm.y,
+          origPanX: view.panX,
+          origPanY: view.panY,
+          origShape: JSON.parse(JSON.stringify(hit)),
+        };
+      } else {
+        // Dragging empty background pans smoothly
+        dragRef.current = {
+          mode: 'pan',
+          startScreenX: e.clientX,
+          startScreenY: e.clientY,
+          startMmX: sx,
+          startMmY: sy,
+          curMmX: sx,
+          curMmY: sy,
+          origPanX: view.panX,
+          origPanY: view.panY,
+        };
+      }
+      return;
+    }
+
+    if (activeTool === 'probe') {
+      const colors = ['#38bdf8', '#f59e0b', '#22c55e', '#a855f7', '#fb7185'];
+      onAddProbe({
+        id: `pr-${Date.now()}`,
+        name: `Probe ${probes.length + 1}`,
+        x: Math.max(2, Math.min(domain.widthMm - 2, sx)),
+        y: Math.max(2, Math.min(domain.heightMm - 2, sy)),
+        color: colors[probes.length % colors.length],
+      });
+      return;
+    }
+
+    if (activeTool === 'measure' || activeTool === 'port' || activeTool === 'rect' || activeTool === 'circle' || activeTool === 'ring') {
+      const mode = activeTool === 'measure' ? 'measure' : activeTool === 'port' ? 'port' : 'draw';
+      dragRef.current = {
+        mode,
+        startScreenX: e.clientX,
+        startScreenY: e.clientY,
+        startMmX: sx,
+        startMmY: sy,
+        curMmX: sx,
+        curMmY: sy,
+        origPanX: view.panX,
+        origPanY: view.panY,
+      };
+      setDraftOverlay({ mode, x1: sx, y1: sy, x2: sx, y2: sy });
+    }
+  };
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const mm = screenToMm(e.clientX, e.clientY);
+    if (mm.x >= 0 && mm.x <= domain.widthMm && mm.y >= 0 && mm.y <= domain.heightMm && solverRef.current) {
+      const tel = solverRef.current.readInstantTelemetry(mm.x, mm.y);
+      setCursorInfo({ xMm: mm.x, yMm: mm.y, ...tel });
+    } else {
+      setCursorInfo(null);
+    }
+
+    const d = dragRef.current;
+    if (d.mode === 'none') return;
+
+    if (d.mode === 'pan') {
+      setView((v) => ({
+        ...v,
+        panX: d.origPanX + (e.clientX - d.startScreenX),
+        panY: d.origPanY + (e.clientY - d.startScreenY),
+      }));
+      return;
+    }
+
+    if (d.mode === 'move' && d.origShape) {
+      const dxMm = snapMm(mm.x - d.startMmX);
+      const dyMm = snapMm(mm.y - d.startMmY);
+      const s = d.origShape;
+      if (s.type === 'rect') {
+        onUpdateShape(s.id, { x: Number(((s.x ?? 0) + dxMm).toFixed(2)), y: Number(((s.y ?? 0) + dyMm).toFixed(2)) }, false);
+      } else if (s.type === 'circle' || s.type === 'ring') {
+        onUpdateShape(s.id, { cx: Number(((s.cx ?? 0) + dxMm).toFixed(2)), cy: Number(((s.cy ?? 0) + dyMm).toFixed(2)) }, false);
+      } else if (s.type === 'polygon' && s.points) {
+        onUpdateShape(
+          s.id,
+          { points: s.points.map((pt) => ({ x: Number((pt.x + dxMm).toFixed(2)), y: Number((pt.y + dyMm).toFixed(2)) })) },
+          false
+        );
+      }
+      return;
+    }
+
+    if (d.mode === 'draw' || d.mode === 'measure' || d.mode === 'port') {
+      const sx = snapMm(mm.x);
+      const sy = snapMm(mm.y);
+      d.curMmX = sx;
+      d.curMmY = sy;
+      setDraftOverlay({ mode: d.mode, x1: d.startMmX, y1: d.startMmY, x2: sx, y2: sy });
+    }
+  };
+
+  const handleMouseUp = () => {
+    const d = dragRef.current;
+    if (d.mode === 'move' && d.origShape) {
+      // Commit history snapshot on drop
+      const cur = shapes.find((s) => s.id === d.origShape!.id);
+      if (cur) onUpdateShape(cur.id, {}, true);
+    } else if (d.mode === 'draw') {
+      const x1 = Math.min(d.startMmX, d.curMmX);
+      const y1 = Math.min(d.startMmY, d.curMmY);
+      const w = Math.abs(d.curMmX - d.startMmX);
+      const h = Math.abs(d.curMmY - d.startMmY);
+      const mat = MATERIALS[activeMaterial];
+      if (activeTool === 'rect' && w >= 1 && h >= 1) {
+        onAddShape({
+          id: `sh-${Date.now()}`,
+          name: `${mat.shortLabel} Rect`,
+          type: 'rect',
+          materialId: activeMaterial,
+          x: Number(x1.toFixed(2)),
+          y: Number(y1.toFixed(2)),
+          w: Number(w.toFixed(2)),
+          h: Number(h.toFixed(2)),
+        });
+      } else if ((activeTool === 'circle' || activeTool === 'ring') && Math.hypot(w, h) >= 1.5) {
+        const r = Number(Math.hypot(d.curMmX - d.startMmX, d.curMmY - d.startMmY).toFixed(2));
+        onAddShape({
+          id: `sh-${Date.now()}`,
+          name: activeTool === 'ring' ? `${mat.shortLabel} Split Ring` : `${mat.shortLabel} Cylinder`,
+          type: activeTool,
+          materialId: activeMaterial,
+          cx: d.startMmX,
+          cy: d.startMmY,
+          r,
+          innerR: activeTool === 'ring' ? Number((r * 0.72).toFixed(2)) : undefined,
+          gapAngleDeg: activeTool === 'ring' ? 0 : undefined,
+          gapWidthDeg: activeTool === 'ring' ? 20 : undefined,
+        });
+      }
+    } else if (d.mode === 'port') {
+      const isPt = Math.hypot(d.curMmX - d.startMmX, d.curMmY - d.startMmY) < 1.5;
+      onAddPort({
+        id: `p-${Date.now()}`,
+        name: `Port ${ports.length + 1}`,
+        kind: isPt ? 'point' : 'line',
+        x1: d.startMmX,
+        y1: d.startMmY,
+        x2: isPt ? d.startMmX : d.curMmX,
+        y2: isPt ? d.startMmY : d.curMmY,
+        active: ports.length === 0,
+        portNumber: ports.length + 1,
+        z0: 50,
+        amplitude: ports.length === 0 ? 1.0 : 0,
+        phaseDeg: 0,
+        waveform: 'cw',
+        modeProfile: 'uniform',
+      });
+    }
+
+    dragRef.current.mode = 'none';
+    if (d.mode !== 'measure') {
+      setDraftOverlay(null);
+    }
+  };
+
+  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.12 : 0.89;
+    setView((v) => ({
+      ...v,
+      zoom: Math.max(0.55, Math.min(4.5, v.zoom * factor)),
+    }));
+  };
+
+  const fieldLabel: Record<FieldQuantity, string> = {
+    Ez: domain.polarization === 'TMz' ? 'Ez (V/m)' : 'Hz (A/m)',
+    E_mag: domain.polarization === 'TMz' ? '|Ez| (V/m)' : '|Hz| (A/m)',
+    H_mag: domain.polarization === 'TMz' ? 'η₀|H| (V/m)' : '|E| (V/m)',
+    Poynting: '⟨|S|⟩ Poynting',
+    Intensity: 'RMS |E|',
+    dB: 'Power (dB)',
+  };
+
+  return (
+    <div ref={containerRef} className="relative flex-1 w-full h-full overflow-hidden select-none">
+      <canvas
+        ref={canvasRef}
+        style={{ width: size.w, height: size.h }}
+        className={`block ${
+          activeTool === 'select'
+            ? 'cursor-default'
+            : activeTool === 'measure'
+            ? 'cursor-crosshair'
+            : 'cursor-crosshair'
+        }`}
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onMouseUp={handleMouseUp}
+        onMouseLeave={() => {
+          setCursorInfo(null);
+          if (dragRef.current.mode !== 'measure') dragRef.current.mode = 'none';
+        }}
+        onWheel={handleWheel}
+      />
+
+      {/* Top-Left Zoom Fit Control */}
+      <div className="absolute top-3 left-3 flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => setView({ zoom: 1, panX: 0, panY: 0 })}
+          className={`px-2 py-1 rounded text-[11px] font-mono font-semibold flex items-center gap-1 border shadow-sm transition ${
+            isLight
+              ? 'bg-white/90 hover:bg-white text-slate-700 border-slate-300'
+              : 'bg-slate-900/85 hover:bg-slate-800 text-slate-200 border-slate-700'
+          }`}
+          title={lang === 'tr' ? 'Görünümü Sığdır' : 'Reset Zoom & Pan'}
+        >
+          <Maximize2 className="w-3 h-3" />
+          {Math.round(view.zoom * 100)}%
+        </button>
+        <span
+          className={`px-2 py-1 rounded text-[11px] font-mono border ${
+            isLight
+              ? 'bg-white/85 text-slate-600 border-slate-300'
+              : 'bg-slate-900/80 text-slate-300 border-slate-700/80'
+          }`}
+        >
+          {domain.polarization} · {domain.nx}×{domain.ny} · {domain.boundary}
+        </span>
+      </div>
+
+      {/* Top-Right Live Cursor Field Telemetry HUD */}
+      {cursorInfo && (
+        <div
+          className={`absolute top-3 right-3 px-2.5 py-1.5 rounded border text-[11px] font-mono shadow-sm pointer-events-none ${
+            isLight
+              ? 'bg-white/92 text-slate-800 border-slate-300'
+              : 'bg-slate-900/88 text-slate-200 border-slate-700'
+          }`}
+        >
+          <span className="text-sky-500 font-semibold">
+            ({cursorInfo.xMm.toFixed(1)}, {cursorInfo.yMm.toFixed(1)}) mm
+          </span>
+          <span className="mx-1.5 opacity-40">|</span>
+          <span>{cursorInfo.isPec ? 'PEC' : `εr=${cursorInfo.epsR.toFixed(2)}`}</span>
+          <span className="mx-1.5 opacity-40">|</span>
+          <span>
+            {domain.polarization === 'TMz' ? 'Ez' : 'Hz'}={cursorInfo.ez.toFixed(3)}
+          </span>
+        </div>
+      )}
+
+      {/* Bottom-Left Scientific Colorbar */}
+      <div
+        className={`absolute bottom-3 left-3 px-2.5 py-1.5 rounded border shadow-sm backdrop-blur-sm ${
+          isLight
+            ? 'bg-white/90 border-slate-300 text-slate-700'
+            : 'bg-slate-900/85 border-slate-700 text-slate-200'
+        }`}
+      >
+        <div className="flex items-center justify-between text-[10px] font-mono mb-1 gap-4">
+          <span className="font-semibold">{fieldLabel[fieldQuantity]}</span>
+          <span className="opacity-70">
+            {fieldQuantity === 'Ez' ? '−  0  +' : fieldQuantity === 'dB' ? '−40 → 0 dB' : '0 → Max'}
+          </span>
+        </div>
+        <div
+          className="w-36 h-2 rounded-sm border border-black/15"
+          style={{ background: colormapGradientCss(colormap, isLight) }}
+        />
+      </div>
+
+      {/* Bottom-Right Live Phased Array Beam-Steering HUD (zero overlap with bottom-left colorbar) */}
+      {phasedArray?.enabled && (
+        <div
+          className={`absolute bottom-3 right-3 px-3 py-1.5 rounded-lg border shadow-lg backdrop-blur-md flex items-center gap-2.5 whitespace-nowrap ${
+            isLight
+              ? 'bg-white/95 border-sky-300 text-slate-800'
+              : 'bg-slate-900/92 border-sky-500/40 text-slate-100'
+          }`}
+        >
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-sky-500">
+            <Compass className="w-3.5 h-3.5" />
+            <span>{lang === 'tr' ? 'Huzme' : 'Beam Steer'}</span>
+          </div>
+          <input
+            type="range"
+            min={-55}
+            max={55}
+            step={1}
+            value={phasedArray.steeringDeg}
+            onChange={(e) => onSteeringChange(Number(e.target.value))}
+            className="w-28 accent-sky-500 cursor-pointer"
+          />
+          <span className="font-mono text-xs font-bold min-w-[38px] text-right">
+            {phasedArray.steeringDeg > 0 ? `+${phasedArray.steeringDeg}°` : `${phasedArray.steeringDeg}°`}
+          </span>
+          <span className="text-[10.5px] font-mono opacity-80 border-l border-slate-500/30 pl-2">
+            Δφ={Math.round(-360 * phasedArray.spacingLambda * Math.sin((phasedArray.steeringDeg * Math.PI) / 180))}°
+          </span>
+        </div>
+      )}
+
+      {/* Bottom-Right Quick Real-World Interactive Toggles (ESP32 Keepout, LoRa Hand/Case, GSM Battery, WR-90 Cutoff!) */}
+      {!phasedArray?.enabled && quickActions && quickActions.length > 0 && onQuickAction && (
+        <div
+          className={`absolute bottom-3 right-3 px-2 py-1.5 rounded-lg border shadow-lg backdrop-blur-md flex items-center gap-1.5 flex-wrap justify-end max-w-[68%] ${
+            isLight
+              ? 'bg-white/94 border-slate-300 text-slate-800'
+              : 'bg-slate-900/90 border-slate-700 text-slate-100'
+          }`}
+        >
+          {quickActions.map((act, idx) => {
+            const targetShape = act.shapeId ? shapes.find((s) => s.id === act.shapeId) : null;
+            const isToggle = act.actionType === 'setShapeVisible' && targetShape;
+            const isOn = isToggle ? targetShape.visible !== false : false;
+            const isFreqMatch = act.actionType === 'setFreq' && typeof act.value === 'number' && Math.abs(domain.freqGHz - act.value) < 0.03;
+
+            const handleClick = () => {
+              if (isToggle && act.shapeId) {
+                onQuickAction({ ...act, visible: !isOn });
+              } else {
+                onQuickAction(act);
+              }
+            };
+
+            return (
+              <button
+                key={idx}
+                type="button"
+                onClick={handleClick}
+                className={`px-2.5 py-1 rounded text-[11px] font-semibold transition cursor-pointer whitespace-nowrap border ${
+                  isOn
+                    ? 'bg-red-600 hover:bg-red-500 text-white border-red-400 shadow-sm'
+                    : isFreqMatch
+                    ? 'bg-sky-600 text-white border-sky-400 shadow-sm'
+                    : isLight
+                    ? 'bg-slate-100 hover:bg-sky-50 text-slate-800 border-slate-300'
+                    : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-600'
+                }`}
+              >
+                {isToggle ? (isOn ? '✓ ' : '+ ') : ''}
+                {lang === 'tr' ? act.labelTr : act.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+};
