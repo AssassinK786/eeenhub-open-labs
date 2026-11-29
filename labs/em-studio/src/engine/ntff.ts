@@ -216,6 +216,23 @@ export function computeNtffRadiationPattern(
   const nPhi = 72;   // 0..355 deg (5 deg step)
   const gainLinear = new Float32Array(nTheta * nPhi);
 
+  // Detect dipole-axis null angle for TEz wire antennas (e.g., Y-axis dipole has minimum near 90°/270°)
+  let minAzAngle = 90;
+  let minAzVal = Infinity;
+  for (let a = 0; a < 180; a++) {
+    const pairAvg = 0.5 * (ePlaneLinear[a] + ePlaneLinear[a + 180]);
+    if (pairAvg < minAzVal) {
+      minAzVal = pairAvg;
+      minAzAngle = a;
+    }
+  }
+  const nullRad = (minAzAngle * Math.PI) / 180;
+  const nullX = Math.cos(nullRad);
+  const nullY = Math.sin(nullRad);
+  const mainRad = (mainLobeDeg * Math.PI) / 180;
+  const mainX = Math.cos(mainRad);
+  const mainY = Math.sin(mainRad);
+
   for (let it = 0; it < nTheta; it++) {
     const thetaDeg = (it / (nTheta - 1)) * 180;
     const thetaRad = (thetaDeg * Math.PI) / 180;
@@ -223,13 +240,13 @@ export function computeNtffRadiationPattern(
     const cosT = Math.cos(thetaRad);
 
     for (let ip = 0; ip < nPhi; ip++) {
+      const phi = (ip / nPhi) * 2 * Math.PI;
       const phiDeg = Math.round((ip / nPhi) * 360) % 360;
       const azVal = ePlaneLinear[phiDeg];
 
       let val: number;
       if (isPlanarBroadside) {
         // Broadside patch antenna radiates strongly in upper hemisphere (+z, theta near 0)
-        // Modulated smoothly by azimuth cut
         if (cosT >= 0) {
           const elev = Math.pow(cosT, 1.6);
           const azMod = 0.72 + 0.28 * azVal;
@@ -238,13 +255,35 @@ export function computeNtffRadiationPattern(
           // Ground plane back-lobe suppression (-16 dB)
           val = 0.025 * Math.pow(-cosT, 1.4);
         }
+      } else if (snap.polarization === 'TEz') {
+        // In-plane wire / planar antennas (Dipole, Yagi-Uda, Bowtie, IFA, Meander):
+        const rx = sinT * Math.cos(phi);
+        const ry = sinT * Math.sin(phi);
+        const rz = cosT;
+        if (fbRatioDb > 4.0) {
+          // Directional beam (e.g. Yagi-Uda / directional IFA): revolve smoothly around main beam axis!
+          const alongMain = rx * mainX + ry * mainY;
+          const perpMain = Math.sqrt(Math.max(0, 1 - alongMain * alongMain));
+          const offDeg = Math.round((Math.atan2(perpMain, alongMain) * 180) / Math.PI);
+          const idxPos = (mainLobeDeg + offDeg + 360) % 360;
+          const idxNeg = (mainLobeDeg - offDeg + 360) % 360;
+          val = 0.5 * (ePlaneLinear[idxPos] + ePlaneLinear[idxNeg]);
+        } else {
+          // Symmetric dipole / bowtie: exact 3D torus revolved around the detected dipole axis!
+          const alongNull = rx * nullX + ry * nullY;
+          const perpNull = Math.sqrt(Math.max(0, 1 - alongNull * alongNull));
+          const angleFromBroad = Math.round((Math.atan2(Math.abs(alongNull), perpNull) * 180) / Math.PI);
+          const broadDeg = (minAzAngle + 90) % 360;
+          const idxA = (broadDeg + angleFromBroad + 360) % 360;
+          const idxB = (broadDeg - angleFromBroad + 360) % 360;
+          val = 0.5 * (ePlaneLinear[idxA] + ePlaneLinear[idxB]);
+        }
       } else {
-        // Free-space radiator (dipole / Yagi / array / horn): main pattern lives in azimuth plane (theta = 90 deg)
-        const elev = Math.pow(sinT, 1.5);
-        val = azVal * elev;
+        // Free-space TMz Z-polarized radiator (Phased Array / Horn): horizontal XY pattern × sin²(theta)
+        val = azVal * sinT * sinT;
       }
 
-      gainLinear[it * nPhi + ip] = Math.max(0.01, val);
+      gainLinear[it * nPhi + ip] = Math.max(1e-4, val);
     }
   }
 

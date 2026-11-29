@@ -2728,9 +2728,9 @@ export default function App() {
           setFuture([]);
           setSelectedShapeId(null);
           setResult3D(null);
-          // Launch PCB crosstalk hotspots directly in glowing RMS |E| (Inferno) coupling mode!
-          setFieldQuantity(scene.pcbMeta?.hotspot ? 'Intensity' : 'Ez');
-          setColormap(scene.pcbMeta?.hotspot ? 'inferno' : 'rdbu');
+          // Default 2D Wave Lab to vivid live propagating EM waves (RdBu); user can toggle RMS |E| in 1 click!
+          setFieldQuantity('Ez');
+          setColormap('rdbu');
           setIsRunning(true);
           rebuildSolver(scene.domain, scene.stackup, scene.shapes, scene.ports, scene.probes, scene.ntffBox, 110);
           triggerVnaSweep(scene.domain, scene.stackup, scene.shapes, scene.ports);

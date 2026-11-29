@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Box, Cpu, Eye, Layers, Loader2, Play, RefreshCw, RotateCcw, Sparkles, Tag, X } from 'lucide-react';
 import { MATERIALS } from '../data/materials';
 import { colormapGradientCss, sampleColormapCss } from '../engine/colormaps';
@@ -108,12 +108,13 @@ export const Viewport3DModal: React.FC<Viewport3DModalProps> = ({
   const [zoom, setZoom] = useState(1.02);
 
   const [viewMode, setViewMode] = useState<View3DMode>(isRadiatingDesign ? 'all' : 'structure');
+  const [lobeScaleMode, setLobeScaleMode] = useState<'linear' | 'db'>('linear');
   const [showLobe, setShowLobe] = useState(isRadiatingDesign);
   const [showSurfaceWave, setShowSurfaceWave] = useState(true);
   const [showVerticalSlice, setShowVerticalSlice] = useState(true);
   const [showLabels, setShowLabels] = useState(true);
   const [showAxes, setShowAxes] = useState(true);
-  const [lobeOpacity, setLobeOpacity] = useState(0.46);
+  const [lobeOpacity, setLobeOpacity] = useState(0.54);
   const [sliceView, setSliceView] = useState<'xy' | 'xz' | 'yz'>('xz');
   const [solving3D, setSolving3D] = useState(false);
   const [progress3D, setProgress3D] = useState<EmProgressState>({
@@ -201,8 +202,8 @@ export const Viewport3DModal: React.FC<Viewport3DModalProps> = ({
     }
   }, [isOpen, autoRun3D]);
 
-  // Draw 2D preview of 3D Volumetric Slice (right sidebar)
-  useEffect(() => {
+  // Draw 2D preview of 3D Volumetric Slice synchronously on mount/update (zero black-frame flash)
+  useLayoutEffect(() => {
     if (!isOpen || !result3D || !sliceCanvasRef.current) return;
     const c = sliceCanvasRef.current;
     const { nx, ny, nz, sliceXYCopper, sliceXZMid, sliceYZMid } = result3D;
@@ -425,7 +426,22 @@ export const Viewport3DModal: React.FC<Viewport3DModalProps> = ({
     ctx.restore();
 
     // 2. Extrude 3D PCB Ground Plane + Dielectric Substrate + Copper / Lens / Metal Shapes
+    // Even in "Lobe Only" mode, keep subtle copper reference silhouettes so the user can see the dipole/antenna axis inside the torus!
     const showStructure = viewMode !== 'lobe';
+    if (!showStructure) {
+      for (const s of shapes) {
+        if (s.visible === false) continue;
+        const mat = MATERIALS[s.materialId] || MATERIALS.air;
+        if (!mat.isPec) continue;
+        if (s.type === 'rect') {
+          const x0 = toSceneX(Math.min(s.x ?? 0, (s.x ?? 0) + (s.w ?? 0)));
+          const x1 = toSceneX(Math.max(s.x ?? 0, (s.x ?? 0) + (s.w ?? 0)));
+          const y0 = toSceneY(Math.max(s.y ?? 0, (s.y ?? 0) + (s.h ?? 0)));
+          const y1 = toSceneY(Math.min(s.y ?? 0, (s.y ?? 0) + (s.h ?? 0)));
+          pushBox(x0, y0, 0.05, x1, y1, 0.10, 'rgba(249,115,22,0.88)', 'rgba(194,65,12,0.88)', 'rgba(154,52,18,0.88)', '#fde68a');
+        }
+      }
+    }
     if (showStructure) {
       if (stackup.enabled && stackup.hasGroundPlane) {
         const subShape = shapes.find((s) => MATERIALS[s.materialId]?.role === 'substrate' && s.type === 'rect');
@@ -634,10 +650,15 @@ export const Viewport3DModal: React.FC<Viewport3DModalProps> = ({
       const getSpherePt = (it: number, ip: number): { pt: Vec3; g: number; r: number } => {
         const itC = Math.min(nTheta - 1, it);
         const ipC = ((ip % nPhi) + nPhi) % nPhi;
-        const g = gainLinear[itC * nPhi + ipC];
-        // Clean IEEE linear-in-dB dynamic range (24 dB below peak -> 0) — zero polar pinch artifact!
-        const dbNorm = Math.max(0.015, Math.min(1, (10 * Math.log10(Math.max(g, 1e-4)) + 24) / 24));
-        const r = Math.pow(dbNorm, 1.25) * lobeScale;
+        const g = Math.max(0, gainLinear[itC * nPhi + ipC]);
+        // Standard IEEE / Balanis 3D Pattern scaling:
+        // - Linear (|E| = sqrt(g)): shows exact textbook dipole torus nulls & crisp beamwidths!
+        // - Log (dB, 24 dB range): emphasizes deep side-lobes down to -24 dB.
+        const norm =
+          lobeScaleMode === 'linear'
+            ? Math.min(1, Math.sqrt(g))
+            : Math.max(0.0, Math.min(1, (10 * Math.log10(Math.max(g, 1e-4)) + 24) / 24));
+        const r = norm * lobeScale;
         const theta = (itC / (nTheta - 1)) * Math.PI;
         const phi = (ipC / nPhi) * 2 * Math.PI;
         const pt: Vec3 = {
@@ -649,7 +670,7 @@ export const Viewport3DModal: React.FC<Viewport3DModalProps> = ({
           bestR = r;
           peakLobeVec = pt;
         }
-        return { pt, g: dbNorm, r };
+        return { pt, g: norm, r };
       };
 
       for (let it = 0; it < nTheta - 1; it += stepT) {
@@ -804,6 +825,7 @@ export const Viewport3DModal: React.FC<Viewport3DModalProps> = ({
     elevation,
     zoom,
     viewMode,
+    lobeScaleMode,
     showLobe,
     showSurfaceWave,
     showVerticalSlice,
@@ -1014,14 +1036,32 @@ export const Viewport3DModal: React.FC<Viewport3DModalProps> = ({
               {activeRadiation && showLobe && (
                 <div className="px-2.5 py-1.5 rounded bg-slate-900/88 border border-slate-700 text-slate-200 font-mono text-[10px] w-fit">
                   <div className="flex justify-between gap-4 mb-1">
-                    <span>{lang === 'tr' ? '3B Kazanç Lobu (dBi)' : '3D Gain Lobe (dBi)'}</span>
+                    <span>
+                      {lobeScaleMode === 'linear'
+                        ? lang === 'tr'
+                          ? '3B Alan Lobu (Lineer |E|)'
+                          : '3D Field Pattern (Linear |E|)'
+                        : lang === 'tr'
+                        ? '3B Kazanç Lobu (Log dBi)'
+                        : '3D Gain Pattern (Log dBi)'}
+                    </span>
                     <span className="text-amber-400 font-bold">Max {activeRadiation.directivityDbi.toFixed(2)} dBi</span>
                   </div>
                   <div className="w-44 h-2 rounded-sm" style={{ background: colormapGradientCss('turbo', false) }} />
                   <div className="flex justify-between opacity-70 mt-0.5">
-                    <span>{(activeRadiation.directivityDbi - 24).toFixed(0)}</span>
-                    <span>{(activeRadiation.directivityDbi - 12).toFixed(0)}</span>
-                    <span>{activeRadiation.directivityDbi.toFixed(1)}</span>
+                    {lobeScaleMode === 'linear' ? (
+                      <>
+                        <span>0.0 (Null)</span>
+                        <span>0.5</span>
+                        <span>1.0 (Peak)</span>
+                      </>
+                    ) : (
+                      <>
+                        <span>{(activeRadiation.directivityDbi - 24).toFixed(0)} dBi</span>
+                        <span>{(activeRadiation.directivityDbi - 12).toFixed(0)}</span>
+                        <span>{activeRadiation.directivityDbi.toFixed(1)} dBi</span>
+                      </>
+                    )}
                   </div>
                 </div>
               )}
@@ -1112,20 +1152,45 @@ export const Viewport3DModal: React.FC<Viewport3DModalProps> = ({
                 <input type="checkbox" checked={showAxes} onChange={(e) => setShowAxes(e.target.checked)} className="accent-sky-500" />
               </label>
               {showLobe && (
-                <div>
-                  <div className="flex justify-between text-[11px] mb-0.5">
-                    <span>{lang === 'tr' ? 'Lob Şeffaflığı' : 'Lobe Opacity'}</span>
-                    <span className="font-mono">{Math.round(lobeOpacity * 100)}%</span>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px]">{lang === 'tr' ? 'Lob Ölçeği' : 'Pattern Scale'}</span>
+                    <div className="inline-flex rounded border border-slate-700 overflow-hidden text-[10px] font-mono">
+                      <button
+                        type="button"
+                        onClick={() => setLobeScaleMode('linear')}
+                        className={`px-2 py-0.5 cursor-pointer font-semibold ${
+                          lobeScaleMode === 'linear' ? 'bg-indigo-600 text-white' : 'bg-slate-900 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {lang === 'tr' ? 'Lineer |E|' : 'Linear |E|'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLobeScaleMode('db')}
+                        className={`px-2 py-0.5 cursor-pointer font-semibold ${
+                          lobeScaleMode === 'db' ? 'bg-indigo-600 text-white' : 'bg-slate-900 text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        Log (dB)
+                      </button>
+                    </div>
                   </div>
-                  <input
-                    type="range"
-                    min={0.15}
-                    max={0.9}
-                    step={0.05}
-                    value={lobeOpacity}
-                    onChange={(e) => setLobeOpacity(Number(e.target.value))}
-                    className="w-full accent-indigo-500"
-                  />
+                  <div>
+                    <div className="flex justify-between text-[11px] mb-0.5">
+                      <span>{lang === 'tr' ? 'Lob Şeffaflığı' : 'Lobe Opacity'}</span>
+                      <span className="font-mono">{Math.round(lobeOpacity * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.15}
+                      max={0.9}
+                      step={0.05}
+                      value={lobeOpacity}
+                      onChange={(e) => setLobeOpacity(Number(e.target.value))}
+                      className="w-full accent-indigo-500"
+                    />
+                  </div>
                 </div>
               )}
             </div>

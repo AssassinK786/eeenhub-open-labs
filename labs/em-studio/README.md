@@ -7,7 +7,7 @@ Part of **[EEENHUB Open Web Labs](../../README.md)** — developed at the **Depa
 ```bash
 npm install
 npm run dev      # Start local dev server
-npm test         # Run 19 Vitest FDTD/RF & PCB crosstalk benchmarks
+npm test         # Run 20 Vitest 2D/3D FDTD, RF & PCB crosstalk benchmarks
 npm run build    # Typecheck & build static bundle into dist/
 ```
 
@@ -20,7 +20,7 @@ npm run build    # Typecheck & build static bundle into dist/
 - **4 Real-FDTD Interactive Design Labs & 24/24 Preset Anatomy Guides (`v1.3.0`):** Hands-on missions (**5.8 GHz Patch**, **14 GHz Waveguide Cutoff**, **18 GHz Dielectric Lens**, **4.5 GHz PCB Guard Shield**) verified by real FDTD/VNA sweeps, plus per-preset bilingual Anatomy Cards explaining why each antenna/waveguide has its shape and where to place ports & probes (with 4 visual DIY port-placement schematics).
 - **Beginner-Friendly VNA Clarity, Draggable Ports/Probes & Auto-Reset (`v1.3.0`):** Plain-language Power Delivery Bar (`Power Delivered %` vs `Reflected Echo %`), explicit Port-vs-Probe provenance, direct mouse dragging and inline renaming of Ports (`P1`/`P2`) and Probes (`⊕`), and automatic FDTD reset on geometry or frequency-slider edits.
 - **WebGL2 GPU 2D & Web-Worker 3D Maxwell FDTD Engine:** Real-time 2D TMz/TEz Yee-grid solver rendered on hardware **WebGL2 GPU** (with Canvas2D fallback), background Web-Worker 3D volumetric FDTD with live `%` progress, unsplit CPML absorbing boundaries, dielectric/PEC media, and Poynting energy-flux vectors.
-- **24 Curated Labs, 50 Ω VNA & EM 101 Textbook:** Dipoles, Yagi-Uda, Microstrip Patch, Horn, Parabolic Dish, Beam-Steered Phased Arrays, Rectangular Waveguides, Photonic Crystals, Double-Slit Interference, Stub Matching, live 50 Ω VNA ($S_{11}/S_{21}$, VSWR, Smith Chart, polar far-field gain, Touchstone `.s1p`/`.s2p`), 8-chapter bilingual (EN/TR) textbook, 9 synchronized themes, and **19/19 Vitest physics & SI benchmarks**.
+- **24 Curated Labs, 50 Ω VNA & EM 101 Textbook:** Dipoles, Yagi-Uda, Microstrip Patch, Horn, Parabolic Dish, Beam-Steered Phased Arrays, Rectangular Waveguides, Photonic Crystals, Double-Slit Interference, Stub Matching, live 50 Ω VNA ($S_{11}/S_{21}$, VSWR, Smith Chart, polar far-field gain, Touchstone `.s1p`/`.s2p`), 8-chapter bilingual (EN/TR) textbook, 9 synchronized themes, and **20/20 Vitest 2D/3D physics & SI benchmarks**.
 
 <table>
   <tr>

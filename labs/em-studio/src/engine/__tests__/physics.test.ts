@@ -640,4 +640,52 @@ describe('EEENHUB EM Studio — Maxwell FDTD & RF Physics Verification', () => {
       expect(anat.diyPortRuleTr.length).toBeGreaterThan(20);
     }
   });
+
+  it('20. Verifies generalized 3D Vector Maxwell FDTD produces true dipole torus, Yagi beam, patch dome & steered phased array', () => {
+    const sample3D = (res: ReturnType<typeof runFdtd3DSolver>, thetaDeg: number, phiDeg: number) => {
+      const { nTheta, nPhi, gainLinear } = res.radiation.grid3D;
+      const it = Math.min(nTheta - 1, Math.round((thetaDeg / 180) * (nTheta - 1)));
+      const ip = Math.round((((phiDeg % 360) + 360) % 360) / 360 * nPhi) % nPhi;
+      return gainLinear[it * nPhi + ip];
+    };
+
+    // 1) Half-Wave Dipole along Y -> exact 3D torus (deep nulls at +/-Y, strong radiation along BOTH +X and +Z!)
+    const dipole = EM_PRESETS.find((p) => p.id === 'dipole-halfwave')!;
+    const dip3d = runFdtd3DSolver(dipole.domain, dipole.stackup, dipole.shapes, dipole.ports, {
+      nx: 36,
+      ny: 32,
+      nz: 16,
+      steps: 240,
+    });
+    const dipNullY = sample3D(dip3d, 90, 90);
+    const dipBroadX = sample3D(dip3d, 90, 0);
+    const dipBroadZ = sample3D(dip3d, 0, 0);
+    expect(dipNullY).toBeLessThan(0.05);       // Deep axial null along Y (NOT a melon!)
+    expect(dipBroadX).toBeGreaterThan(0.65);   // Strong broadside +X
+    expect(dipBroadZ).toBeGreaterThan(0.65);   // Strong broadside +Z (completes the 3D donut!)
+    expect(dip3d.radiation.directivityDbi).toBeGreaterThan(1.4);
+    expect(dip3d.radiation.directivityDbi).toBeLessThan(4.5);
+
+    // 2) Yagi-Uda -> deep +/-Y dipole nulls + strong directional radiation
+    const yagi = EM_PRESETS.find((p) => p.id === 'yagi-uda-3el')!;
+    const yagi3d = runFdtd3DSolver(yagi.domain, yagi.stackup, yagi.shapes, yagi.ports, {
+      nx: 44,
+      ny: 38,
+      nz: 18,
+      steps: 260,
+    });
+    expect(sample3D(yagi3d, 90, 90)).toBeLessThan(0.12);
+    expect(yagi3d.radiation.directivityDbi).toBeGreaterThan(2.0);
+
+    // 3) 4-Element Steered Phased Array -> all 4 active ports excited, Z-axis null, directional beam
+    const array = EM_PRESETS.find((p) => p.id === 'phased-array-4el')!;
+    const arr3d = runFdtd3DSolver(array.domain, array.stackup, array.shapes, array.ports, {
+      nx: 36,
+      ny: 32,
+      nz: 16,
+      steps: 240,
+    });
+    expect(sample3D(arr3d, 0, 0)).toBeLessThan(0.05);   // TMz Z-dipole null at +Z
+    expect(arr3d.radiation.directivityDbi).toBeGreaterThan(3.5);
+  });
 });

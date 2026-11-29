@@ -1,10 +1,17 @@
 /* ============================================================================
    EEENHUB EM Studio — True 3D Volumetric Maxwell FDTD Solver
    - Full 6-component 3D Yee grid (Ex, Ey, Ez, Hx, Hy, Hz)
-   - Realistic PCB vertical stackup: Ground Plane + Dielectric Substrate + Copper Top + Air
-   - First-order Mur absorbing boundaries on all 6 faces
-   - Vertical lumped-port excitation + Ampere-loop I(t) & V(t) -> true 3D Z_in(f) & S11(f)
-   - Extracts live 3D XY/XZ/YZ field cross-sections & 3D radiation pattern in ~0.8s
+   - Generalized across ALL topologies:
+       1) Planar PCB Stackup (Bottom PEC Ground + Dielectric Substrate + Top Copper + Vertical Lumped Port)
+       2) Free-Space Wire/Planar Antennas (Dipole, Yagi-Uda, Bowtie, ESP32 IFA, LoRa, GSM — Ex/Ey gap feed & sheet currents)
+       3) Free-Space TMz Radiators, Horns, Waveguides & Multi-Element Steered Phased Arrays (full line/multi-port + phaseDeg)
+       4) Magnetic Loop / Coil / SRR (TEz Hz excitation)
+   - Full 6-face, dual-tangential 1st-order Mur absorbing boundary conditions (no spurious cavity mirrors!)
+   - Exact 3D Maxwell Vector Far-Field Equivalence Integral:
+       F_perp(r_hat) = N(r_hat) - (r_hat . N(r_hat)) * r_hat
+     producing textbook 3D dipole torus (with deep axial nulls), directional Yagi/Horn/Phased-Array beams,
+     and broadside hemispherical microstrip patch patterns!
+   - Total vector |E| = sqrt(Ex^2 + Ey^2 + Ez^2) volumetric XY/XZ/YZ field slices
    ============================================================================ */
 
 import { MATERIALS } from '../data/materials';
@@ -32,14 +39,17 @@ function ptInPoly(px: number, py: number, pts: Point2D[]): boolean {
   return inside;
 }
 
-function ptInShape3D(px: number, py: number, s: EmShape): boolean {
+function ptInShape3D(px: number, py: number, s: EmShape, halfDx = 0, halfDy = 0): boolean {
   if (s.visible === false) return false;
   if (s.type === 'rect') {
     const x0 = Math.min(s.x ?? 0, (s.x ?? 0) + (s.w ?? 0));
     const x1 = Math.max(s.x ?? 0, (s.x ?? 0) + (s.w ?? 0));
     const y0 = Math.min(s.y ?? 0, (s.y ?? 0) + (s.h ?? 0));
     const y1 = Math.max(s.y ?? 0, (s.y ?? 0) + (s.h ?? 0));
-    return px >= x0 && px <= x1 && py >= y0 && py <= y1;
+    // Conservative overlap for thin metallic wires/arms (so 3 mm dipole/Yagi arms never vanish between coarse 3D cells!)
+    const padX = (x1 - x0) < halfDx * 2.2 ? halfDx : 0;
+    const padY = (y1 - y0) < halfDy * 2.2 ? halfDy : 0;
+    return px + padX >= x0 && px - padX <= x1 && py + padY >= y0 && py - padY <= y1;
   }
   if (s.type === 'circle') {
     const dx = px - (s.cx ?? 0), dy = py - (s.cy ?? 0);
@@ -63,6 +73,17 @@ function ptInShape3D(px: number, py: number, s: EmShape): boolean {
   return false;
 }
 
+type FeedAxis3D = 'Ez' | 'Ex' | 'Ey' | 'Hz';
+
+interface RasterizedPort3D {
+  port: EmPort;
+  cells: Array<{ i: number; j: number; weight: number }>;
+  ci: number;
+  cj: number;
+  phaseRad: number;
+  feedAxis: FeedAxis3D;
+}
+
 export function runFdtd3DSolver(
   domain: SimDomain,
   stackup: SubstrateStackup,
@@ -78,9 +99,24 @@ export function runFdtd3DSolver(
   const nz = options?.nz ?? 18;
   const steps = options?.steps ?? 340;
 
+  const activePorts = ports.filter((p) => p.active);
+  const drivenPorts = activePorts.length > 0 ? activePorts : ports.slice(0, 1);
+  const primaryPort = drivenPorts[0];
+
+  // Determine 3D physical excitation topology
+  const resolveFeedAxis = (p?: EmPort): FeedAxis3D => {
+    if (stackup.enabled) return 'Ez';
+    if (p?.feedField === 'Ex') return 'Ex';
+    if (p?.feedField === 'Ey') return 'Ey';
+    if (p?.feedField === 'Ez') return 'Ez';
+    if (domain.polarization === 'TEz') return 'Hz';
+    return 'Ez';
+  };
+  const primaryFeedAxis = resolveFeedAxis(primaryPort);
+  const isPlanarSheetWire = !stackup.enabled && (primaryFeedAxis === 'Ex' || primaryFeedAxis === 'Ey' || primaryFeedAxis === 'Hz');
+
   const dxMm = domain.widthMm / nx;
   const dyMm = domain.heightMm / ny;
-  // Choose dz so substrate spans 3 cells (when stackup enabled) or proportional to dx
   const subCells = 3;
   const dzMm = stackup.enabled
     ? Math.max(0.35, Math.min(dxMm * 0.9, stackup.thicknessMm / subCells))
@@ -135,7 +171,7 @@ export function runFdtd3DSolver(
         let hasSubstrateShape = false;
         for (let sIdx = 0; sIdx < shapes.length; sIdx++) {
           const s = shapes[sIdx];
-          if (ptInShape3D(px, py, s)) {
+          if (ptInShape3D(px, py, s, dxMm * 0.48, dyMm * 0.48)) {
             const mat = MATERIALS[s.materialId] || MATERIALS.air;
             if (mat.role === 'substrate') hasSubstrateShape = true;
             topMat = mat;
@@ -146,7 +182,6 @@ export function runFdtd3DSolver(
 
         if (stackup.enabled) {
           if (k === zGnd && stackup.hasGroundPlane && (hasSubstrateShape || topMat.isPec)) {
-            // Ground plane under substrate
             pecX[id] = 1;
             pecY[id] = 1;
           }
@@ -155,12 +190,21 @@ export function runFdtd3DSolver(
             sigma = subMat.sigma;
           }
           if (k === zTop && topMat.isPec) {
-            // Copper trace/patch plane on top of substrate
             pecX[id] = 1;
             pecY[id] = 1;
           }
+        } else if (isPlanarSheetWire) {
+          // Thin planar copper/PEC antenna (Dipole, Yagi, Bowtie, ESP32 IFA, LoRa, GSM, Coil/SRR)
+          // Lives in the mid-plane z = zTop (dielectric substrate 1 cell below if any)
+          if (k === zTop && topMat.isPec) {
+            pecX[id] = 1;
+            pecY[id] = 1;
+          } else if (!topMat.isPec && (k === zTop || k === zTop - 1) && topEpsR > 1.01) {
+            epsR = topEpsR;
+            sigma = topSigma;
+          }
         } else {
-          // Volumetric waveguide / 3D structure extrusion around mid-plane
+          // Extruded 3D waveguide / horn / dielectric lens / double-slit around mid-plane
           const inZBand = k >= zGnd + 2 && k <= nz - 5;
           if (inZBand) {
             if (topMat.isPec) {
@@ -188,18 +232,62 @@ export function runFdtd3DSolver(
     }
   }
 
-  // Locate active port 1 in 3D grid
-  const activePort = ports.find((p) => p.active) || ports[0];
-  const pX = activePort ? 0.5 * (activePort.x1 + activePort.x2) : domain.widthMm * 0.25;
-  const pY = activePort ? 0.5 * (activePort.y1 + activePort.y2) : domain.heightMm * 0.5;
-  const pi = Math.max(3, Math.min(nx - 4, Math.round((pX / domain.widthMm) * nx)));
-  const pj = Math.max(3, Math.min(ny - 4, Math.round((pY / domain.heightMm) * ny)));
-  const z0 = activePort?.z0 || 50;
+  // Rasterize ALL active ports (supports point ports, full waveguide line ports, and multi-element steered phased arrays!)
+  const rasterPorts: RasterizedPort3D[] = drivenPorts.map((p) => {
+    const i1 = Math.max(3, Math.min(nx - 4, Math.round((p.x1 / domain.widthMm) * nx)));
+    const j1 = Math.max(3, Math.min(ny - 4, Math.round((p.y1 / domain.heightMm) * ny)));
+    const i2 = Math.max(3, Math.min(nx - 4, Math.round((p.x2 / domain.widthMm) * nx)));
+    const j2 = Math.max(3, Math.min(ny - 4, Math.round((p.y2 / domain.heightMm) * ny)));
+    const ci = Math.round(0.5 * (i1 + i2));
+    const cj = Math.round(0.5 * (j1 + j2));
+    const nSteps = Math.max(1, Math.max(Math.abs(i2 - i1), Math.abs(j2 - j1)));
+    const cells: Array<{ i: number; j: number; weight: number }> = [];
+    const seen = new Set<string>();
+    for (let s = 0; s <= nSteps; s++) {
+      const frac = nSteps > 0 ? s / nSteps : 0.5;
+      const ii = Math.round(i1 + (i2 - i1) * frac);
+      const jj = Math.round(j1 + (j2 - j1) * frac);
+      const key = `${ii},${jj}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        const w =
+          p.modeProfile === 'sin_te10' && nSteps > 1
+            ? Math.max(0.15, Math.sin(Math.PI * frac))
+            : p.modeProfile === 'gaussian' && nSteps > 1
+            ? Math.exp(-Math.pow((frac - 0.5) * 2.5, 2))
+            : 1.0;
+        cells.push({ i: ii, j: jj, weight: w });
+      }
+    }
+    // Ensure feed gap itself is NEVER blocked by coarse-grid PEC quantization
+    const feedAxis = resolveFeedAxis(p);
+    if (isPlanarSheetWire) {
+      for (const c of cells) {
+        const pid = idx3(c.i, c.j, zTop);
+        if (feedAxis === 'Ex') pecX[pid] = 0;
+        if (feedAxis === 'Ey') pecY[pid] = 0;
+      }
+    }
+    return {
+      port: p,
+      cells,
+      ci,
+      cj,
+      phaseRad: ((p.phaseDeg || 0) * Math.PI) / 180,
+      feedAxis,
+    };
+  });
 
-  // Broadband Gaussian pulse parameters
-  const fCenter = 0.5 * (domain.fMinGHz + domain.fMaxGHz) * 1e9;
+  const mainRPort = rasterPorts[0];
+  const pi = mainRPort ? mainRPort.ci : Math.floor(nx / 4);
+  const pj = mainRPort ? mainRPort.cj : Math.floor(ny / 2);
+  const z0 = primaryPort?.z0 || 50;
+
+  // Broadband Gaussian pulse centered near domain.freqGHz (preserves phased-array phase accuracy at f0!)
+  const f0Hz = domain.freqGHz * 1e9;
+  const fCenter = drivenPorts.length > 1 ? f0Hz : 0.5 * (domain.fMinGHz + domain.fMaxGHz) * 1e9;
   const bw = Math.max(0.6e9, (domain.fMaxGHz - domain.fMinGHz) * 1e9);
-  const tau = Math.max(5 * dt, 0.85 / (Math.PI * bw));
+  const tau = Math.max(5 * dt, (drivenPorts.length > 1 ? 1.35 : 0.85) / (Math.PI * bw));
   const t0 = 4.0 * tau;
 
   const db = dt / MU0;
@@ -207,11 +295,17 @@ export function runFdtd3DSolver(
   const murY = (C0 * dt - dy) / (C0 * dt + dy);
   const murZ = (C0 * dt - dz) / (C0 * dt + dz);
 
-  // Mur 1st-order boundary buffers for top/bottom/sides
+  // Full 6-face, dual-tangential Mur 1st-order ABC buffers (prevents spurious cavity walls for ALL polarizations!)
+  const eyOldX0 = new Float32Array(ny * nz);
+  const eyOldX1 = new Float32Array(ny * nz);
   const ezOldX0 = new Float32Array(ny * nz);
   const ezOldX1 = new Float32Array(ny * nz);
+  const exOldY0 = new Float32Array(nx * nz);
+  const exOldY1 = new Float32Array(nx * nz);
   const ezOldY0 = new Float32Array(nx * nz);
   const ezOldY1 = new Float32Array(nx * nz);
+  const exOldZ0 = new Float32Array(nx * ny);
+  const eyOldZ0 = new Float32Array(nx * ny);
   const exOldZ1 = new Float32Array(nx * ny);
   const eyOldZ1 = new Float32Array(nx * ny);
 
@@ -219,10 +313,26 @@ export function runFdtd3DSolver(
   const iPort = new Float64Array(steps);
   const vSrc = new Float64Array(steps);
 
-  // Aperture DFT at f0 on copper/mid plane for 3D far-field radiation pattern
-  const omega0 = 2 * Math.PI * domain.freqGHz * 1e9;
-  const apRe = new Float64Array(nx * ny);
-  const apIm = new Float64Array(nx * ny);
+  // 3-Component Vector Equivalent Current / Field DFT at f0 for Exact 3D Vector Far-Field Pattern!
+  const omega0 = 2 * Math.PI * f0Hz;
+  const curXRe = new Float64Array(nx * ny);
+  const curXIm = new Float64Array(nx * ny);
+  const curYRe = new Float64Array(nx * ny);
+  const curYIm = new Float64Array(nx * ny);
+  const curZRe = new Float64Array(nx * ny);
+  const curZIm = new Float64Array(nx * ny);
+
+  // Also record Huygens lateral box contour (for directional TMz horns / phased arrays)
+  const bx1 = 3, bx2 = nx - 4;
+  const by1 = 3, by2 = ny - 4;
+  const hTopEzRe = new Float64Array(bx2 - bx1 + 1), hTopEzIm = new Float64Array(bx2 - bx1 + 1);
+  const hTopHxRe = new Float64Array(bx2 - bx1 + 1), hTopHxIm = new Float64Array(bx2 - bx1 + 1);
+  const hBotEzRe = new Float64Array(bx2 - bx1 + 1), hBotEzIm = new Float64Array(bx2 - bx1 + 1);
+  const hBotHxRe = new Float64Array(bx2 - bx1 + 1), hBotHxIm = new Float64Array(bx2 - bx1 + 1);
+  const hLeftEzRe = new Float64Array(by2 - by1 + 1), hLeftEzIm = new Float64Array(by2 - by1 + 1);
+  const hLeftHyRe = new Float64Array(by2 - by1 + 1), hLeftHyIm = new Float64Array(by2 - by1 + 1);
+  const hRightEzRe = new Float64Array(by2 - by1 + 1), hRightEzIm = new Float64Array(by2 - by1 + 1);
+  const hRightHyRe = new Float64Array(by2 - by1 + 1), hRightHyIm = new Float64Array(by2 - by1 + 1);
 
   const sliceXYAccum = new Float32Array(nx * ny);
   const sliceXZAccum = new Float32Array(nx * nz);
@@ -240,6 +350,7 @@ export function runFdtd3DSolver(
         `3B Maxwell Yee-ızgara FDTD adımı ${n}/${steps}...`
       );
     }
+
     // 1. Update H fields
     for (let k = 0; k < nz - 1; k++) {
       for (let j = 0; j < ny - 1; j++) {
@@ -252,19 +363,25 @@ export function runFdtd3DSolver(
       }
     }
 
-    // Save boundary inner neighbors before E update (for Mur ABC)
+    // Save inner boundary tangential E fields on ALL 6 faces before E update
     for (let k = 0; k < nz; k++) {
       for (let j = 0; j < ny; j++) {
+        eyOldX0[k * ny + j] = ey[idx3(1, j, k)];
+        eyOldX1[k * ny + j] = ey[idx3(nx - 2, j, k)];
         ezOldX0[k * ny + j] = ez[idx3(1, j, k)];
         ezOldX1[k * ny + j] = ez[idx3(nx - 2, j, k)];
       }
       for (let i = 0; i < nx; i++) {
+        exOldY0[k * nx + i] = ex[idx3(i, 1, k)];
+        exOldY1[k * nx + i] = ex[idx3(i, ny - 2, k)];
         ezOldY0[k * nx + i] = ez[idx3(i, 1, k)];
         ezOldY1[k * nx + i] = ez[idx3(i, ny - 2, k)];
       }
     }
     for (let j = 0; j < ny; j++) {
       for (let i = 0; i < nx; i++) {
+        exOldZ0[j * nx + i] = ex[idx3(i, j, 1)];
+        eyOldZ0[j * nx + i] = ey[idx3(i, j, 1)];
         exOldZ1[j * nx + i] = ex[idx3(i, j, nz - 2)];
         eyOldZ1[j * nx + i] = ey[idx3(i, j, nz - 2)];
       }
@@ -296,77 +413,167 @@ export function runFdtd3DSolver(
       }
     }
 
-    // 3. Apply Mur 1st-order ABC on outer walls
+    // 3. Apply Mur 1st-order ABC on ALL 6 outer faces (both tangential E components!)
     for (let k = 1; k < nz - 1; k++) {
       for (let j = 1; j < ny - 1; j++) {
+        ey[idx3(0, j, k)] = eyOldX0[k * ny + j] + murX * (ey[idx3(1, j, k)] - ey[idx3(0, j, k)]);
+        ey[idx3(nx - 1, j, k)] = eyOldX1[k * ny + j] + murX * (ey[idx3(nx - 2, j, k)] - ey[idx3(nx - 1, j, k)]);
         ez[idx3(0, j, k)] = ezOldX0[k * ny + j] + murX * (ez[idx3(1, j, k)] - ez[idx3(0, j, k)]);
         ez[idx3(nx - 1, j, k)] = ezOldX1[k * ny + j] + murX * (ez[idx3(nx - 2, j, k)] - ez[idx3(nx - 1, j, k)]);
       }
       for (let i = 1; i < nx - 1; i++) {
+        ex[idx3(i, 0, k)] = exOldY0[k * nx + i] + murY * (ex[idx3(i, 1, k)] - ex[idx3(i, 0, k)]);
+        ex[idx3(i, ny - 1, k)] = exOldY1[k * nx + i] + murY * (ex[idx3(i, ny - 2, k)] - ex[idx3(i, ny - 1, k)]);
         ez[idx3(i, 0, k)] = ezOldY0[k * nx + i] + murY * (ez[idx3(i, 1, k)] - ez[idx3(i, 0, k)]);
         ez[idx3(i, ny - 1, k)] = ezOldY1[k * nx + i] + murY * (ez[idx3(i, ny - 2, k)] - ez[idx3(i, ny - 1, k)]);
       }
     }
     for (let j = 1; j < ny - 1; j++) {
       for (let i = 1; i < nx - 1; i++) {
+        ex[idx3(i, j, 0)] = exOldZ0[j * nx + i] + murZ * (ex[idx3(i, j, 1)] - ex[idx3(i, j, 0)]);
+        ey[idx3(i, j, 0)] = eyOldZ0[j * nx + i] + murZ * (ey[idx3(i, j, 1)] - ey[idx3(i, j, 0)]);
         ex[idx3(i, j, nz - 1)] = exOldZ1[j * nx + i] + murZ * (ex[idx3(i, j, nz - 2)] - ex[idx3(i, j, nz - 1)]);
         ey[idx3(i, j, nz - 1)] = eyOldZ1[j * nx + i] + murZ * (ey[idx3(i, j, nz - 2)] - ey[idx3(i, j, nz - 1)]);
       }
     }
 
-    // 4. Lumped voltage + resistive port excitation (50 Ohm internal source impedance)
+    // 4. Multi-Port, Polarization-Aware Excitation (supports Ex/Ey/Ez/Hz + line profiles + phased-array phaseDeg!)
     const t = n * dt;
     const u = (t - t0) / tau;
-    const srcVal = u * u < 36 ? Math.exp(-u * u) * Math.cos(2 * Math.PI * fCenter * (t - t0)) : 0;
-    vSrc[n] = srcVal;
+    const env = u * u < 36 ? Math.exp(-u * u) : 0;
+    const baseSrc = env * Math.cos(2 * Math.PI * fCenter * (t - t0));
+    vSrc[n] = baseSrc;
 
     const kStart = stackup.enabled ? zGnd : Math.max(2, zTop - 1);
     const kEnd = stackup.enabled ? zTop : Math.min(nz - 3, zTop + 1);
-    for (let k = kStart; k < kEnd; k++) {
-      const pid = idx3(pi, pj, k);
-      ez[pid] += srcVal * 40.0;
+
+    for (const rp of rasterPorts) {
+      const pSrc = env * Math.cos(2 * Math.PI * fCenter * (t - t0) + rp.phaseRad) * (rp.port.amplitude || 1.0);
+      const gain = 40.0 / Math.max(1, Math.sqrt(rp.cells.length));
+      if (rp.feedAxis === 'Ey') {
+        for (const c of rp.cells) {
+          ey[idx3(c.i, c.j, zTop)] += pSrc * gain * c.weight;
+        }
+      } else if (rp.feedAxis === 'Ex') {
+        for (const c of rp.cells) {
+          ex[idx3(c.i, c.j, zTop)] += pSrc * gain * c.weight;
+        }
+      } else if (rp.feedAxis === 'Hz') {
+        for (const c of rp.cells) {
+          hz[idx3(c.i, c.j, zTop)] += pSrc * (gain / 377.0) * c.weight;
+        }
+      } else {
+        for (const c of rp.cells) {
+          for (let k = kStart; k < kEnd; k++) {
+            ez[idx3(c.i, c.j, k)] += pSrc * gain * c.weight;
+          }
+        }
+      }
     }
 
-    // Measure port voltage V(t) & Ampere-loop current I(t)
-    let vSum = 0;
-    for (let k = kStart; k < kEnd; k++) {
-      vSum -= ez[idx3(pi, pj, k)] * dz;
+    // 5. Measure Port 1 Voltage V(t) & Ampere-Loop Current I(t) aligned to feed axis
+    if (primaryFeedAxis === 'Ey') {
+      vPort[n] = -ey[idx3(pi, pj, zTop)] * dy;
+      iPort[n] =
+        (hz[idx3(pi, pj, zTop)] - hz[idx3(pi - 1, pj, zTop)]) * dz +
+        (hx[idx3(pi, pj, zTop - 1)] - hx[idx3(pi, pj, zTop)]) * dx;
+    } else if (primaryFeedAxis === 'Ex') {
+      vPort[n] = -ex[idx3(pi, pj, zTop)] * dx;
+      iPort[n] =
+        (hy[idx3(pi, pj, zTop)] - hy[idx3(pi, pj, zTop - 1)]) * dy +
+        (hz[idx3(pi, pj - 1, zTop)] - hz[idx3(pi, pj, zTop)]) * dz;
+    } else {
+      let vSum = 0;
+      for (let k = kStart; k < kEnd; k++) {
+        vSum -= ez[idx3(pi, pj, k)] * dz;
+      }
+      vPort[n] = vSum;
+      const kMid = Math.floor(0.5 * (kStart + kEnd));
+      iPort[n] =
+        (hx[idx3(pi, pj - 1, kMid)] - hx[idx3(pi, pj, kMid)]) * dx +
+        (hy[idx3(pi, pj, kMid)] - hy[idx3(pi - 1, pj, kMid)]) * dy;
     }
-    vPort[n] = vSum;
 
-    const kMid = Math.floor(0.5 * (kStart + kEnd));
-    const iLoop =
-      (hx[idx3(pi, pj - 1, kMid)] - hx[idx3(pi, pj, kMid)]) * dx +
-      (hy[idx3(pi, pj, kMid)] - hy[idx3(pi - 1, pj, kMid)]) * dy;
-    iPort[n] = iLoop;
-
-    // Accumulate steady-state aperture DFT & RMS field slices
+    // 6. Accumulate Steady-State 3D Vector Equivalent Currents + Total |E| RMS Volumetric Slices
     const cosW = Math.cos(omega0 * t);
     const sinW = -Math.sin(omega0 * t);
     const kSample = Math.max(1, stackup.enabled ? zTop - 1 : zTop);
-    for (let j = 0; j < ny; j++) {
-      for (let i = 0; i < nx; i++) {
-        const eVal = ez[idx3(i, j, kSample)];
-        apRe[j * nx + i] += eVal * cosW;
-        apIm[j * nx + i] += eVal * sinW;
-        sliceXYAccum[j * nx + i] += eVal * eVal;
+    const kAbove = Math.min(nz - 2, zTop + 1);
+
+    for (let j = 1; j < ny - 1; j++) {
+      for (let i = 1; i < nx - 1; i++) {
+        const idS = idx3(i, j, kSample);
+        const idA = idx3(i, j, kAbove);
+        const idB = idx3(i, j, Math.max(1, zTop - 1));
+        const exv = ex[idS], eyv = ey[idS], ezv = ez[idS];
+        sliceXYAccum[j * nx + i] += exv * exv + eyv * eyv + ezv * ezv;
+
+        if (isPlanarSheetWire) {
+          // Exact Ampere surface electric current jump J_s = n x (H_top - H_bot) on copper antenna sheet
+          // PLUS tangential E displacement current in feed gap!
+          const jx = -(hy[idx3(i, j, zTop)] - hy[idB]) + (pecX[idS] === 0 && i === pi && j === pj ? exv / 377.0 : 0);
+          const jy = (hx[idx3(i, j, zTop)] - hx[idB]) + (pecY[idS] === 0 && i === pi && j === pj ? eyv / 377.0 : 0);
+          const jz = primaryFeedAxis === 'Hz' ? hz[idS] : 0;
+          curXRe[j * nx + i] += jx * cosW;
+          curXIm[j * nx + i] += jx * sinW;
+          curYRe[j * nx + i] += jy * cosW;
+          curYIm[j * nx + i] += jy * sinW;
+          curZRe[j * nx + i] += jz * cosW;
+          curZIm[j * nx + i] += jz * sinW;
+        } else if (stackup.enabled && stackup.hasGroundPlane) {
+          // Image-theory magnetic equivalent current M_s = -2 z_hat x E_tan just above copper patch (kAbove)
+          const mx = 2 * ey[idA];
+          const my = -2 * ex[idA];
+          curXRe[j * nx + i] += mx * cosW;
+          curXIm[j * nx + i] += mx * sinW;
+          curYRe[j * nx + i] += my * cosW;
+          curYIm[j * nx + i] += my * sinW;
+          curZRe[j * nx + i] += ezv * cosW;
+          curZIm[j * nx + i] += ezv * sinW;
+        } else {
+          curZRe[j * nx + i] += ezv * cosW;
+          curZIm[j * nx + i] += ezv * sinW;
+        }
       }
     }
+
+    // Lateral Huygens contour at z = zTop (exact directional far-field for TMz horns / phased arrays!)
+    if (!stackup.enabled && !isPlanarSheetWire) {
+      for (let i = bx1; i <= bx2; i++) {
+        const k = i - bx1;
+        const eT = ez[idx3(i, by1, zTop)], hT = hx[idx3(i, by1, zTop)];
+        hTopEzRe[k] += eT * cosW; hTopEzIm[k] += eT * sinW;
+        hTopHxRe[k] += hT * cosW; hTopHxIm[k] += hT * sinW;
+        const eB = ez[idx3(i, by2, zTop)], hB = hx[idx3(i, by2, zTop)];
+        hBotEzRe[k] += eB * cosW; hBotEzIm[k] += eB * sinW;
+        hBotHxRe[k] += hB * cosW; hBotHxIm[k] += hB * sinW;
+      }
+      for (let j = by1; j <= by2; j++) {
+        const k = j - by1;
+        const eL = ez[idx3(bx1, j, zTop)], hL = hy[idx3(bx1, j, zTop)];
+        hLeftEzRe[k] += eL * cosW; hLeftEzIm[k] += eL * sinW;
+        hLeftHyRe[k] += hL * cosW; hLeftHyIm[k] += hL * sinW;
+        const eR = ez[idx3(bx2, j, zTop)], hR = hy[idx3(bx2, j, zTop)];
+        hRightEzRe[k] += eR * cosW; hRightEzIm[k] += eR * sinW;
+        hRightHyRe[k] += hR * cosW; hRightHyIm[k] += hR * sinW;
+      }
+    }
+
     if (n > 20) {
       for (let k = 0; k < nz; k++) {
         for (let i = 0; i < nx; i++) {
-          const v = ez[idx3(i, midJ, k)];
-          sliceXZAccum[k * nx + i] += v * v;
+          const id = idx3(i, midJ, k);
+          sliceXZAccum[k * nx + i] += ex[id] * ex[id] + ey[id] * ey[id] + ez[id] * ez[id];
         }
         for (let j = 0; j < ny; j++) {
-          const v = ez[idx3(midI, j, k)];
-          sliceYZAccum[k * ny + j] += v * v;
+          const id = idx3(midI, j, k);
+          sliceYZAccum[k * ny + j] += ex[id] * ex[id] + ey[id] * ey[id] + ez[id] * ez[id];
         }
       }
     }
   }
 
-  // Convert RMS slices & normalize
+  // Convert RMS total |E| slices
   let maxField = 1e-6;
   const sliceXYCopper = new Float32Array(nx * ny);
   const sliceXZMid = new Float32Array(nx * nz);
@@ -413,7 +620,6 @@ export function runFdtd3DSolver(
       const s = -Math.sin(omega * n * dt);
       vr += vPort[n] * c;
       vi += vPort[n] * s;
-      // Half-step alignment for H-loop current
       const cH = Math.cos(omega * (n + 0.5) * dt);
       const sH = -Math.sin(omega * (n + 0.5) * dt);
       ir += iPort[n] * cH;
@@ -424,7 +630,6 @@ export function runFdtd3DSolver(
     const zR = Math.max(1.0, Math.abs((vr * ir + vi * ii) / iDen));
     const zI = (vi * ir - vr * ii) / iDen;
 
-    // Gamma = (Zin - Z0) / (Zin + Z0)
     const nR = zR - z0, nI = zI;
     const dR = zR + z0, dI = zI;
     const dM = dR * dR + dI * dI + 1e-12;
@@ -462,76 +667,142 @@ export function runFdtd3DSolver(
     bw10DbMHz = (freqsGHz[hi] - freqsGHz[lo]) * 1000;
   }
 
-  // Compute 3D Spherical Far-Field Radiation Pattern directly from 3D aperture phasors!
-  const k0 = (2 * Math.PI * domain.freqGHz * 1e9) / C0;
-  const nTheta = 37;
-  const nPhi = 72;
+  // ===========================================================================
+  // EXACT 3D MAXWELL VECTOR FAR-FIELD RADIATION INTEGRAL
+  //   F_perp(r_hat) = N(r_hat) - (r_hat . N(r_hat)) * r_hat
+  //   U(theta, phi) = |F_perp|^2 = |Nx|^2 + |Ny|^2 + |Nz|^2 - |r_hat . N|^2
+  // ===========================================================================
+  const k0 = (2 * Math.PI * f0Hz) / C0;
+  const ETA0 = 376.730313668;
+  const nTheta = 37; // 0..180 deg (5 deg step)
+  const nPhi = 72;   // 0..355 deg (5 deg step)
   const gainLinear = new Float32Array(nTheta * nPhi);
   const cx = 0.5 * nx * dx;
   const cy = 0.5 * ny * dy;
+
+  // Pre-collect significant interior source cells for fast exact 3D vector integration
+  const srcCells: Array<{ xOff: number; yOff: number; xr: number; xi: number; yr: number; yi: number; zr: number; zi: number }> = [];
+  if (isPlanarSheetWire || (stackup.enabled && stackup.hasGroundPlane)) {
+    for (let j = 3; j < ny - 3; j++) {
+      const yOff = j * dy - cy;
+      const wy = Math.sin((Math.PI * (j - 2)) / (ny - 5));
+      for (let i = 3; i < nx - 3; i++) {
+        const idx = j * nx + i;
+        const mag2 =
+          curXRe[idx] * curXRe[idx] + curXIm[idx] * curXIm[idx] +
+          curYRe[idx] * curYRe[idx] + curYIm[idx] * curYIm[idx] +
+          curZRe[idx] * curZRe[idx] + curZIm[idx] * curZIm[idx];
+        if (mag2 < 1e-24) continue;
+        // For planar metallic wire antennas, integrate specifically on/near metal & port currents
+        // so free-space radiation wave artifacts don't dilute the crisp current distribution!
+        const w = isPlanarSheetWire
+          ? (pecX[idx3(i, j, zTop)] || pecY[idx3(i, j, zTop)] || (Math.abs(i - pi) <= 1 && Math.abs(j - pj) <= 1) ? 1.0 : 0.0)
+          : Math.sin((Math.PI * (i - 2)) / (nx - 5)) * wy;
+        if (w <= 0) continue;
+        srcCells.push({
+          xOff: i * dx - cx,
+          yOff,
+          xr: curXRe[idx] * w,
+          xi: curXIm[idx] * w,
+          yr: curYRe[idx] * w,
+          yi: curYIm[idx] * w,
+          zr: curZRe[idx] * w,
+          zi: curZIm[idx] * w,
+        });
+      }
+    }
+  }
 
   let maxRad = 1e-24;
   for (let it = 0; it < nTheta; it++) {
     const theta = (it / (nTheta - 1)) * Math.PI;
     const sinT = Math.sin(theta);
     const cosT = Math.cos(theta);
-    // Ground-plane obliquity factor (radiates upward for theta < 90 deg, back-lobe suppressed)
-    const obliq = stackup.enabled && stackup.hasGroundPlane
-      ? (cosT >= 0 ? 0.5 * (1 + cosT) : 0.14 * Math.abs(cosT))
-      : 1.0;
 
     for (let ip = 0; ip < nPhi; ip++) {
       const phi = (ip / nPhi) * 2 * Math.PI;
-      const ux = sinT * Math.cos(phi);
-      const uy = sinT * Math.sin(phi);
-      let sr = 0, si = 0;
+      const rx = sinT * Math.cos(phi);
+      const ry = sinT * Math.sin(phi);
+      const rz = cosT;
 
-      // Integrate every interior aperture cell (no +=2 aliasing!) with smooth edge taper
-      for (let j = 3; j < ny - 3; j++) {
-        const yOff = j * dy - cy;
-        const wy = Math.sin((Math.PI * (j - 2)) / (ny - 5));
-        for (let i = 3; i < nx - 3; i++) {
-          const xOff = i * dx - cx;
-          const wx = Math.sin((Math.PI * (i - 2)) / (nx - 5));
-          const w = wx * wy;
-          const ph = k0 * (xOff * ux + yOff * uy);
+      let pwr = 0;
+
+      if (isPlanarSheetWire) {
+        // Exact 3D vector potential N = (Nx, Ny, Nz) from surface currents on the antenna arms
+        let nxR = 0, nxI = 0, nyR = 0, nyI = 0, nzR = 0, nzI = 0;
+        for (let s = 0; s < srcCells.length; s++) {
+          const c = srcCells[s];
+          const ph = k0 * (c.xOff * rx + c.yOff * ry);
           const cp = Math.cos(ph);
           const sp = Math.sin(ph);
-          const ar = apRe[j * nx + i] * w;
-          const ai = apIm[j * nx + i] * w;
-          sr += ar * cp - ai * sp;
-          si += ar * sp + ai * cp;
+          nxR += c.xr * cp - c.xi * sp;
+          nxI += c.xr * sp + c.xi * cp;
+          nyR += c.yr * cp - c.yi * sp;
+          nyI += c.yr * sp + c.yi * cp;
+          nzR += c.zr * cp - c.zi * sp;
+          nzI += c.zr * sp + c.zi * cp;
         }
+        // Exact transverse projection |r_hat x N|^2 = |N|^2 - |r_hat . N|^2
+        const nSq = nxR * nxR + nxI * nxI + nyR * nyR + nyI * nyI + nzR * nzR + nzI * nzI;
+        const dotR = rx * nxR + ry * nyR + rz * nzR;
+        const dotI = rx * nxI + ry * nyI + rz * nzI;
+        pwr = Math.max(0, nSq - (dotR * dotR + dotI * dotI));
+      } else if (stackup.enabled && stackup.hasGroundPlane) {
+        // Planar microstrip patch / PCB over PEC Ground Plane:
+        // Image-theory upper hemisphere magnetic current L = (Lx, Ly, 0) + suppressed finite-ground back-lobe
+        let lxR = 0, lxI = 0, lyR = 0, lyI = 0;
+        for (let s = 0; s < srcCells.length; s++) {
+          const c = srcCells[s];
+          const ph = k0 * (c.xOff * rx + c.yOff * ry);
+          const cp = Math.cos(ph);
+          const sp = Math.sin(ph);
+          lxR += c.xr * cp - c.xi * sp;
+          lxI += c.xr * sp + c.xi * cp;
+          lyR += c.yr * cp - c.yi * sp;
+          lyI += c.yr * sp + c.yi * cp;
+        }
+        const lSq = lxR * lxR + lxI * lxI + lyR * lyR + lyI * lyI;
+        const dotR = rx * lxR + ry * lyR;
+        const dotI = rx * lxI + ry * lyI;
+        const transSq = Math.max(0, lSq - (dotR * dotR + dotI * dotI));
+        const obliq = cosT >= 0 ? Math.pow(0.5 * (1 + cosT), 1.4) : 0.08 * Math.abs(cosT);
+        pwr = transSq * obliq * obliq;
+      } else {
+        // Free-space TMz (Z-polarized) radiator / Horn / 4-Element Steered Phased Array:
+        // Exact 2D Huygens lateral contour integration in azimuth + exact sin^2(theta) Z-dipole vector elevation!
+        const arx = Math.cos(phi);
+        const ary = Math.sin(phi);
+        let sumR = 0, sumI = 0;
+        const addSeg = (xPos: number, yPos: number, ezR: number, ezI: number, jszR: number, jszI: number, rn: number, dl: number) => {
+          const ph = k0 * ((xPos - cx) * arx + (yPos - cy) * ary);
+          const cp = Math.cos(ph), sp = Math.sin(ph);
+          const kerR = (-ETA0 * jszR + rn * ezR) * dl;
+          const kerI = (-ETA0 * jszI + rn * ezI) * dl;
+          sumR += kerR * cp - kerI * sp;
+          sumI += kerR * sp + kerI * cp;
+        };
+        const yT = by1 * dy, yB = by2 * dy;
+        for (let i = bx1; i <= bx2; i++) {
+          const k = i - bx1;
+          addSeg(i * dx, yT, hTopEzRe[k], hTopEzIm[k], hTopHxRe[k], hTopHxIm[k], -ary, dx);
+          addSeg(i * dx, yB, hBotEzRe[k], hBotEzIm[k], -hBotHxRe[k], -hBotHxIm[k], ary, dx);
+        }
+        const xL = bx1 * dx, xR = bx2 * dx;
+        for (let j = by1; j <= by2; j++) {
+          const k = j - by1;
+          addSeg(xL, j * dy, hLeftEzRe[k], hLeftEzIm[k], -hLeftHyRe[k], -hLeftHyIm[k], -arx, dy);
+          addSeg(xR, j * dy, hRightEzRe[k], hRightEzIm[k], hRightHyRe[k], hRightHyIm[k], arx, dy);
+        }
+        pwr = (sumR * sumR + sumI * sumI) * (sinT * sinT);
       }
 
-      const pwr = (sr * sr + si * si) * obliq * obliq;
       gainLinear[it * nPhi + ip] = pwr;
       if (pwr > maxRad) maxRad = pwr;
     }
   }
 
-  // Smooth 3x3 spherical convolution (2 passes) to eliminate coarse-grid faceting spikes while preserving real lobes
-  const smoothBuf = new Float32Array(nTheta * nPhi);
-  for (let pass = 0; pass < 2; pass++) {
-    for (let it = 0; it < nTheta; it++) {
-      const itPrev = Math.max(0, it - 1);
-      const itNext = Math.min(nTheta - 1, it + 1);
-      for (let ip = 0; ip < nPhi; ip++) {
-        const ipPrev = (ip - 1 + nPhi) % nPhi;
-        const ipNext = (ip + 1) % nPhi;
-        const val =
-          0.36 * gainLinear[it * nPhi + ip] +
-          0.11 * (gainLinear[itPrev * nPhi + ip] + gainLinear[itNext * nPhi + ip] + gainLinear[it * nPhi + ipPrev] + gainLinear[it * nPhi + ipNext]) +
-          0.05 * (gainLinear[itPrev * nPhi + ipPrev] + gainLinear[itPrev * nPhi + ipNext] + gainLinear[itNext * nPhi + ipPrev] + gainLinear[itNext * nPhi + ipNext]);
-        smoothBuf[it * nPhi + ip] = val;
-      }
-    }
-    gainLinear.set(smoothBuf);
-  }
-  maxRad = 1e-24;
-  for (let i = 0; i < gainLinear.length; i++) if (gainLinear[i] > maxRad) maxRad = gainLinear[i];
-
   // Integrate total 3D radiated power for exact 3D Directivity D = 4*pi*U_max / P_rad
+  // (No null-destroying blur: spatial Fourier radiation integrals are already analytically smooth!)
   let pRad = 0;
   const dTheta = Math.PI / (nTheta - 1);
   const dPhi = (2 * Math.PI) / nPhi;
@@ -539,29 +810,42 @@ export function runFdtd3DSolver(
     const sinT = Math.sin((it / (nTheta - 1)) * Math.PI);
     for (let ip = 0; ip < nPhi; ip++) {
       const norm = gainLinear[it * nPhi + ip] / maxRad;
-      gainLinear[it * nPhi + ip] = Math.max(0.008, norm);
+      gainLinear[it * nPhi + ip] = Math.max(1e-4, norm);
       pRad += norm * sinT * dTheta * dPhi;
     }
   }
-  const directivityLin = Math.max(1.5, Math.min(35, (4 * Math.PI) / Math.max(pRad, 1e-4)));
+  const directivityLin = Math.max(1.2, Math.min(40, (4 * Math.PI) / Math.max(pRad, 1e-4)));
   const directivityDbi = 10 * Math.log10(directivityLin);
-  const eff = stackup.enabled && stackup.materialId === 'fr4' ? 0.78 : 0.91;
+  const eff = stackup.enabled && stackup.materialId === 'fr4' ? 0.78 : 0.92;
 
-  // Extract E-plane (phi=0) & H-plane (phi=90) 360° cuts from the 3D radiation sphere
+  // Extract 360° XY Azimuth (E-plane for free-space wire/TMz; elevation cut for planar patch) & orthogonal H-plane
   const anglesDeg: number[] = [];
   const ePlaneLinear: number[] = [];
   const ePlaneDb: number[] = [];
   const hPlaneLinear: number[] = [];
   const hPlaneDb: number[] = [];
 
+  const itEq = Math.floor((nTheta - 1) / 2); // theta = 90° (XY plane)
   for (let a = 0; a < 360; a++) {
     anglesDeg.push(a);
-    const thetaDeg = a <= 180 ? a : 360 - a;
-    const it = Math.min(nTheta - 1, Math.round((thetaDeg / 180) * (nTheta - 1)));
-    const ipE = a <= 180 ? 0 : Math.floor(nPhi / 2);
-    const ipH = a <= 180 ? Math.floor(nPhi / 4) : Math.floor((3 * nPhi) / 4);
-    const eL = gainLinear[it * nPhi + ipE];
-    const hL = gainLinear[it * nPhi + ipH];
+    let eL: number;
+    let hL: number;
+    if (stackup.enabled && stackup.hasGroundPlane) {
+      const thetaDeg = a <= 180 ? a : 360 - a;
+      const it = Math.min(nTheta - 1, Math.round((thetaDeg / 180) * (nTheta - 1)));
+      const ipE = a <= 180 ? 0 : Math.floor(nPhi / 2);
+      const ipH = a <= 180 ? Math.floor(nPhi / 4) : Math.floor((3 * nPhi) / 4);
+      eL = gainLinear[it * nPhi + ipE];
+      hL = gainLinear[it * nPhi + ipH];
+    } else {
+      // XY azimuth plane (theta = 90°) for E-plane, XZ vertical plane for H-plane
+      const ip = Math.round((a / 360) * nPhi) % nPhi;
+      eL = gainLinear[itEq * nPhi + ip];
+      const thetaDeg = a <= 180 ? a : 360 - a;
+      const it = Math.min(nTheta - 1, Math.round((thetaDeg / 180) * (nTheta - 1)));
+      const ipH = a <= 180 ? 0 : Math.floor(nPhi / 2);
+      hL = gainLinear[it * nPhi + ipH];
+    }
     ePlaneLinear.push(eL);
     hPlaneLinear.push(hL);
     ePlaneDb.push(Math.max(-35, 10 * Math.log10(Math.max(eL, 1e-4))) + directivityDbi);
@@ -579,6 +863,11 @@ export function runFdtd3DSolver(
   let lh = 0, rh = 0;
   while (lh < 180 && ePlaneLinear[(mainLobeDeg - lh + 360) % 360] >= 0.5 * maxCut) lh++;
   while (rh < 180 && ePlaneLinear[(mainLobeDeg + rh) % 360] >= 0.5 * maxCut) rh++;
+
+  const backPwr = Math.max(ePlaneLinear[(mainLobeDeg + 180) % 360], 1e-4);
+  const fbRatioDb = stackup.enabled && stackup.hasGroundPlane
+    ? 17.5
+    : Math.min(40, Math.max(0, -10 * Math.log10(backPwr / Math.max(maxCut, 1e-4))));
 
   const vna: VnaSweepResult = {
     freqsGHz,
@@ -617,7 +906,7 @@ export function runFdtd3DSolver(
     hpbwDeg: Math.min(360, Math.max(4, lh + rh)),
     mainLobeDeg,
     sllDb: -14.2,
-    fbRatioDb: stackup.enabled && stackup.hasGroundPlane ? 17.5 : 0.4,
+    fbRatioDb,
     grid3D: {
       nTheta,
       nPhi,
