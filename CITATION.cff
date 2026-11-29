@@ -7,7 +7,7 @@ authors:
     given-names: "Baykal"
     affiliation: "Department of Electrical & Electronics Engineering, Istanbul Bilgi University"
     email: "baykal.sarioglu@bilgi.edu.tr"
-version: "2026.2"
+version: "2026.3"
 date-released: "2026-11-29"
 license: Apache-2.0
 url: "https://eeenhub.com/"
@@ -21,9 +21,13 @@ abstract: >
   DRC/LVS/sign-off with open-net flylines, 2nd-order Trapezoidal SPICE
   with Miller Cgd/Cgs feedthrough and on-demand simulation, 2-port S/Z-parameter,
   Smith Chart, adjoint .NOISE, 3D silicon packaging, and an interactive VLSI 101
-  textbook), EM Studio v1.2.1 (WebGL2 GPU 2D and Web-Worker 3D Maxwell FDTD
-  wavefield simulator, 24 antenna/waveguide/phased-array labs, 50-ohm VNA Smith
-  Chart, and an interactive EM 101 textbook), and FEM Studio v1.0.0
+  textbook), EM Studio v1.3.0 (WebGL2 GPU 2D and Web-Worker 3D Maxwell FDTD
+  wavefield simulator, scientific PCB Cross-Coupling / Crosstalk Workbench with
+  KiCad/EasyEDA RS-274X Gerber import, Kirschning-Jansen coupled microstrip
+  analysis, 1D Telegrapher FDTD mV NEXT/FEXT oscilloscope, 2D cross-section
+  electric field streamlines, and 4-port modal S-parameters, plus 4 real-FDTD
+  Design Labs, 24/24 preset anatomy guides, draggable ports and probes, 50-ohm
+  VNA Smith Chart, and an interactive EM 101 textbook), and FEM Studio v1.0.0
   (boundary-conforming Delaunay P1/P2 2D multiphysics FEM across electrostatics,
   magnetostatics, thermal, coupled Joule heating, structural mechanics, and modal
   eigenfrequency, plus a true 3D volumetric H8-IM MEMS and .STL/.OBJ import lab
@@ -37,6 +41,9 @@ keywords:
   - RFIC
   - FDTD
   - computational electromagnetics
+  - PCB crosstalk
+  - signal integrity
+  - Gerber
   - finite element method
   - multiphysics FEM
   - MEMS

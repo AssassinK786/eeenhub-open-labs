@@ -1,10 +1,13 @@
 /* ============================================================================
-   EEENHUB EM Studio v1.1 — Client-Side PCB Importer (RS-274X Gerber + SVG/PNG)
-   - Zero-server RS-274X Gerber parser for KiCad, EasyEDA, Altium & Eagle
-     (.gtl, .gbl, .gbr, .pho): supports %MO (MM/IN), %FSLA, %ADD (C/R/O),
-     linear trace draws (D01), moves (D02), pad flashes (D03), and G36/G37 pours
+   EEENHUB EM Studio — Client-Side PCB Importer (RS-274X Gerber + SVG/PNG)
+   - Full KiCad 7+, EasyEDA & standard RS-274X Gerber support (.gtl/.gbl/.gbr/.pho):
+     * Strips multiline %AM...*% aperture macros cleanly (zero ghost (0,0) shapes!)
+     * Parses %ADD RoundRect/C/R/O/P apertures into exact physical mm sizes
+     * Preserves ALL copper traces (with true widths down to 0.10mm), SMD/Via pads,
+       and simplified G36/G37 copper pours without dropping traces behind pads
+   - ROI Zoom/Crop + Automatic Coupled-Trace Hotspot Port Placement for genuine
+     high-resolution PCB Crosstalk (NEXT / FEXT / 3W rule / full-wave FDTD S21)
    - Client-side SVG / PNG copper mask rasterizer -> compact merged copper shapes
-   - Built-in realistic sample KiCad RS-274X Gerber strings for 1-click testing!
    ============================================================================ */
 
 import {
@@ -17,14 +20,30 @@ import {
   SimDomain,
   SubstrateStackup,
 } from '../types/em';
+import {
+  CrosstalkHotspot,
+  ParsedTraceSegment,
+  PcbRoiRect,
+} from './pcbCrosstalk';
+
+export type PourRoleMode = 'hide' | 'gnd_pec' | 'signal_copper';
 
 export interface ParsedGerberPreview {
+  /** Combined preview shapes (traces + pads + pours — traces FIRST so never truncated!) */
   shapes: EmShape[];
+  traceShapes: EmShape[];
+  padShapes: EmShape[];
+  pourShapes: EmShape[];
+  /** Normalized board-local [0..boardW, 0..boardH] centerline segments for crosstalk hotspot scanning */
+  traceSegments: ParsedTraceSegment[];
   boardWidthMm: number;
   boardHeightMm: number;
   traceCount: number;
   padCount: number;
   pourCount: number;
+  rawPourVertexCount: number;
+  minTraceWidthMm: number;
+  maxTraceWidthMm: number;
   units: 'mm' | 'in';
 }
 
@@ -38,7 +57,7 @@ function makeSegmentPolygon(x1: number, y1: number, x2: number, y2: number, widt
   const dx = x2 - x1;
   const dy = y2 - y1;
   const len = Math.hypot(dx, dy);
-  const hw = Math.max(0.25, width * 0.5);
+  const hw = Math.max(0.05, width * 0.5);
   if (len < 1e-4) {
     return [
       { x: x1 - hw, y: y1 - hw },
@@ -57,6 +76,111 @@ function makeSegmentPolygon(x1: number, y1: number, x2: number, y2: number, widt
   ];
 }
 
+/**
+ * Topology-preserving Douglas-Peucker simplification for KiCad/EasyEDA G36/G37 copper pours.
+ * NEVER uses stride decimation — preserves exact pad clearances, thermal reliefs & keyhole bridges!
+ */
+function simplifyPolygonPoints(pts: Point2D[], tolMm = 0.035): Point2D[] {
+  if (pts.length <= 16) return pts;
+  // Deduplicate exact consecutive points first
+  const clean: Point2D[] = [pts[0]];
+  for (let i = 1; i < pts.length; i++) {
+    const prev = clean[clean.length - 1];
+    if (Math.hypot(pts[i].x - prev.x, pts[i].y - prev.y) > 1e-4) {
+      clean.push(pts[i]);
+    }
+  }
+  if (clean.length <= 16) return clean;
+
+  // Iterative Douglas-Peucker (stack-safe even for 30,000+ vertex KiCad copper zones!)
+  const n = clean.length;
+  const keep = new Uint8Array(n);
+  keep[0] = 1;
+  keep[n - 1] = 1;
+  const tolSq = tolMm * tolMm;
+  const stack: Array<[number, number]> = [[0, n - 1]];
+
+  while (stack.length > 0) {
+    const [a, b] = stack.pop()!;
+    if (b - a <= 1) continue;
+    const ax = clean[a].x;
+    const ay = clean[a].y;
+    const dx = clean[b].x - ax;
+    const dy = clean[b].y - ay;
+    const lenSq = dx * dx + dy * dy;
+
+    let maxDistSq = -1;
+    let maxIdx = -1;
+    for (let i = a + 1; i < b; i++) {
+      const px = clean[i].x - ax;
+      const py = clean[i].y - ay;
+      let distSq: number;
+      if (lenSq < 1e-12) {
+        distSq = px * px + py * py;
+      } else {
+        const t = Math.max(0, Math.min(1, (px * dx + py * dy) / lenSq));
+        const ex = px - t * dx;
+        const ey = py - t * dy;
+        distSq = ex * ex + ey * ey;
+      }
+      if (distSq > maxDistSq) {
+        maxDistSq = distSq;
+        maxIdx = i;
+      }
+    }
+    if (maxDistSq > tolSq && maxIdx > a && maxIdx < b) {
+      keep[maxIdx] = 1;
+      stack.push([a, maxIdx], [maxIdx, b]);
+    }
+  }
+
+  const out: Point2D[] = [];
+  for (let i = 0; i < n; i++) {
+    if (keep[i]) out.push(clean[i]);
+  }
+  return out.length >= 3 ? out : clean.slice(0, 3);
+}
+
+/** Parse KiCad 7+ RoundRect or generic %ADD macro aperture into an exact bounding ApertureDef */
+function parseMacroAperture(tok: string, unitScale: number): { dCode: number; ap: ApertureDef } | null {
+  // Example KiCad 7: ADD14RoundRect,0.250000X-0.600000X-0.725000X0.600000X-0.725000X0.600000X0.725000X-0.600000X0.725000X0
+  const m = tok.match(/^ADD(\d+)([A-Za-z_][A-Za-z0-9_]*),(.+)$/);
+  if (!m) return null;
+  const dCode = parseInt(m[1], 10);
+  const macroName = m[2].toLowerCase();
+  const nums = m[3]
+    .split('X')
+    .map((v) => parseFloat(v))
+    .filter((n) => Number.isFinite(n));
+
+  if (macroName.includes('roundrect') && nums.length >= 9) {
+    const r = Math.abs(nums[0]);
+    const xs = [nums[1], nums[3], nums[5], nums[7]];
+    const ys = [nums[2], nums[4], nums[6], nums[8]];
+    const w = (Math.max(...xs) - Math.min(...xs) + 2 * r) * unitScale;
+    const h = (Math.max(...ys) - Math.min(...ys) + 2 * r) * unitScale;
+    return {
+      dCode,
+      ap: { type: 'R', w: Math.max(0.15, w), h: Math.max(0.15, h) },
+    };
+  }
+  if (nums.length >= 2) {
+    return {
+      dCode,
+      ap: {
+        type: 'R',
+        w: Math.max(0.15, Math.abs(nums[0]) * unitScale),
+        h: Math.max(0.15, Math.abs(nums[1]) * unitScale),
+      },
+    };
+  }
+  if (nums.length === 1) {
+    const d = Math.max(0.15, Math.abs(nums[0]) * unitScale);
+    return { dCode, ap: { type: 'C', w: d, h: d } };
+  }
+  return { dCode, ap: { type: 'R', w: 1.0, h: 1.0 } };
+}
+
 /** Parse standard RS-274X Gerber copper layer (.gtl / .gbl / .gbr) into mm EmShape primitives */
 export function parseGerberCopper(gerberText: string): ParsedGerberPreview {
   let unitScale = 1.0; // mm default
@@ -68,8 +192,11 @@ export function parseGerberCopper(gerberText: string): ParsedGerberPreview {
   let currentAp = 10;
   let curX = 0;
   let curY = 0;
+  let hasCurPos = false;
   let inRegion = false;
+  let isDarkPolarity = true;
   let regionPts: Point2D[] = [];
+  let rawPourVertexCount = 0;
 
   interface RawGeom {
     kind: 'trace' | 'pad' | 'pour';
@@ -78,19 +205,53 @@ export function parseGerberCopper(gerberText: string): ParsedGerberPreview {
     maxX: number;
     minY: number;
     maxY: number;
+    seg?: { x1: number; y1: number; x2: number; y2: number; widthMm: number };
   }
 
-  const rawGeoms: RawGeom[] = [];
+  const rawTraces: RawGeom[] = [];
+  const rawPads: RawGeom[] = [];
+  const rawPours: RawGeom[] = [];
   let idCounter = 1;
 
-  // Tokenize by * delimiter while preserving %...% extended commands
-  const cleaned = gerberText.replace(/\r/g, '\n');
+  // CRITICAL: Strip multiline %AM...% Aperture Macro definitions BEFORE splitting on '*'!
+  // Otherwise macro body lines (4,1,4,$2,$3...) and RoundRect X-coords get misparsed as draws at (0,0)!
+  const cleaned = gerberText
+    .replace(/\r/g, '\n')
+    .replace(/%AM[\s\S]*?%/g, '');
   const rawTokens = cleaned.split('*');
 
   const parseCoord = (numStr: string, dec: number) => {
     const val = parseInt(numStr, 10);
     if (Number.isNaN(val)) return 0;
     return (val / Math.pow(10, dec)) * unitScale;
+  };
+
+  const flushRegionContour = () => {
+    if (regionPts.length < 3 || !isDarkPolarity) return;
+    rawPourVertexCount += regionPts.length;
+    const simp = simplifyPolygonPoints(regionPts, 0.035);
+    if (simp.length < 3) return;
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const pt of simp) {
+      if (pt.x < minX) minX = pt.x;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.y > maxY) maxY = pt.y;
+    }
+    rawPours.push({
+      kind: 'pour',
+      shape: {
+        id: `gbr-pour-${idCounter++}`,
+        name: `Copper Pour #${rawPours.length + 1}`,
+        type: 'polygon',
+        materialId: 'copper',
+        points: simp,
+      },
+      minX,
+      maxX,
+      minY,
+      maxY,
+    });
   };
 
   for (let tIdx = 0; tIdx < rawTokens.length; tIdx++) {
@@ -117,14 +278,37 @@ export function parseGerberCopper(gerberText: string): ParsedGerberPreview {
       continue;
     }
 
-    // Aperture Definition: ADD10C,0.500 or ADD11R,1.6X1.2 or ADD12O,2.0X1.0
-    const addMatch = tok.match(/^ADD(\d+)([CRO]),([0-9.]+)(?:X([0-9.]+))?/);
-    if (addMatch) {
-      const dCode = parseInt(addMatch[1], 10);
-      const apType = addMatch[2] as 'C' | 'R' | 'O';
-      const p1 = parseFloat(addMatch[3]) * unitScale;
-      const p2 = addMatch[4] ? parseFloat(addMatch[4]) * unitScale : p1;
+    // Standard Aperture Definition: ADD10C,0.500 | ADD11R,1.6X1.2 | ADD12O,2.0X1.0 | ADD13P,1.5X6
+    const addStd = tok.match(/^ADD(\d+)([CROP]),([0-9.]+)(?:X([0-9.]+))?/);
+    if (addStd) {
+      const dCode = parseInt(addStd[1], 10);
+      const rawType = addStd[2];
+      const apType: 'C' | 'R' | 'O' = rawType === 'P' ? 'C' : (rawType as 'C' | 'R' | 'O');
+      const p1 = parseFloat(addStd[3]) * unitScale;
+      const p2 = addStd[4] && rawType !== 'P' ? parseFloat(addStd[4]) * unitScale : p1;
       apertures.set(dCode, { type: apType, w: p1, h: p2 });
+      continue;
+    }
+
+    // KiCad 7+ Macro Aperture Definition: ADD14RoundRect,0.25X-0.60X-0.725...
+    if (tok.startsWith('ADD')) {
+      const parsedMacro = parseMacroAperture(tok, unitScale);
+      if (parsedMacro) apertures.set(parsedMacro.dCode, parsedMacro.ap);
+      continue;
+    }
+
+    // Level Polarity (%LPD*% Dark = copper, %LPC*% Clear = cutout — never draw LPC as solid copper!)
+    if (tok === 'LPD') {
+      isDarkPolarity = true;
+      continue;
+    }
+    if (tok === 'LPC') {
+      isDarkPolarity = false;
+      continue;
+    }
+
+    // Skip all remaining RS-274X / Gerber X2 metadata & extended directives — NEVER let them fall through to X/Y!
+    if (/^(TF|TA|TO|TD|LP|SR|OF|MI|SF|AS|IR|IN|LN|AB|LM|LR|LS|M02|M00)/.test(tok)) {
       continue;
     }
 
@@ -136,29 +320,7 @@ export function parseGerberCopper(gerberText: string): ParsedGerberPreview {
       if (!tok) continue;
     }
     if (tok.includes('G37')) {
-      if (regionPts.length >= 3) {
-        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-        for (const pt of regionPts) {
-          if (pt.x < minX) minX = pt.x;
-          if (pt.x > maxX) maxX = pt.x;
-          if (pt.y < minY) minY = pt.y;
-          if (pt.y > maxY) maxY = pt.y;
-        }
-        rawGeoms.push({
-          kind: 'pour',
-          shape: {
-            id: `gbr-pour-${idCounter++}`,
-            name: `Copper Pour #${idCounter - 1}`,
-            type: 'polygon',
-            materialId: 'copper',
-            points: [...regionPts],
-          },
-          minX,
-          maxX,
-          minY,
-          maxY,
-        });
-      }
+      flushRegionContour();
       inRegion = false;
       regionPts = [];
       tok = tok.replace('G37', '').trim();
@@ -173,7 +335,10 @@ export function parseGerberCopper(gerberText: string): ParsedGerberPreview {
       continue;
     }
 
-    // Coordinate operation: [G01] [X...] [Y...] [D01|D02|D03]
+    // Pure G-code mode lines (G01, G70, G71, G74, G75, G90, G91)
+    if (/^G\d+$/.test(tok)) continue;
+
+    // Coordinate operation: [G01|G02|G03] [X...] [Y...] [I...] [J...] [D01|D02|D03]
     const xM = tok.match(/X([+-]?\d+)/);
     const yM = tok.match(/Y([+-]?\d+)/);
     const dM = tok.match(/D0?([123])$/);
@@ -185,47 +350,25 @@ export function parseGerberCopper(gerberText: string): ParsedGerberPreview {
 
       if (inRegion) {
         if (op === 2) {
-          // Start new contour inside region
-          if (regionPts.length >= 3) {
-            let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-            for (const pt of regionPts) {
-              if (pt.x < minX) minX = pt.x;
-              if (pt.x > maxX) maxX = pt.x;
-              if (pt.y < minY) minY = pt.y;
-              if (pt.y > maxY) maxY = pt.y;
-            }
-            rawGeoms.push({
-              kind: 'pour',
-              shape: {
-                id: `gbr-pour-${idCounter++}`,
-                name: `Copper Pour #${idCounter - 1}`,
-                type: 'polygon',
-                materialId: 'copper',
-                points: [...regionPts],
-              },
-              minX,
-              maxX,
-              minY,
-              maxY,
-            });
-          }
+          flushRegionContour();
           regionPts = [{ x: nextX, y: nextY }];
         } else if (op === 1) {
-          if (regionPts.length === 0) regionPts.push({ x: curX, y: curY });
+          if (regionPts.length === 0 && hasCurPos) regionPts.push({ x: curX, y: curY });
           regionPts.push({ x: nextX, y: nextY });
         }
-      } else {
-        const ap = apertures.get(currentAp) || { type: 'C', w: 0.8, h: 0.8 };
-        if (op === 1) {
-          // Draw copper trace from (curX, curY) to (nextX, nextY)
+      } else if (isDarkPolarity) {
+        const ap = apertures.get(currentAp) || { type: 'C', w: 0.3, h: 0.3 };
+        if (op === 1 && hasCurPos) {
+          // Draw copper trace from (curX, curY) to (nextX, nextY) preserving TRUE physical width!
+          const w = Math.max(0.1, ap.w);
+          const segLen = Math.hypot(nextX - curX, nextY - curY);
           const isAxisAligned = Math.abs(nextX - curX) < 1e-3 || Math.abs(nextY - curY) < 1e-3;
-          const w = Math.max(0.35, ap.w);
           if (isAxisAligned) {
             const x0 = Math.min(curX, nextX) - w * 0.5;
             const y0 = Math.min(curY, nextY) - w * 0.5;
             const rw = Math.abs(nextX - curX) + w;
             const rh = Math.abs(nextY - curY) + w;
-            rawGeoms.push({
+            rawTraces.push({
               kind: 'trace',
               shape: {
                 id: `gbr-tr-${idCounter++}`,
@@ -241,10 +384,11 @@ export function parseGerberCopper(gerberText: string): ParsedGerberPreview {
               maxX: x0 + rw,
               minY: y0,
               maxY: y0 + rh,
+              seg: segLen > 0.05 ? { x1: curX, y1: curY, x2: nextX, y2: nextY, widthMm: w } : undefined,
             });
           } else {
             const pts = makeSegmentPolygon(curX, curY, nextX, nextY, w);
-            rawGeoms.push({
+            rawTraces.push({
               kind: 'trace',
               shape: {
                 id: `gbr-tr-${idCounter++}`,
@@ -257,13 +401,14 @@ export function parseGerberCopper(gerberText: string): ParsedGerberPreview {
               maxX: Math.max(curX, nextX) + w * 0.5,
               minY: Math.min(curY, nextY) - w * 0.5,
               maxY: Math.max(curY, nextY) + w * 0.5,
+              seg: segLen > 0.05 ? { x1: curX, y1: curY, x2: nextX, y2: nextY, widthMm: w } : undefined,
             });
           }
         } else if (op === 3) {
-          // Pad flash
+          // Pad flash (exact physical aperture size)
           if (ap.type === 'C') {
-            const r = Math.max(0.3, ap.w * 0.5);
-            rawGeoms.push({
+            const r = Math.max(0.12, ap.w * 0.5);
+            rawPads.push({
               kind: 'pad',
               shape: {
                 id: `gbr-pad-${idCounter++}`,
@@ -280,24 +425,26 @@ export function parseGerberCopper(gerberText: string): ParsedGerberPreview {
               maxY: nextY + r,
             });
           } else {
-            const x0 = nextX - ap.w * 0.5;
-            const y0 = nextY - ap.h * 0.5;
-            rawGeoms.push({
+            const pw = Math.max(0.15, ap.w);
+            const ph = Math.max(0.15, ap.h);
+            const x0 = nextX - pw * 0.5;
+            const y0 = nextY - ph * 0.5;
+            rawPads.push({
               kind: 'pad',
               shape: {
                 id: `gbr-pad-${idCounter++}`,
-                name: `SMD Pad ${ap.w.toFixed(1)}×${ap.h.toFixed(1)}mm`,
+                name: `SMD Pad ${pw.toFixed(2)}×${ph.toFixed(2)}mm`,
                 type: 'rect',
                 materialId: 'copper',
                 x: x0,
                 y: y0,
-                w: ap.w,
-                h: ap.h,
+                w: pw,
+                h: ph,
               },
               minX: x0,
-              maxX: x0 + ap.w,
+              maxX: x0 + pw,
               minY: y0,
-              maxY: y0 + ap.h,
+              maxY: y0 + ph,
             });
           }
         }
@@ -305,77 +452,121 @@ export function parseGerberCopper(gerberText: string): ParsedGerberPreview {
 
       curX = nextX;
       curY = nextY;
+      hasCurPos = true;
     }
   }
 
-  if (rawGeoms.length === 0) {
+  const allRaw = [...rawTraces, ...rawPads, ...rawPours];
+  if (allRaw.length === 0) {
     return {
       shapes: [],
+      traceShapes: [],
+      padShapes: [],
+      pourShapes: [],
+      traceSegments: [],
       boardWidthMm: 60,
       boardHeightMm: 40,
       traceCount: 0,
       padCount: 0,
       pourCount: 0,
+      rawPourVertexCount: 0,
+      minTraceWidthMm: 0.25,
+      maxTraceWidthMm: 0.25,
       units,
     };
   }
 
-  // Compute bounding box & flip Gerber Y-up -> Canvas Y-down cleanly normalized to [0..boardW, 0..boardH]
+  // Compute TRUE bounding box & flip Gerber Y-up -> Canvas Y-down cleanly normalized to [0..boardW, 0..boardH]
   let gMinX = Infinity, gMaxX = -Infinity, gMinY = Infinity, gMaxY = -Infinity;
-  for (const g of rawGeoms) {
+  for (const g of allRaw) {
     if (g.minX < gMinX) gMinX = g.minX;
     if (g.maxX > gMaxX) gMaxX = g.maxX;
     if (g.minY < gMinY) gMinY = g.minY;
     if (g.maxY > gMaxY) gMaxY = g.maxY;
   }
 
-  const boardWidthMm = Math.max(10, Number((gMaxX - gMinX).toFixed(2)));
-  const boardHeightMm = Math.max(10, Number((gMaxY - gMinY).toFixed(2)));
+  const boardWidthMm = Math.max(6, Number((gMaxX - gMinX).toFixed(2)));
+  const boardHeightMm = Math.max(6, Number((gMaxY - gMinY).toFixed(2)));
 
-  let traceCount = 0, padCount = 0, pourCount = 0;
-  // Cap vector shapes cleanly to 450 for silky canvas performance
-  const shapes: EmShape[] = rawGeoms.slice(0, 450).map((g) => {
-    if (g.kind === 'trace') traceCount++;
-    else if (g.kind === 'pad') padCount++;
-    else pourCount++;
-
+  const normalizeShape = (g: RawGeom): EmShape => {
     const s = g.shape;
     if (s.type === 'rect') {
       return {
         ...s,
-        x: Number(((s.x ?? 0) - gMinX).toFixed(2)),
-        y: Number((gMaxY - ((s.y ?? 0) + (s.h ?? 0))).toFixed(2)),
-        w: Number((s.w ?? 0).toFixed(2)),
-        h: Number((s.h ?? 0).toFixed(2)),
+        x: Number(((s.x ?? 0) - gMinX).toFixed(3)),
+        y: Number((gMaxY - ((s.y ?? 0) + (s.h ?? 0))).toFixed(3)),
+        w: Number((s.w ?? 0).toFixed(3)),
+        h: Number((s.h ?? 0).toFixed(3)),
       };
     }
     if (s.type === 'circle') {
       return {
         ...s,
-        cx: Number(((s.cx ?? 0) - gMinX).toFixed(2)),
-        cy: Number((gMaxY - (s.cy ?? 0)).toFixed(2)),
-        r: Number((s.r ?? 0).toFixed(2)),
+        cx: Number(((s.cx ?? 0) - gMinX).toFixed(3)),
+        cy: Number((gMaxY - (s.cy ?? 0)).toFixed(3)),
+        r: Number((s.r ?? 0).toFixed(3)),
       };
     }
     if (s.type === 'polygon' && s.points) {
       return {
         ...s,
         points: s.points.map((pt) => ({
-          x: Number((pt.x - gMinX).toFixed(2)),
-          y: Number((gMaxY - pt.y).toFixed(2)),
+          x: Number((pt.x - gMinX).toFixed(3)),
+          y: Number((gMaxY - pt.y).toFixed(3)),
         })),
       };
     }
     return s;
-  });
+  };
+
+  // Preserve ALL traces (up to 2500), ALL pours, and pads (up to 1500) — never truncate traces behind pads!
+  const traceShapes = rawTraces.slice(0, 2500).map(normalizeShape);
+  const padShapes = rawPads.slice(0, 1500).map(normalizeShape);
+  const pourShapes = rawPours.map(normalizeShape);
+
+  const traceSegments: ParsedTraceSegment[] = [];
+  let minTraceWidthMm = Infinity;
+  let maxTraceWidthMm = 0;
+  for (let i = 0; i < rawTraces.length; i++) {
+    const seg = rawTraces[i].seg;
+    if (!seg) continue;
+    const nx1 = Number((seg.x1 - gMinX).toFixed(3));
+    const ny1 = Number((gMaxY - seg.y1).toFixed(3));
+    const nx2 = Number((seg.x2 - gMinX).toFixed(3));
+    const ny2 = Number((gMaxY - seg.y2).toFixed(3));
+    const len = Math.hypot(nx2 - nx1, ny2 - ny1);
+    if (len < 0.05) continue;
+    if (seg.widthMm < minTraceWidthMm) minTraceWidthMm = seg.widthMm;
+    if (seg.widthMm > maxTraceWidthMm) maxTraceWidthMm = seg.widthMm;
+    traceSegments.push({
+      id: `seg-${i + 1}`,
+      x1: nx1,
+      y1: ny1,
+      x2: nx2,
+      y2: ny2,
+      widthMm: Number(seg.widthMm.toFixed(3)),
+      lengthMm: Number(len.toFixed(3)),
+    });
+  }
+  if (!Number.isFinite(minTraceWidthMm)) {
+    minTraceWidthMm = 0.25;
+    maxTraceWidthMm = 0.25;
+  }
 
   return {
-    shapes,
+    shapes: [...pourShapes, ...traceShapes, ...padShapes],
+    traceShapes,
+    padShapes,
+    pourShapes,
+    traceSegments,
     boardWidthMm,
     boardHeightMm,
-    traceCount,
-    padCount,
-    pourCount,
+    traceCount: rawTraces.length,
+    padCount: rawPads.length,
+    pourCount: rawPours.length,
+    rawPourVertexCount,
+    minTraceWidthMm: Number(minTraceWidthMm.toFixed(3)),
+    maxTraceWidthMm: Number(maxTraceWidthMm.toFixed(3)),
     units,
   };
 }
@@ -414,7 +605,6 @@ export async function parseCopperImageToShapes(
       const shapes: EmShape[] = [];
       let id = 1;
 
-      // Row-wise run-length encoding of copper pixels -> crisp compact rectangles!
       for (let j = 0; j < gridH; j++) {
         let runStart = -1;
         for (let i = 0; i <= gridW; i++) {
@@ -452,12 +642,83 @@ export async function parseCopperImageToShapes(
   });
 }
 
-/** Package parsed board-local copper shapes into a complete ready-to-run EM Studio scene */
+function getShapeBbox(s: EmShape): { x1: number; y1: number; x2: number; y2: number } {
+  if (s.type === 'rect') {
+    const x = s.x ?? 0, y = s.y ?? 0, w = s.w ?? 0, h = s.h ?? 0;
+    return { x1: Math.min(x, x + w), y1: Math.min(y, y + h), x2: Math.max(x, x + w), y2: Math.max(y, y + h) };
+  }
+  if (s.type === 'circle' || s.type === 'ring') {
+    const cx = s.cx ?? 0, cy = s.cy ?? 0, r = s.r ?? 0;
+    return { x1: cx - r, y1: cy - r, x2: cx + r, y2: cy + r };
+  }
+  if (s.type === 'polygon' && s.points && s.points.length > 0) {
+    let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+    for (const p of s.points) {
+      if (p.x < x1) x1 = p.x;
+      if (p.y < y1) y1 = p.y;
+      if (p.x > x2) x2 = p.x;
+      if (p.y > y2) y2 = p.y;
+    }
+    return { x1, y1, x2, y2 };
+  }
+  return { x1: 0, y1: 0, x2: 0, y2: 0 };
+}
+
+/** Estimate exact FDTD grid resolution (dxMm, cellsPerTrace) before importing! */
+export function estimatePcbGridResolution(params: {
+  activeWidthMm: number;
+  activeHeightMm: number;
+  analysisMode: 'si_planar' | 'emc_radiation';
+  minTraceWidthMm: number;
+}): {
+  domainWidthMm: number;
+  domainHeightMm: number;
+  nx: number;
+  ny: number;
+  dxMm: number;
+  cellsPerTrace: number;
+  isCrosstalkResolved: boolean;
+} {
+  const { activeWidthMm, activeHeightMm, analysisMode, minTraceWidthMm } = params;
+  const maxSpan = Math.max(activeWidthMm, activeHeightMm);
+  const padX =
+    analysisMode === 'si_planar'
+      ? Math.max(3.0, Math.min(18, Number((activeWidthMm * 0.2).toFixed(1))))
+      : Math.max(14, Math.round(activeWidthMm * 0.35));
+  const padY =
+    analysisMode === 'si_planar'
+      ? Math.max(3.0, Math.min(18, Number((activeHeightMm * 0.2).toFixed(1))))
+      : Math.max(14, Math.round(activeHeightMm * 0.38));
+
+  const domainWidthMm = Number((activeWidthMm + padX * 2).toFixed(2));
+  const domainHeightMm = Number((activeHeightMm + padY * 2).toFixed(2));
+  const nx = analysisMode === 'si_planar' && maxSpan <= 45 ? 260 : 224;
+  const ny = Math.max(120, Math.min(230, Math.round(nx * (domainHeightMm / domainWidthMm))));
+  const dxMm = Number((domainWidthMm / nx).toFixed(3));
+  const cellsPerTrace = Number((Math.max(0.1, minTraceWidthMm) / Math.max(0.01, dxMm)).toFixed(2));
+  return {
+    domainWidthMm,
+    domainHeightMm,
+    nx,
+    ny,
+    dxMm,
+    cellsPerTrace,
+    isCrosstalkResolved: cellsPerTrace >= 1.5,
+  };
+}
+
+/** Package parsed board-local copper shapes (optionally cropped to ROI & hotspot-targeted) into a ready-to-run EM Studio scene */
 export function buildImportedPcbScene(params: {
   title: string;
   copperShapes: EmShape[];
+  traceShapes?: EmShape[];
+  padShapes?: EmShape[];
+  pourShapes?: EmShape[];
+  pourRole?: PourRoleMode;
   boardWidthMm: number;
   boardHeightMm: number;
+  roi?: PcbRoiRect | null;
+  selectedHotspot?: CrosstalkHotspot | null;
   substrateId: MaterialId;
   thicknessMm: number;
   freqGHz: number;
@@ -471,133 +732,279 @@ export function buildImportedPcbScene(params: {
   probes: EmProbe[];
   ntffBox: NtffBox;
 } {
-  const { title, copperShapes, boardWidthMm, boardHeightMm, substrateId, thicknessMm, freqGHz, analysisMode } = params;
-  const padX = Math.max(16, Math.round(boardWidthMm * 0.35));
-  const padY = Math.max(16, Math.round(boardHeightMm * 0.38));
-  const widthMm = Math.round(boardWidthMm + padX * 2);
-  const heightMm = Math.round(boardHeightMm + padY * 2);
+  const {
+    title,
+    copperShapes,
+    traceShapes,
+    padShapes,
+    pourShapes,
+    pourRole = 'signal_copper',
+    boardWidthMm,
+    boardHeightMm,
+    roi,
+    selectedHotspot,
+    substrateId,
+    thicknessMm,
+    freqGHz,
+    analysisMode,
+  } = params;
 
-  // Shift all imported copper shapes into centered domain coordinates
-  const shiftedCopper: EmShape[] = copperShapes.map((s) => {
+  // Assemble active copper list respecting pourRole (traces & pads on top of pours!)
+  let activeShapes: EmShape[];
+  if (traceShapes || padShapes || pourShapes) {
+    const pours =
+      pourRole === 'hide'
+        ? []
+        : (pourShapes ?? []).map((p) => ({
+            ...p,
+            materialId: (pourRole === 'gnd_pec' ? 'pec' : 'copper') as MaterialId,
+          }));
+    activeShapes = [...pours, ...(traceShapes ?? []), ...(padShapes ?? [])];
+  } else {
+    activeShapes = copperShapes;
+  }
+
+  const roiX = roi ? Math.max(0, roi.x) : 0;
+  const roiY = roi ? Math.max(0, roi.y) : 0;
+  const activeW = roi ? Math.max(4, Math.min(boardWidthMm - roiX, roi.w)) : boardWidthMm;
+  const activeH = roi ? Math.max(4, Math.min(boardHeightMm - roiY, roi.h)) : boardHeightMm;
+
+  const est = estimatePcbGridResolution({
+    activeWidthMm: activeW,
+    activeHeightMm: activeH,
+    analysisMode,
+    minTraceWidthMm: selectedHotspot?.wAvgMm ?? 0.3,
+  });
+
+  const padX = Number(((est.domainWidthMm - activeW) * 0.5).toFixed(2));
+  const padY = Number(((est.domainHeightMm - activeH) * 0.5).toFixed(2));
+  const widthMm = est.domainWidthMm;
+  const heightMm = est.domainHeightMm;
+
+  // Filter & clip shapes to the active ROI (keeping exact physical dimensions!)
+  const clipRectToRoi = (x: number, y: number, w: number, h: number) => {
+    const x1 = Math.max(roiX, x);
+    const y1 = Math.max(roiY, y);
+    const x2 = Math.min(roiX + activeW, x + w);
+    const y2 = Math.min(roiY + activeH, y + h);
+    if (x2 <= x1 + 0.02 || y2 <= y1 + 0.02) return null;
+    return { x: x1 - roiX, y: y1 - roiY, w: x2 - x1, h: y2 - y1 };
+  };
+
+  const shiftedCopper: EmShape[] = [];
+  for (const s of activeShapes) {
+    const bb = getShapeBbox(s);
+    if (roi) {
+      if (bb.x2 < roiX || bb.x1 > roiX + activeW || bb.y2 < roiY || bb.y1 > roiY + activeH) {
+        continue;
+      }
+    }
     if (s.type === 'rect') {
-      return {
+      const clipped = roi
+        ? clipRectToRoi(s.x ?? 0, s.y ?? 0, s.w ?? 0, s.h ?? 0)
+        : { x: s.x ?? 0, y: s.y ?? 0, w: s.w ?? 0, h: s.h ?? 0 };
+      if (!clipped) continue;
+      shiftedCopper.push({
         ...s,
-        x: Number(((s.x ?? 0) + padX).toFixed(2)),
-        y: Number(((s.y ?? 0) + padY).toFixed(2)),
+        x: Number((clipped.x + padX).toFixed(3)),
+        y: Number((clipped.y + padY).toFixed(3)),
+        w: Number(clipped.w.toFixed(3)),
+        h: Number(clipped.h.toFixed(3)),
         zBottomMm: thicknessMm,
         zTopMm: thicknessMm + 0.035,
-      };
-    }
-    if (s.type === 'circle' || s.type === 'ring') {
-      return {
+      });
+    } else if (s.type === 'circle' || s.type === 'ring') {
+      shiftedCopper.push({
         ...s,
-        cx: Number(((s.cx ?? 0) + padX).toFixed(2)),
-        cy: Number(((s.cy ?? 0) + padY).toFixed(2)),
+        cx: Number(((s.cx ?? 0) - roiX + padX).toFixed(3)),
+        cy: Number(((s.cy ?? 0) - roiY + padY).toFixed(3)),
         zBottomMm: thicknessMm,
         zTopMm: thicknessMm + 0.035,
-      };
-    }
-    if (s.type === 'polygon' && s.points) {
-      return {
+      });
+    } else if (s.type === 'polygon' && s.points) {
+      shiftedCopper.push({
         ...s,
         points: s.points.map((pt) => ({
-          x: Number((pt.x + padX).toFixed(2)),
-          y: Number((pt.y + padY).toFixed(2)),
+          x: Number((Math.max(roiX, Math.min(roiX + activeW, pt.x)) - roiX + padX).toFixed(3)),
+          y: Number((Math.max(roiY, Math.min(roiY + activeH, pt.y)) - roiY + padY).toFixed(3)),
         })),
         zBottomMm: thicknessMm,
         zTopMm: thicknessMm + 0.035,
-      };
+      });
     }
-    return s;
-  });
+  }
 
+  const subPad = Math.min(2, padX * 0.4);
   const subShape: EmShape = {
     id: 'pcb-imported-sub',
     name: `PCB Substrate (${substrateId.toUpperCase()} ${thicknessMm}mm)`,
     type: 'rect',
     materialId: substrateId,
-    x: padX - 2,
-    y: padY - 2,
-    w: boardWidthMm + 4,
-    h: boardHeightMm + 4,
+    x: Number((padX - subPad).toFixed(2)),
+    y: Number((padY - subPad).toFixed(2)),
+    w: Number((activeW + subPad * 2).toFixed(2)),
+    h: Number((activeH + subPad * 2).toFixed(2)),
     zBottomMm: 0,
     zTopMm: thicknessMm,
   };
 
-  // Auto-place Port 1 on leftmost copper trace & Port 2 on rightmost trace (user can move or add more!)
-  let p1X = padX + 2;
-  let p1Y = padY + boardHeightMm * 0.35;
-  let p2X = padX + boardWidthMm - 2;
-  let p2Y = padY + boardHeightMm * 0.65;
+  // Smart Port & Probe Placement:
+  // 1) If a Crosstalk Hotspot was selected -> snap Port 1 directly onto Aggressor trace & Port 2 onto Victim trace!
+  // 2) Otherwise -> snap Port 1 & Port 2 onto the longest real copper trace(s) inside the ROI (never a ghost corner!)
+  const toDomain = (pt: { x: number; y: number }) => ({
+    x: Number((pt.x - roiX + padX).toFixed(2)),
+    y: Number((pt.y - roiY + padY).toFixed(2)),
+  });
 
-  if (shiftedCopper.length > 0) {
-    let leftMost = shiftedCopper[0];
-    let rightMost = shiftedCopper[0];
-    const getX = (s: EmShape) => (s.type === 'rect' ? s.x ?? 0 : s.type === 'circle' ? s.cx ?? 0 : s.points?.[0]?.x ?? 0);
-    const getY = (s: EmShape) =>
-      s.type === 'rect' ? (s.y ?? 0) + (s.h ?? 0) * 0.5 : s.type === 'circle' ? s.cy ?? 0 : s.points?.[0]?.y ?? 0;
+  let ports: EmPort[];
+  let probes: EmProbe[];
 
-    for (const s of shiftedCopper) {
-      if (getX(s) < getX(leftMost)) leftMost = s;
-      if (getX(s) > getX(rightMost)) rightMost = s;
+  if (selectedHotspot) {
+    const agg1 = toDomain(selectedHotspot.aggStart);
+    const agg2 = toDomain(selectedHotspot.aggEnd);
+    const vic1 = toDomain(selectedHotspot.vicNear);
+    const vic2 = toDomain(selectedHotspot.vicFar);
+
+    const dxA = agg2.x - agg1.x;
+    const dyA = agg2.y - agg1.y;
+    const lenA = Math.max(0.1, Math.hypot(dxA, dyA));
+    // Perpendicular unit vector across trace width for crisp microstrip port excitation
+    const px = -dyA / lenA;
+    const py = dxA / lenA;
+    const halfPort = Math.max(est.dxMm * 1.1, Math.min(1.4, selectedHotspot.wAvgMm * 0.75));
+
+    // Place Port 1 slightly inset (10%) from Aggressor start and Port 2 on Victim NEXT side
+    const p1c = { x: agg1.x + dxA * 0.1, y: agg1.y + dyA * 0.1 };
+    const p2c = { x: vic1.x + (vic2.x - vic1.x) * 0.1, y: vic1.y + (vic2.y - vic1.y) * 0.1 };
+
+    ports = [
+      {
+        id: 'p1',
+        name: `Port 1 — Aggressor TX (${selectedHotspot.wAvgMm}mm)`,
+        kind: 'line',
+        x1: Number((p1c.x - px * halfPort).toFixed(2)),
+        y1: Number((p1c.y - py * halfPort).toFixed(2)),
+        x2: Number((p1c.x + px * halfPort).toFixed(2)),
+        y2: Number((p1c.y + py * halfPort).toFixed(2)),
+        active: true,
+        portNumber: 1,
+        z0: 50,
+        amplitude: 1.0,
+        phaseDeg: 0,
+        waveform: 'cw',
+        modeProfile: 'uniform',
+      },
+      {
+        id: 'p2',
+        name: `Port 2 — Victim NEXT (gap ${selectedHotspot.gapMm}mm)`,
+        kind: 'line',
+        x1: Number((p2c.x - px * halfPort).toFixed(2)),
+        y1: Number((p2c.y - py * halfPort).toFixed(2)),
+        x2: Number((p2c.x + px * halfPort).toFixed(2)),
+        y2: Number((p2c.y + py * halfPort).toFixed(2)),
+        active: false,
+        portNumber: 2,
+        z0: 50,
+        amplitude: 0,
+        phaseDeg: 0,
+        waveform: 'cw',
+        modeProfile: 'uniform',
+      },
+    ];
+
+    probes = [
+      {
+        id: 'pr-fext',
+        name: 'Victim Far-End (FEXT)',
+        x: Number((vic1.x + (vic2.x - vic1.x) * 0.9).toFixed(2)),
+        y: Number((vic1.y + (vic2.y - vic1.y) * 0.9).toFixed(2)),
+        color: '#22d3ee',
+      },
+      {
+        id: 'pr-agg-far',
+        name: 'Aggressor Far-End',
+        x: Number((agg1.x + dxA * 0.9).toFixed(2)),
+        y: Number((agg1.y + dyA * 0.9).toFixed(2)),
+        color: '#f59e0b',
+      },
+    ];
+  } else {
+    let p1X = padX + activeW * 0.25;
+    let p1Y = padY + activeH * 0.45;
+    let p2X = padX + activeW * 0.75;
+    let p2Y = padY + activeH * 0.55;
+
+    const signalTraces = shiftedCopper.filter((s) => s.materialId === 'copper' && s.id.startsWith('gbr-tr'));
+    const portCandidates = signalTraces.length > 0 ? signalTraces : shiftedCopper.filter((s) => s.materialId === 'copper');
+
+    if (portCandidates.length > 0) {
+      // Pick longest copper trace for Port 1 and a distinct far/neighboring trace for Port 2!
+      const scored = portCandidates.map((s) => {
+        const bb = getShapeBbox(s);
+        return { s, bb, span: Math.hypot(bb.x2 - bb.x1, bb.y2 - bb.y1) };
+      });
+      scored.sort((a, b) => b.span - a.span);
+      const best = scored[0];
+      p1X = Number(((best.bb.x1 + best.bb.x2) * 0.5).toFixed(2));
+      p1Y = Number(((best.bb.y1 + best.bb.y2) * 0.5).toFixed(2));
+      const second = scored.find((c) => Math.hypot((c.bb.x1 + c.bb.x2) * 0.5 - p1X, (c.bb.y1 + c.bb.y2) * 0.5 - p1Y) >= 1.0) ?? best;
+      p2X = Number(((second.bb.x1 + second.bb.x2) * 0.5).toFixed(2));
+      p2Y = Number(((second.bb.y1 + second.bb.y2) * 0.5).toFixed(2));
     }
-    p1X = getX(leftMost) + 1.5;
-    p1Y = getY(leftMost);
-    p2X = getX(rightMost) + (rightMost.w ? rightMost.w * 0.85 : 0);
-    p2Y = getY(rightMost);
+
+    const halfP = Math.max(est.dxMm * 1.2, Math.min(1.4, activeH * 0.04));
+    ports = [
+      {
+        id: 'p1',
+        name: 'Port 1 (Aggressor / TX)',
+        kind: 'line',
+        x1: p1X,
+        y1: Number((p1Y - halfP).toFixed(2)),
+        x2: p1X,
+        y2: Number((p1Y + halfP).toFixed(2)),
+        active: true,
+        portNumber: 1,
+        z0: 50,
+        amplitude: 1.0,
+        phaseDeg: 0,
+        waveform: 'cw',
+        modeProfile: 'uniform',
+      },
+      {
+        id: 'p2',
+        name: 'Port 2 (Victim / RX)',
+        kind: 'line',
+        x1: p2X,
+        y1: Number((p2Y - halfP).toFixed(2)),
+        x2: p2X,
+        y2: Number((p2Y + halfP).toFixed(2)),
+        active: false,
+        portNumber: 2,
+        z0: 50,
+        amplitude: 0,
+        phaseDeg: 0,
+        waveform: 'cw',
+        modeProfile: 'uniform',
+      },
+    ];
+
+    probes = [
+      { id: 'pr-emi1', name: 'Near-Field EMI', x: Number((padX + activeW * 0.45).toFixed(2)), y: Number(Math.max(2, padY - 3).toFixed(2)), color: '#f59e0b' },
+      { id: 'pr-emi2', name: 'Edge EMI', x: Number(Math.min(widthMm - 2, padX + activeW + 3).toFixed(2)), y: Number((padY + activeH * 0.5).toFixed(2)), color: '#22c55e' },
+    ];
   }
-
-  const ports: EmPort[] = [
-    {
-      id: 'p1',
-      name: 'Port 1 (Aggressor / TX)',
-      kind: 'line',
-      x1: p1X,
-      y1: p1Y - 1.4,
-      x2: p1X,
-      y2: p1Y + 1.4,
-      active: true,
-      portNumber: 1,
-      z0: 50,
-      amplitude: 1.0,
-      phaseDeg: 0,
-      waveform: 'cw',
-      modeProfile: 'uniform',
-    },
-    {
-      id: 'p2',
-      name: 'Port 2 (Victim / RX)',
-      kind: 'line',
-      x1: p2X,
-      y1: p2Y - 1.4,
-      x2: p2X,
-      y2: p2Y + 1.4,
-      active: false,
-      portNumber: 2,
-      z0: 50,
-      amplitude: 0,
-      phaseDeg: 0,
-      waveform: 'cw',
-      modeProfile: 'uniform',
-    },
-  ];
-
-  const probes: EmProbe[] = [
-    { id: 'pr-emi1', name: 'Near-Field EMI', x: padX + boardWidthMm * 0.45, y: padY - 8, color: '#f59e0b' },
-    { id: 'pr-emi2', name: 'Edge EMI', x: padX + boardWidthMm + 6, y: padY + boardHeightMm * 0.5, color: '#22c55e' },
-  ];
 
   const domain: SimDomain = {
     widthMm,
     heightMm,
-    nx: 224,
-    ny: Math.max(120, Math.min(200, Math.round(224 * (heightMm / widthMm)))),
+    nx: est.nx,
+    ny: est.ny,
     pmlCells: 12,
     boundary: 'CPML',
     polarization: 'TMz',
     freqGHz,
-    fMinGHz: Math.max(0.2, Number((freqGHz * 0.4).toFixed(2))),
-    fMaxGHz: Number((freqGHz * 1.8).toFixed(2)),
+    fMinGHz: Math.max(0.2, Number((freqGHz * 0.35).toFixed(2))),
+    fMaxGHz: Number(Math.min(20, freqGHz * 1.8).toFixed(2)),
     courant: 0.98,
   };
 
@@ -609,12 +1016,13 @@ export function buildImportedPcbScene(params: {
     hasGroundPlane: analysisMode === 'si_planar',
   };
 
+  const ntffPad = Math.min(6, Math.max(2, padX * 0.5));
   const ntffBox: NtffBox = {
     enabled: true,
-    x: Math.max(8, padX - 8),
-    y: Math.max(8, padY - 8),
-    w: Math.min(widthMm - 16, boardWidthMm + 16),
-    h: Math.min(heightMm - 16, boardHeightMm + 16),
+    x: Number(Math.max(2, padX - ntffPad).toFixed(2)),
+    y: Number(Math.max(2, padY - ntffPad).toFixed(2)),
+    w: Number(Math.min(widthMm - 4, activeW + ntffPad * 2).toFixed(2)),
+    h: Number(Math.min(heightMm - 4, activeH + ntffPad * 2).toFixed(2)),
   };
 
   return {

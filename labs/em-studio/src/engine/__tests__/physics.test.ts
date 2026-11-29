@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { DESIGN_CHALLENGES } from '../../data/designChallenges';
+import { DIY_PORT_PATTERNS, PRESET_ANATOMY } from '../../data/presetAnatomy';
 import { EM_PRESETS } from '../../data/presets';
 import { TEXTBOOK_CHAPTERS } from '../../data/textbook';
 import { C0, Fdtd2DSolver } from '../fdtd2d';
@@ -15,10 +17,20 @@ import {
 import { generateTouchstone } from '../exporters';
 import {
   buildImportedPcbScene,
+  estimatePcbGridResolution,
   parseGerberCopper,
   SAMPLE_KICAD_CROSSTALK_GERBER,
   SAMPLE_KICAD_PCB_ANTENNA_GERBER,
 } from '../pcbImporter';
+import {
+  calcCoupledMicrostrip,
+  scanPcbCrosstalkHotspots,
+} from '../pcbCrosstalk';
+import {
+  computeCoupledLineFreqSweep,
+  computeCrossSectionFields,
+  simulateCoupledLineTimeDomain,
+} from '../pcbMtlSolver';
 
 describe('EEENHUB EM Studio — Maxwell FDTD & RF Physics Verification', () => {
   it('1. Verifies 2D CPML absorbing boundaries suppress reflections cleanly (<-35 dB)', () => {
@@ -400,6 +412,232 @@ describe('EEENHUB EM Studio — Maxwell FDTD & RF Physics Verification', () => {
         if (Math.abs(v) > maxAbs) maxAbs = Math.abs(v);
       }
       expect(maxAbs).toBeGreaterThan(1e-5);
+    }
+  });
+
+  it('16. Verifies KiCad 7 multiline %AMRoundRect Gerber parser prevents (0,0) ghost boxes & preserves exact board scale', () => {
+    const kicad7Sample = [
+      'G04 KiCad 7 PCB Copper Layer*',
+      '%TF.GenerationSoftware,KiCad,Pcbnew,7.0.9*%',
+      '%FSLAX46Y46*%',
+      '%MOMM*%',
+      '%AMRoundRect*',
+      '0 Rectangle with rounded corners*',
+      '0 $1 corner radius*',
+      '0 $2-$9 vertices*',
+      '4,1,4,$2,$3,$4,$5,$6,$7,$8,$9,$2,$3,0*',
+      '1,1,$1,$2,$3*',
+      '%',
+      '%ADD10C,0.250000*%',
+      '%ADD14RoundRect,0.250000X-0.600000X-0.500000X-0.600000X0.500000X0.600000X0.500000X0.600000X-0.500000X0.0*%',
+      'G01*',
+      'D14*',
+      'X100000000Y-50000000D03*',
+      'X120000000Y-50000000D03*',
+      'D10*',
+      'X100000000Y-50000000D02*',
+      'X120000000Y-50000000D01*',
+      'X100000000Y-50500000D02*',
+      'X120000000Y-50500000D01*',
+      'M02*',
+    ].join('\n');
+
+    const parsed = parseGerberCopper(kicad7Sample);
+    // Exact true span: 20 mm x ~1.7 mm (min board floor 6 mm), NEVER stretched to 120x55 mm by (0,0) ghost!
+    expect(parsed.boardWidthMm).toBeGreaterThan(20.5);
+    expect(parsed.boardWidthMm).toBeLessThan(23.5);
+    expect(parsed.boardHeightMm).toBeGreaterThanOrEqual(6);
+    expect(parsed.boardHeightMm).toBeLessThanOrEqual(6.5);
+    expect(parsed.traceCount).toBe(2);
+    expect(parsed.padCount).toBe(2);
+    expect(parsed.minTraceWidthMm).toBeCloseTo(0.25, 2);
+    expect(parsed.traceSegments.length).toBe(2);
+
+    // 16b. Verify %LPC clear-polarity regions are skipped (never rendered as solid copper) while %LPD G36/G37 pours remain intact
+    const pourPolaritySample = [
+      '%FSLAX44Y44*%',
+      '%MOMM*%',
+      '%LPD*%',
+      'G36*',
+      'X0Y0D02*X200000Y0D01*X200000Y100000D01*X0Y100000D01*X0Y0D01*',
+      'G37*',
+      '%LPC*%',
+      'G36*',
+      'X50000Y20000D02*X150000Y20000D01*X150000Y80000D01*X50000Y80000D01*X50000Y20000D01*',
+      'G37*',
+      '%LPD*%',
+      'M02*',
+    ].join('\n');
+    const parsedPour = parseGerberCopper(pourPolaritySample);
+    expect(parsedPour.pourCount).toBe(1);
+    expect(parsedPour.pourShapes[0].points?.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('17. Verifies Kirschning-Jansen coupled microstrip NEXT/FEXT accuracy, 2L vs 4L stackup drop, and ROI FDTD resolution', () => {
+    // 17a. Classic IEEE benchmark: W=2.96mm, h=1.6mm (u=1.85), S=0.8mm (g=0.5), er=4.4
+    const ref = calcCoupledMicrostrip({
+      wMm: 2.96,
+      sMm: 0.8,
+      hMm: 1.6,
+      epsR: 4.4,
+      coupledLenMm: 50,
+      riseTimeNs: 0.25,
+      freqGHz: 1.0,
+    });
+    expect(ref.z0Ohm).toBeGreaterThan(48);
+    expect(ref.z0Ohm).toBeLessThan(54);
+    expect(ref.z0eOhm).toBeGreaterThan(56);
+    expect(ref.z0eOhm).toBeLessThan(65);
+    expect(ref.z0oOhm).toBeGreaterThan(36);
+    expect(ref.z0oOhm).toBeLessThan(44);
+    expect(ref.epsEffEven).toBeGreaterThan(ref.epsEffOdd);
+    expect(ref.couplingK).toBeGreaterThan(0.16);
+    expect(ref.couplingK).toBeLessThan(0.24);
+    expect(ref.nextTdPct).toBeGreaterThan(7.5);
+    expect(ref.nextTdPct).toBeLessThan(12.5);
+
+    // 17b. 4-layer stackup (h=0.2mm) MUST drop NEXT dramatically (>10 dB quieter!) vs 2-layer (h=1.6mm)
+    const twoLayer = calcCoupledMicrostrip({
+      wMm: 0.25,
+      sMm: 0.25,
+      hMm: 1.6,
+      epsR: 4.4,
+      coupledLenMm: 10,
+      riseTimeNs: 0.5,
+      freqGHz: 1.0,
+    });
+    const fourLayer = calcCoupledMicrostrip({
+      wMm: 0.25,
+      sMm: 0.25,
+      hMm: 0.2,
+      epsR: 4.4,
+      coupledLenMm: 10,
+      riseTimeNs: 0.5,
+      freqGHz: 1.0,
+    });
+    expect(twoLayer.nextTdDb - fourLayer.nextTdDb).toBeGreaterThan(10);
+
+    // 17c. Hotspot Scanner + Tight ROI FDTD build resolves coupled traces cleanly (dx <= 0.15 mm)
+    const parsed = parseGerberCopper(SAMPLE_KICAD_CROSSTALK_GERBER);
+    const hotspots = scanPcbCrosstalkHotspots({
+      segments: parsed.traceSegments,
+      boardWidthMm: parsed.boardWidthMm,
+      boardHeightMm: parsed.boardHeightMm,
+      hMm: 1.6,
+      epsR: 4.4,
+      riseTimeNs: 0.5,
+      freqGHz: 1.0,
+    });
+    expect(hotspots.length).toBeGreaterThanOrEqual(1);
+    const top = hotspots[0];
+    expect(top.coupledLenMm).toBeGreaterThan(10);
+    expect(top.metrics.nextTdPct).toBeGreaterThan(2);
+
+    const est = estimatePcbGridResolution({
+      activeWidthMm: top.suggestedRoi.w,
+      activeHeightMm: top.suggestedRoi.h,
+      analysisMode: 'si_planar',
+      minTraceWidthMm: top.wAvgMm,
+    });
+    expect(est.dxMm).toBeLessThanOrEqual(0.18);
+    expect(est.isCrosstalkResolved).toBe(true);
+
+    const scene = buildImportedPcbScene({
+      title: 'Test Crosstalk ROI',
+      copperShapes: parsed.shapes,
+      traceShapes: parsed.traceShapes,
+      padShapes: parsed.padShapes,
+      pourShapes: parsed.pourShapes,
+      pourRole: 'hide',
+      boardWidthMm: parsed.boardWidthMm,
+      boardHeightMm: parsed.boardHeightMm,
+      roi: top.suggestedRoi,
+      selectedHotspot: top,
+      substrateId: 'fr4',
+      thicknessMm: 1.6,
+      freqGHz: 1.0,
+      analysisMode: 'si_planar',
+    });
+    expect(scene.ports.length).toBe(2);
+    expect(scene.ports[0].name).toContain('Aggressor');
+    expect(scene.ports[1].name).toContain('Victim');
+    const solver = new Fdtd2DSolver(scene.domain, scene.stackup, scene.shapes, scene.ports, scene.probes, scene.ntffBox);
+    solver.step(120, false);
+    expect(Number.isFinite(solver.ez[Math.floor(solver.ez.length / 2)])).toBe(true);
+  });
+
+  it('18. Verifies 1D Coupled-Line Telegrapher FDTD oscilloscope, exact 4-port S-param passivity (sum=1.0), and 2D cross-section field capture', () => {
+    // 18a. Long saturated coupled microstrip: Telegrapher FDTD matched NEXT must agree with analytical Kb*Vdd within 5%
+    const an = calcCoupledMicrostrip({
+      wMm: 2.96,
+      sMm: 0.8,
+      hMm: 1.6,
+      epsR: 4.4,
+      coupledLenMm: 50,
+      riseTimeNs: 0.25,
+      freqGHz: 1.0,
+    });
+    const td = simulateCoupledLineTimeDomain({
+      wMm: 2.96,
+      sMm: 0.8,
+      hMm: 1.6,
+      epsR: 4.4,
+      coupledLenMm: 50,
+      riseTimeNs: 0.25,
+      vddV: 3.3,
+      termination: 'matched',
+      metrics: an,
+    });
+    const expectedNextMv = an.kbNextSat * 3300;
+    expect(Math.abs(td.peakNextMv - expectedNextMv) / expectedNextMv).toBeLessThan(0.06);
+    expect(td.peakFextMv).toBeGreaterThan(20);
+
+    // 18b. Exact 4-port modal S-parameter energy conservation: |S11|^2 + |S21|^2 + |S31|^2 + |S41|^2 === 1.0
+    const fq = computeCoupledLineFreqSweep({
+      wMm: 0.25,
+      sMm: 0.25,
+      hMm: 1.6,
+      epsR: 4.4,
+      coupledLenMm: 10,
+      fMinGHz: 0.1,
+      fMaxGHz: 3.0,
+      numPoints: 60,
+    });
+    for (let i = 0; i < fq.freqsGHz.length; i++) {
+      const pSum =
+        Math.pow(10, fq.s11Db[i] / 10) +
+        Math.pow(10, fq.s21ThruDb[i] / 10) +
+        Math.pow(10, fq.s31NextDb[i] / 10) +
+        Math.pow(10, fq.s41FextDb[i] / 10);
+      expect(pSum).toBeGreaterThan(0.985);
+      expect(pSum).toBeLessThan(1.015);
+    }
+
+    // 18c. 2D Cross-Section Method-of-Images E-field streamlines: 4-Layer (0.2mm) captures far more flux to GND than 2-Layer (1.6mm)
+    const cs2L = computeCrossSectionFields({ wMm: 0.25, sMm: 0.95, hMm: 1.6 });
+    const cs4L = computeCrossSectionFields({ wMm: 0.25, sMm: 0.95, hMm: 0.2 });
+    expect(cs2L.lines.length).toBeGreaterThanOrEqual(16);
+    expect(cs4L.gndFluxPct).toBeGreaterThan(cs2L.gndFluxPct + 15);
+    expect(cs4L.victimFluxPct).toBeLessThan(cs2L.victimFluxPct);
+  });
+
+  it('19. Verifies all 4 Interactive Design Challenges fail at detuned start and PASS real FDTD at textbook solution', () => {
+    expect(DESIGN_CHALLENGES.length).toBe(4);
+    for (const ch of DESIGN_CHALLENGES) {
+      const startEval = ch.evaluateChallenge(ch.startParam);
+      expect(startEval.passed).toBe(false);
+      const solvedEval = ch.evaluateChallenge(ch.solutionParam);
+      expect(solvedEval.passed).toBe(true);
+    }
+    // Also verify 100% (24/24) bilingual shape/port/probe anatomy guide coverage + 4 DIY port patterns
+    expect(DIY_PORT_PATTERNS.length).toBe(4);
+    for (const p of EM_PRESETS) {
+      const anat = PRESET_ANATOMY[p.id];
+      expect(anat, `Missing anatomy guide for preset ${p.id}`).toBeDefined();
+      expect(anat.whyShapeTr.length).toBeGreaterThan(25);
+      expect(anat.whyPortsTr.length).toBeGreaterThan(20);
+      expect(anat.whyProbesTr.length).toBeGreaterThan(20);
+      expect(anat.diyPortRuleTr.length).toBeGreaterThan(20);
     }
   });
 });

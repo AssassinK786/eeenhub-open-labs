@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Maximize2, Compass, Loader2 } from 'lucide-react';
+import { Maximize2, Compass, Crosshair, Loader2 } from 'lucide-react';
 import { MATERIALS } from '../data/materials';
 import { CanvasSurfaceColors } from '../data/themes';
 import { colormapGradientCss, getColormapLut } from '../engine/colormaps';
 import { EmProgressState } from '../engine/emWorkerClient';
 import { C0, ETA0, Fdtd2DSolver } from '../engine/fdtd2d';
 import { WebGLFdtdRenderer } from '../engine/webglFdtd';
+import { InfoTip } from './InfoTip';
 import {
   ColormapId,
   EditorTool,
@@ -50,7 +51,10 @@ interface EmCanvasProps {
   onAddShape: (shape: EmShape) => void;
   onUpdateShape: (id: string, patch: Partial<EmShape>, commitHistory?: boolean) => void;
   onAddPort: (port: EmPort) => void;
+  onUpdatePort?: (id: string, patch: Partial<EmPort>, commit?: boolean) => void;
   onAddProbe: (probe: EmProbe) => void;
+  onUpdateProbe?: (id: string, patch: Partial<EmProbe>) => void;
+  onMovePortsToView?: (rect: { x1: number; y1: number; x2: number; y2: number }) => void;
   onSteeringChange: (deg: number) => void;
   canvasExportRef: React.MutableRefObject<HTMLCanvasElement | null>;
   vnaProgress?: EmProgressState;
@@ -91,7 +95,10 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
   onAddShape,
   onUpdateShape,
   onAddPort,
+  onUpdatePort,
   onAddProbe,
+  onUpdateProbe,
+  onMovePortsToView,
   onSteeringChange,
   canvasExportRef,
   vnaProgress,
@@ -133,9 +140,9 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
     poynting: number;
   } | null>(null);
 
-  // Interactive drag state (draw shape / move shape / pan / measure)
+  // Interactive drag state (draw shape / move shape / move port / move probe / pan / measure)
   const dragRef = useRef<{
-    mode: 'none' | 'pan' | 'move' | 'draw' | 'measure' | 'port';
+    mode: 'none' | 'pan' | 'move' | 'move_port' | 'move_probe' | 'draw' | 'measure' | 'port';
     startScreenX: number;
     startScreenY: number;
     startMmX: number;
@@ -145,6 +152,8 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
     origPanX: number;
     origPanY: number;
     origShape?: EmShape;
+    origPort?: EmPort;
+    origProbe?: EmProbe;
     didMove?: boolean;
   }>({
     mode: 'none',
@@ -223,6 +232,35 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
   const snapMm = (val: number) => {
     const step = domain.widthMm > 180 ? 1.0 : 0.5;
     return Math.round(val / step) * step;
+  };
+
+  const hitTestProbe = (xMm: number, yMm: number): EmProbe | null => {
+    const { scale } = getLayoutRect();
+    const tolMm = Math.max(1.5, 13 / Math.max(0.2, scale));
+    for (let i = probes.length - 1; i >= 0; i--) {
+      const pr = probes[i];
+      if (Math.hypot(xMm - pr.x, yMm - pr.y) <= tolMm) return pr;
+    }
+    return null;
+  };
+
+  const hitTestPort = (xMm: number, yMm: number): EmPort | null => {
+    const { scale } = getLayoutRect();
+    const tolMm = Math.max(1.5, 11 / Math.max(0.2, scale));
+    for (let i = ports.length - 1; i >= 0; i--) {
+      const pt = ports[i];
+      const dx = pt.x2 - pt.x1;
+      const dy = pt.y2 - pt.y1;
+      const lenSq = dx * dx + dy * dy;
+      const t = lenSq < 1e-6 ? 0 : Math.max(0, Math.min(1, ((xMm - pt.x1) * dx + (yMm - pt.y1) * dy) / lenSq));
+      const projX = pt.x1 + t * dx;
+      const projY = pt.y1 + t * dy;
+      if (Math.hypot(xMm - projX, yMm - projY) <= tolMm) return pt;
+      // Also allow grabbing the top P1/P2 badge pill
+      const topY = Math.min(pt.y1, pt.y2) - 8 / Math.max(0.2, scale);
+      if (Math.hypot(xMm - pt.x1, yMm - topY) <= tolMm * 1.2) return pt;
+    }
+    return null;
   };
 
   const hitTestShape = (xMm: number, yMm: number): EmShape | null => {
@@ -498,6 +536,12 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
           ctx.arc(cx, cy, r, 0, Math.PI * 2);
           ctx.fill();
           ctx.stroke();
+          if (isSel) {
+            ctx.fillStyle = '#38bdf8';
+            ctx.beginPath();
+            ctx.arc(cx + r, cy, 4, 0, Math.PI * 2);
+            ctx.fill();
+          }
         } else if (s.type === 'ring') {
           const cx = originX + (s.cx ?? 0) * scale;
           const cy = originY + (s.cy ?? 0) * scale;
@@ -520,8 +564,44 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
             ctx.lineTo(originX + s.points[k].x * scale, originY + s.points[k].y * scale);
           }
           ctx.closePath();
-          ctx.fill();
+          ctx.fill('evenodd');
           ctx.stroke();
+        }
+
+        // Crisp material tag pill above the currently selected shape
+        if (isSel) {
+          let tagX = originX;
+          let tagY = originY;
+          if (s.type === 'rect') {
+            tagX = originX + ((s.x ?? 0) + (s.w ?? 0) * 0.5) * scale;
+            tagY = originY + (s.y ?? 0) * scale - 10;
+          } else if (s.type === 'circle' || s.type === 'ring') {
+            tagX = originX + (s.cx ?? 0) * scale;
+            tagY = originY + ((s.cy ?? 0) - (s.r ?? 4)) * scale - 10;
+          } else if (s.type === 'polygon' && s.points && s.points.length > 0) {
+            let minY = Infinity;
+            let sumX = 0;
+            for (const pt of s.points) {
+              sumX += pt.x;
+              if (pt.y < minY) minY = pt.y;
+            }
+            tagX = originX + (sumX / s.points.length) * scale;
+            tagY = originY + minY * scale - 10;
+          }
+          const effEps = s.customEpsR ?? mat.epsR;
+          const matTag = mat.isPec
+            ? `${s.name} · ${mat.shortLabel} (Metal)`
+            : `${s.name} · ${mat.shortLabel} (εr=${effEps.toFixed(1)})`;
+          ctx.save();
+          ctx.font = '700 10px "JetBrains Mono", monospace';
+          const tw = ctx.measureText(matTag).width;
+          ctx.fillStyle = 'rgba(2, 132, 199, 0.92)';
+          ctx.beginPath();
+          ctx.roundRect(tagX - tw * 0.5 - 6, Math.max(4, tagY - 12), tw + 12, 16, 4);
+          ctx.fill();
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText(matTag, tagX - tw * 0.5, Math.max(4, tagY - 12) + 11.5);
+          ctx.restore();
         }
       }
       ctx.restore();
@@ -750,6 +830,45 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
     }
 
     if (activeTool === 'select') {
+      // Priority 1: Dragging a Point Field Probe (⊕)
+      const hitPr = hitTestProbe(mm.x, mm.y);
+      if (hitPr && onUpdateProbe) {
+        dragRef.current = {
+          mode: 'move_probe',
+          startScreenX: e.clientX,
+          startScreenY: e.clientY,
+          startMmX: mm.x,
+          startMmY: mm.y,
+          curMmX: mm.x,
+          curMmY: mm.y,
+          origPanX: view.panX,
+          origPanY: view.panY,
+          origProbe: { ...hitPr },
+          didMove: false,
+        };
+        return;
+      }
+
+      // Priority 2: Dragging a Port (P1, P2...)
+      const hitPt = hitTestPort(mm.x, mm.y);
+      if (hitPt && onUpdatePort) {
+        dragRef.current = {
+          mode: 'move_port',
+          startScreenX: e.clientX,
+          startScreenY: e.clientY,
+          startMmX: mm.x,
+          startMmY: mm.y,
+          curMmX: mm.x,
+          curMmY: mm.y,
+          origPanX: view.panX,
+          origPanY: view.panY,
+          origPort: { ...hitPt },
+          didMove: false,
+        };
+        return;
+      }
+
+      // Priority 3: Dragging a Geometry Shape
       const hit = hitTestShape(mm.x, mm.y);
       onSelectShape(hit ? hit.id : null);
       if (hit) {
@@ -833,6 +952,33 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
       return;
     }
 
+    if (d.mode === 'move_probe' && d.origProbe && onUpdateProbe) {
+      const nx = Math.max(2, Math.min(domain.widthMm - 2, Number((d.origProbe.x + (mm.x - d.startMmX)).toFixed(2))));
+      const ny = Math.max(2, Math.min(domain.heightMm - 2, Number((d.origProbe.y + (mm.y - d.startMmY)).toFixed(2))));
+      if (Math.hypot(nx - d.origProbe.x, ny - d.origProbe.y) > 0.05) d.didMove = true;
+      onUpdateProbe(d.origProbe.id, { x: nx, y: ny });
+      return;
+    }
+
+    if (d.mode === 'move_port' && d.origPort && onUpdatePort) {
+      const dxMm = Number((mm.x - d.startMmX).toFixed(2));
+      const dyMm = Number((mm.y - d.startMmY).toFixed(2));
+      if (Math.hypot(dxMm, dyMm) > 0.05) d.didMove = true;
+      const clampX = (v: number) => Math.max(2, Math.min(domain.widthMm - 2, Number(v.toFixed(2))));
+      const clampY = (v: number) => Math.max(2, Math.min(domain.heightMm - 2, Number(v.toFixed(2))));
+      onUpdatePort(
+        d.origPort.id,
+        {
+          x1: clampX(d.origPort.x1 + dxMm),
+          y1: clampY(d.origPort.y1 + dyMm),
+          x2: clampX(d.origPort.x2 + dxMm),
+          y2: clampY(d.origPort.y2 + dyMm),
+        },
+        false
+      );
+      return;
+    }
+
     if (d.mode === 'move' && d.origShape) {
       const dxMm = snapMm(mm.x - d.startMmX);
       const dyMm = snapMm(mm.y - d.startMmY);
@@ -865,7 +1011,11 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
 
   const handleMouseUp = () => {
     const d = dragRef.current;
-    if (d.mode === 'move' && d.origShape) {
+    if (d.mode === 'move_port' && d.origPort && onUpdatePort) {
+      if (d.didMove) {
+        onUpdatePort(d.origPort.id, {}, true);
+      }
+    } else if (d.mode === 'move' && d.origShape) {
       // Commit history snapshot & trigger auto-reset only when the shape actually moved!
       if (d.didMove) {
         const cur = shapes.find((s) => s.id === d.origShape!.id);
@@ -929,8 +1079,32 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
     }
   };
 
+  const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const mm = screenToMm(e.clientX, e.clientY);
+    const hitPr = hitTestProbe(mm.x, mm.y);
+    if (hitPr && onUpdateProbe) {
+      const nextName = window.prompt(
+        lang === 'tr' ? 'Prob için yeni isim yazın:' : 'Rename field probe:',
+        hitPr.name
+      );
+      if (nextName && nextName.trim()) {
+        onUpdateProbe(hitPr.id, { name: nextName.trim() });
+      }
+      return;
+    }
+    const hitPt = hitTestPort(mm.x, mm.y);
+    if (hitPt && onUpdatePort) {
+      const nextName = window.prompt(
+        lang === 'tr' ? `Port P${hitPt.portNumber} için yeni isim yazın:` : `Rename Port P${hitPt.portNumber}:`,
+        hitPt.name
+      );
+      if (nextName && nextName.trim()) {
+        onUpdatePort(hitPt.id, { name: nextName.trim() }, false);
+      }
+    }
+  };
+
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
     const factor = e.deltaY < 0 ? 1.12 : 0.89;
     setView((v) => ({
       ...v,
@@ -962,6 +1136,7 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
+        onDoubleClick={handleDoubleClick}
         onMouseLeave={() => {
           setCursorInfo(null);
           if (dragRef.current.mode !== 'measure') dragRef.current.mode = 'none';
@@ -969,12 +1144,12 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
         onWheel={handleWheel}
       />
 
-      {/* Top-Left Zoom Fit Control */}
-      <div className="absolute top-3 left-3 flex items-center gap-1.5">
+      {/* Top-Left Zoom Fit, P1/P2 Guide & Move-Ports-Here Control */}
+      <div className="absolute top-3 left-3 flex items-center gap-1.5 flex-wrap max-w-[75%]">
         <button
           type="button"
           onClick={() => setView({ zoom: 1, panX: 0, panY: 0 })}
-          className={`px-2 py-1 rounded text-[11px] font-mono font-semibold flex items-center gap-1 border shadow-sm transition ${
+          className={`px-2 py-1 rounded text-[11px] font-mono font-semibold flex items-center gap-1 border shadow-sm transition cursor-pointer ${
             isLight
               ? 'bg-white/90 hover:bg-white text-slate-700 border-slate-300'
               : 'bg-slate-900/85 hover:bg-slate-800 text-slate-200 border-slate-700'
@@ -993,6 +1168,52 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
         >
           {domain.polarization} · {domain.nx}×{domain.ny} · {domain.boundary}
         </span>
+        <span
+          className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[10.5px] font-semibold border ${
+            isLight
+              ? 'bg-white/90 text-slate-700 border-slate-300'
+              : 'bg-slate-900/85 text-slate-200 border-slate-700'
+          }`}
+        >
+          <span>{lang === 'tr' ? 'Port vs Prob' : 'Ports vs Probes'}</span>
+          <InfoTip
+            theme={theme}
+            title={lang === 'tr' ? 'Port (P1/P2) ile Prob (⊕) Farkı Nedir?' : 'What Is the Difference Between Ports & Probes?'}
+            text={
+              lang === 'tr'
+                ? 'PORTLAR (Düz çizgiler — P1 kırmızı kaynak, P2 mavi alıcı): 50 Ω RF giriş/çıkış uçlarıdır. Sağdaki VNA sekmesi (GOOD MATCH, VSWR, S₁₁, S₂₁, Smith Chart) her zaman PORTLARDAN ölçülür. PROBLAR (⊕ artı işaretli noktalar): Dalgayı bozmayan pasif alan sensörleridir — onların grafiği "Prob / Scope" sekmesinde görünür.'
+                : 'PORTS (Solid lines — Red P1 TX, Blue P2 RX): 50 Ω RF terminals. Everything in the VNA tab (GOOD MATCH, VSWR, S₁₁, S₂₁, Smith Chart) is measured at PORTS. PROBES (⊕ crosshairs): Passive point field sensors whose E(t) waveforms appear in the Scope tab.'
+            }
+          />
+        </span>
+        {view.zoom > 1.15 && onMovePortsToView && (
+          <div className="inline-flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => {
+                const { scale, originX, originY } = getLayoutRect();
+                const x1 = Math.max(0, (0 - originX) / scale);
+                const y1 = Math.max(0, (0 - originY) / scale);
+                const x2 = Math.min(domain.widthMm, (size.w - originX) / scale);
+                const y2 = Math.min(domain.heightMm, (size.h - originY) / scale);
+                onMovePortsToView({ x1, y1, x2, y2 });
+              }}
+              className="px-2.5 py-1 rounded text-[11px] font-bold bg-teal-600 hover:bg-teal-500 text-white border border-teal-400/60 shadow-md flex items-center gap-1 cursor-pointer transition"
+            >
+              <Crosshair className="w-3.5 h-3.5" />
+              {lang === 'tr' ? "P1/P2'yi Buraya Taşı" : 'Move P1/P2 Here'}
+            </button>
+            <InfoTip
+              theme={theme}
+              title={lang === 'tr' ? 'Buna Basarsanız Ne Görürsünüz?' : 'What Happens When You Click This?'}
+              text={
+                lang === 'tr'
+                  ? 'P1 (kaynak) ve P2 (alıcı) şu an yakınlaştırdığınız bölgedeki bakır izlerin üzerine otomatik yerleşir; dalga simülasyonu ve sağdaki VNA S-parametre grafiği bu bölge için hemen yeniden hesaplanır.'
+                  : 'Snaps P1 (source) and P2 (receiver) directly onto the copper traces inside your zoomed view, then immediately re-runs the wave simulation and VNA sweep for this area.'
+              }
+            />
+          </div>
+        )}
       </div>
 
       {/* Top-Center Live VNA / Worker Progress HUD (Non-blocking!) */}
@@ -1043,9 +1264,9 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
         </div>
       )}
 
-      {/* Bottom-Left Scientific Colorbar */}
+      {/* Bottom-Left Scientific Colorbar + Plain-Language Legend */}
       <div
-        className={`absolute bottom-3 left-3 px-2.5 py-1.5 rounded border shadow-sm backdrop-blur-sm ${
+        className={`absolute bottom-3 left-3 px-2.5 py-1.5 rounded border shadow-sm backdrop-blur-sm max-w-[245px] ${
           isLight
             ? 'bg-white/90 border-slate-300 text-slate-700'
             : 'bg-slate-900/85 border-slate-700 text-slate-200'
@@ -1058,9 +1279,34 @@ export const EmCanvas: React.FC<EmCanvasProps> = ({
           </span>
         </div>
         <div
-          className="w-36 h-2 rounded-sm border border-black/15"
+          className="w-full h-2 rounded-sm border border-black/15"
           style={{ background: colormapGradientCss(colormap, isLight) }}
         />
+        <div className="text-[9.5px] opacity-75 mt-1 leading-tight">
+          {fieldQuantity === 'Ez'
+            ? lang === 'tr'
+              ? 'Kırmızı/Mavi = Dalganın anlık tepesi (+) ve çukuru (−)'
+              : 'Red/Blue = Instant wave crests (+) & troughs (−)'
+            : fieldQuantity === 'E_mag'
+            ? lang === 'tr'
+              ? 'Parlak alan = Elektrik alanın en güçlü olduğu yerler'
+              : 'Bright = Strongest electric field intensity'
+            : fieldQuantity === 'H_mag'
+            ? lang === 'tr'
+              ? 'Parlak alan = Manyetik alan / akım yoğunluğu'
+              : 'Bright = Strongest magnetic field / current'
+            : fieldQuantity === 'Poynting'
+            ? lang === 'tr'
+              ? 'Parlak alan = Enerjinin aktığı güç yolu'
+              : 'Bright = Direction & strength of energy flow'
+            : fieldQuantity === 'Intensity'
+            ? lang === 'tr'
+              ? 'Zaman ortalaması = Sıcak noktalar (duran dalga)'
+              : 'Time-averaged hotspots (standing wave)'
+            : lang === 'tr'
+            ? 'Logaritmik dB = Zayıf sızıntıları bile görünür yapar'
+            : 'Log dB scale = Reveals even faint leakage'}
+        </div>
       </div>
 
       {/* Bottom-Right Live Phased Array Beam-Steering HUD (zero overlap with bottom-left colorbar) */}

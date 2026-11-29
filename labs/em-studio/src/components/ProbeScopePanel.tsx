@@ -1,5 +1,5 @@
 import React from 'react';
-import { Trash2, Waves } from 'lucide-react';
+import { Crosshair, Trash2, Waves } from 'lucide-react';
 import { LangMode, ProbeHistory, ThemeMode } from '../types/em';
 
 interface ProbeScopePanelProps {
@@ -7,6 +7,8 @@ interface ProbeScopePanelProps {
   theme: ThemeMode;
   lang: LangMode;
   onRemoveProbe: (id: string) => void;
+  onRenameProbe?: (id: string, name: string) => void;
+  onOpenVnaTab?: () => void;
 }
 
 export const ProbeScopePanel: React.FC<ProbeScopePanelProps> = ({
@@ -14,6 +16,8 @@ export const ProbeScopePanel: React.FC<ProbeScopePanelProps> = ({
   theme,
   lang,
   onRemoveProbe,
+  onRenameProbe,
+  onOpenVnaTab,
 }) => {
   const isLight = theme === 'light';
   const W = 320;
@@ -45,11 +49,43 @@ export const ProbeScopePanel: React.FC<ProbeScopePanelProps> = ({
       <div className="flex items-center justify-between">
         <span className="font-semibold flex items-center gap-1.5">
           <Waves className="w-3.5 h-3.5 text-sky-500" />
-          {lang === 'tr' ? 'Zaman Domeni Osiloskopu' : 'Time-Domain Field Scope'}
+          {lang === 'tr' ? 'Noktasal Prob Osiloskopu' : 'Point Field Probe Scope'}
         </span>
         <span className="font-mono text-[10px] opacity-65">
           ±{maxAbs.toFixed(2)} V/m
         </span>
+      </div>
+
+      {/* Explicit Probe vs Port Provenance Banner */}
+      <div
+        className={`p-2 rounded-lg border text-[10.5px] leading-snug space-y-1 ${
+          isLight
+            ? 'bg-sky-50/70 border-sky-200 text-slate-700'
+            : 'bg-sky-950/30 border-sky-800/60 text-slate-300'
+        }`}
+      >
+        <div className="font-bold text-sky-400 flex items-center gap-1">
+          <Crosshair className="w-3.5 h-3.5 shrink-0" />
+          <span>
+            {lang === 'tr'
+              ? 'Burada Gördüğünüz: ⊕ Alan Probları (P1/P2 Portları Değil)'
+              : 'Showing: ⊕ Point Field Probes (Not Ports P1/P2)'}
+          </span>
+        </div>
+        <p className="opacity-85">
+          {lang === 'tr'
+            ? 'Her renkli çizgi, tuvaldeki aynı renkli ⊕ prob noktasının anlık elektrik alanını E(t) gösterir. P1/P2 portlarının VSWR, S₁₁, S₂₁ ve Smith Chart sonuçları VNA sekmesindedir.'
+            : 'Each colored trace plots the live electric field E(t) at its matching ⊕ crosshair probe on the canvas. Port measurements (VSWR, S₁₁, S₂₁, Smith Chart) live in the VNA tab.'}
+        </p>
+        {onOpenVnaTab && (
+          <button
+            type="button"
+            onClick={onOpenVnaTab}
+            className="text-[10.5px] font-bold text-sky-400 hover:text-sky-300 underline cursor-pointer"
+          >
+            {lang === 'tr' ? 'Port Ölçümlerine (VNA) Git →' : 'Go to Port Measurements (VNA) →'}
+          </button>
+        )}
       </div>
 
       {histories.length === 0 ? (
@@ -132,9 +168,26 @@ export const ProbeScopePanel: React.FC<ProbeScopePanelProps> = ({
                 >
                   <div className="flex items-center gap-2 min-w-0">
                     <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ backgroundColor: h.color }} />
-                    <div className="truncate">
-                      <div className="font-semibold truncate">{h.name}</div>
-                      <div className="font-mono text-[10px] opacity-70">
+                    <div className="min-w-0 flex-1">
+                      {onRenameProbe ? (
+                        <div className="flex items-center gap-1">
+                          <span className="text-[10px] opacity-65 shrink-0">⊕</span>
+                          <input
+                            type="text"
+                            aria-label="Probe name"
+                            value={h.name}
+                            onChange={(e) => onRenameProbe(h.probeId, e.target.value)}
+                            className={`w-full px-1 py-0.5 rounded border text-[11px] font-semibold bg-transparent focus:outline-none focus:border-sky-500 ${
+                              isLight ? 'border-slate-200 hover:border-slate-300' : 'border-slate-800 hover:border-slate-700'
+                            }`}
+                          />
+                        </div>
+                      ) : (
+                        <div className="font-semibold truncate">
+                          ⊕ {lang === 'tr' ? 'Prob:' : 'Probe:'} {h.name}
+                        </div>
+                      )}
+                      <div className="font-mono text-[10px] opacity-70 mt-0.5">
                         Now: {latest.toFixed(3)} · Peak: {peak.toFixed(3)}
                       </div>
                     </div>

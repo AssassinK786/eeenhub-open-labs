@@ -7,7 +7,7 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![EEENHUB Portal](https://img.shields.io/badge/EEENHUB_Portal-eeenhub.com-8b1e2d)](https://eeenhub.com/)
 [![VLSI Studio v1.6.2](https://img.shields.io/badge/VLSI_Studio-v1.6.2_Live-0284c7)](https://eeenhub.com/vlsi/)
-[![EM Studio v1.2.1](https://img.shields.io/badge/EM_Studio-v1.2.1_Live-e11d48)](https://eeenhub.com/em/)
+[![EM Studio v1.3.0](https://img.shields.io/badge/EM_Studio-v1.3.0_Live-e11d48)](https://eeenhub.com/em/)
 [![FEM Studio v1.0.0](https://img.shields.io/badge/FEM_Studio-v1.0.0_Live-7c3aed)](https://eeenhub.com/fem/)
 [![100% Client-Side](https://img.shields.io/badge/Runtime-100%25_Client--Side_Browser-10b981)](SECURITY.md)
 
@@ -72,7 +72,7 @@ Created by **Assoc. Prof. Baykal Sarıoğlu** · **[eeenhub.com](https://eeenhub
 | Lab | Version | Live Browser Demo | Source Directory | Core Capabilities |
 | :--- | :---: | :---: | :--- | :--- |
 | **VLSI Studio** | `v1.6.2` | [**Launch ↗**](https://eeenhub.com/vlsi/) | [`labs/vlsi-studio/`](labs/vlsi-studio/) | CMOS IC Layout, Hierarchical Edit-in-Place, Bidirectional Schematic ECO (In-Place `m=N` Sync), Split-Net Physical Extraction + LVS Open-Net & Auto Flylines, DRC/Sign-Off, Pro Trapezoidal `.TRAN` + Miller $C_{gd}$ & Unit Step $u(t)$ (On-Demand Run Sim), `.DC`/`.AC`/PVT/MC, 2-Port S/Z-Param + Smith Chart + `.NOISE`, GDSII, 3D Silicon & Packaging, 8-Ch VLSI 101 Textbook |
-| **EM Studio** | `v1.2.1` | [**Launch ↗**](https://eeenhub.com/em/) | [`labs/em-studio/`](labs/em-studio/) | Hardware WebGL2 GPU 2D TMz/TEz & Web-Worker 3D Maxwell Yee-Grid FDTD (CPML), Auto-Reset on Geometry Edits, 24 Curated Antenna/Waveguide/Optics/RF Labs, Phased Arrays, 50 Ω VNA ($S_{11}/S_{21}$ + Smith Chart + `.s1p`/`.s2p`), 8-Ch EM 101 Textbook (15/15 Vitest benchmarks) |
+| **EM Studio** | `v1.3.0` | [**Launch ↗**](https://eeenhub.com/em/) | [`labs/em-studio/`](labs/em-studio/) | Hardware WebGL2 GPU 2D TMz/TEz & Web-Worker 3D Maxwell FDTD (CPML), **PCB Cross-Coupling / Crosstalk Workbench** (KiCad/EasyEDA Gerber RS-274X, Kirschning–Jansen + 1D Telegrapher FDTD mV `NEXT`/`FEXT` Oscilloscope, 2D Cross-Section E-Field Lines, 4-Port S-Params, 2L vs 4L Compare), 4 Real-FDTD Design Labs, 24/24 Shape/Port/Probe Anatomy Guides, Draggable Ports/Probes, 50 Ω VNA ($S_{11}/S_{21}$ + Smith Chart + `.s1p`/`.s2p`), 8-Ch EM 101 Textbook (19/19 Vitest benchmarks) |
 | **FEM Studio** | `v1.0.0` | [**Launch ↗**](https://eeenhub.com/fem/) | [`labs/fem-studio/`](labs/fem-studio/) | Unstructured Bowyer–Watson Delaunay P1/P2 (6-node LST) 2D Multiphysics FEM (6 Modules: Electrostatics, Magnetostatics, Thermal, Coupled $\sigma(T)$ Joule Heating, Structural, Modal Eigenfrequency), Zienkiewicz–Zhu Adaptive Refinement, True 3D Volumetric `H8-IM` MEMS & `.STL`/`.OBJ` Lab (Micromirror, Cantilever, Heatsink), WebGL2 GPU, 16 Curated Labs, ParaView `.vtk` Export, 8-Ch FEM 101 Textbook (20/20 Vitest benchmarks) |
 
 ---
@@ -117,27 +117,39 @@ A browser-based CMOS IC layout, schematic, verification, and RF/analog simulatio
 
 ---
 
-## 2. EM Studio (`v1.2.1`)
+## 2. EM Studio (`v1.3.0`)
 
 > **Live Demo:** **[eeenhub.com/em](https://eeenhub.com/em/)** · **Source:** [`labs/em-studio/`](labs/em-studio/)
 
-A real-time full-wave Maxwell electromagnetic simulator and RF laboratory running directly in the browser:
+A real-time full-wave Maxwell electromagnetic simulator, **PCB Cross-Coupling / Signal Integrity workbench**, and RF antenna laboratory running directly in the browser:
 
-- **Hardware WebGL2 GPU 2D & Web-Worker 3D Maxwell FDTD Engine (`v1.2.1`):** Real-time 2D TMz / TEz Yee-grid solver rendered on **WebGL2 GPU** (with automatic Canvas2D fallback) plus background **Web-Worker 3D Volumetric FDTD** with live `%` progress, unsplit Convolutional PML (CPML) absorbing boundaries, dispersive/dielectric/PEC media, and Poynting power-flow vectors.
-- **Instant Auto-Reset Workflow (`v1.2.1`):** Moving shapes, adding/deleting primitives, editing ports, or modifying stackup/polarization automatically resets the FDTD grid and refreshes broadband VNA sweeps without leaving stale wavefields.
-- **24 Curated Electromagnetics & RF Labs:** Half-wave Dipole, Yagi-Uda, Microstrip Patch, Horn, Parabolic Dish, Beam-Steered Phased Array, Rectangular Waveguide ($TE_{10}/TE_{20}$ cutoff), Dielectric Slab & Photonic Crystal, Metamaterial Cloaking, Double-Slit Interference, Fabry-Pérot Cavity, and Microstrip Stub Matching.
-- **Live 50 Ω Vector Network Analyzer (VNA):** Non-blocking Web-Worker broadband FFT $S_{11}/S_{21}$ (dB), VSWR, interactive **Smith Chart**, far-field radiation pattern (polar dBi + HPBW), and standard Touchstone `.s1p`/`.s2p` export.
-- **Interactive EM 101 Textbook & Automated Physics Suite:** 8-chapter bilingual (EN/TR) side-by-side textbook covering Maxwell's equations, reflection/refraction, transmission lines, waveguides, antennas, phased arrays, and Smith Chart matching, backed by **15/15 Vitest physics verification tests**.
+- **Scientific PCB Cross-Coupling & Crosstalk Workbench (`v1.3.0`):**
+  - **Real Gerber RS-274X Import (KiCad 7+ / EasyEDA):** Parses `%AMRoundRect` macros, `%LPC/%LPD` copper polarity layers, and exact Douglas–Peucker `G36/G37` copper pours — automatically flagging the Top parallel-trace **3W crosstalk hotspots** on a color-coded full-board Risk Map with 1-click **Zoom Pair** and direct **2D Wave Lab** launch.
+  - **Coupled-Trace Physics & Exact 1D Telegrapher FDTD Oscilloscope:** Computes Hammerstad–Jensen / Kirschning–Jansen even/odd-mode impedances ($Z_{0e}, Z_{0o}$), coupling factors ($k_L, k_C$), and runs a true coupled transmission-line Telegrapher FDTD transient solver plotting live **Near-End (`NEXT`)** and **Far-End (`FEXT`)** victim noise in **millivolts (mV)** across **Matched ($Z_0$)** and **CMOS High-Z** terminations — with instant **1-click 2-Layer (`1.6 mm`) → 4-Layer (`0.2 mm`)** stackup mitigation comparison (e.g., watching `131 mV` crosstalk plunge to `< 6 mV`).
+  - **2D Cross-Section Electric Field Streamlines & 4-Port Modal S-Parameters:** Visualizes Method-of-Images electrostatic field lines above the reference GND plane (making it visually obvious why tall 2-layer boards leak red coupling flux into adjacent victim traces while thin 4-layer stackups lock green return flux into GND), exact passive 4-port S-parameter frequency sweeps ($\sum |S_{i1}|^2 = 1.000$), and downloadable `.md` SI audit reports.
+- **4 Real-FDTD Interactive Design Labs & 24/24 Preset Anatomy Guides (`v1.3.0`):** Side-by-side hands-on design missions (**5.8 GHz Microstrip Patch**, **14 GHz Waveguide Cutoff**, **18 GHz Dielectric Lens**, **4.5 GHz PCB Guard Shield**) graded directly by the live FDTD/VNA solver, paired with bilingual Anatomy Cards for all 24 curated presets explaining *why every geometry has its exact shape*, *why ports & probes sit where they do*, and 4 visual DIY port-placement schematics (`Dipole`, `Patch`, `IFA`, `Waveguide`).
+- **Beginner-Friendly VNA Clarity, Draggable Ports/Probes & Auto-Reset (`v1.3.0`):** Plain-language **Power Delivery Bar** (`Power Delivered %` vs `Reflected Echo %`), explicit **Port vs. Field Probe** measurement provenance, direct mouse dragging & inline renaming for Ports (`P1`/`P2`) and Field Probes (`⊕`), instant FDTD auto-reset on geometry edits or frequency-slider drags, and a `New to EM? Start Here` launch spotlight.
+- **Hardware WebGL2 GPU 2D & Web-Worker 3D Maxwell FDTD Engine:** Real-time 2D TMz / TEz Yee-grid solver rendered on **WebGL2 GPU** (with automatic Canvas2D fallback) plus background **Web-Worker 3D Volumetric FDTD** with live `%` progress, unsplit Convolutional PML (CPML) absorbing boundaries, dispersive/dielectric/PEC media, Poynting power-flow vectors, 24 curated RF/antenna/optics labs, live 50 Ω VNA ($S_{11}/S_{21}$, VSWR, Smith Chart, far-field dBi + HPBW, Touchstone `.s1p`/`.s2p`), 8-chapter bilingual (EN/TR) EM 101 Textbook, and **19/19 Vitest physics & PCB-SI benchmarks**.
 
 <table>
   <tr>
     <td width="50%">
-      <img src="docs/screenshots/em-studio-phased.png" alt="EM Studio Beam-Steered Phased Array FDTD & Live VNA" />
-      <p align="center"><sub><b>Real-Time WebGL2 Maxwell FDTD Phased Array Beam-Steering & Far-Field Pattern</b></sub></p>
+      <img src="docs/screenshots/em-studio-pcb-crosstalk.png" alt="EM Studio v1.3.0 PCB Cross-Coupling & Crosstalk Inspector with KiCad Gerber Risk Map and 1D Telegrapher FDTD mV Oscilloscope" />
+      <p align="center"><sub><b>PCB Cross-Coupling / Crosstalk Workbench — Gerber Risk Map, 1D Telegrapher FDTD mV NEXT/FEXT Scope & 2L→4L Mitigation</b></sub></p>
     </td>
     <td width="50%">
-      <img src="docs/screenshots/em-studio-textbook.png" alt="EM Studio Interactive EM 101 Side-by-Side Textbook" />
-      <p align="center"><sub><b>EM 101 Side-by-Side Interactive Textbook & Live Wave Sandbox</b></sub></p>
+      <img src="docs/screenshots/em-studio-pcb-xsection.png" alt="EM Studio v1.3.0 2D PCB Cross-Section Electric Field Lines showing Aggressor-to-Victim Coupling vs Ground Return" />
+      <p align="center"><sub><b>2D PCB Cross-Section Electric Field Streamlines — Why 1.6 mm FR-4 Leaks Red Coupling Flux to Adjacent Victim Traces</b></sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/screenshots/em-studio-design-lab.png" alt="EM Studio v1.3.0 Real-FDTD Verified 5.8 GHz Microstrip Patch Design Lab" />
+      <p align="center"><sub><b>Real-FDTD Verified Design Lab (5.8 GHz Patch, S₁₁ = −38.5 dB, VSWR 1.02) & Guided Anatomy Workflow</b></sub></p>
+    </td>
+    <td width="50%">
+      <img src="docs/screenshots/em-studio-phased.png" alt="EM Studio Beam-Steered Phased Array FDTD & Live VNA" />
+      <p align="center"><sub><b>Real-Time WebGL2 Maxwell FDTD Phased Array Beam-Steering & Far-Field Pattern</b></sub></p>
     </td>
   </tr>
 </table>
@@ -189,12 +201,12 @@ npm install
 npm run dev
 ```
 
-### Run EM Studio (`v1.2.1`) locally
+### Run EM Studio (`v1.3.0`) locally
 ```bash
 cd labs/em-studio
 npm install
 npm run dev
-npm test         # Run 15 Vitest FDTD/RF physics benchmarks
+npm test         # Run 19 Vitest FDTD/RF & PCB crosstalk benchmarks
 ```
 
 ### Run FEM Studio (`v1.0.0`) locally
@@ -225,7 +237,7 @@ eeenhub-open-labs/
 ├── docs/screenshots/       # Santralİstanbul campus & VLSI / EM / FEM preview plates
 └── labs/
     ├── vlsi-studio/        # VLSI Studio v1.6.2 (CMOS IC Layout, Schematic ECO, Split-Net LVS, Pro SPICE, RF/Noise)
-    ├── em-studio/          # EM Studio v1.2.1 (WebGL2 2D & Worker 3D FDTD, Antennas, Waveguides, VNA)
+    ├── em-studio/          # EM Studio v1.3.0 (WebGL2 2D & Worker 3D FDTD, PCB Crosstalk / Gerber SI, 4 Design Labs, VNA)
     └── fem-studio/         # FEM Studio v1.0.0 (2D P1/P2 Multiphysics FEM & 3D H8-IM MEMS / .STL/.OBJ Lab)
 ```
 
@@ -240,7 +252,7 @@ If you use **VLSI Studio**, **EM Studio**, or **FEM Studio** in your university 
   author       = {Sar{\i}o{\u{g}}lu, Baykal},
   title        = {{EEENHUB Open Web Labs: Browser-Based VLSI Studio, EM \& RF Studio, and FEM Multiphysics Studio}},
   year         = {2026},
-  version      = {2026.2},
+  version      = {2026.3},
   publisher    = {Department of Electrical \& Electronics Engineering, Istanbul Bilgi University},
   url          = {https://eeenhub.com/},
   license      = {Apache-2.0}

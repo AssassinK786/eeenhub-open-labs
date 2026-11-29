@@ -110,7 +110,7 @@ export function runVnaSweep2D(
   const roundTripSec = (2 * maxDimM * Math.sqrt(maxEpsSub)) / C0;
   const pulseEndSec = 7.5 * Math.max(0.25 / Math.max(0.5e9, domain.fMaxGHz * 1e9), 4.5 * dutSolver.dt);
   const autoSteps = Math.ceil((pulseEndSec + 1.8 * roundTripSec) / dutSolver.dt);
-  const totalSteps = Math.max(numSteps, Math.min(1150, autoSteps));
+  const totalSteps = Math.max(numSteps, Math.min(1800, autoSteps));
 
   const incTrace = new Float64Array(totalSteps);
   const p1Trace = new Float64Array(totalSteps);

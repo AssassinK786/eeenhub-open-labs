@@ -6,12 +6,14 @@ import {
   Calculator,
   Circle,
   CircuitBoard,
+  Copy,
   Crosshair,
   Eye,
   EyeOff,
   FileText,
   FolderOpen,
   Github,
+  GraduationCap,
   Grid,
   HelpCircle,
   Layers,
@@ -32,8 +34,10 @@ import {
   Undo2,
   Upload,
   Waves,
+  X,
   Zap,
 } from 'lucide-react';
+import { DesignStudioPanel } from './components/DesignStudioPanel';
 import { EmCanvas } from './components/EmCanvas';
 import { LabGuidePanel } from './components/LabGuidePanel';
 import { LabReportModal } from './components/LabReportModal';
@@ -63,6 +67,7 @@ import { emWorkerClient, EmProgressState } from './engine/emWorkerClient';
 import { ProjectJsonBundle } from './engine/exporters';
 import { C0, Fdtd2DSolver } from './engine/fdtd2d';
 import { computeNtffRadiationPattern } from './engine/ntff';
+import { PcbCrosstalkSceneMeta } from './engine/pcbCrosstalk';
 import { runVnaSweep2D } from './engine/rfAnalytics';
 import {
   ColormapId,
@@ -88,7 +93,7 @@ import {
 } from './types/em';
 
 const clone = <T,>(obj: T): T => JSON.parse(JSON.stringify(obj));
-const EM_SPLASH_SEEN_KEY = 'em-studio-splash-seen-v1.2.1';
+const EM_SPLASH_SEEN_KEY = 'em-studio-splash-seen-v1.3.0';
 const GITHUB_REPO_URL = 'https://github.com/baykalsarioglu/eeenhub-open-labs';
 
 export default function App() {
@@ -146,7 +151,7 @@ export default function App() {
   });
   const [leftTab, setLeftTab] = useState<'presets' | 'model'>('presets');
   const [presetFilter, setPresetFilter] = useState<'all' | PresetCategory>('all');
-  const [rightTab, setRightTab] = useState<'vna' | 'radiation' | 'scope' | 'guide' | 'textbook'>('vna');
+  const [rightTab, setRightTab] = useState<'vna' | 'radiation' | 'scope' | 'design' | 'guide' | 'textbook'>('vna');
 
   // Active Scene & Physics State
   const [activePreset, setActivePreset] = useState<EmPreset>(initialPreset);
@@ -196,6 +201,7 @@ export default function App() {
   const [radiation, setRadiation] = useState<RadiationPatternResult | null>(null);
   const [probeHistories, setProbeHistories] = useState<ProbeHistory[]>([]);
   const [result3D, setResult3D] = useState<Fdtd3DResult | null>(null);
+  const [pcbCrosstalkMeta, setPcbCrosstalkMeta] = useState<PcbCrosstalkSceneMeta | null>(null);
 
   // Pro Modals
   const [show3DModal, setShow3DModal] = useState(false);
@@ -382,6 +388,7 @@ export default function App() {
 
       setActivePreset(p);
       setIsCustomScene(false);
+      setPcbCrosstalkMeta(null);
       setProjectTitle(p.title);
       setDomain(d);
       setStackup(st);
@@ -447,7 +454,7 @@ export default function App() {
     return () => cancelAnimationFrame(rafId);
   }, [isRunning, stepsPerFrame, stackup]);
 
-  // Live Frequency Change (updates solver seamlessly without wiping geometry!)
+  // Live Frequency Change — cleanly resets stale wavefield so old & new wavelengths NEVER mix!
   const handleFreqChange = useCallback(
     (newFreqGHz: number) => {
       const clamped = Math.max(0.3, Math.min(40, Number(newFreqGHz.toFixed(2))));
@@ -455,6 +462,14 @@ export default function App() {
         const next = { ...prev, freqGHz: clamped };
         if (solverRef.current) {
           solverRef.current.setFrequencyGHz(clamped);
+          solverRef.current.resetFields();
+          solverRef.current.step(40, false);
+          setSimInfo({
+            step: solverRef.current.stepCount,
+            timeNs: solverRef.current.stepCount * solverRef.current.dt * 1e9,
+            ntffSamples: 0,
+          });
+          setRenderTick((t) => t + 1);
         }
         return next;
       });
@@ -506,7 +521,20 @@ export default function App() {
   const handleUpdateShape = useCallback(
     (id: string, patch: Partial<EmShape>, commitHistory = true) => {
       if (commitHistory) pushHistory(shapes);
-      const next = shapes.map((s) => (s.id === id ? { ...s, ...patch } : s));
+      const next = shapes.map((s) => {
+        if (s.id !== id) return s;
+        // If user switches material on an auto-named shape ("Cu Trace Cylinder" / "Cu Trace Rect" / "Cu Trace Ring"),
+        // keep the default name aligned with the new material while preserving custom user names!
+        let autoNamePatch: Partial<EmShape> = {};
+        if (patch.materialId && patch.name === undefined) {
+          const oldShort = MATERIALS[s.materialId]?.shortLabel;
+          const newShort = MATERIALS[patch.materialId]?.shortLabel;
+          if (oldShort && newShort && s.name.startsWith(`${oldShort} `)) {
+            autoNamePatch = { name: `${newShort}${s.name.slice(oldShort.length)}` };
+          }
+        }
+        return { ...s, ...patch, ...autoNamePatch };
+      });
       setShapes(next);
       setResult3D(null);
       if (commitHistory) {
@@ -532,6 +560,31 @@ export default function App() {
       scheduleAutoVna(domain, stackup, next, ports);
     },
     [shapes, selectedShapeId, domain, stackup, ports, probes, ntffBox, rebuildSolver, scheduleAutoVna]
+  );
+
+  const handleDuplicateShape = useCallback(
+    (id: string) => {
+      const orig = shapes.find((s) => s.id === id);
+      if (!orig) return;
+      pushHistory(shapes);
+      const copy: EmShape = {
+        ...clone(orig),
+        id: `sh-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        name: `${orig.name} (Copy)`,
+        ...(orig.x !== undefined ? { x: orig.x + 6 } : {}),
+        ...(orig.y !== undefined ? { y: orig.y + 6 } : {}),
+        ...(orig.cx !== undefined ? { cx: orig.cx + 6 } : {}),
+        ...(orig.cy !== undefined ? { cy: orig.cy + 6 } : {}),
+        ...(orig.points ? { points: orig.points.map((pt) => ({ x: pt.x + 6, y: pt.y + 6 })) } : {}),
+      };
+      const next = [...shapes, copy];
+      setShapes(next);
+      setSelectedShapeId(copy.id);
+      setResult3D(null);
+      rebuildSolver(domain, stackup, next, ports, probes, ntffBox, 75);
+      scheduleAutoVna(domain, stackup, next, ports);
+    },
+    [shapes, domain, stackup, ports, probes, ntffBox, rebuildSolver, scheduleAutoVna]
   );
 
   const handleUndo = useCallback(() => {
@@ -567,15 +620,148 @@ export default function App() {
     [ports, domain, stackup, shapes, probes, ntffBox, rebuildSolver, scheduleAutoVna]
   );
 
-  const handleUpdatePort = useCallback(
-    (id: string, patch: Partial<EmPort>) => {
-      const next = ports.map((p) => (p.id === id ? { ...p, ...patch } : p));
-      setPorts(next);
+  // Move P1 & P2 cleanly onto the nearest copper traces inside the user's zoomed canvas view
+  const handleMovePortsToView = useCallback(
+    (vis: { x1: number; y1: number; x2: number; y2: number }) => {
+      const vw = Math.max(2, vis.x2 - vis.x1);
+      const vh = Math.max(2, vis.y2 - vis.y1);
+      const cx = (vis.x1 + vis.x2) * 0.5;
+      const cy = (vis.y1 + vis.y2) * 0.5;
+      const dxCell = domain.widthMm / Math.max(40, domain.nx);
+      const halfP = Number(Math.max(dxCell * 1.2, Math.min(2.0, Math.min(vw, vh) * 0.045)).toFixed(2));
+
+      // Collect non-pour copper traces/pads inside the zoomed viewport
+      const cands: Array<{ cx: number; cy: number; span: number; isTrace: boolean }> = [];
+      for (const s of shapes) {
+        if (s.visible === false || s.materialId !== 'copper' || s.id.startsWith('gbr-pour')) continue;
+        let sx1 = 0, sy1 = 0, sx2 = 0, sy2 = 0;
+        if (s.type === 'rect') {
+          const x = s.x ?? 0, y = s.y ?? 0, w = s.w ?? 0, h = s.h ?? 0;
+          sx1 = Math.min(x, x + w); sx2 = Math.max(x, x + w);
+          sy1 = Math.min(y, y + h); sy2 = Math.max(y, y + h);
+        } else if (s.type === 'circle' || s.type === 'ring') {
+          const r = s.r ?? 0;
+          sx1 = (s.cx ?? 0) - r; sx2 = (s.cx ?? 0) + r;
+          sy1 = (s.cy ?? 0) - r; sy2 = (s.cy ?? 0) + r;
+        } else if (s.type === 'polygon' && s.points && s.points.length >= 3) {
+          sx1 = Infinity; sx2 = -Infinity; sy1 = Infinity; sy2 = -Infinity;
+          for (const pt of s.points) {
+            if (pt.x < sx1) sx1 = pt.x;
+            if (pt.x > sx2) sx2 = pt.x;
+            if (pt.y < sy1) sy1 = pt.y;
+            if (pt.y > sy2) sy2 = pt.y;
+          }
+        } else {
+          continue;
+        }
+        if (sx2 < vis.x1 || sx1 > vis.x2 || sy2 < vis.y1 || sy1 > vis.y2) continue;
+        const scx = Math.max(vis.x1 + 1, Math.min(vis.x2 - 1, (sx1 + sx2) * 0.5));
+        const scy = Math.max(vis.y1 + 1, Math.min(vis.y2 - 1, (sy1 + sy2) * 0.5));
+        cands.push({ cx: scx, cy: scy, span: Math.hypot(sx2 - sx1, sy2 - sy1), isTrace: s.id.startsWith('gbr-tr') });
+      }
+
+      const traceCands = cands.filter((c) => c.isTrace);
+      const pool = traceCands.length > 0 ? traceCands : cands;
+      let p1x = Number((cx - vw * 0.14).toFixed(2));
+      let p1y = Number(cy.toFixed(2));
+      let p2x = Number((cx + vw * 0.14).toFixed(2));
+      let p2y = Number(cy.toFixed(2));
+
+      if (pool.length > 0) {
+        // Snap P1 to the copper trace nearest the zoomed viewport center
+        pool.sort((a, b) => Math.hypot(a.cx - cx, a.cy - cy) - Math.hypot(b.cx - cx, b.cy - cy));
+        p1x = Number(pool[0].cx.toFixed(2));
+        p1y = Number(pool[0].cy.toFixed(2));
+        // Snap P2 to the nearest distinct neighboring copper trace (at least 0.5 mm away from P1)
+        const minSep = Math.max(0.5, dxCell * 2.0);
+        const neighbor = pool.find((c) => Math.hypot(c.cx - p1x, c.cy - p1y) >= minSep);
+        if (neighbor) {
+          p2x = Number(neighbor.cx.toFixed(2));
+          p2y = Number(neighbor.cy.toFixed(2));
+        } else {
+          p2x = Number(Math.min(domain.widthMm - 2, p1x + Math.max(2, vw * 0.16)).toFixed(2));
+          p2y = p1y;
+        }
+      }
+
+      const nextPorts: EmPort[] =
+        ports.length >= 2
+          ? ports.map((p, idx) =>
+              idx === 0
+                ? { ...p, x1: p1x, y1: Number((p1y - halfP).toFixed(2)), x2: p1x, y2: Number((p1y + halfP).toFixed(2)) }
+                : idx === 1
+                ? { ...p, x1: p2x, y1: Number((p2y - halfP).toFixed(2)), x2: p2x, y2: Number((p2y + halfP).toFixed(2)) }
+                : p
+            )
+          : [
+              {
+                id: 'p1',
+                name: 'Port 1 (TX)',
+                kind: 'line',
+                x1: p1x,
+                y1: Number((p1y - halfP).toFixed(2)),
+                x2: p1x,
+                y2: Number((p1y + halfP).toFixed(2)),
+                active: true,
+                portNumber: 1,
+                z0: 50,
+                amplitude: 1.0,
+                phaseDeg: 0,
+                waveform: 'cw',
+                modeProfile: 'uniform',
+              },
+              {
+                id: 'p2',
+                name: 'Port 2 (RX)',
+                kind: 'line',
+                x1: p2x,
+                y1: Number((p2y - halfP).toFixed(2)),
+                x2: p2x,
+                y2: Number((p2y + halfP).toFixed(2)),
+                active: false,
+                portNumber: 2,
+                z0: 50,
+                amplitude: 0,
+                phaseDeg: 0,
+                waveform: 'cw',
+                modeProfile: 'uniform',
+              },
+            ];
+
+      setPorts(nextPorts);
       setResult3D(null);
-      rebuildSolver(domain, stackup, shapes, next, probes, ntffBox, 75);
-      scheduleAutoVna(domain, stackup, shapes, next);
+      rebuildSolver(domain, stackup, shapes, nextPorts, probes, ntffBox, 90);
+      scheduleAutoVna(domain, stackup, shapes, nextPorts);
     },
     [ports, domain, stackup, shapes, probes, ntffBox, rebuildSolver, scheduleAutoVna]
+  );
+
+  const handleUpdatePort = useCallback(
+    (id: string, patch: Partial<EmPort>, commit = true) => {
+      const next = ports.map((p) => (p.id === id ? { ...p, ...patch } : p));
+      setPorts(next);
+      if (commit) {
+        setResult3D(null);
+        rebuildSolver(domain, stackup, shapes, next, probes, ntffBox, 75);
+        scheduleAutoVna(domain, stackup, shapes, next);
+      } else if (solverRef.current) {
+        solverRef.current.setPorts(next);
+        setRenderTick((t) => t + 1);
+      }
+    },
+    [ports, domain, stackup, shapes, probes, ntffBox, rebuildSolver, scheduleAutoVna]
+  );
+
+  const handleUpdateProbe = useCallback(
+    (id: string, patch: Partial<EmProbe>) => {
+      const next = probes.map((pr) => (pr.id === id ? { ...pr, ...patch } : pr));
+      setProbes(next);
+      if (solverRef.current) {
+        solverRef.current.setProbes(next);
+        setRenderTick((t) => t + 1);
+      }
+    },
+    [probes]
   );
 
   const handleDeletePort = useCallback(
@@ -948,7 +1134,7 @@ export default function App() {
             <span className="w-2.5 h-2.5 bg-[#8c1515] inline-block flex-shrink-0" />
             <span>EM STUDIO</span>
             <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-500 font-bold">
-              v1.2.1
+              v1.3.0
             </span>
           </div>
           <span className="hidden 2xl:inline-block h-4 w-[1px] bg-slate-500/30" />
@@ -1033,6 +1219,24 @@ export default function App() {
 
         {/* Right: Pro Engineering Modals + Utilities */}
         <div className="flex items-center gap-1 flex-shrink-0">
+          <button
+            type="button"
+            onClick={() => setRightTab((cur) => (cur === 'design' ? 'vna' : 'design'))}
+            className={`px-2 py-1.5 rounded text-xs font-semibold text-white flex items-center gap-1 shadow-sm cursor-pointer transition whitespace-nowrap ${
+              rightTab === 'design'
+                ? 'bg-indigo-500 ring-2 ring-indigo-300/80'
+                : 'bg-indigo-600 hover:bg-indigo-500'
+            }`}
+            title={
+              lang === 'tr'
+                ? 'Etkileşimli Tasarım Görevleri: Örneği anla, sonra kendi antenini / kılavuzunu / merceğini tasarla ve FDTD ile doğrula!'
+                : 'Interactive Design Labs: Understand a working example, then design your own antenna / waveguide / lens and verify with real FDTD!'
+            }
+          >
+            <GraduationCap className="w-3.5 h-3.5" />
+            <span>{lang === 'tr' ? 'Tasarla' : 'Design'}</span>
+          </button>
+
           <button
             type="button"
             onClick={() => {
@@ -1296,6 +1500,60 @@ export default function App() {
 
           {leftTab === 'presets' ? (
             <div className="flex flex-col flex-1 min-h-0">
+              {/* Prominent "Start Learning Here" Spotlight for Design Labs & EM 101 Textbook */}
+              <div
+                className={`p-2 border-b space-y-1.5 ${
+                  isLight ? 'bg-indigo-50/60 border-slate-200' : 'bg-indigo-950/25 border-slate-800'
+                }`}
+              >
+                <div className="text-[10px] font-bold uppercase tracking-wider text-indigo-400 flex items-center justify-between">
+                  <span>{lang === 'tr' ? '🎓 Konuyu Anlamak İçin Başlayın' : '🎓 New to EM? Start Here'}</span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setRightTab('design')}
+                    className={`p-1.5 rounded-lg border text-left transition cursor-pointer ${
+                      rightTab === 'design'
+                        ? 'bg-indigo-600 border-indigo-400 text-white shadow-sm'
+                        : isLight
+                        ? 'bg-white border-indigo-200 hover:border-indigo-400 text-slate-800'
+                        : 'bg-slate-900/90 border-indigo-700/60 hover:border-indigo-400 text-slate-100'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1 font-bold text-[10.5px]">
+                      <GraduationCap className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{lang === 'tr' ? 'Tasarla (4)' : 'Design (4)'}</span>
+                    </div>
+                    <div className="text-[9.5px] opacity-75 truncate mt-0.5">
+                      {lang === 'tr' ? 'Örnek + Görev' : 'Guided Labs'}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTextbookMode('docked');
+                      setRightTab('textbook');
+                    }}
+                    className={`p-1.5 rounded-lg border text-left transition cursor-pointer ${
+                      rightTab === 'textbook'
+                        ? 'bg-rose-600 border-rose-400 text-white shadow-sm'
+                        : isLight
+                        ? 'bg-white border-rose-200 hover:border-rose-400 text-slate-800'
+                        : 'bg-slate-900/90 border-rose-700/60 hover:border-rose-400 text-slate-100'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1 font-bold text-[10.5px]">
+                      <BookOpen className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{lang === 'tr' ? 'Kitap (8 Blm)' : 'EM 101 Book'}</span>
+                    </div>
+                    <div className="text-[9.5px] opacity-75 truncate mt-0.5">
+                      {lang === 'tr' ? 'Sıfırdan Konu' : '8 Chapters'}
+                    </div>
+                  </button>
+                </div>
+              </div>
+
               {/* Category Filter Pills (Crisp 3x2 grid — zero awkward orphan wraps!) */}
               <div className="p-2 grid grid-cols-3 gap-1 border-b border-slate-500/20 text-[10px] font-semibold">
                 {(
@@ -1392,28 +1650,90 @@ export default function App() {
               {/* Selected Shape Numerical Inspector */}
               {selectedShape && (
                 <div className={`p-2.5 rounded-lg border space-y-2 ${isLight ? 'bg-sky-50/70 border-sky-300' : 'bg-sky-950/30 border-sky-800'}`}>
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-[11px] text-sky-500 truncate">{selectedShape.name}</span>
+                  <div className="flex items-center justify-between gap-1.5">
+                    <input
+                      type="text"
+                      value={selectedShape.name}
+                      onChange={(e) => handleUpdateShape(selectedShape.id, { name: e.target.value }, false)}
+                      className={`flex-1 min-w-0 px-1.5 py-0.5 rounded border font-bold text-[11px] text-sky-400 ${
+                        isLight ? 'bg-white border-sky-200 text-sky-700' : 'bg-slate-900 border-sky-800/80'
+                      }`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleDuplicateShape(selectedShape.id)}
+                      className="text-slate-400 hover:text-sky-400 cursor-pointer"
+                      title={lang === 'tr' ? 'Kopyala' : 'Duplicate'}
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                    </button>
                     <button
                       type="button"
                       onClick={() => handleDeleteShape(selectedShape.id)}
                       className="text-red-400 hover:text-red-300 cursor-pointer"
+                      title={lang === 'tr' ? 'Sil' : 'Delete'}
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
                   <div>
-                    <label className="block text-[10px] opacity-70 mb-0.5">Material</label>
+                    <label className="block text-[10px] opacity-70 mb-0.5">{lang === 'tr' ? 'Malzeme' : 'Material'}</label>
                     <select
                       value={selectedShape.materialId}
-                      onChange={(e) => handleUpdateShape(selectedShape.id, { materialId: e.target.value as MaterialId })}
+                      onChange={(e) =>
+                        handleUpdateShape(selectedShape.id, {
+                          materialId: e.target.value as MaterialId,
+                          customEpsR: undefined,
+                          customSigma: undefined,
+                        })
+                      }
                       className={`w-full px-2 py-1 rounded border text-[11px] font-mono ${isLight ? 'bg-white border-slate-300' : 'bg-slate-900 border-slate-700'}`}
                     >
                       {MATERIAL_LIST.map((m) => (
-                        <option key={m.id} value={m.id}>{m.name} (εr={m.epsR})</option>
+                        <option key={m.id} value={m.id}>
+                          {lang === 'tr' ? m.nameTr : m.name} {m.isPec ? '(Metal)' : `(εr=${m.epsR})`}
+                        </option>
                       ))}
                     </select>
                   </div>
+                  {!MATERIALS[selectedShape.materialId]?.isPec && (
+                    <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px]">
+                      <div>
+                        <label className="block text-[9.5px] opacity-65">
+                          εr (n={Math.sqrt(Math.max(1, selectedShape.customEpsR ?? MATERIALS[selectedShape.materialId]?.epsR ?? 1)).toFixed(2)})
+                        </label>
+                        <input
+                          type="number"
+                          min="1"
+                          max="100"
+                          step="0.1"
+                          value={selectedShape.customEpsR ?? MATERIALS[selectedShape.materialId]?.epsR ?? 1}
+                          onChange={(e) =>
+                            handleUpdateShape(selectedShape.id, {
+                              customEpsR: Math.max(1, Math.min(100, Number(e.target.value) || 1)),
+                            })
+                          }
+                          className={`w-full px-1.5 py-1 rounded border ${isLight ? 'bg-white border-slate-300' : 'bg-slate-900 border-slate-700'}`}
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[9.5px] opacity-65">σ (S/m)</label>
+                        <input
+                          type="number"
+                          min="0"
+                          max="100"
+                          step="0.01"
+                          value={selectedShape.customSigma ?? MATERIALS[selectedShape.materialId]?.sigma ?? 0}
+                          onChange={(e) =>
+                            handleUpdateShape(selectedShape.id, {
+                              customSigma: Math.max(0, Number(e.target.value) || 0),
+                            })
+                          }
+                          className={`w-full px-1.5 py-1 rounded border ${isLight ? 'bg-white border-slate-300' : 'bg-slate-900 border-slate-700'}`}
+                        />
+                      </div>
+                    </div>
+                  )}
                   {selectedShape.type === 'rect' && (
                     <div className="grid grid-cols-2 gap-1.5 font-mono text-[11px]">
                       {(['x', 'y', 'w', 'h'] as const).map((field) => (
@@ -1535,6 +1855,11 @@ export default function App() {
                     + {lang === 'tr' ? 'Port Ekle (P)' : 'Add Port (P)'}
                   </button>
                 </div>
+                <p className="text-[9.5px] opacity-65 leading-snug">
+                  {lang === 'tr'
+                    ? '💡 Tuvalde P1/P2 veya ⊕ Probu fareyle sürükleyip taşıyabilir, çift tıklayıp adlandırabilirsiniz.'
+                    : '💡 Drag any Port (P1/P2) or Probe (⊕) directly on the canvas, or double-click it to rename.'}
+                </p>
                 <div className="space-y-1.5">
                   {ports.map((pt) => (
                     <div
@@ -1544,9 +1869,16 @@ export default function App() {
                       }`}
                     >
                       <div className="flex items-center justify-between gap-1">
-                        <span className="font-mono font-bold truncate">
-                          P{pt.portNumber} · {pt.name}
-                        </span>
+                        <span className="font-mono font-bold text-sky-400 shrink-0">P{pt.portNumber}</span>
+                        <input
+                          type="text"
+                          aria-label={`Port P${pt.portNumber} name`}
+                          value={pt.name}
+                          onChange={(e) => handleUpdatePort(pt.id, { name: e.target.value }, false)}
+                          className={`flex-1 min-w-0 px-1.5 py-0.5 rounded border text-[10.5px] font-semibold bg-transparent focus:outline-none focus:border-sky-500 ${
+                            isLight ? 'border-slate-200' : 'border-slate-800'
+                          }`}
+                        />
                         {ports.length > 1 && (
                           <button
                             type="button"
@@ -1803,6 +2135,284 @@ export default function App() {
             </div>
           </div>
 
+          {/* Instant Contextual Material & Shape Property Bar (Visible immediately on shape select OR draw tool!) */}
+          {(selectedShape || activeTool === 'rect' || activeTool === 'circle' || activeTool === 'ring') && (
+            <div
+              className={`px-2.5 py-1.5 border-b flex items-center justify-between gap-2 flex-wrap text-[11px] flex-shrink-0 ${
+                isLight
+                  ? 'bg-sky-50/95 border-sky-200 text-slate-800'
+                  : 'bg-sky-950/45 border-sky-800/70 text-slate-100'
+              }`}
+            >
+              {selectedShape ? (
+                <>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span
+                      className="w-3 h-3 rounded-sm border border-white/40 flex-shrink-0"
+                      style={{ backgroundColor: MATERIALS[selectedShape.materialId]?.color3D || '#94a3b8' }}
+                    />
+                    <input
+                      type="text"
+                      value={selectedShape.name}
+                      onChange={(e) => handleUpdateShape(selectedShape.id, { name: e.target.value }, false)}
+                      aria-label={lang === 'tr' ? 'Seçili şekil adı' : 'Selected shape name'}
+                      className={`w-28 px-1.5 py-0.5 rounded border font-semibold text-[11px] ${
+                        isLight ? 'bg-white border-sky-300 text-slate-900' : 'bg-slate-900 border-sky-700/70 text-sky-200'
+                      }`}
+                    />
+
+                    {/* 1-Click Quick Material Pills */}
+                    <div className="flex items-center gap-1 flex-wrap">
+                      {(
+                        [
+                          { id: 'copper', label: lang === 'tr' ? 'Bakır' : 'Cu' },
+                          { id: 'pec', label: 'PEC' },
+                          { id: 'glass', label: lang === 'tr' ? 'Cam 3.9' : 'Glass 3.9' },
+                          { id: 'fr4', label: 'FR-4' },
+                          { id: 'silicon', label: 'Si 11.9' },
+                          { id: 'air', label: lang === 'tr' ? 'Hava' : 'Air' },
+                          { id: 'absorber', label: lang === 'tr' ? 'Soğurucu' : 'Absorb' },
+                        ] as Array<{ id: MaterialId; label: string }>
+                      ).map((qm) => {
+                        const matDef = MATERIALS[qm.id];
+                        const isCur = selectedShape.materialId === qm.id;
+                        return (
+                          <button
+                            key={qm.id}
+                            type="button"
+                            onClick={() =>
+                              handleUpdateShape(selectedShape.id, {
+                                materialId: qm.id,
+                                customEpsR: undefined,
+                                customSigma: undefined,
+                              })
+                            }
+                            className={`px-1.5 py-0.5 rounded border text-[10px] font-mono font-semibold flex items-center gap-1 cursor-pointer transition ${
+                              isCur
+                                ? 'bg-sky-600 text-white border-sky-400 shadow-sm'
+                                : isLight
+                                ? 'bg-white hover:bg-slate-100 border-slate-300 text-slate-700'
+                                : 'bg-slate-900/90 hover:bg-slate-800 border-slate-700 text-slate-300'
+                            }`}
+                            title={lang === 'tr' ? matDef.descriptionTr : matDef.description}
+                          >
+                            <span
+                              className="w-2 h-2 rounded-full border border-white/30"
+                              style={{ backgroundColor: matDef.color3D }}
+                            />
+                            {qm.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Full Material Selector (All 11 Materials) */}
+                    <select
+                      value={selectedShape.materialId}
+                      onChange={(e) =>
+                        handleUpdateShape(selectedShape.id, {
+                          materialId: e.target.value as MaterialId,
+                          customEpsR: undefined,
+                          customSigma: undefined,
+                        })
+                      }
+                      aria-label={lang === 'tr' ? 'Tüm malzemeler' : 'All materials'}
+                      className={`px-1.5 py-0.5 rounded border font-mono text-[10.5px] cursor-pointer ${
+                        isLight ? 'bg-white border-slate-300' : 'bg-slate-900 border-slate-700'
+                      }`}
+                    >
+                      {MATERIAL_LIST.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {lang === 'tr' ? m.nameTr : m.name} {m.isPec ? '(Metal)' : `(εr=${m.epsR})`}
+                        </option>
+                      ))}
+                    </select>
+
+                    {/* Live Custom Dielectric Constant εr (for any non-PEC shape) */}
+                    {!MATERIALS[selectedShape.materialId]?.isPec && (
+                      <label className="flex items-center gap-1 font-mono text-[10.5px]">
+                        <span className="opacity-75 font-bold">εr</span>
+                        <input
+                          type="number"
+                          min="1"
+                          max="100"
+                          step="0.2"
+                          value={selectedShape.customEpsR ?? MATERIALS[selectedShape.materialId]?.epsR ?? 1}
+                          onChange={(e) =>
+                            handleUpdateShape(selectedShape.id, {
+                              customEpsR: Math.max(1, Math.min(100, Number(e.target.value) || 1)),
+                            })
+                          }
+                          className={`w-14 px-1 py-0.5 rounded border text-center ${
+                            isLight ? 'bg-white border-slate-300' : 'bg-slate-900 border-slate-700'
+                          }`}
+                          title={`n = √εr = ${Math.sqrt(Math.max(1, selectedShape.customEpsR ?? MATERIALS[selectedShape.materialId]?.epsR ?? 1)).toFixed(2)}`}
+                        />
+                      </label>
+                    )}
+
+                    {/* Quick Geometry Dimension Controls */}
+                    {(selectedShape.type === 'circle' || selectedShape.type === 'ring') && (
+                      <label className="flex items-center gap-1 font-mono text-[10.5px]">
+                        <span className="opacity-75">r</span>
+                        <input
+                          type="number"
+                          min="0.5"
+                          step="0.5"
+                          value={Number((selectedShape.r ?? 4).toFixed(1))}
+                          onChange={(e) =>
+                            handleUpdateShape(selectedShape.id, {
+                              r: Math.max(0.5, Number(e.target.value) || 0.5),
+                            })
+                          }
+                          className={`w-14 px-1 py-0.5 rounded border text-center ${
+                            isLight ? 'bg-white border-slate-300' : 'bg-slate-900 border-slate-700'
+                          }`}
+                        />
+                        <span className="opacity-60 text-[9.5px]">mm</span>
+                      </label>
+                    )}
+                    {selectedShape.type === 'rect' && (
+                      <div className="flex items-center gap-1 font-mono text-[10.5px]">
+                        <span className="opacity-75">W</span>
+                        <input
+                          type="number"
+                          min="0.5"
+                          step="0.5"
+                          value={Number((selectedShape.w ?? 10).toFixed(1))}
+                          onChange={(e) =>
+                            handleUpdateShape(selectedShape.id, {
+                              w: Math.max(0.5, Number(e.target.value) || 0.5),
+                            })
+                          }
+                          className={`w-12 px-1 py-0.5 rounded border text-center ${
+                            isLight ? 'bg-white border-slate-300' : 'bg-slate-900 border-slate-700'
+                          }`}
+                        />
+                        <span className="opacity-75">×H</span>
+                        <input
+                          type="number"
+                          min="0.5"
+                          step="0.5"
+                          value={Number((selectedShape.h ?? 10).toFixed(1))}
+                          onChange={(e) =>
+                            handleUpdateShape(selectedShape.id, {
+                              h: Math.max(0.5, Number(e.target.value) || 0.5),
+                            })
+                          }
+                          className={`w-12 px-1 py-0.5 rounded border text-center ${
+                            isLight ? 'bg-white border-slate-300' : 'bg-slate-900 border-slate-700'
+                          }`}
+                        />
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Quick Actions: Hide, Duplicate, Delete, Deselect */}
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleUpdateShape(selectedShape.id, {
+                          visible: selectedShape.visible === false ? true : false,
+                        })
+                      }
+                      className={`p-1 rounded border cursor-pointer ${
+                        isLight ? 'bg-white hover:bg-slate-100 border-slate-300' : 'bg-slate-900 hover:bg-slate-800 border-slate-700'
+                      }`}
+                      title={lang === 'tr' ? 'Göster / Gizle' : 'Show / Hide'}
+                    >
+                      {selectedShape.visible === false ? <EyeOff className="w-3.5 h-3.5 opacity-60" /> : <Eye className="w-3.5 h-3.5 text-sky-400" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDuplicateShape(selectedShape.id)}
+                      className={`p-1 rounded border cursor-pointer ${
+                        isLight ? 'bg-white hover:bg-slate-100 border-slate-300' : 'bg-slate-900 hover:bg-slate-800 border-slate-700'
+                      }`}
+                      title={lang === 'tr' ? 'Şekli Kopyala' : 'Duplicate Shape'}
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteShape(selectedShape.id)}
+                      className="p-1 rounded border border-red-500/40 bg-red-500/15 hover:bg-red-500/25 text-red-400 cursor-pointer"
+                      title={lang === 'tr' ? 'Sil (Del)' : 'Delete (Del)'}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedShapeId(null)}
+                      className="p-1 rounded hover:bg-slate-500/20 opacity-70 hover:opacity-100 cursor-pointer"
+                      title={lang === 'tr' ? 'Seçimi Kaldır' : 'Deselect'}
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </>
+              ) : (
+                /* Active Drawing Tool Material Selector (before drawing!) */
+                <div className="flex items-center gap-2 flex-wrap w-full">
+                  <span className="font-bold text-sky-400 whitespace-nowrap">
+                    {lang === 'tr'
+                      ? `Çizim Malzemesi (${activeTool === 'circle' ? 'Daire' : activeTool === 'ring' ? 'Halka' : 'Dikdörtgen'}):`
+                      : `Draw ${activeTool === 'circle' ? 'Circle' : activeTool === 'ring' ? 'Split-Ring' : 'Rectangle'} as:`}
+                  </span>
+                  <div className="flex items-center gap-1 flex-wrap">
+                    {(
+                      [
+                        { id: 'copper', label: lang === 'tr' ? 'Bakır (Metal)' : 'Cu (Metal)' },
+                        { id: 'pec', label: 'PEC/GND' },
+                        { id: 'glass', label: lang === 'tr' ? 'Cam Lens (εr=3.9)' : 'Glass (εr=3.9)' },
+                        { id: 'fr4', label: 'FR-4 (4.4)' },
+                        { id: 'silicon', label: 'Si (11.9)' },
+                        { id: 'air', label: lang === 'tr' ? 'Hava Boşluğu' : 'Air Cutout' },
+                        { id: 'absorber', label: lang === 'tr' ? 'RF Soğurucu' : 'Absorber' },
+                      ] as Array<{ id: MaterialId; label: string }>
+                    ).map((qm) => {
+                      const matDef = MATERIALS[qm.id];
+                      return (
+                        <button
+                          key={qm.id}
+                          type="button"
+                          onClick={() => setActiveMaterial(qm.id)}
+                          className={`px-2 py-0.5 rounded border text-[10px] font-mono font-semibold flex items-center gap-1 cursor-pointer transition ${
+                            activeMaterial === qm.id
+                              ? 'bg-sky-600 text-white border-sky-400 shadow-sm'
+                              : isLight
+                              ? 'bg-white hover:bg-slate-100 border-slate-300 text-slate-700'
+                              : 'bg-slate-900/90 hover:bg-slate-800 border-slate-700 text-slate-300'
+                          }`}
+                        >
+                          <span
+                            className="w-2 h-2 rounded-full border border-white/30"
+                            style={{ backgroundColor: matDef.color3D }}
+                          />
+                          {qm.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <select
+                    value={activeMaterial}
+                    onChange={(e) => setActiveMaterial(e.target.value as MaterialId)}
+                    className={`px-1.5 py-0.5 rounded border font-mono text-[10.5px] cursor-pointer ${
+                      isLight ? 'bg-white border-slate-300' : 'bg-slate-900 border-slate-700'
+                    }`}
+                  >
+                    {MATERIAL_LIST.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {lang === 'tr' ? m.nameTr : m.name} {m.isPec ? '(Metal)' : `(εr=${m.epsR})`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Interactive 2D Full-Wave Canvas */}
           <EmCanvas
             solverRef={solverRef}
@@ -1843,7 +2453,10 @@ export default function App() {
             onAddShape={handleAddShape}
             onUpdateShape={handleUpdateShape}
             onAddPort={handleAddPort}
+            onUpdatePort={handleUpdatePort}
             onAddProbe={handleAddProbe}
+            onUpdateProbe={handleUpdateProbe}
+            onMovePortsToView={handleMovePortsToView}
             onSteeringChange={handleSteeringChange}
             canvasExportRef={canvasExportRef}
             vnaProgress={vnaProgress}
@@ -1859,16 +2472,18 @@ export default function App() {
             isLight ? 'bg-white border-slate-300' : 'bg-slate-900/95 border-slate-800'
           }`}
         >
-          <div className={`grid grid-cols-5 border-b text-[10.5px] font-semibold ${isLight ? 'border-slate-200' : 'border-slate-800'}`}>
+          <div className={`grid grid-cols-6 border-b text-[10px] font-semibold ${isLight ? 'border-slate-200' : 'border-slate-800'}`}>
             {[
               { id: 'vna', icon: Activity, label: 'VNA' },
               { id: 'radiation', icon: Radio, label: lang === 'tr' ? 'Işıma' : 'Pattern' },
               { id: 'scope', icon: Waves, label: lang === 'tr' ? 'Prob' : 'Scope' },
+              { id: 'design', icon: GraduationCap, label: lang === 'tr' ? 'Tasarla' : 'Design' },
               { id: 'guide', icon: Layers, label: lang === 'tr' ? 'Deney' : 'Lab' },
               { id: 'textbook', icon: BookOpen, label: lang === 'tr' ? 'Kitap' : 'Book' },
             ].map((t) => {
               const Icon = t.icon;
               const isBook = t.id === 'textbook';
+              const isDesign = t.id === 'design';
               return (
                 <button
                   key={t.id}
@@ -1877,10 +2492,12 @@ export default function App() {
                     if (isBook) setTextbookMode('docked');
                     setRightTab(t.id as typeof rightTab);
                   }}
-                  className={`py-2 px-1 flex flex-col items-center justify-center gap-0.5 border-b-2 cursor-pointer transition ${
+                  className={`py-2 px-0.5 flex flex-col items-center justify-center gap-0.5 border-b-2 cursor-pointer transition ${
                     rightTab === t.id
                       ? isBook
                         ? 'border-rose-500 text-rose-400'
+                        : isDesign
+                        ? 'border-indigo-500 text-indigo-400'
                         : 'border-sky-500 text-sky-500'
                       : 'border-transparent opacity-65 hover:opacity-100'
                   }`}
@@ -1899,10 +2516,43 @@ export default function App() {
                 isSweeping={isSweepingVna}
                 operatingFreqGHz={domain.freqGHz}
                 projectTitle={projectTitle}
+                ports={ports}
+                probes={probes}
                 theme={theme}
                 lang={lang}
                 onRunSweep={() => triggerVnaSweep()}
                 onSelectFreq={handleFreqChange}
+                onOpenScopeTab={() => setRightTab('scope')}
+                onOpenLabTab={() => setRightTab('guide')}
+                pcbMeta={pcbCrosstalkMeta}
+                onOpenPcbInspector={() => setShowPcbImportModal(true)}
+              />
+            )}
+            {rightTab === 'design' && (
+              <DesignStudioPanel
+                theme={theme}
+                lang={lang}
+                onLoadScene={(sc) => {
+                  setIsCustomScene(true);
+                  setPcbCrosstalkMeta(null);
+                  setProjectTitle(sc.title);
+                  setDomain(sc.domain);
+                  setStackup(sc.stackup);
+                  setShapes(sc.shapes);
+                  setPorts(sc.ports);
+                  setProbes(sc.probes);
+                  setNtffBox(sc.ntffBox);
+                  setPhasedArray(undefined);
+                  setHistory([]);
+                  setFuture([]);
+                  setSelectedShapeId(null);
+                  setResult3D(null);
+                  setFieldQuantity(sc.defaultField || 'Ez');
+                  setColormap(sc.defaultField === 'E_mag' ? 'turbo' : 'rdbu');
+                  setIsRunning(true);
+                  rebuildSolver(sc.domain, sc.stackup, sc.shapes, sc.ports, sc.probes, sc.ntffBox, 110);
+                  scheduleAutoVna(sc.domain, sc.stackup, sc.shapes, sc.ports);
+                }}
               />
             )}
             {rightTab === 'radiation' && (
@@ -1930,6 +2580,8 @@ export default function App() {
                 theme={theme}
                 lang={lang}
                 onRemoveProbe={handleRemoveProbe}
+                onRenameProbe={(id, name) => handleUpdateProbe(id, { name })}
+                onOpenVnaTab={() => setRightTab('vna')}
               />
             )}
             {rightTab === 'guide' && (
@@ -1938,6 +2590,7 @@ export default function App() {
                 theme={theme}
                 lang={lang}
                 onAction={handleLabAction}
+                onLaunchBlankPcb={handleLaunchBlankPcb}
               />
             )}
             {rightTab === 'textbook' && textbookMode === 'docked' && (
@@ -2018,6 +2671,7 @@ export default function App() {
         ports={ports}
         isRadiatingDesign={ntffBox.enabled}
         solver2D={solverRef.current}
+        renderTick={renderTick}
         radiation2D={radiation}
         result3D={result3D}
         onResult3D={setResult3D}
@@ -2060,7 +2714,9 @@ export default function App() {
         lang={lang}
         onImportScene={(scene) => {
           setIsCustomScene(true);
-    setProjectTitle(scene.title);
+          setPcbCrosstalkMeta(scene.pcbMeta ?? null);
+          setProjectTitle(scene.title);
+          setRightTab('vna');
           setDomain(scene.domain);
           setStackup(scene.stackup);
           setShapes(scene.shapes);
@@ -2105,6 +2761,9 @@ export default function App() {
           setTextbookChapterIdx(ch);
           setTextbookMode('docked');
           setRightTab('textbook');
+        }}
+        onOpenDesignStudio={() => {
+          setRightTab('design');
         }}
         theme={theme}
         lang={lang}

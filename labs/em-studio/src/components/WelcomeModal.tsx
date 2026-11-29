@@ -5,6 +5,7 @@ import {
   Compass,
   ExternalLink,
   Github,
+  GraduationCap,
   Radio,
   ShieldAlert,
   Sparkles,
@@ -17,6 +18,7 @@ interface WelcomeModalProps {
   onClose: () => void;
   onPickPreset: (presetId: string) => void;
   onOpenTextbook: (chapterIdx?: number) => void;
+  onOpenDesignStudio?: () => void;
   theme: ThemeMode;
   lang: LangMode;
 }
@@ -28,6 +30,7 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
   onClose,
   onPickPreset,
   onOpenTextbook,
+  onOpenDesignStudio,
   theme,
   lang,
 }) => {
@@ -111,7 +114,7 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
                     EM STUDIO
                   </h1>
                   <span className="px-2 py-0.5 rounded-md bg-sky-500/15 border border-sky-500/40 text-sky-400 font-mono text-xs font-extrabold">
-                    v1.2.1
+                    v1.3.0
                   </span>
                 </div>
                 <p className="text-xs opacity-80 mt-0.5 font-medium">
@@ -192,38 +195,70 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
             })}
           </div>
 
-          {/* EM 101 Interactive Textbook Banner */}
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              onOpenTextbook(0);
-            }}
-            className={`w-full text-left p-3 rounded-xl border transition flex items-center justify-between gap-3 cursor-pointer ${
-              isLight
-                ? 'bg-gradient-to-r from-rose-50 via-sky-50 to-indigo-50 border-sky-300 hover:border-sky-500'
-                : 'bg-gradient-to-r from-[#8c1515]/25 via-sky-950/40 to-indigo-950/40 border-sky-600/50 hover:border-sky-400'
-            }`}
-          >
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="w-8 h-8 rounded-lg bg-rose-600 text-white flex items-center justify-center flex-shrink-0">
-                <BookOpen className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="font-extrabold text-xs">
-                  {lang === 'tr'
-                    ? 'EM 101 → Pro Etkileşimli Ders Kitabı (8 Bölüm, EN/TR)'
-                    : 'EM 101 → Pro Interactive Textbook (8 Chapters, EN/TR)'}
+          {/* Guided Learning Paths: Design Labs + EM 101 Interactive Textbook */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {onOpenDesignStudio && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenDesignStudio();
+                }}
+                className={`text-left p-3 rounded-xl border transition flex items-center justify-between gap-2.5 cursor-pointer ${
+                  isLight
+                    ? 'bg-gradient-to-r from-indigo-50 to-sky-50 border-indigo-300 hover:border-indigo-500'
+                    : 'bg-gradient-to-r from-indigo-950/60 to-sky-950/40 border-indigo-500/50 hover:border-indigo-400'
+                }`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-lg bg-indigo-600 text-white flex items-center justify-center flex-shrink-0">
+                    <GraduationCap className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="font-extrabold text-xs">
+                      {lang === 'tr' ? 'Tasarım Görevleri (4 Lab)' : 'Interactive Design Labs (4)'}
+                    </div>
+                    <p className="text-[10.5px] opacity-75 leading-snug">
+                      {lang === 'tr'
+                        ? 'Örneği anla, sonra kendi antenini/kılavuzunu tasarla & FDTD ile test et!'
+                        : 'Learn from a live example, then design & verify with real FDTD!'}
+                    </p>
+                  </div>
                 </div>
-                <p className="text-[11px] opacity-75 truncate">
-                  {lang === 'tr'
-                    ? 'İlk kırmızı-mavi dalgadan 50 Ω VNA, Smith Chart, faz dizisi ve Gerber PCB antenlerine.'
-                    : 'From your first red-blue Maxwell ripple to 50 Ω VNA, Smith Chart, phased arrays & PCB antennas.'}
-                </p>
+                <ArrowRight className="w-4 h-4 text-indigo-400 flex-shrink-0" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenTextbook(0);
+              }}
+              className={`text-left p-3 rounded-xl border transition flex items-center justify-between gap-2.5 cursor-pointer ${
+                isLight
+                  ? 'bg-gradient-to-r from-rose-50 to-amber-50 border-rose-300 hover:border-rose-500'
+                  : 'bg-gradient-to-r from-[#8c1515]/30 to-rose-950/40 border-rose-500/50 hover:border-rose-400'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-rose-600 text-white flex items-center justify-center flex-shrink-0">
+                  <BookOpen className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <div className="font-extrabold text-xs">
+                    {lang === 'tr' ? 'EM 101 Ders Kitabı (8 Blm)' : 'EM 101 Textbook (8 Ch.)'}
+                  </div>
+                  <p className="text-[10.5px] opacity-75 leading-snug">
+                    {lang === 'tr'
+                      ? 'Sıfırdan dalga fiziği, VSWR, Smith Chart ve canlı PCB deneyleri.'
+                      : 'Start from zero: waves, VSWR, Smith Chart & live PCB labs.'}
+                  </p>
+                </div>
               </div>
-            </div>
-            <ArrowRight className="w-4 h-4 text-sky-400 flex-shrink-0" />
-          </button>
+              <ArrowRight className="w-4 h-4 text-rose-400 flex-shrink-0" />
+            </button>
+          </div>
 
           {/* Bottom Acknowledge & Enter Action Bar */}
           <div className="flex items-center justify-between pt-2 border-t border-slate-500/20 gap-3 flex-wrap">

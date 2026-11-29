@@ -130,6 +130,8 @@ export function runFdtd3DSolver(
 
         // Evaluate 2D shape stack at (px, py)
         let topMat = MATERIALS.air;
+        let topEpsR = MATERIALS.air.epsR;
+        let topSigma = MATERIALS.air.sigma;
         let hasSubstrateShape = false;
         for (let sIdx = 0; sIdx < shapes.length; sIdx++) {
           const s = shapes[sIdx];
@@ -137,6 +139,8 @@ export function runFdtd3DSolver(
             const mat = MATERIALS[s.materialId] || MATERIALS.air;
             if (mat.role === 'substrate') hasSubstrateShape = true;
             topMat = mat;
+            topEpsR = s.customEpsR ?? mat.epsR;
+            topSigma = s.customSigma ?? mat.sigma;
           }
         }
 
@@ -162,8 +166,8 @@ export function runFdtd3DSolver(
             if (topMat.isPec) {
               isMetal = true;
             } else {
-              epsR = topMat.epsR;
-              sigma = topMat.sigma;
+              epsR = topEpsR;
+              sigma = topSigma;
             }
           }
         }
