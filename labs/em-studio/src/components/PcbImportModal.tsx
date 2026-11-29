@@ -8,6 +8,7 @@ import {
   CircuitBoard,
   Download,
   FileUp,
+  Flame,
   Layers,
   Radio,
   Sparkles,
@@ -18,6 +19,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { MATERIALS } from '../data/materials';
+import { colormapGradientCss, sampleColormapCss } from '../engine/colormaps';
 import { downloadTextFile } from '../engine/exporters';
 import {
   CrosstalkHotspot,
@@ -32,7 +34,7 @@ import {
   parseCopperImageToShapes,
   parseGerberCopper,
   PourRoleMode,
-  SAMPLE_KICAD_CROSSTALK_GERBER,
+  SAMPLE_KICAD_MCU_BOARD_GERBER,
   SAMPLE_KICAD_PCB_ANTENNA_GERBER,
 } from '../engine/pcbImporter';
 import {
@@ -114,6 +116,7 @@ export const PcbImportModal: React.FC<PcbImportModalProps> = ({
   // Interactive Inspector controls
   const [selectedHotspotId, setSelectedHotspotId] = useState<string | null>(null);
   const [mapZoomed, setMapZoomed] = useState<boolean>(false);
+  const [showHeatmap, setShowHeatmap] = useState<boolean>(true);
   const [activeTab, setActiveTab] = useState<InspectorTab>('scope');
   const [showAdvancedRf, setShowAdvancedRf] = useState<boolean>(false);
 
@@ -211,6 +214,89 @@ export const PcbImportModal: React.FC<PcbImportModalProps> = ({
     }
     return map;
   }, [hotspots, vddV]);
+
+  // Real-time board-wide physical RMS Cross-Coupling Risk Heatmap (fixed 0 -> 200 mV scale so 2L -> 4L cools live!)
+  const heatmapDataUrl = useMemo(() => {
+    if (!showHeatmap || hotspots.length === 0 || boardW <= 0 || boardH <= 0 || typeof document === 'undefined') {
+      return null;
+    }
+    const gw = 180;
+    const gh = Math.max(64, Math.min(140, Math.round((boardH / boardW) * gw)));
+    const canvas = document.createElement('canvas');
+    canvas.width = gw;
+    canvas.height = gh;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+
+    // Pre-bake 256-entry Inferno RGB LUT for <2 ms rendering
+    const lutR = new Uint8Array(256);
+    const lutG = new Uint8Array(256);
+    const lutB = new Uint8Array(256);
+    for (let k = 0; k < 256; k++) {
+      const rgb = sampleColormapCss('inferno', k / 255, false).match(/\d+/g);
+      lutR[k] = rgb ? Number(rgb[0]) : 0;
+      lutG[k] = rgb ? Number(rgb[1]) : 0;
+      lutB[k] = rgb ? Number(rgb[2]) : 0;
+    }
+
+    const boardMax = Math.max(boardW, boardH, 20);
+    const kernels = hotspots.map((h) => {
+      const peakMv = hotspotPeakMvMap.get(h.id)?.nextMv ?? 0;
+      const strength = Math.min(1.25, peakMv / 175);
+      const ax = 0.5 * (h.aggStart.x + h.vicNear.x);
+      const ay = 0.5 * (h.aggStart.y + h.vicNear.y);
+      const bx = 0.5 * (h.aggEnd.x + h.vicFar.x);
+      const by = 0.5 * (h.aggEnd.y + h.vicFar.y);
+      const abx = bx - ax;
+      const aby = by - ay;
+      const abLen2 = Math.max(1e-6, abx * abx + aby * aby);
+      const sigCore = Math.max(0.58 * h.pitchMm, 0.72 * thicknessMm, 0.017 * boardMax);
+      const sigHalo = Math.max(1.65 * thicknessMm, 1.25 * h.pitchMm, 0.042 * boardMax);
+      return {
+        ax,
+        ay,
+        abx,
+        aby,
+        abLen2,
+        strength,
+        inv2Core2: 1 / (2 * sigCore * sigCore),
+        inv2Halo2: 1 / (2 * sigHalo * sigHalo),
+      };
+    });
+
+    const img = ctx.createImageData(gw, gh);
+    const data = img.data;
+    for (let py = 0; py < gh; py++) {
+      const yMm = ((py + 0.5) / gh) * boardH;
+      for (let px = 0; px < gw; px++) {
+        const xMm = ((px + 0.5) / gw) * boardW;
+        let sumSq = 0;
+        for (let k = 0; k < kernels.length; k++) {
+          const ker = kernels[k];
+          if (ker.strength <= 0.01) continue;
+          const t = Math.max(0, Math.min(1, ((xMm - ker.ax) * ker.abx + (yMm - ker.ay) * ker.aby) / ker.abLen2));
+          const cx = ker.ax + t * ker.abx;
+          const cy = ker.ay + t * ker.aby;
+          const d2 = (xMm - cx) * (xMm - cx) + (yMm - cy) * (yMm - cy);
+          const contrib = ker.strength * (0.72 * Math.exp(-d2 * ker.inv2Core2) + 0.42 * Math.exp(-d2 * ker.inv2Halo2));
+          sumSq += contrib * contrib;
+        }
+        const v = Math.min(1, Math.sqrt(sumSq));
+        const off = (py * gw + px) * 4;
+        if (v < 0.03) {
+          data[off + 3] = 0;
+        } else {
+          const idx = Math.min(255, Math.round(v * 255));
+          data[off] = lutR[idx];
+          data[off + 1] = lutG[idx];
+          data[off + 2] = lutB[idx];
+          data[off + 3] = Math.min(235, Math.round(Math.pow(v, 0.65) * 238));
+        }
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    return canvas.toDataURL('image/png');
+  }, [showHeatmap, hotspots, hotspotPeakMvMap, boardW, boardH, thicknessMm]);
 
   const loadGerberText = (text: string, name: string) => {
     try {
@@ -326,10 +412,13 @@ export const PcbImportModal: React.FC<PcbImportModalProps> = ({
 
   const handleSendToWaveLab = (forceMode?: 'si_planar' | 'emc_radiation') => {
     if (previewShapes.length === 0) return;
-    // If zoomed into a selected hotspot, launch a high-resolution planar ROI around that exact pair!
-    // Otherwise launch the full board, STILL snapping P1 & P2 onto the selected hotspot (never dumping them at bottom!).
-    const useZoomRoi = forceMode === 'si_planar' || (forceMode !== 'emc_radiation' && mapZoomed && Boolean(selectedHotspot));
-    const mode: 'si_planar' | 'emc_radiation' = useZoomRoi ? 'si_planar' : forceMode ?? 'emc_radiation';
+    // Whenever a crosstalk hotspot is active, launch in true planar microstrip SI mode
+    // and automatically zoom ROI if traces are fine so FDTD resolves both trace width & gap cleanly!
+    const hasHotspot = Boolean(selectedHotspot);
+    const needsFineRoi = hasHotspot && (mapZoomed || selectedHotspot!.gapMm < boardW / 80);
+    const useZoomRoi = forceMode === 'si_planar' || (forceMode !== 'emc_radiation' && needsFineRoi);
+    const mode: 'si_planar' | 'emc_radiation' =
+      hasHotspot && forceMode !== 'emc_radiation' ? 'si_planar' : forceMode ?? 'emc_radiation';
     const roi: PcbRoiRect | null = useZoomRoi && selectedHotspot ? selectedHotspot.suggestedRoi : null;
     const targetHotspot = selectedHotspot ?? null;
     const est = estimatePcbGridResolution({
@@ -533,7 +622,7 @@ export const PcbImportModal: React.FC<PcbImportModalProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <button
                   type="button"
-                  onClick={() => loadGerberText(SAMPLE_KICAD_CROSSTALK_GERBER, 'sample_spi_crosstalk.gtl')}
+                  onClick={() => loadGerberText(SAMPLE_KICAD_MCU_BOARD_GERBER, 'demo_mcu_spi_usb.gtl')}
                   className={`p-3.5 rounded-xl border text-left transition cursor-pointer ${
                     isLight
                       ? 'bg-slate-50 border-slate-200 hover:border-teal-400'
@@ -542,12 +631,12 @@ export const PcbImportModal: React.FC<PcbImportModalProps> = ({
                 >
                   <div className="flex items-center gap-1.5 font-bold text-xs text-amber-400">
                     <Sparkles className="w-4 h-4" />
-                    {tr ? 'Örnek: Paralel SPI / Clock Hatları' : 'Demo: Parallel SPI / Clock Traces'}
+                    {tr ? 'Örnek: MCU + SPI / USB / I2C Kartı' : 'Demo: MCU + SPI / USB / I2C Board'}
                   </div>
                   <p className="text-[11px] opacity-75 mt-1">
                     {tr
-                      ? 'Birbirine çok yakın iki iz arasındaki mV paraziti ve 2 katman → 4 katman farkını hemen görün.'
-                      : 'See exact mV crosstalk between tightly coupled traces and compare 2-layer vs 4-layer stackups.'}
+                      ? 'Gerçek çoklu-bus kartta RMS crosstalk ısı haritasını, mV osiloskopu ve 2 katman → 4 katman soğumasını görün.'
+                      : 'Inspect a full multi-bus PCB with live RMS crosstalk heatmap, mV oscilloscope & 2-layer vs 4-layer drop.'}
                   </p>
                 </button>
                 <button
@@ -741,26 +830,47 @@ export const PcbImportModal: React.FC<PcbImportModalProps> = ({
                       />
                     </div>
                     {selectedHotspot && (
-                      <button
-                        type="button"
-                        onClick={() => setMapZoomed((z) => !z)}
-                        className={`px-2 py-0.5 rounded text-[11px] font-semibold border flex items-center gap-1 cursor-pointer transition ${
-                          mapZoomed
-                            ? 'bg-teal-600 border-teal-500 text-white'
-                            : isLight
-                            ? 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
-                            : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
-                        }`}
-                      >
-                        {mapZoomed ? <ZoomOut className="w-3 h-3" /> : <ZoomIn className="w-3 h-3" />}
-                        {mapZoomed
-                          ? tr
-                            ? 'Tüm Kart'
-                            : 'Full Board'
-                          : tr
-                          ? 'Çifte Yakınlaş'
-                          : 'Zoom Pair'}
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setShowHeatmap((v) => !v)}
+                          className={`px-2 py-0.5 rounded text-[11px] font-semibold border flex items-center gap-1 cursor-pointer transition ${
+                            showHeatmap
+                              ? 'bg-amber-600/90 border-amber-500 text-white'
+                              : isLight
+                              ? 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
+                              : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
+                          }`}
+                          title={
+                            tr
+                              ? 'Tüm kart genelinde sabit 0–200 mV ölçekli RMS kuplaj ısı haritasını aç/kapat'
+                              : 'Toggle board-wide RMS coupling heatmap (fixed 0–200 mV scale so 2L → 4L cooling is visible)'
+                          }
+                        >
+                          <Flame className="w-3 h-3" />
+                          {tr ? 'RMS Isı Haritası' : 'RMS Heatmap'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setMapZoomed((z) => !z)}
+                          className={`px-2 py-0.5 rounded text-[11px] font-semibold border flex items-center gap-1 cursor-pointer transition ${
+                            mapZoomed
+                              ? 'bg-teal-600 border-teal-500 text-white'
+                              : isLight
+                              ? 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100'
+                              : 'bg-slate-800 border-slate-700 text-slate-200 hover:bg-slate-700'
+                          }`}
+                        >
+                          {mapZoomed ? <ZoomOut className="w-3 h-3" /> : <ZoomIn className="w-3 h-3" />}
+                          {mapZoomed
+                            ? tr
+                              ? 'Tüm Kart'
+                              : 'Full Board'
+                            : tr
+                            ? 'Çifte Yakınlaş'
+                            : 'Zoom Pair'}
+                        </button>
+                      </div>
                     )}
                   </div>
 
@@ -859,6 +969,19 @@ export const PcbImportModal: React.FC<PcbImportModalProps> = ({
                         )
                       )}
 
+                      {/* Board-Wide Glowing RMS Cross-Coupling Heatmap Overlay (fixed 0..200 mV scale) */}
+                      {showHeatmap && heatmapDataUrl && (
+                        <image
+                          x={0}
+                          y={0}
+                          width={boardW}
+                          height={boardH}
+                          href={heatmapDataUrl}
+                          preserveAspectRatio="none"
+                          style={{ mixBlendMode: 'screen', pointerEvents: 'none' }}
+                        />
+                      )}
+
                       {/* All Hotspots highlighted by Risk Color (clickable!) */}
                       {hotspots.map((h) => {
                         const isSel = selectedHotspot?.id === h.id;
@@ -948,21 +1071,32 @@ export const PcbImportModal: React.FC<PcbImportModalProps> = ({
                       )}
                     </svg>
 
-                    {/* Clean corner legend */}
-                    <div className="absolute bottom-1.5 left-2 right-2 flex items-center justify-between text-[10px] font-medium text-slate-200 bg-slate-950/80 px-2 py-1 rounded border border-slate-800/80 pointer-events-none">
-                      <div className="flex items-center gap-2.5">
+                    {/* Clean corner legend + RMS Heatmap Colorbar */}
+                    <div className="absolute bottom-1.5 left-2 right-2 flex items-center justify-between gap-2 text-[10px] font-medium text-slate-200 bg-slate-950/85 px-2 py-1 rounded border border-slate-800/80 pointer-events-none">
+                      <div className="flex items-center gap-2">
                         <span className="flex items-center gap-1">
                           <span className="w-2.5 h-1 rounded bg-rose-400 inline-block" />
-                          {tr ? 'Gürültü Veren (Sinyal)' : 'Aggressor (Signal)'}
+                          {tr ? 'Verici' : 'Aggressor'}
                         </span>
                         <span className="flex items-center gap-1">
                           <span className="w-2.5 h-1 rounded bg-sky-400 inline-block" />
-                          {tr ? 'Etkilenen Komşu' : 'Victim (Neighbor)'}
+                          {tr ? 'Komşu' : 'Victim'}
                         </span>
                       </div>
-                      <span className="font-mono opacity-75">
-                        {traceCount} {tr ? 'iz' : 'traces'} · {padCount} pad
-                      </span>
+                      {showHeatmap && hotspots.length > 0 ? (
+                        <div className="flex items-center gap-1.5 font-mono text-[9.5px]">
+                          <span className="opacity-70">0 mV</span>
+                          <span
+                            className="w-16 h-2 rounded-sm inline-block border border-white/15"
+                            style={{ background: colormapGradientCss('inferno', false) }}
+                          />
+                          <span className="text-amber-300 font-bold">200+ mV</span>
+                        </div>
+                      ) : (
+                        <span className="font-mono opacity-75">
+                          {traceCount} {tr ? 'iz' : 'traces'} · {padCount} pad
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>

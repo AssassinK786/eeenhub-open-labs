@@ -2728,8 +2728,9 @@ export default function App() {
           setFuture([]);
           setSelectedShapeId(null);
           setResult3D(null);
-          setFieldQuantity('Ez');
-          setColormap('rdbu');
+          // Launch PCB crosstalk hotspots directly in glowing RMS |E| (Inferno) coupling mode!
+          setFieldQuantity(scene.pcbMeta?.hotspot ? 'Intensity' : 'Ez');
+          setColormap(scene.pcbMeta?.hotspot ? 'inferno' : 'rdbu');
           setIsRunning(true);
           rebuildSolver(scene.domain, scene.stackup, scene.shapes, scene.ports, scene.probes, scene.ntffBox, 110);
           triggerVnaSweep(scene.domain, scene.stackup, scene.shapes, scene.ports);
