@@ -760,9 +760,35 @@ export function runLvsVerification(
   }
 
   const splitNets = extraction.splitNets ?? [];
+  const shortedLabels = extraction.shortedLabels ?? [];
   const splitByNormLabel = new Map(
     splitNets.map((sn) => [normalizeLvsNetName(sn.label), sn])
   );
+  const shortedNormLabels = new Set<string>();
+
+  // 3A. Physical Shorted Pin Labels (Multiple Distinct Labels on Same Conductor) — ALWAYS a hard LVS SHORT error!
+  for (const sh of shortedLabels) {
+    const pairStr = sh.labels.join(' ↔ ');
+    const listStr = sh.labels.join(', ');
+    for (const lbl of sh.labels) {
+      shortedNormLabels.add(normalizeLvsNetName(lbl));
+    }
+    shortedNormLabels.add(normalizeLvsNetName(sh.netName));
+    issues.push({
+      id: `LVS-${issueIdx++}`,
+      severity: 'error',
+      code: 'NET_SHORT',
+      title:
+        lang === 'en'
+          ? `Shorted Pin Labels on Net "${sh.netName}": ${pairStr}`
+          : `Kısa Devre Pin Etiketleri ("${sh.netName}"): ${pairStr}`,
+      message:
+        lang === 'en'
+          ? `Distinct port/pin labels (${listStr}) are physically shorted onto the same continuous conductor ("${sh.netName}"). Remove/rename the conflicting pin label or cut the metal path between them.`
+          : `Farklı port/pin etiketleri (${listStr}) fiziksel olarak birleşik aynı iletken üzerinde ("${sh.netName}") kısa devre olmuş. Çakışan pin etiketini silin/yeniden adlandırın ya da aradaki metal bağlantıyı kesin.`,
+      highlightNetName: sh.netName,
+    });
+  }
 
   // 3B. Physical Split-Net (Duplicated Label on Unconnected Islands) — ALWAYS a hard LVS OPEN error!
   for (const sn of splitNets) {
@@ -799,7 +825,7 @@ export function runLvsVerification(
     }
     if (obsLay.length === 1) {
       const sharedWith = Array.from(layNetToObservedRef.get(obsLay[0]) || []);
-      status = sharedWith.length > 1 ? 'short' : 'matched';
+      status = sharedWith.length > 1 || shortedNormLabels.has(rn) ? 'short' : 'matched';
     } else if (obsLay.length > 1) {
       status = 'open';
       issues.push({

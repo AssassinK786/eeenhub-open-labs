@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.6.2';
+export const APP_VERSION = '1.6.3';
 export const SEEN_VERSION_STORAGE_KEY = 'vlsi-studio-seen-version';
 
 export interface ReleaseHighlight {
@@ -25,9 +25,28 @@ export interface ReleaseEntry {
 
 export const RELEASE_NOTES: ReleaseEntry[] = [
   {
-    version: '1.6.2',
+    version: '1.6.3',
     dateEn: 'Latest Release',
     dateTr: 'Son Sürüm',
+    headlineEn: 'Hard Shorted-Pin / Multi-Label Conflict Detection in ERC/DRC & LVS (NET_SHORT)',
+    headlineTr: 'ERC/DRC & LVS İçin Kesin Çoklu Pin/Etiket Kısa Devre Algılama (SHORT.LABEL & NET_SHORT)',
+    highlights: [
+      {
+        tagEn: 'LVS & ERC',
+        tagTr: 'LVS & ERC',
+        titleEn: 'Strict Multi-Label Short Detection (VDD ↔ IN, IN ↔ OUT, A ↔ B) on Continuous Conductors',
+        titleTr: 'Aynı İletken Üzerindeki Farklı Pin Etiketleri İçin Kesin Kısa Devre Hatası',
+        detailEn:
+          'Placing two or more distinct port/pin labels (e.g. VDD + IN, IN + OUT, or VDD + GND) anywhere on the same physically connected conductor island now immediately raises a hard SHORT.LABEL (or SHORT.VDD_GND) DRC/ERC error boxed directly on the conflicting pins, fails LVS with NET_SHORT, and flags every involved net red in the LVS net summary table — while still allowing valid multi-point power pinning (e.g. two VDD pins on the same VDD rail) and hierarchical subcell pins.',
+        detailTr:
+          'Fiziksel olarak birleşik aynı iletken ada üzerinde iki veya daha fazla farklı port/pin etiketi (örn. VDD + IN, IN + OUT veya VDD + GND) bulunduğunda artık doğrudan çakışan pinleri çerçeveleyen kesin SHORT.LABEL (veya SHORT.VDD_GND) DRC/ERC hatası veriliyor, LVS NET_SHORT ile başarısız oluyor ve ilgili düğümler LVS tablosunda kırmızı işaretleniyor — aynı güç rayında birden fazla VDD pini veya hiyerarşik alt-hücre pinleri ise yanlış alarm üretmiyor.',
+      },
+    ],
+  },
+  {
+    version: '1.6.2',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
     headlineEn: 'True Physical Split-Net Extraction, LVS Open-Net Detection & Flylines, In-Place ECO Multiplier Sync & Smart Array Labels',
     headlineTr: 'Gerçek Fiziksel Bölünmüş-Düğüm Çıkarımı, LVS Kopuk Ağ + Kılavuz Çizgileri, Yerinde ECO Çarpan Senkronu & Akıllı Dizi Etiketleri',
     highlights: [

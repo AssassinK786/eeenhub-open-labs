@@ -319,6 +319,21 @@ export interface SplitNetIssue {
   islands: SplitNetIsland[];
 }
 
+export interface ShortedLabelIssue {
+  /** Extracted physical net id (e.g. "net-4" or grid root key) */
+  netId: string;
+  /** Winning display net name assigned to the physical conductor (e.g. "VDD", "0", "IN") */
+  netName: string;
+  /** Distinct conflicting primary port/pin labels physically shorted on this same conductor (e.g. ["VDD", "IN"]) */
+  labels: string[];
+  /** True when supply (VDD) and ground (GND/VSS) are shorted together */
+  isPowerShort: boolean;
+  /** Tight bounding box around the conflicting pin labels for on-canvas error highlighting */
+  bbox: Rect;
+  /** Coordinates of each conflicting pin label */
+  labelPoints: Array<{ label: string; x: number; y: number }>;
+}
+
 export interface DrcViolation {
   id: string;
   ruleCode: string;
@@ -350,6 +365,8 @@ export interface ExtractionResult {
   drcViolations: DrcViolation[];
   /** Physically disconnected conductor islands sharing the exact same port/net label (OPEN / Split-Net) */
   splitNets?: SplitNetIssue[];
+  /** Distinct port/pin labels physically shorted onto the exact same continuous conductor (SHORT / Multi-Label) */
+  shortedLabels?: ShortedLabelIssue[];
 }
 
 export interface SpiceExportOptions {

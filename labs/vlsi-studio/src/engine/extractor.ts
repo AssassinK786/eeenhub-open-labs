@@ -9,11 +9,116 @@ import {
   LayoutBox,
   LayoutLabel,
   Rect,
+  ShortedLabelIssue,
   SplitNetIssue,
   TechFile,
 } from '../types/vlsi';
 import { getLayerDisplayName, LAYER_ORDER } from '../data/defaultTech';
 import { getPdkPassiveCatalog } from '../data/pdkDeviceCatalog';
+
+function canonicalPinKey(label: string): string {
+  const clean = label.trim().replace(/\s+/g, '_');
+  if (isGroundName(clean)) return 'GND';
+  return clean.toUpperCase();
+}
+
+function buildShortedLabelIssues<R>(
+  sortedRoots: R[],
+  rootLabelPoints: Map<R, Array<{ label: string; x: number; y: number }>>,
+  rootToNetName: Map<R, string>,
+  rootBbox: Map<R, Rect>,
+  toNetId: (r: R) => string
+): ShortedLabelIssue[] {
+  const issues: ShortedLabelIssue[] = [];
+  for (const r of sortedRoots) {
+    const pts = rootLabelPoints.get(r);
+    if (!pts || pts.length < 2) continue;
+
+    // Only compare top-level/primary port labels (ignore hierarchical internal pins like "U1:IN")
+    const primaryPts = pts.filter((p) => !p.label.includes(':'));
+    if (primaryPts.length < 2) continue;
+
+    const byKey = new Map<string, { label: string; x: number; y: number }>();
+    for (const p of primaryPts) {
+      const key = canonicalPinKey(p.label);
+      if (!byKey.has(key)) {
+        byKey.set(key, p);
+      }
+    }
+    if (byKey.size < 2) continue;
+
+    const distinctPts = Array.from(byKey.values());
+    const distinctLabels = distinctPts.map((p) => p.label);
+    const hasVdd = distinctLabels.some(isSupplyName);
+    const hasGnd = distinctLabels.some(isGroundName);
+
+    let x1 = Infinity,
+      y1 = Infinity,
+      x2 = -Infinity,
+      y2 = -Infinity;
+    for (const p of distinctPts) {
+      if (p.x < x1) x1 = p.x;
+      if (p.y < y1) y1 = p.y;
+      if (p.x > x2) x2 = p.x;
+      if (p.y > y2) y2 = p.y;
+    }
+    const rb = rootBbox.get(r);
+    const pad = 1.5;
+    const bbox: Rect = Number.isFinite(x1)
+      ? { x1: x1 - pad, y1: y1 - pad, x2: x2 + pad, y2: y2 + pad }
+      : rb ?? { x1: 0, y1: 0, x2: 4, y2: 4 };
+
+    issues.push({
+      netId: toNetId(r),
+      netName: rootToNetName.get(r) ?? distinctLabels[0],
+      labels: distinctLabels,
+      isPowerShort: hasVdd && hasGnd,
+      bbox,
+      labelPoints: distinctPts,
+    });
+  }
+  return issues;
+}
+
+function buildShortedLabelDrcErrors(
+  shortedLabels: ShortedLabelIssue[],
+  lang: Language
+): DrcViolation[] {
+  return shortedLabels.map((sh, idx) => {
+    const pairStr = sh.labels.join(' ↔ ');
+    const listStr = sh.labels.join(', ');
+    if (sh.isPowerShort) {
+      const vddLbl = sh.labels.find(isSupplyName) ?? 'VDD';
+      const gndLbl = sh.labels.find(isGroundName) ?? 'GND';
+      return {
+        id: `drc-short-pwr-${idx + 1}`,
+        ruleCode: 'SHORT.VDD_GND',
+        severity: 'error',
+        title:
+          lang === 'en' ? 'VDD / GND Short Circuit!' : 'VDD ve GND Kısa Devre!',
+        message:
+          lang === 'en'
+            ? `Both supply (${vddLbl}) and ground (${gndLbl}) labels are shorted on the same electrical node (${listStr}).`
+            : `Aynı iletken düğüm üzerinde hem besleme (${vddLbl}) hem toprak (${gndLbl}) etiketi kısa devre olmuş (${listStr}).`,
+        bbox: sh.bbox,
+      };
+    }
+    return {
+      id: `drc-short-lbl-${idx + 1}`,
+      ruleCode: 'SHORT.LABEL',
+      severity: 'error',
+      title:
+        lang === 'en'
+          ? `Shorted Pin Labels (${pairStr})`
+          : `Kısa Devre Pin Etiketleri (${pairStr})`,
+      message:
+        lang === 'en'
+          ? `Distinct pin/port labels (${listStr}) are placed on the same physically connected conductor ("${sh.netName}"). Remove/rename the conflicting label or cut the metal between them.`
+          : `Farklı pin/port etiketleri (${listStr}) fiziksel olarak birleşik aynı iletken düğümde ("${sh.netName}") kısa devre olmuş. Çakışan etiketi silin/yeniden adlandırın ya da aradaki metal yolu kesin.`,
+      bbox: sh.bbox,
+    };
+  });
+}
 
 function buildSplitNetDrcWarnings(
   splitNets: SplitNetIssue[],
@@ -789,6 +894,7 @@ function extractLayoutFastSpatial(
 
   // 3. Resolve Labels to piece roots
   const rootLabels = new Map<number, string[]>();
+  const rootLabelPoints = new Map<number, Array<{ label: string; x: number; y: number }>>();
   for (const lbl of labels) {
     const cleanText = lbl.text.trim();
     if (!cleanText) continue;
@@ -835,6 +941,9 @@ function extractLayoutFastSpatial(
       const arr = rootLabels.get(matchedRoot) || [];
       if (!arr.includes(cleanText)) arr.push(cleanText);
       rootLabels.set(matchedRoot, arr);
+      const pts = rootLabelPoints.get(matchedRoot) || [];
+      pts.push({ label: cleanText, x: lbl.x, y: lbl.y });
+      rootLabelPoints.set(matchedRoot, pts);
     }
   }
 
@@ -947,6 +1056,14 @@ function extractLayoutFastSpatial(
       });
     }
   }
+
+  const shortedLabels = buildShortedLabelIssues(
+    sortedRoots,
+    rootLabelPoints,
+    rootToNetName,
+    rootBbox,
+    (r) => `net-${r}`
+  );
 
   const netMap = new Map<number, ExtractedNet>();
   const netByName = new Map<string, ExtractedNet>();
@@ -1133,7 +1250,10 @@ function extractLayoutFastSpatial(
   });
 
   // 6. Fast essential DRC checks (capped at 100 violations for large GDS files)
-  const drcViolations: DrcViolation[] = buildSplitNetDrcWarnings(splitNets, lang);
+  const drcViolations: DrcViolation[] = [
+    ...buildShortedLabelDrcErrors(shortedLabels, lang),
+    ...buildSplitNetDrcWarnings(splitNets, lang),
+  ];
   for (const b of boxes) {
     if (drcViolations.length >= 100) break;
     const lDef = tech.layers[b.layer];
@@ -1190,7 +1310,7 @@ function extractLayoutFastSpatial(
   });
 
   const passives = extractLayoutPassives(boxes, nets, tech);
-  return { mosfets, passives, nets, drcViolations, splitNets };
+  return { mosfets, passives, nets, drcViolations, splitNets, shortedLabels };
 }
 
 export function extractLayout(
@@ -1416,6 +1536,7 @@ export function extractLayout(
 
   // 4. Resolve Labels to Electrical Nets
   const rootLabels = new Map<string, string[]>();
+  const rootLabelPoints = new Map<string, Array<{ label: string; x: number; y: number }>>();
 
   const condPriorityForLayer: Record<LayerId, CondLayer[]> = {
     metal6: ['metal6', 'via5', 'metal5'],
@@ -1490,6 +1611,9 @@ export function extractLayout(
         list.push(cleanText);
       }
       rootLabels.set(matchedRoot, list);
+      const pts = rootLabelPoints.get(matchedRoot) || [];
+      pts.push({ label: cleanText, x: lbl.x, y: lbl.y });
+      rootLabelPoints.set(matchedRoot, pts);
     }
   }
 
@@ -1611,6 +1735,14 @@ export function extractLayout(
       });
     }
   }
+
+  const shortedLabels = buildShortedLabelIssues(
+    sortedRoots,
+    rootLabelPoints,
+    rootToNetName,
+    rootBbox,
+    (r) => r
+  );
 
   let globalPtapNet = '0';
   let globalNwellNet = 'VDD';
@@ -2024,8 +2156,9 @@ export function extractLayout(
     return a.name.localeCompare(b.name);
   });
 
-  // 9. Run Design Rule Checks (DRC) + Split-Net Open-Label ERC Warnings
+  // 9. Run Design Rule Checks (DRC) + Shorted-Label ERC Errors + Split-Net Open-Label ERC Warnings
   const drcViolations = [
+    ...buildShortedLabelDrcErrors(shortedLabels, lang),
     ...buildSplitNetDrcWarnings(splitNets, lang),
     ...runDrcChecks(
       boxes,
@@ -2034,7 +2167,6 @@ export function extractLayout(
       hasLayer,
       isNmosChan,
       isPmosChan,
-      rootLabels,
       tech,
       lang
     ),
@@ -2048,6 +2180,7 @@ export function extractLayout(
     nets,
     drcViolations,
     splitNets,
+    shortedLabels,
   };
 }
 
@@ -2058,31 +2191,11 @@ function runDrcChecks(
   hasLayer: Record<LayerId, boolean[][]>,
   isNmosChan: boolean[][],
   isPmosChan: boolean[][],
-  rootLabels: Map<string, string[]>,
   tech: TechFile,
   lang: Language
 ): DrcViolation[] {
   const violations: DrcViolation[] = [];
   let vCount = 1;
-
-  for (const lbls of rootLabels.values()) {
-    const hasGnd = lbls.some(isGroundName);
-    const hasVdd = lbls.some(isSupplyName);
-    if (hasGnd && hasVdd) {
-      violations.push({
-        id: `DRC-${vCount++}`,
-        ruleCode: 'SHORT.VDD_GND',
-        title:
-          lang === 'en' ? 'VDD / GND Short Circuit!' : 'VDD ve GND Kısa Devre!',
-        message:
-          lang === 'en'
-            ? `Both supply (${lbls.find(isSupplyName)}) and ground (${lbls.find(isGroundName)}) labels are shorted on the same electrical node.`
-            : `Aynı iletken düğüm üzerinde hem besleme (${lbls.find(isSupplyName)}) hem toprak (${lbls.find(isGroundName)}) etiketi bulunuyor.`,
-        severity: 'error',
-        bbox: boxes[0],
-      });
-    }
-  }
 
   const nx = xs.length - 1;
   const ny = ys.length - 1;

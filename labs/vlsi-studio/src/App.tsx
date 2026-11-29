@@ -158,7 +158,7 @@ import {
 } from 'lucide-react';
 
 const EM_STUDIO_PROMO_SEEN_KEY = 'vlsi-studio-seen-em-promo-v1';
-const VLSI_SPLASH_SEEN_KEY = 'vlsi-studio-splash-seen-v1.6.2';
+const VLSI_SPLASH_SEEN_KEY = 'vlsi-studio-splash-seen-v1.6.3';
 const GITHUB_REPO_URL = 'https://github.com/baykalsarioglu/eeenhub-open-labs';
 
 interface HistorySnapshot {
