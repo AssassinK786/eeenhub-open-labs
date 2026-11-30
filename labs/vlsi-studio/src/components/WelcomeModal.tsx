@@ -5,6 +5,7 @@ import {
   Box,
   Boxes,
   ExternalLink,
+  Feather,
   Github,
   Layers,
   Palette,
@@ -19,6 +20,7 @@ import { Language } from '../types/vlsi';
 interface WelcomeModalProps {
   lang: Language;
   onStartLayout: (dontShowAgain: boolean) => void;
+  onEnterZenMode?: (dontShowAgain: boolean) => void;
   onOpenSchematic: (dontShowAgain: boolean) => void;
   onOpenSettings: (dontShowAgain: boolean) => void;
 }
@@ -28,6 +30,7 @@ const GITHUB_REPO_URL = 'https://github.com/baykalsarioglu/eeenhub-open-labs';
 export const WelcomeModal: React.FC<WelcomeModalProps> = ({
   lang,
   onStartLayout,
+  onEnterZenMode,
   onOpenSchematic,
   onOpenSettings,
 }) => {
@@ -144,6 +147,41 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
             })}
           </div>
 
+          {/* Artisan Zen Mode Highlight Banner (1-Click Entry or Z Shortcut) */}
+          <button
+            type="button"
+            onClick={() =>
+              onEnterZenMode ? onEnterZenMode(dontShowAgain) : onStartLayout(dontShowAgain)
+            }
+            className="w-full px-3.5 py-2.5 rounded-xl bg-gradient-to-r from-indigo-950/60 via-slate-950/75 to-fuchsia-950/50 hover:from-indigo-900/60 hover:to-fuchsia-900/50 border border-indigo-500/40 hover:border-indigo-400/70 flex items-center justify-between gap-3 text-left transition group cursor-pointer"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-7 h-7 rounded-lg bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center shrink-0">
+                <Feather className="w-3.5 h-3.5 text-indigo-300" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[11.5px] font-bold text-slate-100 flex items-center gap-1.5 flex-wrap">
+                  <span>{lang === 'en' ? 'Artisan Zen Mode' : 'Sanatçı Zen Modu'}</span>
+                  <kbd className="px-1.5 py-0 rounded bg-slate-900/90 border border-indigo-400/50 text-[9.5px] font-mono text-indigo-300">
+                    Z
+                  </kbd>
+                  <span className="text-[9.5px] px-1.5 py-0 rounded-full bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-400/35 font-semibold">
+                    {lang === 'en' ? 'NEW' : 'YENİ'}
+                  </span>
+                </div>
+                <p className="text-[10.5px] text-slate-300/90 leading-snug mt-0.5">
+                  {lang === 'en'
+                    ? '100% edge-to-edge silicon canvas with floating color beads & whisper controls — press Z anytime or click here to start in Zen Mode.'
+                    : 'Yüzen renk boncukları ve sade ikon çubuğuyla %100 tam ekran saf çizim tuvali — istediğiniz an Z tuşuna basın veya doğrudan Zen Modunda başlayın.'}
+                </p>
+              </div>
+            </div>
+            <span className="text-[11px] font-bold text-indigo-300 group-hover:text-indigo-200 whitespace-nowrap shrink-0 flex items-center gap-1">
+              <span>{lang === 'en' ? 'Try Zen' : 'Zen’de Aç'}</span>
+              <ArrowRight className="w-3 h-3" />
+            </span>
+          </button>
+
           {/* Themes + Companion EEENHUB Labs Strip */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <button
@@ -156,12 +194,12 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
                 <span className="text-[11px] text-slate-300 leading-snug">
                   {lang === 'en' ? (
                     <>
-                      9 synced themes including <b className="text-white">Light Paper</b> in{' '}
+                      12 themes (<b className="text-white">Rosé, Sakura, Lavender, Paper</b>) in{' '}
                       <span className="text-sky-400 font-semibold group-hover:underline">Settings</span>.
                     </>
                   ) : (
                     <>
-                      <b className="text-white">Açık Kağıt</b> dahil 9 senkron tema{' '}
+                      <b className="text-white">Gül, Sakura, Lavanta, Kağıt</b> dahil 12 tema{' '}
                       <span className="text-sky-400 font-semibold group-hover:underline">Ayarlar</span>’da.
                     </>
                   )}

@@ -16,9 +16,10 @@ abstract: >
   EEENHUB Open Web Labs is a collection of zero-install, 100% client-side
   educational engineering studios developed at the Department of Electrical &
   Electronics Engineering, Istanbul Bilgi University. The suite includes
-  VLSI Studio v1.6.4 (CMOS IC layout, hierarchical Edit-in-Place, bidirectional
-  Schematic Composer with MOS/R/C passive ECO and topology-aware multiplier sync,
-  unified LVS and Ratsnest flylines with physical split-net and shorted-pin
+  VLSI Studio v1.6.5 (CMOS IC layout with Artisan Zen Mode and 12 layer-safe
+  themes, hierarchical Edit-in-Place, bidirectional Schematic Composer with
+  MOS/R/C passive ECO and topology-aware multiplier sync, unified LVS and
+  Ratsnest flylines with physical split-net and shorted-pin
   DRC/LVS/sign-off, passive-safe merge and overwrite guards, 2nd-order Trapezoidal SPICE
   with Miller Cgd/Cgs feedthrough and on-demand simulation, 2-port S/Z-parameter,
   Smith Chart, adjoint .NOISE, 3D silicon packaging, and an interactive VLSI 101

@@ -102,8 +102,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <Palette className="w-3.5 h-3.5" />
                 <span>
                   {lang === 'en'
-                    ? 'Color Themes (Studio & Developer Classics)'
-                    : 'Renk Temaları (Stüdyo & Geliştirici Klasikleri)'}
+                    ? 'Color Themes (Studio, Atelier & Developer Classics)'
+                    : 'Renk Temaları (Stüdyo, Atölye & Geliştirici Klasikleri)'}
                 </span>
               </div>
               <span className="inline-flex items-center gap-1 text-[10px] px-2 py-0.5 rounded-full bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 font-semibold">

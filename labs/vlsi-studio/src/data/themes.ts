@@ -7,7 +7,10 @@ export type AppThemeId =
   | 'monokai'
   | 'nord'
   | 'gruvbox'
-  | 'light-paper';
+  | 'rose-velvet'
+  | 'light-paper'
+  | 'sakura-blush'
+  | 'lavender-atelier';
 
 export type CanvasSurfaceMode = 'auto' | 'black' | 'paper';
 
@@ -24,7 +27,7 @@ export interface AppThemeDef {
   id: AppThemeId;
   nameEn: string;
   nameTr: string;
-  family: 'Studio Dark' | 'Developer Classic' | 'Studio Light';
+  family: 'Studio Dark' | 'Developer Classic' | 'Studio Atelier' | 'Studio Light';
   isLightUi?: boolean;
   taglineEn: string;
   taglineTr: string;
@@ -181,6 +184,23 @@ export const APP_THEMES: AppThemeDef[] = [
     },
   },
   {
+    id: 'rose-velvet',
+    nameEn: 'Rosé Velvet',
+    nameTr: 'Gül Kadife (Koyu)',
+    family: 'Studio Atelier',
+    taglineEn: 'Velvety dark plum-rose studio chrome with warm blush highlights',
+    taglineTr: 'Kadifemsi koyu mürdüm-gül stüdyo arayüzü ve sıcak pembe vurgular',
+    swatches: ['#17111a', '#241a29', '#f472b6', '#100c13'],
+    canvas: {
+      bg: '#100c13',
+      minorGrid: '#1e1624',
+      majorGrid: '#2d2136',
+      axis: '#4c385c',
+      gridText: '#967aa8',
+      isLightPaper: false,
+    },
+  },
+  {
     id: 'light-paper',
     nameEn: 'Industrial Paper (Light)',
     nameTr: 'Aydınlık Stüdyo Kağıdı (Açık)',
@@ -198,7 +218,47 @@ export const APP_THEMES: AppThemeDef[] = [
       isLightPaper: true,
     },
   },
+  {
+    id: 'sakura-blush',
+    nameEn: 'Sakura Blush',
+    nameTr: 'Sakura Pembe (Açık)',
+    family: 'Studio Atelier',
+    isLightUi: true,
+    taglineEn: 'Airy cherry-blossom porcelain workspace with crisp rose-berry accents',
+    taglineTr: 'Ferah kiraz çiçeği porselen arayüz ve net ahududu-gül vurgular',
+    swatches: ['#fdf2f8', '#ffffff', '#db2777', '#fcf6f9'],
+    canvas: {
+      bg: '#fcf6f9',
+      minorGrid: '#f3dfe9',
+      majorGrid: '#e4c3d5',
+      axis: '#9d6b86',
+      gridText: '#7a4f67',
+      isLightPaper: true,
+    },
+  },
+  {
+    id: 'lavender-atelier',
+    nameEn: 'Lavender Atelier',
+    nameTr: 'Lavanta Atölye (Açık)',
+    family: 'Studio Atelier',
+    isLightUi: true,
+    taglineEn: 'Soft wisteria-lavender porcelain drafting desk with iris highlights',
+    taglineTr: 'Yumuşak lavanta porselen çizim masası ve menekşe vurgular',
+    swatches: ['#f5f3ff', '#ffffff', '#7c3aed', '#f8f6fe'],
+    canvas: {
+      bg: '#f8f6fe',
+      minorGrid: '#e8e2f8',
+      majorGrid: '#d3c8ef',
+      axis: '#7c6fa3',
+      gridText: '#5e5285',
+      isLightPaper: true,
+    },
+  },
 ];
+
+export function isLightTheme(themeId: AppThemeId): boolean {
+  return Boolean(APP_THEMES.find((t) => t.id === themeId)?.isLightUi);
+}
 
 export const PURE_BLACK_CANVAS: CanvasSurfaceColors = {
   bg: '#000000',

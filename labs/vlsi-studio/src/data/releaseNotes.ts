@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.6.4';
+export const APP_VERSION = '1.6.5';
 export const SEEN_VERSION_STORAGE_KEY = 'vlsi-studio-seen-version';
 
 export interface ReleaseHighlight {
@@ -25,9 +25,38 @@ export interface ReleaseEntry {
 
 export const RELEASE_NOTES: ReleaseEntry[] = [
   {
-    version: '1.6.4',
+    version: '1.6.5',
     dateEn: 'Latest Release',
     dateTr: 'Son Sürüm',
+    headlineEn: 'Artisan Zen Mode (Z) & Studio Atelier Color Themes (Rosé Velvet, Sakura Blush, Lavender Atelier)',
+    headlineTr: 'Sanatçı Zen Modu (Z) & Stüdyo Atölye Renk Temaları (Gül Kadife, Sakura Pembe, Lavanta Atölye)',
+    highlights: [
+      {
+        tagEn: 'Zen Mode',
+        tagTr: 'Zen Modu',
+        titleEn: 'Distraction-Free Full-Canvas Artisan Layout Mode (Shortcut: Z)',
+        titleTr: 'Tam Ekran Saf Silikon Çizim Tuvali — Zen Modu (Kısayol: Z)',
+        detailEn:
+          'Press Z or click the Zen feather button in the top bar to collapse all toolbars, sidebars, and inspectors into a serene 100% edge-to-edge silicon drafting canvas with a floating left-edge tactile layer swatch palette, a whisper-quiet top-center icon dock, and a minimal live DRC indicator pill.',
+        detailTr:
+          'Z tuşuna veya üst bardaki Zen tüy ikonuna basarak tüm panelleri gizleyin; solda dokunsal katman renk boncukları, üst ortada fısıltı ikon çubuğu ve sağ üstte sade canlı DRC göstergesiyle %100 tam ekran saf çizim alanına geçin.',
+      },
+      {
+        tagEn: 'Atelier Themes',
+        tagTr: 'Atölye Temaları',
+        titleEn: '3 New Layer-Safe Studio Atelier Themes (12 Total Themes)',
+        titleTr: '3 Yeni Katman-Dostu Stüdyo Atölye Teması (Toplam 12 Tema)',
+        detailEn:
+          'Added Rosé Velvet (dark plum-rose), Sakura Blush (airy cherry-blossom porcelain light), and Lavender Atelier (soft wisteria porcelain light) to Settings & Appearance — completing a 12-theme palette with smart Dark/Light quick-toggle memory and guaranteed CMOS mask-layer contrast.',
+        detailTr:
+          'Ayarlar ve Görünüm ekranına Gül Kadife (koyu mürdüm-gül), Sakura Pembe (ferah kiraz çiçeği açık) ve Lavanta Atölye (yumuşak lavanta porselen açık) temaları eklendi — akıllı Koyu/Aydınlık geçiş hafızası ve garantili CMOS katman kontrastıyla toplam 12 tema.',
+      },
+    ],
+  },
+  {
+    version: '1.6.4',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
     headlineEn: 'Unified LVS/Ratsnest Passive ECO, Passive-Safe Merge, Overwrite Guards & Rock-Solid Rotation/Flip',
     headlineTr: 'Birleşik LVS/Ratsnest Pasif ECO, Güvenli Merge, Proje Koruma Onayları & Sorunsuz Döndürme/Aynalama',
     highlights: [

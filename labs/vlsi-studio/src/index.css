@@ -188,7 +188,32 @@
   --color-sky-200: #fde4a1;
 }
 
-/* 9. Industrial Paper (Light) — Crisp Daylight Classroom & Projector Suite Theme */
+/* 9. Rosé Velvet — Velvety Plum-Charcoal & Warm Blush Rose Accent */
+[data-theme="rose-velvet"] {
+  --vlsi-root-bg: #17111a;
+  --vlsi-scroll-thumb: #533a5e;
+  --vlsi-scroll-hover: #745283;
+  --color-slate-950: #17111a;
+  --color-slate-900: #231928;
+  --color-slate-800: #312338;
+  --color-slate-700: #483452;
+  --color-slate-600: #664c73;
+  --color-slate-500: #8a6c99;
+  --color-slate-400: #b499c2;
+  --color-slate-300: #dac6e3;
+  --color-slate-200: #efe4f5;
+  --color-slate-100: #fcf6ff;
+  --color-sky-950: #3d1229;
+  --color-sky-900: #5e1c3f;
+  --color-sky-800: #832657;
+  --color-sky-600: #db2777;
+  --color-sky-500: #ec4899;
+  --color-sky-400: #f472b6;
+  --color-sky-300: #f9a8d4;
+  --color-sky-200: #fbcfe8;
+}
+
+/* 10. Industrial Paper (Light) — Crisp Daylight Classroom & Projector Suite Theme */
 [data-theme="light-paper"] {
   --vlsi-root-bg: #f1f5f9;
   --vlsi-scroll-thumb: #cbd5e1;
@@ -237,18 +262,119 @@
   --color-teal-200: #115e59;
 }
 
-[data-theme="light-paper"],
-[data-theme="light-paper"] body,
-[data-theme="light-paper"] #root {
-  color: #0f172a;
+/* 11. Sakura Blush (Light) — Airy Cherry-Blossom Porcelain & Rose-Berry Accent */
+[data-theme="sakura-blush"] {
+  --vlsi-root-bg: #fdf2f8;
+  --vlsi-scroll-thumb: #f4b6d2;
+  --vlsi-scroll-hover: #e58ab4;
+  --color-slate-950: #fdf2f8;
+  --color-slate-900: #ffffff;
+  --color-slate-800: #fce7f3;
+  --color-slate-700: #f5cfe2;
+  --color-slate-600: #c98aaa;
+  --color-slate-500: #8c5672;
+  --color-slate-400: #6b3b55;
+  --color-slate-300: #4c233a;
+  --color-slate-200: #351628;
+  --color-slate-100: #240d1b;
+  --color-sky-950: #fce7f3;
+  --color-sky-900: #fbcfe8;
+  --color-sky-800: #f9a8d4;
+  --color-sky-600: #db2777;
+  --color-sky-500: #db2777;
+  --color-sky-400: #be185d;
+  --color-sky-300: #9d174d;
+  --color-sky-200: #831843;
+  --color-indigo-950: #fdf2f8;
+  --color-indigo-400: #c026d3;
+  --color-indigo-300: #a21caf;
+  --color-emerald-950: #ecfdf5;
+  --color-emerald-900: #d1fae5;
+  --color-emerald-400: #059669;
+  --color-emerald-300: #047857;
+  --color-emerald-200: #065f46;
+  --color-amber-950: #fffbeb;
+  --color-amber-400: #d97706;
+  --color-amber-300: #b45309;
+  --color-amber-200: #92400e;
+  --color-rose-950: #fff1f2;
+  --color-rose-400: #e11d48;
+  --color-rose-300: #be123c;
+  --color-rose-200: #9f1239;
+  --color-fuchsia-950: #fdf4ff;
+  --color-fuchsia-400: #c026d3;
+  --color-fuchsia-300: #a21caf;
+  --color-fuchsia-200: #86198f;
+  --color-cyan-950: #ecfeff;
+  --color-cyan-400: #0891b2;
+  --color-cyan-300: #0e7490;
+  --color-red-950: #fef2f2;
+  --color-red-300: #b91c1c;
+  --color-teal-300: #0f766e;
+  --color-teal-200: #115e59;
+}
+
+/* 12. Lavender Atelier (Light) — Soft Wisteria Porcelain & Royal Iris Accent */
+[data-theme="lavender-atelier"] {
+  --vlsi-root-bg: #f5f3ff;
+  --vlsi-scroll-thumb: #c4b5fd;
+  --vlsi-scroll-hover: #a78bfa;
+  --color-slate-950: #f5f3ff;
+  --color-slate-900: #ffffff;
+  --color-slate-800: #ede9fe;
+  --color-slate-700: #ddd6fe;
+  --color-slate-600: #a799d4;
+  --color-slate-500: #6e5f9c;
+  --color-slate-400: #524380;
+  --color-slate-300: #392d63;
+  --color-slate-200: #261d4a;
+  --color-slate-100: #191236;
+  --color-sky-950: #ede9fe;
+  --color-sky-900: #ddd6fe;
+  --color-sky-800: #c4b5fd;
+  --color-sky-600: #7c3aed;
+  --color-sky-500: #7c3aed;
+  --color-sky-400: #6d28d9;
+  --color-sky-300: #5b21b6;
+  --color-sky-200: #4c1d95;
+  --color-emerald-950: #ecfdf5;
+  --color-emerald-900: #d1fae5;
+  --color-emerald-400: #059669;
+  --color-emerald-300: #047857;
+  --color-emerald-200: #065f46;
+  --color-amber-950: #fffbeb;
+  --color-amber-400: #d97706;
+  --color-amber-300: #b45309;
+  --color-amber-200: #92400e;
+  --color-rose-950: #fff1f2;
+  --color-rose-400: #e11d48;
+  --color-rose-300: #be123c;
+  --color-rose-200: #9f1239;
+  --color-fuchsia-950: #fdf4ff;
+  --color-fuchsia-400: #c026d3;
+  --color-fuchsia-300: #a21caf;
+  --color-fuchsia-200: #86198f;
+  --color-cyan-950: #ecfeff;
+  --color-cyan-400: #0891b2;
+  --color-cyan-300: #0e7490;
+  --color-red-950: #fef2f2;
+  --color-red-300: #b91c1c;
+  --color-teal-300: #0f766e;
+  --color-teal-200: #115e59;
+}
+
+[data-theme-mode="light"],
+[data-theme-mode="light"] body,
+[data-theme-mode="light"] #root {
+  color: var(--color-slate-100);
 }
 
 /* Keep light-mode typography razor-sharp while preserving white text inside colored accent pills/buttons */
-[data-theme="light-paper"] .text-white:not([class*="bg-sky-6"]):not([class*="bg-sky-5"]):not([class*="bg-emerald-6"]):not([class*="bg-rose-6"]):not([class*="bg-amber-6"]):not([class*="bg-indigo-6"]):not([class*="bg-fuchsia-6"]):not([class*="bg-cyan-6"]):not([class*="bg-violet-6"]):not([class*="bg-teal-6"]):not([class*="bg-red-6"]):not([class*="from-"]):not([class*="bg-black"]) {
-  color: #0f172a;
+[data-theme-mode="light"] .text-white:not([class*="bg-sky-6"]):not([class*="bg-sky-5"]):not([class*="bg-emerald-6"]):not([class*="bg-rose-6"]):not([class*="bg-amber-6"]):not([class*="bg-indigo-6"]):not([class*="bg-fuchsia-6"]):not([class*="bg-cyan-6"]):not([class*="bg-violet-6"]):not([class*="bg-teal-6"]):not([class*="bg-red-6"]):not([class*="from-"]):not([class*="bg-black"]) {
+  color: var(--color-slate-100);
 }
 
-[data-theme="light-paper"] svg .text-white {
+[data-theme-mode="light"] svg .text-white {
   color: #ffffff;
 }
 

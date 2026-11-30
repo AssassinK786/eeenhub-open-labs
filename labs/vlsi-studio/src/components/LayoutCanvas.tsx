@@ -671,6 +671,7 @@ interface LayoutCanvasProps {
   onSelectNet: (netId: string | null) => void;
   onCursorMove: (pos: { x: number; y: number }) => void;
   disableShortcuts?: boolean;
+  zenMode?: boolean;
 }
 
 export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
@@ -742,6 +743,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   onSelectNet,
   onCursorMove,
   disableShortcuts = false,
+  zenMode = false,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -5833,7 +5835,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             </div>
           )}
 
-          {/* Live Physical PDK & Die Footprint HUD Pill (compact so it never overlaps top-right zoom controls) */}
+          {/* Live Physical PDK & Die Footprint HUD Pill (hidden in Zen Mode for pure canvas focus) */}
+          {!zenMode && (
           <button
             type="button"
             onClick={() => onOpenTechModal?.()}
@@ -5862,6 +5865,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
               </>
             )}
           </button>
+          )}
 
           {/* Live Interactive Wire Routing & Auto-Via HUD Bar */}
           {activeTool === 'wire' && (
@@ -6113,7 +6117,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         </div>
       )}
 
-      {/* Top-Right Zoom, Fit, Paste & Merge Controls */}
+      {/* Top-Right Zoom, Fit, Paste & Merge Controls (hidden in Zen Mode) */}
+      {!zenMode && (
       <div className="absolute top-3 right-3 flex items-center gap-1 bg-slate-900/90 border border-slate-700/80 rounded-lg px-2 py-1 shadow-lg text-[11px] text-slate-200 backdrop-blur-sm z-10">
         {clipboard && (
           <>
@@ -6246,6 +6251,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           {lang === 'en' ? 'Fit' : 'Sığdır'}
         </button>
       </div>
+      )}
 
       {/* Bottom Selected Rectangle / Multi-Unit Inspector, Alignment, Copy/Paste, Transform & Group Controls */}
       {(selectedBoxIds.length > 0 ||

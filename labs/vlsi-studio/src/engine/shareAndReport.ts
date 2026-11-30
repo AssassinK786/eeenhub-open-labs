@@ -532,7 +532,7 @@ export function generateLabSignoffReportHtml(
   ${signatureBlock}
 
   <div class="footer">
-    <span>Generated with VLSI Studio v1.6.4${meta.organization.trim() ? ` · ${esc(meta.organization)}` : ''}</span>
+    <span>Generated with VLSI Studio v1.6.5${meta.organization.trim() ? ` · ${esc(meta.organization)}` : ''}</span>
     <span>Integrity Digest: <b>${hash}</b></span>
   </div>
 </body>

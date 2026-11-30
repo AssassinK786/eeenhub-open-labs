@@ -67,6 +67,7 @@ import {
   CANVAS_MODE_STORAGE_KEY,
   CanvasSurfaceMode,
   EEENHUB_SUITE_THEME_KEY,
+  isLightTheme,
   resolveCanvasColors,
   THEME_STORAGE_KEY,
 } from './data/themes';
@@ -151,15 +152,19 @@ import {
   Waypoints,
   Settings,
   BookOpen,
+  Feather,
   Github,
+  Maximize2,
+  Minimize2,
   Moon,
+  Palette,
   Radio,
   Sun,
   X,
 } from 'lucide-react';
 
 const EM_STUDIO_PROMO_SEEN_KEY = 'vlsi-studio-seen-em-promo-v1';
-const VLSI_SPLASH_SEEN_KEY = 'vlsi-studio-splash-seen-v1.6.4';
+const VLSI_SPLASH_SEEN_KEY = 'vlsi-studio-splash-seen-v1.6.5';
 const GITHUB_REPO_URL = 'https://github.com/baykalsarioglu/eeenhub-open-labs';
 
 interface HistorySnapshot {
@@ -177,6 +182,7 @@ export function App() {
   const uiMode: 'clean' | 'studio' = 'clean';
 
   const [isRightPanelOpen, setIsRightPanelOpen] = useState<boolean>(true);
+  const [isZenMode, setIsZenMode] = useState<boolean>(false);
   const [isFileMenuOpen, setIsFileMenuOpen] = useState<boolean>(false);
   const [isBuildMenuOpen, setIsBuildMenuOpen] = useState<boolean>(false);
   const [leftPortsOpen, setLeftPortsOpen] = useState<boolean>(false);
@@ -270,9 +276,13 @@ export function App() {
     }
     return 'midnight';
   });
-  const lastDarkThemeRef = useRef<AppThemeId>(themeId === 'light-paper' ? 'midnight' : themeId);
+  const isCurrentThemeLight = isLightTheme(themeId);
+  const lastDarkThemeRef = useRef<AppThemeId>(isLightTheme(themeId) ? 'midnight' : themeId);
+  const lastLightThemeRef = useRef<AppThemeId>(isLightTheme(themeId) ? themeId : 'light-paper');
   useEffect(() => {
-    if (themeId !== 'light-paper') {
+    if (isLightTheme(themeId)) {
+      lastLightThemeRef.current = themeId;
+    } else {
       lastDarkThemeRef.current = themeId;
     }
   }, [themeId]);
@@ -295,6 +305,7 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', themeId);
+    document.documentElement.setAttribute('data-theme-mode', isLightTheme(themeId) ? 'light' : 'dark');
     try {
       localStorage.setItem(THEME_STORAGE_KEY, themeId);
       localStorage.setItem(EEENHUB_SUITE_THEME_KEY, themeId);
@@ -1603,6 +1614,7 @@ export function App() {
     if (e.ctrlKey || e.metaKey || placingCell) return;
 
     const k = e.key.toLowerCase();
+    if (k === 'z' && !e.shiftKey) { e.preventDefault(); setIsZenMode((v) => !v); return; }
     if (k === 'd' || k === 'b') { setActiveTool('draw'); return; }
     if (k === 'w') { setActiveTool('wire'); return; }
     if (k === 'v' && !e.shiftKey) { setActiveTool('select'); return; }
@@ -2180,7 +2192,7 @@ export function App() {
   };
 
   const isClean = uiMode === 'clean';
-  const showRightSidebar = !isClean || isRightPanelOpen;
+  const showRightSidebar = !isZenMode && (!isClean || isRightPanelOpen);
 
   return (
     <div className="h-screen w-screen flex flex-col bg-slate-950 text-slate-100 overflow-hidden font-sans">
@@ -2194,6 +2206,7 @@ export function App() {
       />
 
       {/* ==================== TOP HEADER & TOOLBAR ==================== */}
+      {!isZenMode && (
       <header
         className={`min-h-12 px-2 py-1.5 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-1 shrink-0 relative z-30 ${
           isClean ? 'overflow-visible' : 'overflow-x-auto'
@@ -3021,20 +3034,35 @@ export function App() {
             </button>
           )}
 
-          {/* Quick Light Paper / Dark Toggle (Synced across EEENHUB Suite!) */}
+          {/* Zen Mode (Minimal Artisan Canvas Prototype — Shortcut: Z) */}
+          <button
+            type="button"
+            onClick={() => setIsZenMode(true)}
+            className="flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800/90 hover:bg-indigo-600/30 border border-slate-700 hover:border-indigo-400/60 text-[11px] font-semibold text-slate-200 hover:text-indigo-200 shrink-0 transition"
+            title={
+              lang === 'en'
+                ? 'Zen Mode — distraction-free artisan silicon canvas (Shortcut: Z)'
+                : 'Zen Modu — sadece sanatçı ruhlu çip tasarımcıları için saf tuval (Kısayol: Z)'
+            }
+          >
+            <Feather className="w-3.5 h-3.5 text-indigo-300" />
+            <span className="hidden xl:inline">Zen</span>
+          </button>
+
+          {/* Quick Light / Dark Toggle (Synced across EEENHUB Suite!) */}
           <button
             type="button"
             onClick={() =>
-              setThemeId((cur) => (cur === 'light-paper' ? lastDarkThemeRef.current : 'light-paper'))
+              setThemeId((cur) => (isLightTheme(cur) ? lastDarkThemeRef.current : lastLightThemeRef.current))
             }
             className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 hover:text-white shrink-0 transition"
             title={
               lang === 'en'
-                ? 'Quick Light Paper / Dark Toggle'
-                : 'Hızlı Açık Kağıt / Koyu Tema Geçişi'
+                ? 'Quick Light / Dark Theme Toggle'
+                : 'Hızlı Aydınlık / Koyu Tema Geçişi'
             }
           >
-            {themeId === 'light-paper' ? (
+            {isCurrentThemeLight ? (
               <Moon className="w-3.5 h-3.5 text-indigo-400" />
             ) : (
               <Sun className="w-3.5 h-3.5 text-amber-400" />
@@ -3079,11 +3107,12 @@ export function App() {
           )}
         </div>
       </header>
+      )}
 
       {/* ==================== MAIN 3-COLUMN WORKSPACE ==================== */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* ---------- SIDE-BY-SIDE VLSI TEXTBOOK (DOCKED LEFT — KEEPS CANVAS + SPICE VISIBLE!) ---------- */}
-        {isTextbookOpen && textbookViewMode === 'dock-left' && (
+        {!isZenMode && isTextbookOpen && textbookViewMode === 'dock-left' && (
           <VlsiTextbookModal
             lang={lang}
             viewMode={textbookViewMode}
@@ -3095,7 +3124,7 @@ export function App() {
         )}
 
         {/* ---------- LEFT SIDEBAR: ACTIVE PDK, LAYER PALETTE & LABELS ---------- */}
-        {!(isTextbookOpen && textbookViewMode === 'dock-left') && (
+        {!isZenMode && !(isTextbookOpen && textbookViewMode === 'dock-left') && (
         <aside
           className={`${
             isClean ? 'w-56' : 'w-64'
@@ -3662,7 +3691,166 @@ export function App() {
             onSelectNet={setHighlightedNetId}
             onCursorMove={setCursorPos}
             disableShortcuts={isAnyModalOpen}
+            zenMode={isZenMode}
           />
+
+          {/* ==================== ARTISAN ZEN MODE FLOATING HUD (PROTOTYPE) ==================== */}
+          {isZenMode && (
+            <>
+              {/* Left-Edge Tactile Artist Paint Swatch Beads */}
+              <div
+                className="absolute left-3.5 top-1/2 -translate-y-1/2 z-20 flex flex-col items-center gap-1.5 py-2.5 px-1.5 rounded-full bg-slate-900/55 hover:bg-slate-900/85 border border-slate-700/45 shadow-2xl backdrop-blur-md transition-opacity opacity-80 hover:opacity-100"
+                title={lang === 'en' ? 'Silicon Palette (keys 0–9, Q–U)' : 'Silikon Paleti (tuşlar 0–9, Q–U)'}
+              >
+                {getActiveLayersForTech(tech).map((lid) => {
+                  const lDef = tech.layers[lid];
+                  const isAct = activeLayer === lid;
+                  return (
+                    <button
+                      key={lid}
+                      type="button"
+                      onClick={() => {
+                        setActiveLayer(lid);
+                        if (activeTool === 'select' || activeTool === 'erase') {
+                          setActiveTool('draw');
+                        }
+                      }}
+                      title={`${getLayerDisplayName(lDef, lang)} (${lDef.shortcut.toUpperCase()})`}
+                      className={`group relative w-4 h-4 rounded-full border border-slate-500/45 transition-all duration-150 ${
+                        isAct
+                          ? 'scale-125 ring-2 ring-slate-100 border-transparent shadow-lg'
+                          : 'opacity-85 hover:opacity-100 hover:scale-110'
+                      }`}
+                      style={{
+                        backgroundColor: lDef.color,
+                        boxShadow: isAct ? `0 0 10px ${lDef.color}` : undefined,
+                      }}
+                    />
+                  );
+                })}
+              </div>
+
+              {/* Top-Center Whisper Minimalist Tool Dock (pure icons, never blocks bottom selection bar) */}
+              <div className="absolute top-3.5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1 px-2 py-1.5 rounded-full bg-slate-900/60 hover:bg-slate-900/90 border border-slate-700/50 shadow-2xl backdrop-blur-md transition-opacity opacity-75 hover:opacity-100">
+                {(
+                  [
+                    { id: 'draw', icon: PenTool, tip: lang === 'en' ? 'Paint (D)' : 'Çiz (D)' },
+                    { id: 'wire', icon: Waypoints, tip: lang === 'en' ? 'Wire (W)' : 'Yol (W)' },
+                    { id: 'select', icon: MousePointer, tip: lang === 'en' ? 'Select (V)' : 'Seç (V)' },
+                    { id: 'erase', icon: Eraser, tip: lang === 'en' ? 'Erase (E)' : 'Sil (E)' },
+                    { id: 'label', icon: Tag, tip: lang === 'en' ? 'Port Label (L)' : 'Port Etiketi (L)' },
+                    { id: 'ruler', icon: Ruler, tip: lang === 'en' ? 'Measure (K)' : 'Ölç (K)' },
+                  ] as const
+                ).map(({ id, icon: Icon, tip }) => {
+                  const on = activeTool === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setActiveTool(id)}
+                      title={tip}
+                      className={`p-1.5 rounded-full transition ${
+                        on
+                          ? 'bg-sky-500/90 text-white shadow'
+                          : 'text-slate-300 hover:text-white hover:bg-slate-800/80'
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" />
+                    </button>
+                  );
+                })}
+
+                <div className="w-px h-4 bg-slate-700/70 mx-0.5" />
+
+                <button
+                  type="button"
+                  onClick={handleUndo}
+                  disabled={past.length === 0}
+                  title={lang === 'en' ? 'Undo (Ctrl+Z)' : 'Geri Al (Ctrl+Z)'}
+                  className="p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 disabled:opacity-25 transition"
+                >
+                  <Undo2 className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRedo}
+                  disabled={future.length === 0}
+                  title={lang === 'en' ? 'Redo (Ctrl+Y)' : 'İleri Al (Ctrl+Y)'}
+                  className="p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 disabled:opacity-25 transition"
+                >
+                  <Redo2 className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFitRequestKey((k) => k + 1)}
+                  title={lang === 'en' ? 'Fit Canvas (F)' : 'Tuvale Sığdır (F)'}
+                  className="p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
+                >
+                  <Maximize2 className="w-3.5 h-3.5" />
+                </button>
+
+                <div className="w-px h-4 bg-slate-700/70 mx-0.5" />
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setThemeId((cur) => (isLightTheme(cur) ? lastDarkThemeRef.current : lastLightThemeRef.current))
+                  }
+                  title={lang === 'en' ? 'Quick Light / Dark Toggle' : 'Hızlı Aydınlık / Koyu Geçişi'}
+                  className="p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
+                >
+                  {isCurrentThemeLight ? (
+                    <Moon className="w-3.5 h-3.5 text-indigo-400" />
+                  ) : (
+                    <Sun className="w-3.5 h-3.5 text-amber-300" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsSettingsOpen(true)}
+                  title={lang === 'en' ? 'Color Themes & Palette' : 'Renk Temaları & Palet'}
+                  className="p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
+                >
+                  <Palette className="w-3.5 h-3.5 text-sky-400" />
+                </button>
+              </div>
+
+              {/* Top-Right Quiet Whisper Status & Exit Pill */}
+              <div className="absolute top-3.5 right-3.5 z-20 flex items-center gap-2 px-2.5 py-1.5 rounded-full bg-slate-900/50 hover:bg-slate-900/90 border border-slate-700/45 shadow-xl backdrop-blur-md text-[11px] text-slate-300 transition-opacity opacity-60 hover:opacity-100">
+                <span
+                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                  style={{ backgroundColor: tech.layers[activeLayer]?.color }}
+                  title={getLayerDisplayName(tech.layers[activeLayer], lang)}
+                />
+                <span className="font-medium text-slate-200 max-w-[110px] truncate hidden sm:inline">
+                  {getLayerDisplayName(tech.layers[activeLayer], lang)}
+                </span>
+                <span className="text-slate-600 hidden md:inline">·</span>
+                <span className="font-mono text-[10px] text-slate-400 hidden md:inline">
+                  {cursorPos.x}λ,{cursorPos.y}λ
+                </span>
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    extraction.drcViolations.length === 0 ? 'bg-emerald-400' : 'bg-rose-400 animate-pulse'
+                  }`}
+                  title={
+                    extraction.drcViolations.length === 0
+                      ? 'DRC: 0'
+                      : `DRC: ${extraction.drcViolations.length}`
+                  }
+                />
+                <button
+                  type="button"
+                  onClick={() => setIsZenMode(false)}
+                  className="flex items-center gap-1 pl-1.5 ml-0.5 border-l border-slate-700/70 text-slate-200 hover:text-white font-semibold transition"
+                  title={lang === 'en' ? 'Exit Zen Mode (Z)' : 'Zen Modundan Çık (Z)'}
+                >
+                  <Minimize2 className="w-3 h-3 text-indigo-300" />
+                  <span>{lang === 'en' ? 'Exit' : 'Çık'}</span>
+                </button>
+              </div>
+            </>
+          )}
 
           {/* Interactive Live 2D Silicon Process Cross-Section Drawer (A ── B) */}
           {crossSectionCut && (
@@ -4498,6 +4686,7 @@ export function App() {
       </div>
 
       {/* ==================== UNIFIED FULL-WIDTH EEENHUB STATUS FOOTER ==================== */}
+      {!isZenMode && (
       <footer className="h-7 px-3 bg-slate-900 border-t border-slate-800 flex items-center justify-between gap-3 text-[10.5px] text-slate-300 shrink-0 overflow-hidden">
         <div className="flex items-center gap-2 min-w-0 overflow-hidden">
           <span className="font-mono text-sky-400 font-semibold whitespace-nowrap">
@@ -4627,6 +4816,7 @@ export function App() {
           </a>
         </div>
       </footer>
+      )}
 
       {/* ==================== LABEL INPUT MODAL ==================== */}
       {pendingLabelCoord && (
@@ -5014,6 +5204,10 @@ export function App() {
         <WelcomeModal
           lang={lang}
           onStartLayout={(dontShow) => dismissWelcome(dontShow)}
+          onEnterZenMode={(dontShow) => {
+            dismissWelcome(dontShow);
+            setIsZenMode(true);
+          }}
           onOpenSchematic={(dontShow) => {
             dismissWelcome(dontShow);
             setIsSchematicEditorOpen(true);
@@ -5045,6 +5239,7 @@ export function App() {
 
       {/* ==================== ONE-TIME COMPANION LAB ANNOUNCEMENT: EM STUDIO ==================== */}
       {showEmStudioPromo &&
+        !isZenMode &&
         !isWelcomeOpen &&
         !showWhatsNewToast &&
         !isWhatsNewModalOpen &&
