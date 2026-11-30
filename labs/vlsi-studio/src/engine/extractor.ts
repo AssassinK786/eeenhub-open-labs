@@ -8,6 +8,7 @@ import {
   LayerId,
   LayoutBox,
   LayoutLabel,
+  PassiveTerminalAnchor,
   Rect,
   ShortedLabelIssue,
   SplitNetIssue,
@@ -172,10 +173,10 @@ function extractLayoutPassives(
   const passives: ExtractedPassive[] = [];
   if (boxes.length === 0) return passives;
 
-  // Build lightweight layer-indexed tile lookup for fast net resolution
+  // Build lightweight layer-indexed tile lookup for fast net resolution (carrying netId too!)
   const tilesByLayer = new Map<
     LayerId,
-    Array<{ x1: number; y1: number; x2: number; y2: number; netName: string }>
+    Array<{ x1: number; y1: number; x2: number; y2: number; netName: string; netId: string }>
   >();
   for (const net of nets) {
     for (const t of net.tiles) {
@@ -184,7 +185,7 @@ function extractLayoutPassives(
         arr = [];
         tilesByLayer.set(t.layer, arr);
       }
-      arr.push({ x1: t.x1, y1: t.y1, x2: t.x2, y2: t.y2, netName: net.name });
+      arr.push({ x1: t.x1, y1: t.y1, x2: t.x2, y2: t.y2, netName: net.name, netId: net.id });
     }
   }
 
@@ -198,9 +199,12 @@ function extractLayoutPassives(
     Math.min(a.x2, b.x2) > Math.max(a.x1, b.x1) &&
     Math.min(a.y2, b.y2) > Math.max(a.y1, b.y1);
 
-  const findNetsTouchingRect = (r: Rect, layers: LayerId[], allowEdgeTouch = false): string[] => {
-    const found: string[] = [];
-    const seen = new Set<string>();
+  const findTileHitsForRect = (
+    r: Rect,
+    layers: LayerId[],
+    allowEdgeTouch = false
+  ): Array<{ netName: string; netId: string; x1: number; y1: number; x2: number; y2: number; layer: LayerId }> => {
+    const hits: Array<{ netName: string; netId: string; x1: number; y1: number; x2: number; y2: number; layer: LayerId }> = [];
     for (const lyr of layers) {
       const tiles = tilesByLayer.get(lyr);
       if (!tiles) continue;
@@ -210,14 +214,31 @@ function extractLayoutPassives(
             (Math.min(r.x2, t.x2) - Math.max(r.x1, t.x1) > 0 ||
               Math.min(r.y2, t.y2) - Math.max(r.y1, t.y1) > 0)
           : rectsStrictOverlap(r, t);
-        if (hit && !seen.has(t.netName)) {
-          seen.add(t.netName);
-          found.push(t.netName);
+        if (hit) {
+          hits.push({ ...t, layer: lyr });
         }
+      }
+    }
+    return hits;
+  };
+
+  const findNetInfoTouchingRect = (
+    r: Rect,
+    layers: LayerId[],
+    allowEdgeTouch = false
+  ): Array<{ netName: string; netId: string }> => {
+    const found: Array<{ netName: string; netId: string }> = [];
+    const seen = new Set<string>();
+    for (const h of findTileHitsForRect(r, layers, allowEdgeTouch)) {
+      if (!seen.has(h.netId)) {
+        seen.add(h.netId);
+        found.push({ netName: h.netName, netId: h.netId });
       }
     }
     return found;
   };
+
+  const contactBoxes = boxes.filter((b) => b.layer === 'contact');
 
   const usedIds = new Set<string>();
   const allocPassiveId = (kind: 'res' | 'cap', groupName?: string, boxId?: string): string => {
@@ -285,20 +306,56 @@ function extractLayoutPassives(
         }
       }
 
-      // Find terminal electrical nets touching conductive poly pads / contacts at ends of the resistor
-      const termNets: string[] = [];
-      const seenTerm = new Set<string>();
+      // Find physical terminal pads touching conductive poly pads / contacts at the two ends of the resistor
+      const rawPadHits: Array<{ x1: number; y1: number; x2: number; y2: number; netName: string; netId: string; layer: LayerId }> = [];
       for (const rb of cluster) {
-        const hits = findNetsTouchingRect(rb, ['poly', 'contact'], true);
-        for (const h of hits) {
-          if (!seenTerm.has(h)) {
-            seenTerm.add(h);
-            termNets.push(h);
-          }
-        }
+        const hits = findTileHitsForRect(rb, ['poly', 'contact'], true);
+        for (const h of hits) rawPadHits.push(h);
       }
 
+      // Group touching/overlapping pad tiles into distinct physical terminal end pads
+      // (so even if both ends of a resistor are wired to the same net, we retain both physical anchors!)
+      const padVisited = new Uint8Array(rawPadHits.length);
+      const termPads: Array<{ netName: string; netId: string; anchor: PassiveTerminalAnchor }> = [];
+      for (let pi = 0; pi < rawPadHits.length; pi++) {
+        if (padVisited[pi]) continue;
+        const pCluster: typeof rawPadHits = [];
+        const pQueue = [pi];
+        padVisited[pi] = 1;
+        while (pQueue.length > 0) {
+          const curP = pQueue.pop()!;
+          const curHit = rawPadHits[curP];
+          pCluster.push(curHit);
+          for (let pj = 0; pj < rawPadHits.length; pj++) {
+            if (padVisited[pj]) continue;
+            if (rectsTouchOrOverlap(curHit, rawPadHits[pj], 1)) {
+              padVisited[pj] = 1;
+              pQueue.push(pj);
+            }
+          }
+        }
+        const padBbox = computeBbox(pCluster);
+        // Prefer the center of an actual contact cut inside this pad (sits right on the Metal1 terminal pad!)
+        const contHit = contactBoxes.find((cb) => rectsTouchOrOverlap(cb, padBbox, 1));
+        const ax = contHit ? Math.round((contHit.x1 + contHit.x2) / 2) : Math.round((padBbox.x1 + padBbox.x2) / 2);
+        const ay = contHit ? Math.round((contHit.y1 + contHit.y2) / 2) : Math.round((padBbox.y1 + padBbox.y2) / 2);
+        termPads.push({
+          netName: pCluster[0].netName,
+          netId: pCluster[0].netId,
+          anchor: {
+            x: ax,
+            y: ay,
+            layer: contHit ? 'metal1' : 'poly',
+            netId: pCluster[0].netId,
+          },
+        });
+      }
+
+      // Deterministic terminal order: lower-left first (matches R_IN), upper-right second (matches R_OUT)
+      termPads.sort((a, b) => (a.anchor.x !== b.anchor.x ? a.anchor.x - b.anchor.x : a.anchor.y - b.anchor.y));
+
       const meta = cluster.find((b) => b.passiveMeta?.kind === 'res')?.passiveMeta;
+      const groupId = cluster.find((b) => b.groupId)?.groupId;
       const groupName = cluster.find((b) => b.groupName)?.groupName;
       const id = allocPassiveId('res', groupName, cluster[0].id);
 
@@ -315,8 +372,11 @@ function extractLayoutPassives(
         valueSi = Math.max(10, totalSq * rSheet + 2 * (meta?.contactResOhm ?? 0));
       }
       const valueText = meta?.valueText || formatSpicePassiveValue('res', valueSi);
-      const netA = termNets[0] ?? `${id}_A`;
-      const netB = termNets[1] ?? (termNets.length === 1 ? termNets[0] : `${id}_B`);
+      const resBbox = computeBbox(cluster);
+      const padA = termPads[0];
+      const padB = termPads.length >= 2 ? termPads[termPads.length - 1] : undefined;
+      const netA = padA?.netName ?? `${id}_A`;
+      const netB = padB?.netName ?? `${id}_B`;
 
       passives.push({
         id,
@@ -324,10 +384,13 @@ function extractLayoutPassives(
         topology: 'poly_res',
         netA,
         netB,
+        pinA: padA?.anchor ?? { x: resBbox.x1, y: resBbox.y1, layer: 'metal1' },
+        pinB: padB?.anchor ?? { x: resBbox.x2, y: resBbox.y2, layer: 'metal1' },
         valueText,
         valueSi,
         pdkModel: meta?.pdkModel,
-        bbox: computeBbox(cluster),
+        bbox: resBbox,
+        groupId,
         groupName,
       });
     }
@@ -358,23 +421,43 @@ function extractLayoutPassives(
     claimedMimBoxIds.add(bot.id);
 
     const meta = top.passiveMeta ?? bot.passiveMeta;
-    const netBot = findNetsTouchingRect(bot, [bot.layer], false)[0];
-    const netTop = findNetsTouchingRect(top, [top.layer], false)[0];
+    const netBotInfo = findNetInfoTouchingRect(bot, [bot.layer], false)[0];
+    const netTopInfo = findNetInfoTouchingRect(top, [top.layer], false)[0];
+    const groupId = top.groupId ?? bot.groupId;
     const groupName = top.groupName ?? bot.groupName;
     const id = allocPassiveId('cap', groupName, top.id);
     const valueSi = meta?.valueSi && meta.valueSi > 0 ? meta.valueSi : 50e-15;
     const valueText = meta?.valueText || formatSpicePassiveValue('cap', valueSi);
 
+    // Locate the physical terminal tab on each MIM plate (left tab on bottom plate, right tab on top plate)
+    const botTabX =
+      bot.x1 < top.x1 - 2
+        ? Math.round((bot.x1 + top.x1) / 2)
+        : bot.x2 > top.x2 + 2
+        ? Math.round((top.x2 + bot.x2) / 2)
+        : Math.round((bot.x1 + bot.x2) / 2);
+    const botTabY = Math.round((bot.y1 + bot.y2) / 2);
+    const topTabX =
+      top.x2 > bot.x2 + 1
+        ? Math.round((bot.x2 + top.x2) / 2)
+        : top.x1 < bot.x1 - 1
+        ? Math.round((top.x1 + bot.x1) / 2)
+        : Math.round((top.x1 + top.x2) / 2);
+    const topTabY = Math.round((top.y1 + top.y2) / 2);
+
     passives.push({
       id,
       kind: 'cap',
       topology: 'mim',
-      netA: netBot ?? `${id}_CM`,
-      netB: netTop ?? `${id}_CP`,
+      netA: netBotInfo?.netName ?? `${id}_CM`,
+      netB: netTopInfo?.netName ?? `${id}_CP`,
+      pinA: { x: botTabX, y: botTabY, layer: bot.layer, netId: netBotInfo?.netId },
+      pinB: { x: topTabX, y: topTabY, layer: top.layer, netId: netTopInfo?.netId },
       valueText,
       valueSi,
       pdkModel: meta?.pdkModel,
       bbox: computeBbox([bot, top]),
+      groupId,
       groupName,
     });
   }
@@ -417,9 +500,9 @@ function extractLayoutPassives(
         if (enclosedSides < 3) continue;
         const ovRect: Rect = { x1: ox1, y1: oy1, x2: ox2, y2: oy2 };
         if (viaBoxesForMim.some((v) => rectsStrictOverlap(v, ovRect))) continue;
-        const netBot = findNetsTouchingRect(bot, [mimBotLyr], false)[0];
-        const netTop = findNetsTouchingRect(top, [mimTopLyr], false)[0];
-        if (!netBot || !netTop || netBot === netTop) continue;
+        const netBotInfo = findNetInfoTouchingRect(bot, [mimBotLyr], false)[0];
+        const netTopInfo = findNetInfoTouchingRect(top, [mimTopLyr], false)[0];
+        if (!netBotInfo || !netTopInfo || netBotInfo.netName === netTopInfo.netName) continue;
 
         claimedMimBoxIds.add(top.id);
         claimedMimBoxIds.add(bot.id);
@@ -433,12 +516,25 @@ function extractLayoutPassives(
           id,
           kind: 'cap',
           topology: 'mim',
-          netA: netBot,
-          netB: netTop,
+          netA: netBotInfo.netName,
+          netB: netTopInfo.netName,
+          pinA: {
+            x: Math.round((bot.x1 + bot.x2) / 2),
+            y: Math.round((bot.y1 + bot.y2) / 2),
+            layer: mimBotLyr,
+            netId: netBotInfo.netId,
+          },
+          pinB: {
+            x: Math.round((top.x1 + top.x2) / 2),
+            y: Math.round((top.y1 + top.y2) / 2),
+            layer: mimTopLyr,
+            netId: netTopInfo.netId,
+          },
           valueText: formatSpicePassiveValue('cap', valueSi),
           valueSi,
           pdkModel: mimCatalogModel?.pdkModelName,
           bbox: computeBbox([bot, top]),
+          groupId: top.groupId ?? bot.groupId,
           groupName: top.groupName ?? bot.groupName,
         });
         break;
@@ -480,32 +576,73 @@ function extractLayoutPassives(
         }
       }
 
-      const termNets: string[] = [];
+      const momBbox = computeBbox(cluster);
+      // Locate the two MOM collector bars (bottom edge & top edge on lowest metal level, or left/right if rotated)
+      const isHorizBars = (momBbox.x2 - momBbox.x1) >= 4 && cluster.some((b) => (b.x2 - b.x1) >= (momBbox.x2 - momBbox.x1) * 0.8 && (b.y2 - b.y1) <= (momBbox.y2 - momBbox.y1) * 0.35);
+      const barLayer: LayerId = cluster.some((b) => b.layer === 'metal1') ? 'metal1' : cluster[0].layer;
+      const barCandidates = cluster.filter((b) => b.layer === barLayer);
+      let barA: LayoutBox | undefined;
+      let barB: LayoutBox | undefined;
+      if (isHorizBars) {
+        const sortedByY = [...barCandidates].sort((a, b) => a.y1 - b.y1);
+        barA = sortedByY[0];
+        barB = sortedByY[sortedByY.length - 1];
+      } else {
+        const sortedByX = [...barCandidates].sort((a, b) => a.x1 - b.x1);
+        barA = sortedByX[0];
+        barB = sortedByX[sortedByX.length - 1];
+      }
+
+      const infoA = barA ? findNetInfoTouchingRect(barA, [barA.layer], false)[0] : undefined;
+      const infoB = barB ? findNetInfoTouchingRect(barB, [barB.layer], false)[0] : undefined;
+
+      const termInfos: Array<{ netName: string; netId: string }> = [];
       const seenTerm = new Set<string>();
       for (const mb of cluster) {
-        const hits = findNetsTouchingRect(mb, [mb.layer], false);
+        const hits = findNetInfoTouchingRect(mb, [mb.layer], false);
         for (const h of hits) {
-          if (!seenTerm.has(h)) {
-            seenTerm.add(h);
-            termNets.push(h);
+          if (!seenTerm.has(h.netId)) {
+            seenTerm.add(h.netId);
+            termInfos.push(h);
           }
         }
       }
       const meta = cluster[0].passiveMeta!;
+      const groupId = cluster.find((b) => b.groupId)?.groupId;
       const groupName = cluster.find((b) => b.groupName)?.groupName;
       const id = allocPassiveId('cap', groupName, cluster[0].id);
       const valueSi = meta.valueSi > 0 ? meta.valueSi : 10e-15;
+
+      const resolvedA = infoA ?? termInfos[0];
+      const resolvedB = infoB ?? termInfos[1] ?? (termInfos.length === 1 ? termInfos[0] : undefined);
 
       passives.push({
         id,
         kind: 'cap',
         topology: 'mom',
-        netA: termNets[0] ?? `${id}_CP`,
-        netB: termNets[1] ?? (termNets.length === 1 ? termNets[0] : `${id}_CM`),
+        netA: resolvedA?.netName ?? `${id}_CP`,
+        netB: resolvedB?.netName ?? `${id}_CM`,
+        pinA: barA
+          ? {
+              x: Math.round((barA.x1 + barA.x2) / 2),
+              y: Math.round((barA.y1 + barA.y2) / 2),
+              layer: barA.layer,
+              netId: resolvedA?.netId,
+            }
+          : { x: Math.round((momBbox.x1 + momBbox.x2) / 2), y: momBbox.y1 + 2, layer: barLayer, netId: resolvedA?.netId },
+        pinB: barB
+          ? {
+              x: Math.round((barB.x1 + barB.x2) / 2),
+              y: Math.round((barB.y1 + barB.y2) / 2),
+              layer: barB.layer,
+              netId: resolvedB?.netId,
+            }
+          : { x: Math.round((momBbox.x1 + momBbox.x2) / 2), y: momBbox.y2 - 2, layer: barLayer, netId: resolvedB?.netId },
         valueText: meta.valueText || formatSpicePassiveValue('cap', valueSi),
         valueSi,
         pdkModel: meta.pdkModel,
-        bbox: computeBbox(cluster),
+        bbox: momBbox,
+        groupId,
         groupName,
       });
     }
@@ -1006,6 +1143,18 @@ function extractLayoutFastSpatial(
     } else {
       baseName = pick[0].replace(/\s+/g, '_');
       displayLabel = baseName;
+    }
+
+    const isSecondaryOnly = primary.length === 0;
+    if (isSecondaryOnly) {
+      let candidate = baseName;
+      let suffix = 2;
+      while (usedNetNames.has(candidate)) {
+        candidate = `${baseName}#${suffix++}`;
+      }
+      rootToNetName.set(r, candidate);
+      usedNetNames.add(candidate);
+      continue;
     }
 
     const grpKey = baseName.toUpperCase();
@@ -1683,6 +1832,18 @@ export function extractLayout(
     } else {
       baseName = pick[0].replace(/\s+/g, '_');
       displayLabel = baseName;
+    }
+
+    const isSecondaryOnly = primary.length === 0;
+    if (isSecondaryOnly) {
+      let candidate = baseName;
+      let suffix = 2;
+      while (usedNetNames.has(candidate)) {
+        candidate = `${baseName}#${suffix++}`;
+      }
+      rootToNetName.set(root, candidate);
+      usedNetNames.add(candidate);
+      continue;
     }
 
     const grpKey = baseName.toUpperCase();
@@ -2698,12 +2859,29 @@ export function boxesIntersectOrTouchSameLayer(a: LayoutBox, b: LayoutBox): bool
 }
 
 /**
+ * Returns true if two boxes on the same layer are electrically and semantically safe to merge.
+ * Critical foundry invariants:
+ *   - NEVER merge parametric passive PCell geometry (`passiveMeta` on MIM plates, MOM combs, calibrated resistors).
+ *   - NEVER merge a resistive polysilicon strip (`isResistorBody: true`) with conductive polysilicon pads/gates
+ *     (doing so turns a resistor into a dead short circuit!).
+ *   - NEVER merge shapes across distinct device/subcell group boundaries (`groupId`).
+ */
+export function canBoxesMergeSameLayer(a: LayoutBox, b: LayoutBox): boolean {
+  if (!boxesIntersectOrTouchSameLayer(a, b)) return false;
+  if (a.passiveMeta || b.passiveMeta) return false;
+  if (Boolean(a.isResistorBody) !== Boolean(b.isResistorBody)) return false;
+  if ((a.groupId || '') !== (b.groupId || '')) return false;
+  return true;
+}
+
+/**
  * Given seed box IDs, finds all boxes on the same layer(s) that transitively
  * intersect or touch ("kesişmek") the seed boxes ("Select Intersecting Same-Layer").
  */
 export function findIntersectingSameLayerBoxIds(
   boxes: LayoutBox[],
-  seedIds: string[]
+  seedIds: string[],
+  respectMergeBoundaries = false
 ): string[] {
   const visited = new Set<string>(seedIds);
   const queue: LayoutBox[] = boxes.filter((b) => visited.has(b.id));
@@ -2712,7 +2890,10 @@ export function findIntersectingSameLayerBoxIds(
     const cur = queue.shift()!;
     for (const candidate of boxes) {
       if (visited.has(candidate.id)) continue;
-      if (boxesIntersectOrTouchSameLayer(cur, candidate)) {
+      const hit = respectMergeBoundaries
+        ? canBoxesMergeSameLayer(cur, candidate)
+        : boxesIntersectOrTouchSameLayer(cur, candidate);
+      if (hit) {
         visited.add(candidate.id);
         queue.push(candidate);
       }
@@ -2879,25 +3060,24 @@ export function mergeSameLayerBoxes(
 ): { boxes: LayoutBox[]; mergedIds: string[]; changed: boolean } {
   let scopeIds: Set<string>;
   if (targetIds && targetIds.length > 0) {
-    // Expand seed selection to all intersecting/touching boxes on the same layer
-    // if user selected 1 box, or if user selected multiple boxes that don't yet include their touching neighbors
-    const expanded = findIntersectingSameLayerBoxIds(allBoxes, targetIds);
+    // Expand seed selection ONLY across merge-compatible boxes (never cross resistor/passive/group boundaries!)
+    const expanded = findIntersectingSameLayerBoxIds(allBoxes, targetIds, true);
     scopeIds = new Set(expanded);
   } else {
     scopeIds = new Set(allBoxes.map((b) => b.id));
   }
 
-  const inScope = allBoxes.filter((b) => scopeIds.has(b.id));
+  const inScope = allBoxes.filter((b) => scopeIds.has(b.id) && !b.passiveMeta);
   if (inScope.length < 2) {
     return { boxes: allBoxes, mergedIds: targetIds || [], changed: false };
   }
 
-  // Group inScope boxes into connected components per layer
+  // Group inScope boxes into merge-safe connected components per (layer, isResistorBody, groupId)
   const ds = new DisjointSet();
   for (const b of inScope) ds.makeSet(b.id);
   for (let i = 0; i < inScope.length; i++) {
     for (let j = i + 1; j < inScope.length; j++) {
-      if (boxesIntersectOrTouchSameLayer(inScope[i], inScope[j])) {
+      if (canBoxesMergeSameLayer(inScope[i], inScope[j])) {
         ds.union(inScope[i].id, inScope[j].id);
       }
     }
@@ -2918,7 +3098,8 @@ export function mergeSameLayerBoxes(
 
   for (const comp of compMap.values()) {
     if (comp.length < 2) continue;
-    const layer = comp[0].layer;
+    const proto = comp[0];
+    const layer = proto.layer;
     const mergedRects = mergeConnectedRects(comp);
 
     // Check if the geometry actually changed (fewer boxes, or different coordinates because overlaps were removed)
@@ -2945,6 +3126,9 @@ export function mergeSameLayerBoxes(
           y1: mr.y1,
           x2: mr.x2,
           y2: mr.y2,
+          ...(proto.isResistorBody ? { isResistorBody: true } : {}),
+          ...(proto.groupId ? { groupId: proto.groupId } : {}),
+          ...(proto.groupName ? { groupName: proto.groupName } : {}),
         });
       }
     }

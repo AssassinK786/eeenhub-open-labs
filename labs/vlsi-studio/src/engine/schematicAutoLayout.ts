@@ -1389,6 +1389,9 @@ export interface LayoutToSchematicDiff {
   addedPassives: ExtractedPassive[];
   /** In-place finger multiplier updates for existing schematic MOSFETs on the exact same nets */
   multUpdates: SchematicMultUpdate[];
+  /** Schematic component IDs (MOSFETs & R/C passives) that no longer exist on Layout */
+  removedCompIds: string[];
+  removedCompNames: string[];
   addedFingerCount: number;
   addedNmosCount: number;
   addedPmosCount: number;
@@ -1505,10 +1508,15 @@ export function foldLayoutMosfetsWithDummies(
       continue;
     }
     if (f.g && f.d && f.s && f.d !== f.s && (f.g === f.s || f.g === f.d)) {
+      const isOffRailGate =
+        (f.type === 'pmos' && isVdd(f.g)) ||
+        (f.type === 'nmos' && isGnd(f.g)) ||
+        f.g === 'S' ||
+        /:S$/i.test(f.g);
       const sdSorted = [f.d, f.s].sort().join('::');
       const k = `${f.type}|${f.wLambda}|${f.lLambda}|${sdSorted}`;
       const parallelActiveGates = activeKeyToGates.get(k);
-      if (parallelActiveGates && parallelActiveGates.size > 0) {
+      if (isOffRailGate && parallelActiveGates && parallelActiveGates.size > 0) {
         ignoredDummyFingerCount += f.mult;
         continue;
       }
@@ -1687,6 +1695,8 @@ export function diffLayoutAgainstSchematic(
   const schPassives = schComps
     .filter((c) => c.kind === 'res' || c.kind === 'cap')
     .map((c) => ({
+      id: c.id,
+      name: c.name,
       kind: c.kind as 'res' | 'cap',
       nameUpper: c.name.trim().toUpperCase(),
       value: c.value,
@@ -1724,7 +1734,18 @@ export function diffLayoutAgainstSchematic(
   const addedPassives: ExtractedPassive[] = extractedPassives.filter(
     (_, li) => !layoutPassiveMatched[li]
   );
-  const removedPassiveCount = schPassives.filter((sp) => !sp.matched).length;
+  const removedSchPassives = schPassives.filter((sp) => !sp.matched);
+  const removedPassiveCount = removedSchPassives.length;
+
+  const removedSchMos = schMos.filter((s) => s.remainingMult > 0);
+  const removedCompIds = [
+    ...removedSchMos.map((s) => s.id),
+    ...removedSchPassives.map((sp) => sp.id),
+  ];
+  const removedCompNames = [
+    ...removedSchMos.map((s) => s.name),
+    ...removedSchPassives.map((sp) => sp.name),
+  ];
 
   const addedFingerCount = addedDevices.reduce((acc, d) => acc + d.mult, 0);
   const addedNmosCount = addedDevices.filter((d) => d.type === 'nmos').length;
@@ -1733,8 +1754,7 @@ export function diffLayoutAgainstSchematic(
   const addedCapCount = addedPassives.filter((p) => p.kind === 'cap').length;
   const totalAddedSymbolCount = addedDevices.length + addedPassives.length;
   const removedFingerCount = schMos.reduce((acc, s) => acc + s.remainingMult, 0);
-  const unmatchedSchematicCount =
-    schMos.filter((s) => s.remainingMult > 0).length + removedPassiveCount;
+  const unmatchedSchematicCount = removedCompIds.length;
 
   return {
     hasDeviceDiff:
@@ -1753,6 +1773,8 @@ export function diffLayoutAgainstSchematic(
     addedDevices,
     addedPassives,
     multUpdates,
+    removedCompIds,
+    removedCompNames,
     addedFingerCount,
     addedNmosCount,
     addedPmosCount,
@@ -1763,6 +1785,70 @@ export function diffLayoutAgainstSchematic(
     removedPassiveCount,
     unmatchedSchematicCount,
   };
+}
+
+/**
+ * Non-Destructive Removal of Deleted Layout Devices from Schematic:
+ * Removes only the specified device symbols and any orphaned standalone net_label / stub wire
+ * that was exclusively attached to those removed pins, preserving 100% of remaining circuit wiring!
+ */
+export function removeDeletedDevicesFromSchematic(
+  comps: SchematicComp[],
+  wires: SchematicWire[],
+  removedCompIds: string[]
+): SchematicSnapshot {
+  if (removedCompIds.length === 0) return { comps, wires };
+  const remSet = new Set(removedCompIds);
+  const removedPinKeys = new Set<string>();
+  for (const c of comps) {
+    if (!remSet.has(c.id)) continue;
+    for (const wp of getWorldPins(c)) {
+      removedPinKeys.add(ptKey(wp.x, wp.y));
+    }
+  }
+
+  const keptComps = comps.filter((c) => !remSet.has(c.id));
+  const keptPinKeys = new Set<string>();
+  for (const c of keptComps) {
+    for (const wp of getWorldPins(c)) {
+      keptPinKeys.add(ptKey(wp.x, wp.y));
+    }
+  }
+
+  // Remove wires whose BOTH endpoints either belonged to a removed pin or touch no remaining component/wire
+  const keptWires = wires.filter((w) => {
+    if (w.points.length < 2) return false;
+    const sKey = ptKey(w.points[0].x, w.points[0].y);
+    const eKey = ptKey(w.points[w.points.length - 1].x, w.points[w.points.length - 1].y);
+    const startRemovedOnly = removedPinKeys.has(sKey) && !keptPinKeys.has(sKey);
+    const endRemovedOnly = removedPinKeys.has(eKey) && !keptPinKeys.has(eKey);
+    if (startRemovedOnly && endRemovedOnly) return false;
+    // Also remove pure 2-point stub wire connecting a removed pin to an unshared label
+    if (startRemovedOnly || endRemovedOnly) {
+      const otherKey = startRemovedOnly ? eKey : sKey;
+      const touchesOtherWire = wires.some(
+        (ow) =>
+          ow.id !== w.id &&
+          ow.points.some((p) => ptKey(p.x, p.y) === otherKey)
+      );
+      if (!touchesOtherWire && !keptPinKeys.has(otherKey)) return false;
+    }
+    return true;
+  });
+
+  // Remove orphaned net_labels sitting directly on a removed pin with no remaining wire or component pin
+  const wireVertexKeys = new Set<string>();
+  for (const w of keptWires) {
+    for (const p of w.points) wireVertexKeys.add(ptKey(p.x, p.y));
+  }
+  const finalComps = keptComps.filter((c) => {
+    if (c.kind !== 'net_label') return true;
+    const pk = ptKey(c.x, c.y);
+    if (removedPinKeys.has(pk) && !wireVertexKeys.has(pk)) return false;
+    return true;
+  });
+
+  return { comps: finalComps, wires: keptWires };
 }
 
 /**
@@ -1788,12 +1874,17 @@ export function buildCleanSchematicFromMosfets(
     bulkNet: m.bulkNet,
   }));
 
+  const cleanPinNet = (raw: string): string => {
+    if (!raw || raw.includes(':')) return '';
+    return normNet(raw);
+  };
+
   const twoTerms: LogicalTwoTerm[] = extractedPassives.map((p, idx) => ({
     id: `imp_${p.kind}_${idx}`,
     kind: p.kind,
     name: p.id,
-    a: normNet(p.netA),
-    b: normNet(p.netB),
+    a: cleanPinNet(p.netA),
+    b: cleanPinNet(p.netB),
     value: p.valueText,
     pdkModel: p.pdkModel,
   }));
@@ -1866,13 +1957,18 @@ export function appendLayoutMosfetsToSchematic(
   };
 
   const uidPrefix = `eco_${Date.now().toString(36)}_${Math.floor(Math.random() * 1000)}`;
+  const cleanEcoNet = (raw: string): string => {
+    if (!raw || raw.includes(':')) return '';
+    return normNet(raw);
+  };
+
   const logicalNew: LogicalMos[] = addedDevices.map((m, idx) => ({
     id: `${uidPrefix}_${m.type}_${idx}`,
     type: m.type,
     name: allocateUniqueName(m.name, m.type),
-    g: m.g,
-    d: m.d,
-    s: m.s,
+    g: cleanEcoNet(m.g),
+    d: cleanEcoNet(m.d),
+    s: cleanEcoNet(m.s),
     wLambda: m.wLambda,
     lLambda: m.lLambda,
     mult: m.mult,
@@ -1883,8 +1979,8 @@ export function appendLayoutMosfetsToSchematic(
     id: `${uidPrefix}_${p.kind}_${idx}`,
     kind: p.kind,
     name: allocateUniqueName(p.id, p.kind),
-    a: normNet(p.netA),
-    b: normNet(p.netB),
+    a: cleanEcoNet(p.netA),
+    b: cleanEcoNet(p.netB),
     value: p.valueText,
     pdkModel: p.pdkModel,
   }));

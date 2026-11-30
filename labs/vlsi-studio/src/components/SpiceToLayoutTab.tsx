@@ -18,6 +18,7 @@ import {
   LvsReport,
   RatsnestFlyline,
   RefMosfet,
+  RefPassive,
 } from '../engine/lvsEngine';
 
 interface SpiceToLayoutTabProps {
@@ -27,6 +28,7 @@ interface SpiceToLayoutTabProps {
   refNetlistText: string;
   onChangeRefNetlistText: (text: string) => void;
   refDevices: RefMosfet[];
+  refPassives?: RefPassive[];
   lvsReport: LvsReport;
   flylines: RatsnestFlyline[];
   showFlylines: boolean;
@@ -34,7 +36,8 @@ interface SpiceToLayoutTabProps {
   onGenerateSdlLayout: (
     devices: RefMosfet[],
     autoRoute: boolean,
-    suggestedCellName?: string
+    suggestedCellName?: string,
+    passives?: RefPassive[]
   ) => void;
   onHighlightFlyline: (flylineId: string | null) => void;
   onOpenLvsTab: () => void;
@@ -48,6 +51,7 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
   refNetlistText,
   onChangeRefNetlistText,
   refDevices,
+  refPassives = [],
   lvsReport,
   flylines,
   showFlylines,
@@ -64,16 +68,21 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
 
   const pmosCount = refDevices.filter((d) => d.type === 'pmos').length;
   const nmosCount = refDevices.filter((d) => d.type === 'nmos').length;
+  const totalRefCount = refDevices.length + refPassives.length;
   const uniqueNets = new Set<string>();
   for (const d of refDevices) {
     uniqueNets.add(d.gateNet);
     uniqueNets.add(d.sourceNet);
     uniqueNets.add(d.drainNet);
   }
+  for (const p of refPassives) {
+    uniqueNets.add(p.nodeA);
+    uniqueNets.add(p.nodeB);
+  }
 
   const drcCount = extraction.drcViolations.length;
   const isAllConnectedClean =
-    refDevices.length > 0 && flylines.length === 0 && lvsReport.status === 'pass';
+    totalRefCount > 0 && flylines.length === 0 && lvsReport.status === 'pass';
 
   return (
     <div className="flex-1 overflow-y-auto p-3.5 space-y-3 text-xs">
@@ -107,14 +116,16 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
                 : 'Devre Seç veya SPICE Yapıştır'}
             </span>
           </span>
-          {refDevices.length > 0 ? (
+          {totalRefCount > 0 ? (
             <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-mono text-[10px] font-bold">
-              {refDevices.length} MOS ({pmosCount}P/{nmosCount}N · {uniqueNets.size}{' '}
-              {lang === 'en' ? 'nets' : 'düğ'})
+              {refDevices.length > 0 ? `${refDevices.length}M (${pmosCount}P/${nmosCount}N)` : ''}
+              {refDevices.length > 0 && refPassives.length > 0 ? ' + ' : ''}
+              {refPassives.length > 0 ? `${refPassives.length}RC` : ''} · {uniqueNets.size}{' '}
+              {lang === 'en' ? 'nets' : 'düğ'}
             </span>
           ) : (
             <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[10px] font-bold">
-              {lang === 'en' ? 'No MOS lines' : 'MOS satırı yok'}
+              {lang === 'en' ? 'No M/R/C lines' : 'M/R/C satırı yok'}
             </span>
           )}
         </div>
@@ -132,6 +143,10 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
                 ? 'NOR2 (4T)'
                 : tpl.id === 'ota5t'
                 ? '5T OTA (Op-Amp)'
+                : tpl.id === 'cs_res'
+                ? 'CS Amp + R'
+                : tpl.id === 'rc_lpf'
+                ? 'RC Filter'
                 : 'CS Amp (3T)';
             return (
               <button
@@ -176,9 +191,9 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
         {/* Option A: 1-Click Auto-Place & Auto-Route */}
         <button
           onClick={() =>
-            onGenerateSdlLayout(refDevices, true, matchedTemplate?.cellName)
+            onGenerateSdlLayout(refDevices, true, matchedTemplate?.cellName, refPassives)
           }
-          disabled={refDevices.length === 0}
+          disabled={totalRefCount === 0}
           className="w-full text-left p-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-40 text-white shadow-md shadow-emerald-950/60 transition group"
         >
           <div className="flex items-center justify-between gap-2">
@@ -186,8 +201,8 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
               <Sparkles className="w-4 h-4 shrink-0" />
               <span>
                 {lang === 'en'
-                  ? 'Auto-Place & Auto-Route (M1–M3)'
-                  : 'Otomatik Yerleştir ve Bağla (M1–M3)'}
+                  ? 'Auto-Place & Auto-Route (M1–M4)'
+                  : 'Otomatik Yerleştir ve Bağla (M1–M4)'}
               </span>
             </span>
             <span className="px-1.5 py-0.5 rounded bg-black/25 text-[9.5px] font-mono font-bold text-emerald-100 shrink-0">
@@ -196,17 +211,17 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
           </div>
           <p className="text-[10.5px] text-emerald-50/90 mt-1 leading-snug">
             {lang === 'en'
-              ? 'Instantly places all MOSFETs, VDD/GND rails, and collision-free M1/M2/M3 interconnects.'
-              : 'Tüm MOSFETleri, VDD/GND baralarını ve çakışmasız M1/M2/M3 bağlantılarını tek tıkla tamamlar.'}
+              ? 'Instantly places all MOSFETs, R/C passives, VDD/GND rails, and collision-free interconnects.'
+              : 'Tüm MOSFETleri, R/C pasifleri, VDD/GND baralarını ve çakışmasız ara bağlantıları tek tıkla tamamlar.'}
           </p>
         </button>
 
-        {/* Option B: Place Transistors Only (Practice Manual Routing) */}
+        {/* Option B: Place Devices Only (Practice Manual Routing) */}
         <button
           onClick={() =>
-            onGenerateSdlLayout(refDevices, false, matchedTemplate?.cellName)
+            onGenerateSdlLayout(refDevices, false, matchedTemplate?.cellName, refPassives)
           }
-          disabled={refDevices.length === 0}
+          disabled={totalRefCount === 0}
           className="w-full text-left p-2.5 rounded-xl bg-slate-800/90 hover:bg-slate-800 disabled:opacity-40 border border-fuchsia-500/45 hover:border-fuchsia-400 text-slate-100 transition"
         >
           <div className="flex items-center justify-between gap-2">
@@ -214,8 +229,8 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
               <Wrench className="w-3.5 h-3.5 text-fuchsia-400 shrink-0" />
               <span>
                 {lang === 'en'
-                  ? 'Place Transistors Only (Manual Routing)'
-                  : 'Sadece Transistörleri Koy (Manuel Çizim)'}
+                  ? 'Place Devices Only (Manual Routing)'
+                  : 'Sadece Elemanları Koy (Manuel Çizim)'}
               </span>
             </span>
             <span className="px-1.5 py-0.5 rounded bg-fuchsia-500/15 text-[9.5px] font-mono font-bold text-fuchsia-300 shrink-0">
@@ -224,14 +239,14 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
           </div>
           <p className="text-[10.5px] text-slate-400 mt-1 leading-snug">
             {lang === 'en'
-              ? 'Places transistors + power rails + glowing guide lines so you wire them yourself with Wire (W).'
-              : 'Transistör + VDD/GND koyar; canlı kılavuz çizgilerini takip ederek Yol (W) ile kendin bağlarsın.'}
+              ? 'Places MOSFETs, R/C passives & rails + live ratsnest guides so you wire them with Wire (W).'
+              : 'MOSFET, R/C ve güç baralarını koyar; canlı kılavuz çizgilerini takip ederek Yol (W) ile bağlarsın.'}
           </p>
         </button>
       </div>
 
       {/* STEP 3: Live Routing Status / Unrouted Connections Checklist */}
-      {refDevices.length > 0 && (
+      {totalRefCount > 0 && (
         <div className="bg-slate-800/50 border border-slate-700/80 rounded-xl p-3 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <span className="font-bold uppercase tracking-wider text-[10px] text-amber-400 flex items-center gap-1.5">
@@ -316,7 +331,7 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
 
               <button
                 onClick={() =>
-                  onGenerateSdlLayout(refDevices, true, matchedTemplate?.cellName)
+                  onGenerateSdlLayout(refDevices, true, matchedTemplate?.cellName, refPassives)
                 }
                 className="w-full py-1.5 px-2.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/50 text-emerald-200 font-bold text-[11px] flex items-center justify-center gap-1.5 transition"
               >
@@ -339,7 +354,8 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
                       : 'Tüm Bağlantılar Tamam — LVS TEMİZ!'}
                   </div>
                   <div className="text-[10.5px] text-emerald-300/85 font-mono">
-                    {lvsReport.matchedCount}/{lvsReport.refDeviceCount} MOS ·{' '}
+                    {lvsReport.matchedCount}/{lvsReport.refDeviceCount}{' '}
+                    {lang === 'en' ? 'devices' : 'eleman'} ·{' '}
                     {drcCount === 0
                       ? lang === 'en'
                         ? 'DRC Clean (0)'

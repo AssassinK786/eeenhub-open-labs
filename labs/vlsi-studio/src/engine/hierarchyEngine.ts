@@ -165,6 +165,37 @@ export function gdsTransformToInstanceOrient(
   };
 }
 
+/**
+ * Applies a world-space orthogonal action ('rotate90' CW, 'flipX' horizontal mirror,
+ * or 'flipY' vertical mirror) on top of an existing (flipX, flipY, rot90) orientation.
+ * Exact D4 group composition — ensures 'H' (Flip Horizontal) ALWAYS flips horizontally
+ * in world space even when rot90 is 1 (90°) or 3 (270°)!
+ */
+export function applyWorldOrthoAction(
+  cur: { flipX?: boolean; flipY?: boolean; rot90?: 0 | 1 | 2 | 3 },
+  action: 'rotate90' | 'flipX' | 'flipY'
+): { flipX: boolean; flipY: boolean; rot90: 0 | 1 | 2 | 3 } {
+  const curT = buildInstanceTransform({
+    id: '',
+    cellId: '',
+    name: '',
+    x: 0,
+    y: 0,
+    flipX: Boolean(cur.flipX),
+    flipY: Boolean(cur.flipY),
+    rot90: cur.rot90 ?? 0,
+  });
+  const worldOp: OrthoTransform =
+    action === 'rotate90'
+      ? { a: 0, b: 1, c: -1, d: 0, tx: 0, ty: 0 }
+      : action === 'flipX'
+      ? { a: -1, b: 0, c: 0, d: 1, tx: 0, ty: 0 }
+      : { a: 1, b: 0, c: 0, d: -1, tx: 0, ty: 0 };
+  const nextT = composeTransform(worldOp, curT);
+  const gds = decomposeTransformToGds(nextT);
+  return gdsTransformToInstanceOrient(gds.reflectXAxis, gds.ccwAngleDeg);
+}
+
 /** Computes the local bounding box of a CellDefinition (including nested child instances). */
 export function computeCellLocalBounds(
   cell: CellDefinition,
@@ -384,7 +415,8 @@ export function flattenHierarchy(
               const upper = ml.text.trim().toUpperCase();
               let text = ml.text.trim();
               if (labelMode === 'prefix' && !POWER_LABEL_NAMES.has(upper)) {
-                text = `${fullPath.replace(/\//g, '_')}_${text}`;
+                const pinBase = text.includes(':') ? text.split(':').slice(-1)[0] : text;
+                text = `${fullPath.replace(/\//g, '_')}:${pinBase}`;
               }
               outLabels.push({
                 id: `instlbl:${inst.id}:${c}:${r}:${li}:${ml.id}`,
@@ -768,7 +800,7 @@ export function flattenSingleInstance(
           const upper = ml.text.trim().toUpperCase();
           const text =
             labelMode === 'prefix' && !POWER_LABEL_NAMES.has(upper)
-              ? `${tileTag}_${ml.text}`
+              ? `${tileTag}:${ml.text.includes(':') ? ml.text.split(':').slice(-1)[0] : ml.text}`
               : ml.text;
           addedLabels.push({
             id: makeUid('flatl'),

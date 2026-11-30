@@ -1,7 +1,7 @@
 {
   "name": "vlsi-studio",
   "private": true,
-  "version": "1.6.3",
+  "version": "1.6.4",
   "author": "Assoc. Prof. Baykal Sarıoğlu <baykal.sarioglu@bilgi.edu.tr>",
   "description": "VLSI Studio — Web-based CMOS IC Layout, DRC & SPICE Extraction Environment",
   "type": "module",
@@ -9,7 +9,10 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "verify:workflows": "esbuild tests/circuitWorkflows.test.ts --bundle --platform=node --format=esm --jsx=automatic --outfile=node_modules/.cache/circuitWorkflows.test.mjs && node node_modules/.cache/circuitWorkflows.test.mjs",
+    "verify:chaos": "esbuild tests/chaoticUserFuzzer.test.ts --bundle --platform=node --format=esm --jsx=automatic --outfile=node_modules/.cache/chaoticUserFuzzer.test.mjs && node node_modules/.cache/chaoticUserFuzzer.test.mjs",
+    "verify:all": "npm run verify:workflows && npm run verify:chaos"
   },
   "dependencies": {
     "lucide-react": "^0.460.0",

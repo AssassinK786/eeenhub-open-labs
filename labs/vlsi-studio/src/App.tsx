@@ -83,6 +83,7 @@ import {
   buildInstanceTransform,
   collectDimmedEditContext,
   composeTransform,
+  computeInstanceBounds,
   countCellUsages,
   createHierarchicalCellFromSelection,
   flattenHierarchy,
@@ -95,7 +96,6 @@ import {
 import { PlacementTransform } from './engine/layoutEditUtils';
 import { generateDummyMetalFill, runSignoffSuite } from './engine/signoffEngine';
 import {
-  appendIncrementalDevicesToLayout,
   buildReferenceNetlistFromExtraction,
   computeRatsnestFlylines,
   generateSdlLayoutFromNetlist,
@@ -105,6 +105,7 @@ import {
   RefMosfet,
   RefPassive,
   runLvsVerification,
+  syncSchematicToLayoutEco,
 } from './engine/lvsEngine';
 import {
   Box,
@@ -158,7 +159,7 @@ import {
 } from 'lucide-react';
 
 const EM_STUDIO_PROMO_SEEN_KEY = 'vlsi-studio-seen-em-promo-v1';
-const VLSI_SPLASH_SEEN_KEY = 'vlsi-studio-splash-seen-v1.6.3';
+const VLSI_SPLASH_SEEN_KEY = 'vlsi-studio-splash-seen-v1.6.4';
 const GITHUB_REPO_URL = 'https://github.com/baykalsarioglu/eeenhub-open-labs';
 
 interface HistorySnapshot {
@@ -224,6 +225,19 @@ export function App() {
   const [isLabReportModalOpen, setIsLabReportModalOpen] = useState(false);
   const [currentExampleId, setCurrentExampleId] = useState<string>(EXAMPLE_CELLS[0].id);
   const [pendingExampleSwitchId, setPendingExampleSwitchId] = useState<string | null>(null);
+  const [pendingProjectReplace, setPendingProjectReplace] = useState<{
+    titleEn: string;
+    titleTr: string;
+    subtitle: string;
+    bodyEn: string;
+    bodyTr: string;
+    confirmEn: string;
+    confirmTr: string;
+    onConfirm: () => void;
+    altEcoEn?: string;
+    altEcoTr?: string;
+    onAltEco?: () => void;
+  } | null>(null);
   const [isWelcomeOpen, setIsWelcomeOpen] = useState<boolean>(() => {
     try {
       if (typeof window !== 'undefined' && window.location.hash.includes('vlsi=')) {
@@ -417,7 +431,7 @@ export function App() {
 
   // LVS & Schematic-Driven Layout (SDL) State
   const [refNetlistText, setRefNetlistText] = useState<string>(LVS_TEMPLATES[0].netlist);
-  const [showFlylines, setShowFlylines] = useState<boolean>(false);
+  const [showFlylines, setShowFlylines] = useState<boolean>(true);
   const [showSplitFlylines, setShowSplitFlylines] = useState<boolean>(true);
 
   // Subcircuit / Custom Cell Library (persisted in localStorage) & Active Ghost Placement state
@@ -884,16 +898,23 @@ export function App() {
     ) => {
       const { cellDef } = subcircuitToCellDefinition(sub, cellLibrary);
       const nextLib = { ...cellLibrary, [cellDef.id]: cellDef };
-      const newInst: CellInstance = {
+      const probeInst: CellInstance = {
         id: `inst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
         cellId: cellDef.id,
         name: generateUniqueInstanceName(cellDef.name, activeInstances),
-        x: Math.round(x),
-        y: Math.round(y),
+        x: 0,
+        y: 0,
         flipX: transform.flipX,
         flipY: transform.flipY,
         rot90: transform.rot90,
         labelMode,
+      };
+      // Align stamped SREF bbox bottom-left with cursor (x, y) so it matches the rotated/flipped ghost preview exactly!
+      const rawBounds = computeInstanceBounds(probeInst, nextLib);
+      const newInst: CellInstance = {
+        ...probeInst,
+        x: Math.round(x - (rawBounds?.x1 ?? 0)),
+        y: Math.round(y - (rawBounds?.y1 ?? 0)),
       };
       pushHistory(activeBoxes, activeLabels, [...activeInstances, newInst], nextLib);
       setSelectedInstanceId(newInst.id);
@@ -1027,21 +1048,24 @@ export function App() {
     setIsRightPanelOpen(true);
   }, []);
 
-  const handleGenerateSdlLayout = useCallback(
+  const executeGenerateSdlLayout = useCallback(
     (
       devices: RefMosfet[],
       autoRoute = false,
       suggestedCellName?: string,
-      passives?: RefPassive[]
+      passives?: RefPassive[],
+      preserveSchematicDraft = false
     ) => {
       const activePassives = passives ?? parseSpiceReferencePassives(refNetlistText);
       if (devices.length === 0 && activePassives.length === 0) return;
       const sdl = generateSdlLayoutFromNetlist(devices, tech, autoRoute, activePassives);
+      const nextName = suggestedCellName || cellName;
       if (suggestedCellName) setCellName(suggestedCellName);
+      setCurrentExampleId('custom');
       setEditStack([]);
       setSelectedInstanceId(null);
       pushHistory(sdl.boxes, sdl.labels, [], {}, true);
-      setShowFlylines(!autoRoute || sdl.passiveCount > 0);
+      setShowFlylines(true);
       setActiveTool(autoRoute ? 'select' : 'wire');
       setActiveLayer('metal1');
       setHighlightedNetId(null);
@@ -1049,35 +1073,59 @@ export function App() {
       setHighlightedDrcId(null);
       setHighlightedFlylineId(null);
       setFitRequestKey((k) => k + 1);
-      const pasTxtEn = sdl.passiveCount > 0 ? ` + ${sdl.passiveCount} R/C` : '';
-      const pasTxtTr = sdl.passiveCount > 0 ? ` + ${sdl.passiveCount} R/C` : '';
-      if (sdl.placedCount === 0 && sdl.passiveCount > 0) {
+      const sdlExt = extractLayout(sdl.boxes, sdl.labels, tech, lang);
+      if (!preserveSchematicDraft) {
+        syncPersistedSchematicDraft(null, nextName, sdlExt.mosfets, sdlExt.passives ?? []);
+      }
+      const sdlLvs = runLvsVerification(
+        devices,
+        sdlExt,
+        lang,
+        12,
+        activePassives,
+        sdl.boxes,
+        sdl.labels
+      );
+      const drcCount = sdlExt.drcViolations.length;
+      const pasTxt = sdl.passiveCount > 0 ? ` + ${sdl.passiveCount} R/C` : '';
+      if (autoRoute) {
+        const devDesc =
+          sdl.placedCount > 0
+            ? `${sdl.placedCount} MOSFET${pasTxt}`
+            : `${sdl.passiveCount} R/C`;
+        const verdictEn =
+          drcCount === 0 && sdlLvs.status === 'pass'
+            ? '0 DRC & LVS CLEAN!'
+            : `DRC: ${drcCount} · LVS: ${sdlLvs.status === 'pass' ? 'CLEAN' : `${sdlLvs.issues.length} issue(s)`}`;
+        const verdictTr =
+          drcCount === 0 && sdlLvs.status === 'pass'
+            ? '0 DRC & LVS TEMİZ!'
+            : `DRC: ${drcCount} · LVS: ${sdlLvs.status === 'pass' ? 'TEMİZ' : `${sdlLvs.issues.length} uyarı`}`;
         showStatusBanner(
           lang === 'en'
-            ? `Placed ${sdl.passiveCount} physical passive device(s) (Poly Resistor / MOM Cap) on Layout — 0 DRC!`
-            : `${sdl.passiveCount} fiziksel pasif eleman (Poly Direnç / MOM Kapasitör) Layout’a yerleştirildi — 0 DRC!`
-        );
-      } else if (autoRoute) {
-        showStatusBanner(
-          lang === 'en'
-            ? `Auto-Placed & Routed ${sdl.placedCount} MOSFETs${pasTxtEn} + ${sdl.routedNets} nets (M1–M3) — 0 DRC & LVS CLEAN!`
-            : `${sdl.placedCount} MOSFET${pasTxtTr} ve ${sdl.routedNets} sinyal düğümü (M1–M3) yerleştirilip bağlandı — 0 DRC!`
+            ? `Auto-Placed & Routed ${devDesc} + ${sdl.routedNets} nets — ${verdictEn}`
+            : `${devDesc} ve ${sdl.routedNets} düğüm yerleştirilip bağlandı — ${verdictTr}`
         );
       } else {
+        const devDesc =
+          sdl.placedCount > 0
+            ? `${sdl.placedCount} MOSFET${pasTxt}`
+            : `${sdl.passiveCount} R/C`;
         showStatusBanner(
           lang === 'en'
-            ? `Placed ${sdl.placedCount} MOSFETs${pasTxtEn} on Layout! Wire them cleanly with Wire (W).`
-            : `${sdl.placedCount} MOSFET${pasTxtTr} Layout’a yerleştirildi! Yol (W) aracıyla bağlayabilirsiniz.`
+            ? `Placed ${devDesc} on Layout (DRC: ${drcCount}) — follow Ratsnest Guides with Wire (W)!`
+            : `${devDesc} Layout’a yerleştirildi (DRC: ${drcCount}) — Ratsnest kılavuzlarını Yol (W) ile bağlayın!`
         );
       }
     },
-    [tech, refNetlistText, pushHistory, lang, showStatusBanner]
+    [tech, refNetlistText, cellName, pushHistory, lang, showStatusBanner]
   );
 
   // ---- v2.0.0 PRO HANDLERS: RTL→GDS, SCHEMATIC→LAYOUT, 1-CLICK DRC AUTO-FIX & SHARE URL LOADER ----
-  const handleApplySynthesizedLayout = useCallback(
+  const executeApplySynthesizedLayout = useCallback(
     (result: RtlSynthResult) => {
       setCellName(result.topCellName);
+      setCurrentExampleId('custom');
       setEditStack([]);
       setSelectedInstanceId(null);
       setCrossSectionCut(null);
@@ -1098,7 +1146,7 @@ export function App() {
         true
       );
       setLeftHierOpen(true);
-      setShowFlylines(false);
+      setShowFlylines(true);
       setActiveTool('select');
       setHighlightedNetId(null);
       setHighlightedMosfetId(null);
@@ -1112,8 +1160,41 @@ export function App() {
           : `${result.topCellName} sentezlendi: ${result.instances.length} SREF standart hücre (${result.stats.mosfetCount} MOS) — 0 DRC & LVS TEMİZ!`
       );
     },
-    [pushHistory, lang, showStatusBanner]
+    [tech, pushHistory, lang, showStatusBanner]
   );
+
+  const handleApplySynthesizedLayout = useCallback(
+    (result: RtlSynthResult) => {
+      if (boxes.length === 0 && instances.length === 0) {
+        executeApplySynthesizedLayout(result);
+        return;
+      }
+      setPendingProjectReplace({
+        titleEn: 'Replace Current Project with Synthesized RTL?',
+        titleTr: 'Mevcut Proje RTL Sentez Sonucuyla Değiştirilsin mi?',
+        subtitle: `${result.topCellName} (${result.instances.length} SREF · ${result.stats.mosfetCount} MOS)`,
+        bodyEn: `Your current Layout "${cellName}" (${boxes.length} shapes${instances.length > 0 ? `, ${instances.length} instances` : ''}), Schematic draft, and LVS reference will be replaced by the synthesized design. (You can still undo with Ctrl+Z.)`,
+        bodyTr: `Mevcut "${cellName}" Layout çiziminiz (${boxes.length} şekil${instances.length > 0 ? `, ${instances.length} alt hücre` : ''}), Şema taslağınız ve LVS referansınız sentezlenen devreyle değiştirilecek. (Ctrl+Z ile geri alabilirsiniz.)`,
+        confirmEn: 'Yes, Replace & Synthesize',
+        confirmTr: 'Evet, Değiştir ve Sentezle',
+        onConfirm: () => executeApplySynthesizedLayout(result),
+      });
+    },
+    [boxes.length, instances.length, cellName, executeApplySynthesizedLayout]
+  );
+
+  const initialDraftSyncedRef = useRef<boolean>(false);
+  useEffect(() => {
+    if (initialDraftSyncedRef.current) return;
+    initialDraftSyncedRef.current = true;
+    if (typeof window !== 'undefined' && window.location.hash.includes('vlsi=')) return;
+    syncPersistedSchematicDraft(
+      EXAMPLE_CELLS[0].id,
+      EXAMPLE_CELLS[0].name,
+      extraction.mosfets,
+      extraction.passives ?? []
+    );
+  }, [extraction]);
 
   const markNextLayoutSyncedRef = useRef<boolean>(false);
   useEffect(() => {
@@ -1130,13 +1211,13 @@ export function App() {
       const parsedPassives = parseSpiceReferencePassives(spiceText);
       if (parsedMos.length === 0 && parsedPassives.length === 0) return;
       markNextLayoutSyncedRef.current = true;
-      handleGenerateSdlLayout(parsedMos, autoRoute, suggestedCellName, parsedPassives);
-      if (!autoRoute && parsedMos.length > 0) {
+      executeGenerateSdlLayout(parsedMos, autoRoute, suggestedCellName, parsedPassives, true);
+      if (!autoRoute && (parsedMos.length > 0 || parsedPassives.length > 0)) {
         setRightTab('spice');
         setSpiceSubTab('generate');
       }
     },
-    [tech, handleGenerateSdlLayout]
+    [tech, executeGenerateSdlLayout]
   );
 
   const handleAppendSchematicDevices = useCallback(
@@ -1149,74 +1230,144 @@ export function App() {
       // If canvas is currently empty, place devices cleanly from scratch
       if (activeBoxes.length === 0 && activeInstances.length === 0) {
         markNextLayoutSyncedRef.current = true;
-        handleGenerateSdlLayout(parsedMos, false, suggestedCellName, parsedPassives);
+        executeGenerateSdlLayout(parsedMos, false, suggestedCellName, parsedPassives, true);
         return;
       }
 
-      // Non-destructive Schematic-Driven ECO append: preserves 100% of existing polygons & routing!
-      const inc = appendIncrementalDevicesToLayout(
+      // Full Non-Destructive Bidirectional ECO Sync:
+      // Preserves existing routing while adding new devices, removing deleted groups/SREFs,
+      // and updating resized/remodeled passives & stale pin hints!
+      const eco = syncSchematicToLayoutEco(
         activeBoxes,
         activeLabels,
         extraction,
         parsedMos,
         parsedPassives,
-        tech
+        tech,
+        flattened.boxes
       );
-      if (inc.addedMosCount === 0 && inc.addedPassiveCount === 0) {
+      const nextInstances =
+        eco.removedInstanceIds.length > 0
+          ? activeInstances.filter((inst) => !eco.removedInstanceIds.includes(inst.id))
+          : activeInstances;
+      const labelsChanged =
+        eco.labels.length !== activeLabels.length ||
+        eco.labels.some((l, i) => l.text !== activeLabels[i]?.text);
+      const hasGeomChanges =
+        eco.addedMosCount > 0 ||
+        eco.addedPassiveCount > 0 ||
+        eco.removedMosCount > 0 ||
+        eco.removedPassiveCount > 0 ||
+        eco.updatedPassiveCount > 0 ||
+        eco.removedInstanceIds.length > 0 ||
+        labelsChanged;
+
+      setShowFlylines(true);
+
+      if (!hasGeomChanges) {
         markPersistedSchematicSyncedWithLayout(extraction.mosfets, extraction.passives ?? []);
         showStatusBanner(
           lang === 'en'
-            ? 'All schematic devices already exist on layout — existing routing preserved!'
-            : 'Şemadaki tüm elemanlar zaten Layout’ta var — mevcut routing korundu!'
+            ? 'LVS Reference updated — all schematic devices already exist on Layout (routing preserved)!'
+            : 'LVS Referansı güncellendi — şemadaki tüm elemanlar zaten Layout’ta var (routing korundu)!'
         );
         return;
       }
       markNextLayoutSyncedRef.current = true;
-      pushHistory(inc.boxes, inc.labels);
-      setShowFlylines(true);
-      setActiveTool('wire');
-      setActiveLayer('metal1');
-      setFitRequestKey((k) => k + 1);
-      const partsEn = [
-        inc.addedMosCount > 0 ? `+${inc.addedMosCount} MOS` : '',
-        inc.addedPassiveCount > 0 ? `+${inc.addedPassiveCount} R/C` : '',
-      ].filter(Boolean);
-      const partsTr = [
-        inc.addedMosCount > 0 ? `+${inc.addedMosCount} MOS` : '',
-        inc.addedPassiveCount > 0 ? `+${inc.addedPassiveCount} R/C` : '',
-      ].filter(Boolean);
+      pushHistory(eco.boxes, eco.labels, nextInstances);
+      if (eco.addedMosCount > 0 || eco.addedPassiveCount > 0) {
+        setActiveTool('wire');
+        setActiveLayer('metal1');
+        setFitRequestKey((k) => k + 1);
+      }
+      const parts: string[] = [];
+      if (eco.addedMosCount > 0) parts.push(`+${eco.addedMosCount} MOS`);
+      if (eco.addedPassiveCount > 0) parts.push(`+${eco.addedPassiveCount} R/C`);
+      if (eco.removedMosCount > 0) parts.push(`-${eco.removedMosCount} MOS`);
+      if (eco.removedPassiveCount > 0) parts.push(`-${eco.removedPassiveCount} R/C`);
+      if (eco.updatedPassiveCount > 0) parts.push(`~${eco.updatedPassiveCount} R/C`);
+      const summary = parts.length > 0 ? parts.join(' · ') : lang === 'en' ? 'pin hints refreshed' : 'pin etiketleri güncellendi';
       showStatusBanner(
         lang === 'en'
-          ? `Existing routing preserved! Appended ${partsEn.join(' ')} new device(s) — 0 DRC.`
-          : `Mevcut routing korundu! ${partsTr.join(' ')} yeni eleman eklendi — 0 DRC.`
+          ? `ECO Sync (${summary}) — existing routing preserved!`
+          : `ECO Senkron (${summary}) — mevcut routing korundu!`
       );
     },
     [
       tech,
       activeBoxes,
       activeLabels,
-      activeInstances.length,
+      activeInstances,
+      flattened.boxes,
       extraction,
-      handleGenerateSdlLayout,
+      executeGenerateSdlLayout,
       pushHistory,
       lang,
       showStatusBanner,
     ]
   );
 
+  const handleGenerateSdlLayout = useCallback(
+    (
+      devices: RefMosfet[],
+      autoRoute = false,
+      suggestedCellName?: string,
+      passives?: RefPassive[]
+    ) => {
+      const activePassives = passives ?? parseSpiceReferencePassives(refNetlistText);
+      if (devices.length === 0 && activePassives.length === 0) return;
+      if (boxes.length === 0 && instances.length === 0) {
+        executeGenerateSdlLayout(devices, autoRoute, suggestedCellName, activePassives, false);
+        return;
+      }
+      const targetName = suggestedCellName || cellName;
+      setPendingProjectReplace({
+        titleEn: autoRoute
+          ? 'Replace Current Layout & Auto-Route SPICE Circuit?'
+          : 'Replace Current Layout with SPICE Devices?',
+        titleTr: autoRoute
+          ? 'Mevcut Layout Silinip SPICE Devresi Kurulsun mu?'
+          : 'Mevcut Layout SPICE Elemanlarıyla Değiştirilsin mi?',
+        subtitle: `${targetName} (${devices.length} MOS${activePassives.length > 0 ? ` + ${activePassives.length} R/C` : ''})`,
+        bodyEn: `Your current Layout "${cellName}" (${boxes.length} shapes${instances.length > 0 ? `, ${instances.length} instances` : ''}) will be replaced by this SPICE circuit. To keep existing routing and only sync differences, choose Sync ECO instead. (You can still undo with Ctrl+Z.)`,
+        bodyTr: `Mevcut "${cellName}" Layout çiziminiz (${boxes.length} şekil${instances.length > 0 ? `, ${instances.length} alt hücre` : ''}) bu SPICE devresiyle değiştirilecek. Mevcut bağlantılarınızı korumak için ECO Senkron seçeneğini kullanabilirsiniz. (Ctrl+Z ile geri alabilirsiniz.)`,
+        confirmEn: autoRoute ? 'Yes, Replace & Auto-Route' : 'Yes, Replace Layout',
+        confirmTr: autoRoute ? 'Evet, Değiştir ve Bağla' : 'Evet, Mevcut Projeyi Değiştir',
+        onConfirm: () =>
+          executeGenerateSdlLayout(devices, autoRoute, suggestedCellName, activePassives, false),
+        altEcoEn: 'Sync ECO Instead (Keep Existing Routing ✓)',
+        altEcoTr: 'Bunun Yerine ECO Senkronla (Mevcut Routing Korunur ✓)',
+        onAltEco: () => handleAppendSchematicDevices(refNetlistText, targetName),
+      });
+    },
+    [
+      refNetlistText,
+      boxes.length,
+      instances.length,
+      cellName,
+      executeGenerateSdlLayout,
+      handleAppendSchematicDevices,
+    ]
+  );
+
   const handleSetGoldenLvsNetlist = useCallback(
     (spiceText: string) => {
       setRefNetlistText(spiceText);
+      setShowFlylines(true);
       setIsRightPanelOpen(true);
       setRightTab('lvs');
       showStatusBanner(
         lang === 'en'
-          ? 'Loaded Schematic Composer netlist as Golden LVS Reference!'
-          : 'Şema Editörü netlisti Altın LVS Referansı olarak yüklendi!'
+          ? 'Loaded Schematic Composer netlist as Golden LVS Reference (Ratsnest Guides ON)!'
+          : 'Şema Editörü netlisti Altın LVS Referansı olarak yüklendi (Ratsnest Kılavuzları Açık)!'
       );
     },
     [lang, showStatusBanner]
   );
+
+  const handleSyncGoldenLvsSilently = useCallback((spiceText: string) => {
+    setRefNetlistText(spiceText);
+  }, []);
 
   const handleFixDrcViolation = useCallback(
     (v: DrcViolation) => {
@@ -1381,84 +1532,112 @@ export function App() {
       });
 
       if (remaining.length !== activeBoxes.length) {
-        pushHistory(remaining, activeLabels);
+        const remainingGroupIds = new Set<string>([
+          ...(remaining.map((b) => b.groupId).filter(Boolean) as string[]),
+          ...(activeInstances.map((i) => i.groupId).filter(Boolean) as string[]),
+        ]);
+        // Clean up orphaned pin-hint/group labels when all boxes of a group were erased!
+        const remainingLabels = activeLabels.filter(
+          (l) => !l.groupId || remainingGroupIds.has(l.groupId)
+        );
+        pushHistory(remaining, remainingLabels);
       }
     },
-    [activeBoxes, activeLabels, visibleLayers, activeLayer, pushHistory]
+    [activeBoxes, activeLabels, activeInstances, visibleLayers, activeLayer, pushHistory]
   );
 
+  // True whenever ANY blocking modal or confirmation dialog is open (prevents Layout shortcuts from bleeding through!)
+  const isAnyModalOpen =
+    isSchematicEditorOpen ||
+    isPCellModalOpen ||
+    isRtlSynthModalOpen ||
+    isSubcircuitModalOpen ||
+    isTechModalOpen ||
+    isSettingsOpen ||
+    isHelpOpen ||
+    isWelcomeOpen ||
+    is3DModalOpen ||
+    isFullChipModalOpen ||
+    isLabReportModalOpen ||
+    isWhatsNewModalOpen ||
+    Boolean(pendingProjectReplace) ||
+    Boolean(pendingExampleSwitchId) ||
+    Boolean(pendingGdsImport) ||
+    Boolean(pendingLabelCoord) ||
+    Boolean(pendingTextbookAction);
+
   // Global keyboard shortcuts (Tools + Layer 0..9 + Undo/Redo)
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (
-        document.activeElement &&
-        ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)
-      ) {
-        return;
-      }
+  // Mounted once in bubble phase via ref so LayoutCanvas's capture-phase editing shortcuts (R/H/V/O/I/M)
+  // always run first and prevent layer-hotkey collisions (e.g., Via 3 = 'r', Metal 3 = 'w').
+  const appKeyDownRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  appKeyDownRef.current = (e: KeyboardEvent) => {
+    if (e.defaultPrevented || isAnyModalOpen) {
+      return;
+    }
+    if (
+      document.activeElement &&
+      ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)
+    ) {
+      return;
+    }
 
-      if (
-        (e.ctrlKey || e.metaKey) &&
-        (e.key.toLowerCase() === 'z' || e.code === 'KeyZ')
-      ) {
-        e.preventDefault();
-        if (e.shiftKey) handleRedo();
-        else handleUndo();
-        return;
-      }
-      if (
-        (e.ctrlKey || e.metaKey) &&
-        (e.key.toLowerCase() === 'y' || e.code === 'KeyY')
-      ) {
-        e.preventDefault();
-        handleRedo();
-        return;
-      }
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      (e.key.toLowerCase() === 'z' || e.code === 'KeyZ')
+    ) {
+      e.preventDefault();
+      if (e.shiftKey) handleRedo();
+      else handleUndo();
+      return;
+    }
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      (e.key.toLowerCase() === 'y' || e.code === 'KeyY')
+    ) {
+      e.preventDefault();
+      handleRedo();
+      return;
+    }
 
-      // Do not trigger single-letter tool/layer shortcuts while Ctrl/Cmd is held or while placing a subcircuit
-      if (e.ctrlKey || e.metaKey || placingCell) return;
+    // Do not trigger single-letter tool/layer shortcuts while Ctrl/Cmd is held or while placing a subcircuit
+    if (e.ctrlKey || e.metaKey || placingCell) return;
 
-      const k = e.key.toLowerCase();
-      if (k === 'd' || k === 'b') setActiveTool('draw');
-      else if (k === 'w') setActiveTool('wire');
-      else if (k === 'v' && !e.shiftKey) setActiveTool('select');
-      else if (k === 'e') setActiveTool('erase');
-      else if (k === 's') setActiveTool('probe');
-      else if (k === 'l') setActiveTool('label');
-      else if (k === 'k' && !e.shiftKey) setActiveTool('ruler');
-      else if (k === 'c') handleActivateCutTool();
-      else if ((k === 'p' || e.key === ' ') && magicBox) {
-        e.preventDefault();
-        handlePaintMagicBox(activeLayer);
-      } else if (k === 'x' && magicBox) {
-        e.preventDefault();
-        handleEraseInRect(magicBox, false);
-      }
+    const k = e.key.toLowerCase();
+    if (k === 'd' || k === 'b') { setActiveTool('draw'); return; }
+    if (k === 'w') { setActiveTool('wire'); return; }
+    if (k === 'v' && !e.shiftKey) { setActiveTool('select'); return; }
+    if (k === 'e') { setActiveTool('erase'); return; }
+    if (k === 's') { setActiveTool('probe'); return; }
+    if (k === 'l') { setActiveTool('label'); return; }
+    if (k === 'k' && !e.shiftKey) { setActiveTool('ruler'); return; }
+    if (k === 'c') { handleActivateCutTool(); return; }
+    if ((k === 'p' || e.key === ' ') && magicBox) {
+      e.preventDefault();
+      handlePaintMagicBox(activeLayer);
+      return;
+    }
+    if (k === 'x' && magicBox) {
+      e.preventDefault();
+      handleEraseInRect(magicBox, false);
+      return;
+    }
 
-      for (const lid of getActiveLayersForTech(tech)) {
-        if (tech.layers[lid].shortcut === e.key.toLowerCase()) {
-          setActiveLayer(lid);
-          if (magicBox && !autoPaintOnBox) {
-            handlePaintMagicBox(lid);
-          }
-          break;
+    for (const lid of getActiveLayersForTech(tech)) {
+      if (tech.layers[lid].shortcut === k) {
+        setActiveLayer(lid);
+        if (magicBox && !autoPaintOnBox) {
+          handlePaintMagicBox(lid);
         }
+        break;
       }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [
-    tech,
-    placingCell,
-    handleUndo,
-    handleRedo,
-    magicBox,
-    activeLayer,
-    autoPaintOnBox,
-    handlePaintMagicBox,
-    handleEraseInRect,
-    handleActivateCutTool,
-  ]);
+    }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => appKeyDownRef.current(e);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const handleUpdateBoxes = useCallback(
     (nextBoxes: LayoutBox[]) => {
@@ -1679,7 +1858,7 @@ export function App() {
 
     const flatEx = flattenHierarchy(exBoxes, exLabels, exInsts, exLib);
     const extEx = extractLayout(flatEx.boxes, flatEx.labels, tech, lang);
-    if (extEx.mosfets.length > 0) {
+    if (extEx.mosfets.length > 0 || (extEx.passives?.length ?? 0) > 0) {
       setRefNetlistText(buildReferenceNetlistFromExtraction(extEx, ex.name));
     } else {
       setRefNetlistText('* Empty cell — add devices in Schematic or Layout\n');
@@ -1705,7 +1884,7 @@ export function App() {
     }
 
     if (exInsts.length > 0) setLeftHierOpen(true);
-    setShowFlylines(false);
+    setShowFlylines(true);
     setHighlightedNetId(null);
     setHighlightedMosfetId(null);
     setHighlightedDrcId(null);
@@ -1818,11 +1997,12 @@ export function App() {
     downloadTextFile(`${cellName.toLowerCase()}.vlsi.json`, JSON.stringify(proj, null, 2));
   };
 
-  const handleConfirmGdsImport = (imported: GdsImportResult) => {
+  const executeConfirmGdsImport = (imported: GdsImportResult) => {
     setPendingGdsImport(null);
     const hasHier = Boolean(imported.instances && imported.instances.length > 0);
     if (imported.boxes.length === 0 && !hasHier) return;
     setCellName(imported.cellName);
+    setCurrentExampleId('custom');
     setEditStack([]);
     setSelectedInstanceId(null);
     pushHistory(
@@ -1832,6 +2012,17 @@ export function App() {
       imported.cellLibrary ?? {},
       true
     );
+    const flatImp = flattenHierarchy(
+      imported.boxes,
+      imported.labels,
+      imported.instances ?? [],
+      imported.cellLibrary ?? {}
+    );
+    const extImp = extractLayout(flatImp.boxes, flatImp.labels, tech, lang);
+    if (extImp.mosfets.length > 0 || (extImp.passives?.length ?? 0) > 0) {
+      setRefNetlistText(buildReferenceNetlistFromExtraction(extImp, imported.cellName));
+      syncPersistedSchematicDraft(null, imported.cellName, extImp.mosfets, extImp.passives ?? []);
+    }
     if (hasHier) setLeftHierOpen(true);
     setHighlightedNetId(null);
     setHighlightedMosfetId(null);
@@ -1846,6 +2037,23 @@ export function App() {
         ? `Hiyerarşik GDS "${imported.cellName}" içe aktarıldı (${imported.instances!.length} SREF/AREF, ${Object.keys(imported.cellLibrary || {}).length} ana hücre)`
         : `"${imported.cellName}" hücresinden ${imported.importedPolygons.toLocaleString()} poligon içe aktarıldı (${imported.labels.length} etiket)`
     );
+  };
+
+  const handleConfirmGdsImport = (imported: GdsImportResult) => {
+    if (boxes.length === 0 && instances.length === 0) {
+      executeConfirmGdsImport(imported);
+      return;
+    }
+    setPendingProjectReplace({
+      titleEn: 'Replace Current Project with Imported GDSII?',
+      titleTr: 'Mevcut Proje İçe Aktarılan GDSII ile Değiştirilsin mi?',
+      subtitle: `${imported.cellName} (${imported.importedPolygons.toLocaleString()} polygons)`,
+      bodyEn: `Importing "${imported.cellName}" will replace your current Layout "${cellName}" (${boxes.length} shapes). (You can still undo with Ctrl+Z.)`,
+      bodyTr: `"${imported.cellName}" dosyasını içe aktarmak mevcut "${cellName}" projenizin (${boxes.length} şekil) üzerine yazacak. (Ctrl+Z ile geri alabilirsiniz.)`,
+      confirmEn: 'Yes, Replace & Import',
+      confirmTr: 'Evet, Değiştir ve İçe Aktar',
+      onConfirm: () => executeConfirmGdsImport(imported),
+    });
   };
 
   const handleImportProjectOrMag = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1877,26 +2085,80 @@ export function App() {
       const text = String(reader.result || '');
       if (lowerName.endsWith('.mag') || text.trim().startsWith('magic')) {
         const imported = importMagicMagFile(text, tech);
-        const baseName = file.name.replace(/\.mag$/i, '').toUpperCase();
-        setCellName(baseName || 'MAGIC_CELL');
-        setEditStack([]);
-        pushHistory(imported.boxes, imported.labels, [], {}, true);
-        setFitRequestKey((k) => k + 1);
+        const baseName = file.name.replace(/\.mag$/i, '').toUpperCase() || 'MAGIC_CELL';
+        const commitMag = () => {
+          setCellName(baseName);
+          setCurrentExampleId('custom');
+          setEditStack([]);
+          setSelectedInstanceId(null);
+          pushHistory(imported.boxes, imported.labels, [], {}, true);
+          const extImp = extractLayout(imported.boxes, imported.labels, tech, lang);
+          if (extImp.mosfets.length > 0 || (extImp.passives?.length ?? 0) > 0) {
+            setRefNetlistText(buildReferenceNetlistFromExtraction(extImp, baseName));
+            syncPersistedSchematicDraft(null, baseName, extImp.mosfets, extImp.passives ?? []);
+          }
+          setFitRequestKey((k) => k + 1);
+        };
+        if (boxes.length === 0 && instances.length === 0) {
+          commitMag();
+        } else {
+          setPendingProjectReplace({
+            titleEn: 'Replace Current Project with Magic (.mag) File?',
+            titleTr: 'Mevcut Proje Magic (.mag) Dosyasıyla Değiştirilsin mi?',
+            subtitle: `${file.name} (${imported.boxes.length} shapes)`,
+            bodyEn: `Loading "${file.name}" will replace your current Layout "${cellName}" (${boxes.length} shapes). (You can still undo with Ctrl+Z.)`,
+            bodyTr: `"${file.name}" dosyasını yüklemek mevcut "${cellName}" projenizin (${boxes.length} şekil) üzerine yazacak. (Ctrl+Z ile geri alabilirsiniz.)`,
+            confirmEn: 'Yes, Replace & Load',
+            confirmTr: 'Evet, Değiştir ve Yükle',
+            onConfirm: commitMag,
+          });
+        }
       } else {
         try {
           const proj = JSON.parse(text) as LayoutProject;
           if (Array.isArray(proj.boxes)) {
-            setCellName(proj.cellName || 'IMPORTED_CELL');
-            if (proj.customTech) handleSelectTech(proj.customTech);
-            setEditStack([]);
-            pushHistory(
-              proj.boxes,
-              proj.labels || [],
-              proj.instances || [],
-              proj.cellLibrary || {},
-              true
-            );
-            setFitRequestKey((k) => k + 1);
+            const nextName = proj.cellName || 'IMPORTED_CELL';
+            const commitProj = () => {
+              setCellName(nextName);
+              setCurrentExampleId('custom');
+              const activeTech = proj.customTech || tech;
+              if (proj.customTech) handleSelectTech(proj.customTech);
+              setEditStack([]);
+              setSelectedInstanceId(null);
+              pushHistory(
+                proj.boxes,
+                proj.labels || [],
+                proj.instances || [],
+                proj.cellLibrary || {},
+                true
+              );
+              const flatImp = flattenHierarchy(
+                proj.boxes,
+                proj.labels || [],
+                proj.instances || [],
+                proj.cellLibrary || {}
+              );
+              const extImp = extractLayout(flatImp.boxes, flatImp.labels, activeTech, lang);
+              if (extImp.mosfets.length > 0 || (extImp.passives?.length ?? 0) > 0) {
+                setRefNetlistText(buildReferenceNetlistFromExtraction(extImp, nextName));
+                syncPersistedSchematicDraft(null, nextName, extImp.mosfets, extImp.passives ?? []);
+              }
+              setFitRequestKey((k) => k + 1);
+            };
+            if (boxes.length === 0 && instances.length === 0) {
+              commitProj();
+            } else {
+              setPendingProjectReplace({
+                titleEn: 'Replace Current Project with Imported File?',
+                titleTr: 'Mevcut Proje İçe Aktarılan Dosyayla Değiştirilsin mi?',
+                subtitle: `${file.name} (${proj.boxes.length} shapes)`,
+                bodyEn: `Loading "${file.name}" will replace your current Layout "${cellName}" (${boxes.length} shapes). (You can still undo with Ctrl+Z.)`,
+                bodyTr: `"${file.name}" dosyasını yüklemek mevcut "${cellName}" projenizin (${boxes.length} şekil) üzerine yazacak. (Ctrl+Z ile geri alabilirsiniz.)`,
+                confirmEn: 'Yes, Replace & Load',
+                confirmTr: 'Evet, Değiştir ve Yükle',
+                onConfirm: commitProj,
+              });
+            }
           }
         } catch {
           alert(
@@ -1991,6 +2253,11 @@ export function App() {
               onChange={(e) => handleLoadExample(e.target.value)}
               className="bg-slate-800 border border-slate-700 hover:border-slate-600 rounded-lg px-1.5 py-1 text-[11px] text-slate-100 font-medium focus:outline-none focus:border-sky-500 max-w-[125px] xl:max-w-[138px] 2xl:max-w-[175px] truncate"
             >
+              {currentExampleId === 'custom' && (
+                <option value="custom" disabled>
+                  {cellName} ({lang === 'en' ? 'Custom' : 'Özel'})
+                </option>
+              )}
               {(
                 [
                   {
@@ -3394,6 +3661,7 @@ export function App() {
             onDeleteSelection={handleDeleteSelection}
             onSelectNet={setHighlightedNetId}
             onCursorMove={setCursorPos}
+            disableShortcuts={isAnyModalOpen}
           />
 
           {/* Interactive Live 2D Silicon Process Cross-Section Drawer (A ── B) */}
@@ -3558,6 +3826,7 @@ export function App() {
               lang={lang}
               cellName={cellName}
               mosfets={extraction.mosfets}
+              passives={extraction.passives ?? []}
               nets={extraction.nets}
               tech={tech}
               simResult={simResult}
@@ -3618,6 +3887,7 @@ export function App() {
                   refNetlistText={refNetlistText}
                   onChangeRefNetlistText={setRefNetlistText}
                   refDevices={refDevices}
+                  refPassives={refPassives}
                   lvsReport={lvsReport}
                   flylines={flylines}
                   showFlylines={showFlylines}
@@ -4300,6 +4570,26 @@ export function App() {
                 : '—'}
             </span>
           </button>
+          {flylines.length > 0 && (
+            <button
+              onClick={() => setShowFlylines((v) => !v)}
+              className={`flex items-center gap-1 px-1.5 py-0.2 rounded font-semibold whitespace-nowrap cursor-pointer border transition ${
+                showFlylines
+                  ? 'bg-amber-500/20 text-amber-200 border-amber-400/50'
+                  : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-amber-200'
+              }`}
+              title={
+                lang === 'en'
+                  ? 'Toggle Ratsnest Connection Guides (expected by LVS)'
+                  : 'Ratsnest Bağlantı Kılavuzlarını Aç/Kapat (LVS’in beklediği bağlantılar)'
+              }
+            >
+              <Route className="w-3 h-3" />
+              <span>
+                {lang === 'en' ? `Guides: ${flylines.length}` : `Kılavuz: ${flylines.length}`}
+              </span>
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-2.5 shrink-0 font-mono whitespace-nowrap">
@@ -4575,6 +4865,78 @@ export function App() {
         />
       )}
 
+      {/* ==================== UNIFIED PROJECT OVERWRITE CONFIRMATION MODAL ==================== */}
+      {pendingProjectReplace && (
+        <div
+          data-testid="project-overwrite-confirm-modal"
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setPendingProjectReplace(null);
+          }}
+        >
+          <div className="w-full max-w-md bg-slate-900 border border-amber-500/60 rounded-2xl shadow-2xl overflow-hidden text-xs text-slate-200">
+            <div className="px-5 py-3.5 bg-slate-950 border-b border-slate-800 flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-amber-500/20 border border-amber-400/40 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-4 h-4 text-amber-300" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-white">
+                  {lang === 'en' ? pendingProjectReplace.titleEn : pendingProjectReplace.titleTr}
+                </h3>
+                <p className="text-[11px] text-amber-300 font-semibold truncate">
+                  {pendingProjectReplace.subtitle}
+                </p>
+              </div>
+            </div>
+            <div className="p-4 space-y-2.5">
+              <p className="text-slate-300 leading-relaxed">
+                {lang === 'en' ? pendingProjectReplace.bodyEn : pendingProjectReplace.bodyTr}
+              </p>
+              {pendingProjectReplace.onAltEco && (
+                <button
+                  data-testid="project-overwrite-alt-eco-btn"
+                  onClick={() => {
+                    const alt = pendingProjectReplace.onAltEco!;
+                    setPendingProjectReplace(null);
+                    alt();
+                  }}
+                  className="w-full py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center justify-center gap-1.5 shadow transition"
+                >
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    {lang === 'en'
+                      ? pendingProjectReplace.altEcoEn
+                      : pendingProjectReplace.altEcoTr}
+                  </span>
+                </button>
+              )}
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  data-testid="project-overwrite-cancel-btn"
+                  onClick={() => setPendingProjectReplace(null)}
+                  className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold transition"
+                >
+                  {lang === 'en' ? 'Cancel' : 'İptal'}
+                </button>
+                <button
+                  data-testid="project-overwrite-confirm-btn"
+                  onClick={() => {
+                    const fn = pendingProjectReplace.onConfirm;
+                    setPendingProjectReplace(null);
+                    fn();
+                  }}
+                  className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold shadow transition"
+                >
+                  {lang === 'en'
+                    ? pendingProjectReplace.confirmEn
+                    : pendingProjectReplace.confirmTr}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ==================== EXAMPLE SWITCH CONFIRMATION MODAL ==================== */}
       {pendingExampleSwitchId && (() => {
         const targetEx = EXAMPLE_CELLS.find((c) => c.id === pendingExampleSwitchId);
@@ -4708,9 +5070,6 @@ export function App() {
                     <span className="text-xs font-bold text-white leading-tight">
                       {lang === 'en' ? 'We also have EM Studio!' : 'EM Studio’yu da Keşfedin!'}
                     </span>
-                    <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/40 font-bold uppercase tracking-wide">
-                      v1.2.1
-                    </span>
                   </div>
                   <p className="text-[10px] text-slate-400">
                     {lang === 'en' ? 'EEENHUB Open Web Lab' : 'EEENHUB Açık Web Laboratuvarı'}
@@ -4786,11 +5145,15 @@ export function App() {
           tech={tech}
           extractedMosfets={extraction.mosfets}
           extractedPassives={extraction.passives ?? []}
+          extraction={extraction}
+          layoutBoxes={flattened.boxes}
+          layoutLabels={flattened.labels}
           currentCellName={cellName}
           hasExistingLayout={activeBoxes.length > 0 || activeInstances.length > 0}
           onPushSchematicToLayout={handlePushSchematicToLayout}
           onAppendSchematicDevices={handleAppendSchematicDevices}
           onSetGoldenLvsNetlist={handleSetGoldenLvsNetlist}
+          onSyncGoldenLvsNetlistSilently={handleSyncGoldenLvsSilently}
           onClose={() => setIsSchematicEditorOpen(false)}
         />
       )}

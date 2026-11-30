@@ -1,4 +1,4 @@
-# VLSI Studio (`v1.6.3`)
+# VLSI Studio (`v1.6.4`)
 
 Part of **[EEENHUB Open Web Labs](../../README.md)** — developed at the **Department of Electrical & Electronics Engineering, Istanbul Bilgi University** ([eeenhub.com/vlsi](https://eeenhub.com/vlsi/)).
 
@@ -6,12 +6,14 @@ Part of **[EEENHUB Open Web Labs](../../README.md)** — developed at the **Depa
 
 ```bash
 npm install
-npm run dev      # Start local dev server
-npm run build    # Typecheck & build static bundle into dist/
+npm run dev         # Start local dev server
+npm run verify:all  # Run 5,920+ workflow & chaotic user regression checks
+npm run build       # Typecheck & build static bundle into dist/
 ```
 
-## Key Highlights (`v1.6.3`)
+## Key Highlights (`v1.6.4`)
 
+- **Unified LVS ↔ Ratsnest Flylines, Passive (R/C) ECO, Passive-Safe Merge & Overwrite Guards (`v1.6.4`):** LVS and Ratsnest flylines share one canonical MOSFET + R/C passive solver across all 7 PDKs so expected nets never lose flylines; `Merge (M)` preserves resistor bodies, passive metadata, and device group boundaries without creating false shorts; destructive actions across SPICE→Layout, Schematic templates, Blank Sheet, RTL→GDS, and file imports prompt before overwriting (with safe ECO Sync); and capture-phase shortcuts + $D_4$ world-space transforms make `R`/`H`/`Shift+V` rotation/flip (including mid-drag and rotated PCell SREFs) snap-back-free.
 - **Hard Shorted-Pin / Multi-Label Conflict Detection (`v1.6.3`):** Placing two or more distinct port/pin labels (e.g., `VDD ↔ IN`, `IN ↔ OUT`, `VDD ↔ GND`) anywhere on the same continuous conductor island immediately flags `SHORT.LABEL` / `SHORT.VDD_GND` in DRC/ERC boxed around the conflicting pins, fails LVS with `NET_SHORT`, and highlights both nets red in LVS Net Equivalence — while permitting valid multi-point power pinning and hierarchical subcell pins.
 - **Physical Mask Layout, Smart Array & Hierarchy:** Full multi-layer CMOS canvas, live `SREF`/`AREF` instances, Edit-in-Place, smart wide-bus routing (`Shift+Scroll`, `[` / `]`, `PgUp` / `PgDn` auto-vias), partial-edge stretch, smart Array duplication with automatic signal-label numbering (`IN_2`, `OUT_2…`), and binary GDSII (`.gds`) import/export.
 - **True Physical Split-Net Extraction & LVS Open-Net Detection (`v1.6.2`):** Strict physical Union-Find connectivity (never virtually connecting disconnected islands by duplicate label text), deterministic `IN#2..IN#N` disambiguation, `SPLIT-NET` ERC warnings, hard `NET_OPEN` LVS diagnostics, and automatic MST **Open-Net Ratsnest Flylines** on the layout canvas.

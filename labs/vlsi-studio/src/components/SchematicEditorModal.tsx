@@ -22,7 +22,15 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { ExtractedMosfet, ExtractedPassive, Language, TechFile } from '../types/vlsi';
+import {
+  ExtractedMosfet,
+  ExtractedPassive,
+  ExtractionResult,
+  Language,
+  LayoutBox,
+  LayoutLabel,
+  TechFile,
+} from '../types/vlsi';
 import {
   getPdkPassiveCatalog,
   parseSpiceEngValue,
@@ -46,7 +54,13 @@ import {
   getLocalPins,
   getWorldPins,
   ptKey,
+  removeDeletedDevicesFromSchematic,
 } from '../engine/schematicAutoLayout';
+import {
+  parseSpiceReferenceNetlist,
+  parseSpiceReferencePassives,
+  runLvsVerification,
+} from '../engine/lvsEngine';
 import { buildComposerPublicationSvg } from '../engine/svgPublicationExport';
 
 export type { CompKind, CompPinDef, SchematicComp, SchematicWire };
@@ -515,7 +529,7 @@ export function slideSchematicWireSegment(
  * Full Connectivity Extractor (Union-Find over pins + wire vertices + T-junctions + global rail/port labels)
  * + SPICE Netlist Generator + Electrical Rule Check (ERC)!
  */
-function analyzeSchematic(
+export function analyzeSchematic(
   comps: SchematicComp[],
   wires: SchematicWire[],
   cellName: string,
@@ -648,9 +662,10 @@ function analyzeSchematic(
   if (namedAnchors.has('GND')) gndRoot = find(namedAnchors.get('GND')!);
   if (vddRoot && gndRoot && vddRoot === gndRoot) vddGndShort = true;
 
-  // Assign canonical net names per root
+  // Assign canonical net names per root & track conflicting distinct port/supply names on same wire
   const rootName = new Map<string, string>();
   const rootPrio = new Map<string, number>();
+  const rootDistinctPortLabels = new Map<string, Set<string>>();
 
   for (const c of comps) {
     if (
@@ -669,6 +684,8 @@ function analyzeSchematic(
           : c.kind === 'gnd'
           ? 'GND'
           : c.name.trim().toUpperCase() || 'NET';
+      if (!rootDistinctPortLabels.has(r)) rootDistinctPortLabels.set(r, new Set());
+      rootDistinctPortLabels.get(r)!.add(nm);
       if ((rootPrio.get(r) ?? 0) < prio) {
         rootPrio.set(r, prio);
         rootName.set(r, nm);
@@ -730,7 +747,7 @@ function analyzeSchematic(
 
   // Generate SPICE Netlist & ERC
   const lines: string[] = [
-    `* VLSI Studio v1.6.3 Schematic Composer — ${cellName}`,
+    `* VLSI Studio v1.6.4 Schematic Composer — ${cellName}`,
     `* PDK: ${tech.name} (1λ = ${tech.lambdaUm}µm)`,
   ];
   const ercWarnings: ErcWarning[] = [];
@@ -740,10 +757,34 @@ function analyzeSchematic(
       message: 'SHORT CIRCUIT: VDD supply rail is directly shorted to GND!',
     });
   }
+  for (const lblSet of rootDistinctPortLabels.values()) {
+    if (lblSet.size > 1) {
+      const list = Array.from(lblSet).sort();
+      if (list.includes('VDD') && list.includes('GND')) continue; // Already flagged above
+      const touchesPower = list.includes('VDD') || list.includes('GND');
+      ercWarnings.push({
+        severity: touchesPower ? 'error' : 'warn',
+        message: `Conflicting net/port labels shorted on the same wire: ${list.join(' ↔ ')}.`,
+      });
+    }
+  }
 
   let mosCount = 0;
   let passiveCount = 0;
   const mosPinNets = new Map<string, { g: string; d: string; s: string }>();
+  const seenDesignators = new Set<string>();
+  const checkUniqueDesignator = (devId: string) => {
+    const key = devId.toUpperCase();
+    if (seenDesignators.has(key)) {
+      ercWarnings.push({
+        severity: 'error',
+        message: `Duplicate device designator "${devId}" — rename one instance uniquely for LVS/SPICE.`,
+      });
+    } else {
+      seenDesignators.add(key);
+    }
+  };
+
   for (const c of comps) {
     const wps = getWorldPins(c);
     const pinNet = (pid: string) => {
@@ -758,12 +799,13 @@ function analyzeSchematic(
       const gN = pinNet('G');
       const sN = pinNet('S');
       mosPinNets.set(c.id, { g: gN, d: dN, s: sN });
-      const bN = (c.bulkNet || (c.kind === 'pmos' ? 'VDD' : 'GND')).toUpperCase();
+      const bN = (c.bulkNet || (c.kind === 'pmos' ? 'VDD' : 'GND')).replace(/\s+/g, '_').toUpperCase();
       const wL = Math.max(2, Math.round(c.wLambda ?? (c.kind === 'pmos' ? 8 : 6)));
       const lL = Math.max(2, Math.round(c.lLambda ?? 2));
       const m = Math.max(1, Math.round(c.mult ?? 1));
-      const cleanName = (c.name || `M${mosCount}`).replace(/[^A-Za-z0-9_]/g, '');
+      const cleanName = (c.name || `M${mosCount}`).replace(/[^A-Za-z0-9_]/g, '') || `M${mosCount}`;
       const mId = cleanName.toUpperCase().startsWith('M') ? cleanName : `M${cleanName}`;
+      checkUniqueDesignator(mId);
       lines.push(
         `${mId} ${dN} ${gN} ${sN} ${bN} ${c.kind.toUpperCase()} W=${wL} L=${lL}${m > 1 ? ` M=${m}` : ''}`
       );
@@ -790,31 +832,85 @@ function analyzeSchematic(
       passiveCount++;
       const aN = pinNet('A');
       const bN = pinNet('B');
-      const rName = c.name.toUpperCase().startsWith('R') ? c.name : `R${c.name}`;
-      const valStr = c.value || '10k';
+      const cleanR = (c.name || `R${passiveCount}`).replace(/[^A-Za-z0-9_]/g, '') || `R${passiveCount}`;
+      const rName = cleanR.toUpperCase().startsWith('R') ? cleanR : `R${cleanR}`;
+      checkUniqueDesignator(rName);
+      const valStr = (c.value || '10k').trim().replace(/\s+/g, '') || '10k';
       const targetOhms = parseSpiceEngValue(valStr, 10000);
       const rModel = pickDefaultResistorModel(targetOhms, tech, c.pdkModel);
       lines.push(`${rName} ${aN} ${bN} ${valStr} ${rModel.pdkModelName}`);
+      for (const [term, n] of [
+        ['1', aN],
+        ['2', bN],
+      ] as const) {
+        if ((netPinCount.get(n) ?? 0) < 2) {
+          ercWarnings.push({
+            severity: 'warn',
+            message: `${rName}.${term} (${n}) appears floating (unconnected resistor pin).`,
+          });
+        }
+      }
+      if (aN === bN && (netPinCount.get(aN) ?? 0) >= 2) {
+        ercWarnings.push({
+          severity: 'warn',
+          message: `${rName} both terminals are shorted onto the same net (${aN}).`,
+        });
+      }
     } else if (c.kind === 'cap') {
       passiveCount++;
       const aN = pinNet('A');
       const bN = pinNet('B');
-      const cName = c.name.toUpperCase().startsWith('C') ? c.name : `C${c.name}`;
-      const valStr = c.value || '100f';
+      const cleanC = (c.name || `C${passiveCount}`).replace(/[^A-Za-z0-9_]/g, '') || `C${passiveCount}`;
+      const cName = cleanC.toUpperCase().startsWith('C') ? cleanC : `C${cleanC}`;
+      checkUniqueDesignator(cName);
+      const valStr = (c.value || '100f').trim().replace(/\s+/g, '') || '100f';
       const cModel = pickDefaultCapacitorModel(tech, c.pdkModel);
       lines.push(`${cName} ${aN} ${bN} ${valStr} ${cModel.pdkModelName}`);
+      for (const [term, n] of [
+        ['1', aN],
+        ['2', bN],
+      ] as const) {
+        if ((netPinCount.get(n) ?? 0) < 2) {
+          ercWarnings.push({
+            severity: 'warn',
+            message: `${cName}.${term} (${n}) appears floating (unconnected capacitor pin).`,
+          });
+        }
+      }
+      if (aN === bN && (netPinCount.get(aN) ?? 0) >= 2) {
+        ercWarnings.push({
+          severity: 'warn',
+          message: `${cName} both terminals are shorted onto the same net (${aN}).`,
+        });
+      }
     } else if (c.kind === 'vdc') {
       const pN = pinNet('POS');
       const nN = pinNet('NEG');
-      const vName = c.name.toUpperCase().startsWith('V') ? c.name : `V${c.name}`;
+      const cleanV = (c.name || 'V1').replace(/[^A-Za-z0-9_]/g, '') || 'V1';
+      const vName = cleanV.toUpperCase().startsWith('V') ? cleanV : `V${cleanV}`;
+      checkUniqueDesignator(vName);
       lines.push(`${vName} ${pN} ${nN} DC ${c.value || '1.8'}`);
+      if ((netPinCount.get(pN) ?? 0) < 2 || (netPinCount.get(nN) ?? 0) < 2) {
+        ercWarnings.push({
+          severity: 'warn',
+          message: `${vName} has an unconnected terminal.`,
+        });
+      }
     } else if (c.kind === 'vpulse') {
       const pN = pinNet('POS');
       const nN = pinNet('NEG');
-      const vName = c.name.toUpperCase().startsWith('V') ? c.name : `V${c.name}`;
+      const cleanV = (c.name || 'VP1').replace(/[^A-Za-z0-9_]/g, '') || 'VP1';
+      const vName = cleanV.toUpperCase().startsWith('V') ? cleanV : `V${cleanV}`;
+      checkUniqueDesignator(vName);
       lines.push(
         `${vName} ${pN} ${nN} PULSE(0 ${c.value || '1.8'} 0.2n 0.05n 0.05n 1n 2n)`
       );
+      if ((netPinCount.get(pN) ?? 0) < 2 || (netPinCount.get(nN) ?? 0) < 2) {
+        ercWarnings.push({
+          severity: 'warn',
+          message: `${vName} has an unconnected terminal.`,
+        });
+      }
     }
   }
 
@@ -848,7 +944,7 @@ interface SchematicTemplate {
   wires: SchematicWire[];
 }
 
-const SCHEMATIC_TEMPLATES: SchematicTemplate[] = [
+export const SCHEMATIC_TEMPLATES: SchematicTemplate[] = [
   {
     id: 'inv',
     label: 'CMOS Inverter',
@@ -1082,6 +1178,9 @@ interface SchematicEditorModalProps {
   tech: TechFile;
   extractedMosfets: ExtractedMosfet[];
   extractedPassives?: ExtractedPassive[];
+  extraction?: ExtractionResult;
+  layoutBoxes?: LayoutBox[];
+  layoutLabels?: LayoutLabel[];
   currentCellName: string;
   hasExistingLayout: boolean;
   onPushSchematicToLayout: (
@@ -1094,6 +1193,7 @@ interface SchematicEditorModalProps {
     suggestedCellName: string
   ) => void;
   onSetGoldenLvsNetlist: (spiceNetlist: string) => void;
+  onSyncGoldenLvsNetlistSilently?: (spiceNetlist: string) => void;
   onClose: () => void;
 }
 
@@ -1181,11 +1281,15 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   tech,
   extractedMosfets,
   extractedPassives = [],
+  extraction,
+  layoutBoxes = [],
+  layoutLabels = [],
   currentCellName,
   hasExistingLayout,
   onPushSchematicToLayout,
   onAppendSchematicDevices,
   onSetGoldenLvsNetlist,
+  onSyncGoldenLvsNetlistSilently,
   onClose,
 }) => {
   const hasAnyLayoutDevices = extractedMosfets.length > 0 || extractedPassives.length > 0;
@@ -1249,6 +1353,8 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     startWorld: { x: number; y: number };
     initialComps: SchematicComp[];
     initialWires: SchematicWire[];
+    originComps: SchematicComp[];
+    originWires: SchematicWire[];
     movingIds: string[];
   } | null>(null);
 
@@ -1264,25 +1370,69 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
 
   const [copiedSpice, setCopiedSpice] = useState<boolean>(false);
   const [showSyncPrompt, setShowSyncPrompt] = useState<boolean>(false);
+  const [pendingSheetConfirm, setPendingSheetConfirm] = useState<{
+    titleEn: string;
+    titleTr: string;
+    subtitle?: string;
+    bodyEn: string;
+    bodyTr: string;
+    confirmEn: string;
+    confirmTr: string;
+    onConfirm: () => void;
+    altLabelEn?: string;
+    altLabelTr?: string;
+    onAlt?: () => void;
+  } | null>(null);
   const [showLayoutSyncPrompt, setShowLayoutSyncPrompt] = useState<boolean>(() => {
     if (extractedMosfets.length === 0 && extractedPassives.length === 0) return false;
     const initComps: SchematicComp[] =
       persistedSchematicDraft?.comps ?? SCHEMATIC_TEMPLATES[0].comps;
+    const initWires: SchematicWire[] =
+      persistedSchematicDraft?.wires ?? SCHEMATIC_TEMPLATES[0].wires;
+    const initCell = persistedSchematicDraft?.cellName ?? SCHEMATIC_TEMPLATES[0].cellName;
+    // If Layout is ALREADY 100% LVS-equivalent to this schematic (e.g. user simply finished
+    // wiring a newly ECO-appended resistor on Layout!), never pop up a spurious sync prompt!
+    if (extraction) {
+      const initAnalysis = analyzeSchematic(initComps, initWires, initCell, tech);
+      const refM = parseSpiceReferenceNetlist(initAnalysis.spiceText, tech);
+      const refP = parseSpiceReferencePassives(initAnalysis.spiceText);
+      if (refM.length > 0 || refP.length > 0) {
+        const lvsCheck = runLvsVerification(
+          refM,
+          extraction,
+          lang,
+          12,
+          refP,
+          layoutBoxes,
+          layoutLabels
+        );
+        if (lvsCheck.status === 'pass') return false;
+      }
+    }
     const curSig = computeLayoutMosfetSignature(extractedMosfets, extractedPassives);
     const savedSig = persistedSchematicDraft?.lastSyncedLayoutSignature;
+    const diff = diffLayoutAgainstSchematic(extractedMosfets, initComps, extractedPassives);
     if (savedSig !== undefined) {
-      return savedSig !== curSig;
+      // Only prompt when devices actually changed (added/removed/resized) — not just wire edits!
+      return savedSig !== curSig && diff.hasDeviceDiff;
     }
-    return diffLayoutAgainstSchematic(extractedMosfets, initComps, extractedPassives)
-      .hasDeviceDiff;
+    return diff.hasDeviceDiff;
   });
   const svgRef = useRef<SVGSVGElement | null>(null);
   const lastSyncedSpiceRef = useRef<string | null>(null);
+  const propUndoArmedRef = useRef<boolean>(false);
 
   const analysis = useMemo(
     () => analyzeSchematic(comps, wires, cellName, tech),
     [comps, wires, cellName, tech]
   );
+
+  const liveLvs = useMemo(() => {
+    if (!extraction || analysis.deviceCount === 0) return null;
+    const refM = parseSpiceReferenceNetlist(analysis.spiceText, tech);
+    const refP = parseSpiceReferencePassives(analysis.spiceText);
+    return runLvsVerification(refM, extraction, lang, 12, refP, layoutBoxes, layoutLabels);
+  }, [extraction, analysis.spiceText, analysis.deviceCount, tech, lang, layoutBoxes, layoutLabels]);
 
   const layoutDiff = useMemo(
     () =>
@@ -1296,6 +1446,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   );
   const hasUnsyncedLayoutChanges =
     hasAnyLayoutDevices &&
+    liveLvs?.status !== 'pass' &&
     (layoutDiff.hasDeviceDiff ||
       (lastSyncedLayoutSig !== undefined && lastSyncedLayoutSig !== initialLayoutSignature));
 
@@ -1314,6 +1465,19 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     },
     [comps, wires]
   );
+
+  const pushPropUndoOnce = useCallback(() => {
+    if (propUndoArmedRef.current) return;
+    propUndoArmedRef.current = true;
+    setPast((p) => [
+      ...p.slice(-60),
+      {
+        comps: JSON.parse(JSON.stringify(comps)),
+        wires: JSON.parse(JSON.stringify(wires)),
+      },
+    ]);
+    setFuture([]);
+  }, [comps, wires]);
 
   const handleUndo = useCallback(() => {
     if (past.length === 0) return;
@@ -1394,32 +1558,46 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     });
   }, []);
 
-  // Non-destructive Layout -> Schematic ECO Sync (updates finger multipliers in-place + appends only genuinely new devices!)
+  // Non-destructive Layout -> Schematic ECO Sync:
+  // Updates finger multipliers in-place, removes deleted layout devices, appends only genuinely new devices,
+  // AND automatically keeps the Golden LVS Reference synchronized!
   const handleAppendFromLayout = useCallback(() => {
     if (
       layoutDiff.addedDevices.length === 0 &&
       layoutDiff.addedPassives.length === 0 &&
-      layoutDiff.multUpdates.length === 0
+      layoutDiff.multUpdates.length === 0 &&
+      layoutDiff.removedCompIds.length === 0
     ) {
       setShowLayoutSyncPrompt(false);
       setLastSyncedLayoutSig(initialLayoutSignature);
       return;
     }
     const multMap = new Map(layoutDiff.multUpdates.map((u) => [u.compId, u.newMult]));
-    const updatedComps =
+    let workComps =
       multMap.size > 0
         ? comps.map((c) => (multMap.has(c.id) ? { ...c, mult: multMap.get(c.id)! } : c))
         : comps;
+    let workWires = wires;
+
+    if (layoutDiff.removedCompIds.length > 0) {
+      const pruned = removeDeletedDevicesFromSchematic(
+        workComps,
+        workWires,
+        layoutDiff.removedCompIds
+      );
+      workComps = pruned.comps;
+      workWires = pruned.wires;
+    }
 
     const eco =
       layoutDiff.addedDevices.length > 0 || layoutDiff.addedPassives.length > 0
         ? appendLayoutMosfetsToSchematic(
-            updatedComps,
-            wires,
+            workComps,
+            workWires,
             layoutDiff.addedDevices,
             layoutDiff.addedPassives
           )
-        : { snapshot: { comps: updatedComps, wires }, addedMosIds: Array.from(multMap.keys()) };
+        : { snapshot: { comps: workComps, wires: workWires }, addedMosIds: Array.from(multMap.keys()) };
 
     const nextCellName = comps.length === 0 ? currentCellName || cellName : cellName;
     if (nextCellName !== cellName) setCellName(nextCellName);
@@ -1428,12 +1606,14 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     setSelectedWireId(null);
     setShowLayoutSyncPrompt(false);
     setLastSyncedLayoutSig(initialLayoutSignature);
-    lastSyncedSpiceRef.current = analyzeSchematic(
+    const nextSpice = analyzeSchematic(
       eco.snapshot.comps,
       eco.snapshot.wires,
       nextCellName,
       tech
     ).spiceText;
+    lastSyncedSpiceRef.current = nextSpice;
+    onSyncGoldenLvsNetlistSilently?.(nextSpice);
     const parts: string[] = [];
     if (layoutDiff.multUpdates.length > 0) {
       parts.push(
@@ -1449,10 +1629,13 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     }
     if (layoutDiff.addedResCount > 0) parts.push(`+${layoutDiff.addedResCount} R`);
     if (layoutDiff.addedCapCount > 0) parts.push(`+${layoutDiff.addedCapCount} C`);
+    if (layoutDiff.removedCompIds.length > 0) {
+      parts.push(`-${layoutDiff.removedCompIds.length} ${lang === 'en' ? 'removed' : 'silindi'}`);
+    }
     setTidyNotice(
       lang === 'en'
-        ? `Synced from Layout: ${parts.join(' · ')} — existing schematic preserved!`
-        : `Layout’tan senkronlandı: ${parts.join(' · ')} — mevcut şema korundu!`
+        ? `Synced from Layout: ${parts.join(' · ')} — existing schematic & LVS synced!`
+        : `Layout’tan senkronlandı: ${parts.join(' · ')} — şema ve LVS güncellendi!`
     );
     window.setTimeout(() => setTidyNotice(null), 5000);
     window.setTimeout(() => fitViewFor(eco.snapshot.comps), 25);
@@ -1467,9 +1650,10 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     tech,
     lang,
     fitViewFor,
+    onSyncGoldenLvsNetlistSilently,
   ]);
 
-  // Full Layout -> Schematic Rebuild (replaces sheet with topology-aware folded schematic!)
+  // Full Layout -> Schematic Rebuild (replaces sheet with topology-aware folded schematic + syncs LVS!)
   const handleRebuildFromLayout = useCallback(() => {
     if (!hasAnyLayoutDevices) {
       setShowLayoutSyncPrompt(false);
@@ -1483,18 +1667,20 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     setSelectedWireId(null);
     setShowLayoutSyncPrompt(false);
     setLastSyncedLayoutSig(initialLayoutSignature);
-    lastSyncedSpiceRef.current = analyzeSchematic(
+    const nextSpice = analyzeSchematic(
       imp.comps,
       imp.wires,
       nextCellName,
       tech
     ).spiceText;
+    lastSyncedSpiceRef.current = nextSpice;
+    onSyncGoldenLvsNetlistSilently?.(nextSpice);
     const mosCount = imp.comps.filter((c) => c.kind === 'pmos' || c.kind === 'nmos').length;
     const pasCount = imp.comps.filter((c) => c.kind === 'res' || c.kind === 'cap').length;
     setTidyNotice(
       lang === 'en'
-        ? `Rebuilt schematic from Layout: ${mosCount} MOS${pasCount > 0 ? ` + ${pasCount} R/C` : ''}!`
-        : `Şema Layout’tan sıfırdan kuruldu: ${mosCount} MOS${pasCount > 0 ? ` + ${pasCount} R/C` : ''}!`
+        ? `Rebuilt schematic from Layout: ${mosCount} MOS${pasCount > 0 ? ` + ${pasCount} R/C` : ''} — LVS synced!`
+        : `Şema Layout’tan sıfırdan kuruldu: ${mosCount} MOS${pasCount > 0 ? ` + ${pasCount} R/C` : ''} — LVS senkron!`
     );
     window.setTimeout(() => setTidyNotice(null), 5000);
     window.setTimeout(() => fitViewFor(imp.comps), 25);
@@ -1508,6 +1694,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     tech,
     lang,
     fitViewFor,
+    onSyncGoldenLvsNetlistSilently,
   ]);
 
   const handleDismissLayoutSyncPrompt = useCallback(() => {
@@ -1559,26 +1746,47 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     setSelectedWireId(null);
   };
 
+  const allocateUniqueCompName = useCallback(
+    (kind: CompKind, existingList: SchematicComp[]): string => {
+      if (kind === 'vdd') return 'VDD';
+      if (kind === 'gnd') return 'GND';
+      const used = new Set(existingList.map((c) => c.name.trim().toUpperCase()));
+      if (kind === 'port_in') {
+        if (!used.has('IN')) return 'IN';
+        let n = 2;
+        while (used.has(`IN${n}`)) n++;
+        return `IN${n}`;
+      }
+      if (kind === 'port_out') {
+        if (!used.has('OUT')) return 'OUT';
+        let n = 2;
+        while (used.has(`OUT${n}`)) n++;
+        return `OUT${n}`;
+      }
+      const prefixByKind: Record<string, string> = {
+        pmos: 'MP',
+        nmos: 'MN',
+        res: 'R',
+        cap: 'C',
+        vdc: 'V',
+        vpulse: 'VP',
+        net_label: 'NET',
+      };
+      const pfx = prefixByKind[kind] || 'X';
+      let n = 1;
+      while (used.has(`${pfx}${n}`)) n++;
+      return `${pfx}${n}`;
+    },
+    []
+  );
+
   const makeNewComp = useCallback(
     (kind: CompKind, x: number, y: number, rot90: 0 | 1 | 2 | 3, flipX: boolean): SchematicComp => {
-      const count = comps.filter((c) => c.kind === kind).length + 1;
-      const prefixMap: Record<CompKind, string> = {
-        pmos: `MP${count}`,
-        nmos: `MN${count}`,
-        res: `R${count}`,
-        cap: `C${count}`,
-        vdc: `V${count}`,
-        vpulse: `VP${count}`,
-        vdd: 'VDD',
-        gnd: 'GND',
-        port_in: count === 1 ? 'IN' : `IN${count}`,
-        port_out: count === 1 ? 'OUT' : `OUT${count}`,
-        net_label: `NET${count}`,
-      };
+      const assignedName = allocateUniqueCompName(kind, comps);
       return {
         id: `c_${Date.now().toString(36)}_${Math.floor(Math.random() * 9999)}`,
         kind,
-        name: prefixMap[kind],
+        name: assignedName,
         x,
         y,
         rot90,
@@ -1600,7 +1808,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
         ...(kind === 'vdc' || kind === 'vpulse' ? { value: String(tech.defaultVdd ?? 1.8) } : {}),
       };
     },
-    [comps, tech]
+    [comps, tech, allocateUniqueCompName]
   );
 
   const handleDeleteSelected = useCallback(() => {
@@ -1627,13 +1835,25 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     }
     if (selectedCompIds.length === 0) return;
     const s = new Set(selectedCompIds);
-    commitChange(
-      comps.map((c) =>
-        s.has(c.id) ? { ...c, rot90: ((c.rot90 + 1) % 4) as 0 | 1 | 2 | 3 } : c
-      ),
-      wires
+    const nextComps = comps.map((c) =>
+      s.has(c.id) ? { ...c, rot90: ((c.rot90 + 1) % 4) as 0 | 1 | 2 | 3 } : c
     );
-  }, [tool, selectedCompIds, comps, wires, commitChange]);
+    if (dragState) {
+      setComps(nextComps);
+      setDragState((prev) =>
+        prev
+          ? {
+              ...prev,
+              startWorld: cursorWorld,
+              initialComps: JSON.parse(JSON.stringify(nextComps)),
+              initialWires: JSON.parse(JSON.stringify(wires)),
+            }
+          : null
+      );
+    } else {
+      commitChange(nextComps, wires);
+    }
+  }, [tool, selectedCompIds, comps, wires, dragState, cursorWorld, commitChange]);
 
   const handleFlipSelected = useCallback(() => {
     if (tool === 'place') {
@@ -1642,116 +1862,131 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     }
     if (selectedCompIds.length === 0) return;
     const s = new Set(selectedCompIds);
-    commitChange(
-      comps.map((c) => (s.has(c.id) ? { ...c, flipX: !c.flipX } : c)),
-      wires
-    );
-  }, [tool, selectedCompIds, comps, wires, commitChange]);
+    const nextComps = comps.map((c) => (s.has(c.id) ? { ...c, flipX: !c.flipX } : c));
+    if (dragState) {
+      setComps(nextComps);
+      setDragState((prev) =>
+        prev
+          ? {
+              ...prev,
+              startWorld: cursorWorld,
+              initialComps: JSON.parse(JSON.stringify(nextComps)),
+              initialWires: JSON.parse(JSON.stringify(wires)),
+            }
+          : null
+      );
+    } else {
+      commitChange(nextComps, wires);
+    }
+  }, [tool, selectedCompIds, comps, wires, dragState, cursorWorld, commitChange]);
 
   const handleDuplicateSelected = useCallback(() => {
     if (selectedCompIds.length === 0) return;
     const s = new Set(selectedCompIds);
-    const clones = comps
+    const working: SchematicComp[] = [...comps];
+    const clones: SchematicComp[] = [];
+    comps
       .filter((c) => s.has(c.id))
-      .map((c, idx) => ({
-        ...c,
-        id: `c_${Date.now().toString(36)}_${idx}`,
-        name: c.kind === 'vdd' || c.kind === 'gnd' ? c.name : `${c.name}_2`,
-        x: c.x + 80,
-        y: c.y,
-      }));
-    commitChange([...comps, ...clones], wires);
+      .forEach((c, idx) => {
+        const nextName =
+          c.kind === 'vdd' || c.kind === 'gnd'
+            ? c.name
+            : allocateUniqueCompName(c.kind, working);
+        const clone: SchematicComp = {
+          ...c,
+          id: `c_${Date.now().toString(36)}_${idx}_${Math.floor(Math.random() * 999)}`,
+          name: nextName,
+          x: c.x + 80,
+          y: c.y,
+        };
+        working.push(clone);
+        clones.push(clone);
+      });
+    commitChange(working, wires);
     setSelectedCompIds(clones.map((c) => c.id));
-  }, [selectedCompIds, comps, wires, commitChange]);
+  }, [selectedCompIds, comps, wires, commitChange, allocateUniqueCompName]);
 
-  // Keyboard shortcuts inside Full-Screen Schematic Composer!
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        document.activeElement &&
-        ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)
-      ) {
-        return;
-      }
-      const mod = e.ctrlKey || e.metaKey;
-      const k = e.key.toLowerCase();
+  // Keyboard shortcuts inside Full-Screen Schematic Composer (ref-backed, mounted once -> zero listener churn!)
+  const schKeyDownRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  schKeyDownRef.current = (e: KeyboardEvent) => {
+    if (
+      document.activeElement &&
+      ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)
+    ) {
+      return;
+    }
+    const mod = e.ctrlKey || e.metaKey;
+    const k = e.key.toLowerCase();
 
-      if (mod && k === 'z') {
-        e.preventDefault();
-        if (e.shiftKey) handleRedo();
-        else handleUndo();
-        return;
-      }
-      if (mod && k === 'y') {
-        e.preventDefault();
-        handleRedo();
-        return;
-      }
-      if (mod && k === 'd') {
-        e.preventDefault();
-        handleDuplicateSelected();
-        return;
-      }
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        if (wireDraftPts.length > 0) setWireDraftPts([]);
-        else if (tool === 'place') {
-          setTool('select');
-          setPlacingKind(null);
-        } else {
-          setSelectedCompIds([]);
-          setSelectedWireId(null);
-        }
-        return;
-      }
-      if (e.key === 'Delete' || e.key === 'Backspace') {
-        e.preventDefault();
-        handleDeleteSelected();
-        return;
-      }
-      if (mod) return;
-      if (k === 'w') {
-        e.preventDefault();
-        setTool('wire');
-        setPlacingKind(null);
-      } else if (k === 'v') {
-        e.preventDefault();
+    if (mod && k === 'z') {
+      e.preventDefault();
+      if (e.shiftKey) handleRedo();
+      else handleUndo();
+      return;
+    }
+    if (mod && k === 'y') {
+      e.preventDefault();
+      handleRedo();
+      return;
+    }
+    if (mod && k === 'd') {
+      e.preventDefault();
+      handleDuplicateSelected();
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (wireDraftPts.length > 0) setWireDraftPts([]);
+      else if (tool === 'place') {
         setTool('select');
         setPlacingKind(null);
-        setWireDraftPts([]);
-      } else if (k === 'r') {
-        e.preventDefault();
-        handleRotateSelected();
-      } else if (k === 'h') {
-        e.preventDefault();
-        handleFlipSelected();
-      } else if (k === 'f') {
-        e.preventDefault();
-        fitView();
-      } else if (k === ' ' && tool === 'wire') {
-        e.preventDefault();
-        setWireBend((b) => (b === 'hv' ? 'vh' : 'hv'));
-      } else if (k === 'p') {
-        e.preventDefault();
-        startPlaceComponent('pmos');
-      } else if (k === 'n') {
-        e.preventDefault();
-        startPlaceComponent('nmos');
+      } else {
+        setSelectedCompIds([]);
+        setSelectedWireId(null);
       }
-    };
+      return;
+    }
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      e.preventDefault();
+      handleDeleteSelected();
+      return;
+    }
+    if (mod) return;
+    if (k === 'w') {
+      e.preventDefault();
+      setTool('wire');
+      setPlacingKind(null);
+    } else if (k === 'v') {
+      e.preventDefault();
+      setTool('select');
+      setPlacingKind(null);
+      setWireDraftPts([]);
+    } else if (k === 'r') {
+      e.preventDefault();
+      handleRotateSelected();
+    } else if (k === 'h') {
+      e.preventDefault();
+      handleFlipSelected();
+    } else if (k === 'f') {
+      e.preventDefault();
+      fitView();
+    } else if (k === ' ' && tool === 'wire') {
+      e.preventDefault();
+      setWireBend((b) => (b === 'hv' ? 'vh' : 'hv'));
+    } else if (k === 'p') {
+      e.preventDefault();
+      startPlaceComponent('pmos');
+    } else if (k === 'n') {
+      e.preventDefault();
+      startPlaceComponent('nmos');
+    }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => schKeyDownRef.current(e);
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    tool,
-    wireDraftPts.length,
-    handleUndo,
-    handleRedo,
-    handleDeleteSelected,
-    handleRotateSelected,
-    handleFlipSelected,
-    handleDuplicateSelected,
-    fitView,
-  ]);
+  }, []);
 
   const screenToWorld = (clientX: number, clientY: number): { x: number; y: number } => {
     const svg = svgRef.current;
@@ -1860,6 +2095,11 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     const pt = screenToWorld(e.clientX, e.clientY);
     setCursorWorld(pt);
 
+    if ((e.buttons & 1) === 0 && (dragState || wireDragState)) {
+      handleCanvasMouseUp();
+      return;
+    }
+
     if (dragState) {
       const dx = pt.x - dragState.startWorld.x;
       const dy = pt.y - dragState.startWorld.y;
@@ -1917,16 +2157,19 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
       return;
     }
     if (dragState) {
-      const changed = dragState.initialComps.some((ic, i) => {
+      const changed = dragState.originComps.some((ic, i) => {
         const cur = comps[i];
-        return cur && (cur.x !== ic.x || cur.y !== ic.y);
+        return (
+          cur &&
+          (cur.x !== ic.x || cur.y !== ic.y || cur.rot90 !== ic.rot90 || cur.flipX !== ic.flipX)
+        );
       });
       if (changed) {
         setPast((p) => [
           ...p.slice(-60),
           {
-            comps: dragState.initialComps,
-            wires: dragState.initialWires,
+            comps: dragState.originComps,
+            wires: dragState.originWires,
           },
         ]);
         setFuture([]);
@@ -1951,7 +2194,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     setZoom(nextZ);
   };
 
-  const handleLoadTemplate = (tpl: SchematicTemplate) => {
+  const applyLoadTemplate = (tpl: SchematicTemplate) => {
     const nextComps: SchematicComp[] = JSON.parse(JSON.stringify(tpl.comps));
     commitChange(nextComps, JSON.parse(JSON.stringify(tpl.wires)));
     setCellName(tpl.cellName);
@@ -1960,6 +2203,85 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     setWireDraftPts([]);
     setHighlightedNet(null);
     fitViewFor(nextComps);
+  };
+
+  const handleLoadTemplate = (tpl: SchematicTemplate) => {
+    if (comps.length === 0 && wires.length === 0) {
+      applyLoadTemplate(tpl);
+      return;
+    }
+    setPendingSheetConfirm({
+      titleEn: 'Replace Current Schematic with Template?',
+      titleTr: 'Mevcut Şema Hazır Şablonla Değiştirilsin mi?',
+      subtitle: tpl.label,
+      bodyEn: `Your current schematic "${cellName}" (${analysis.mosCount} MOS, ${analysis.passiveCount} R/C, ${wires.length} wires) will be replaced by "${tpl.label}". (You can still undo with Ctrl+Z.)`,
+      bodyTr: `Mevcut "${cellName}" şemanız (${analysis.mosCount} MOS, ${analysis.passiveCount} R/C, ${wires.length} kablo) "${tpl.label}" şablonuyla değiştirilecek. (İsterseniz Ctrl+Z ile geri alabilirsiniz.)`,
+      confirmEn: 'Yes, Load Template',
+      confirmTr: 'Evet, Şablonu Yükle',
+      onConfirm: () => applyLoadTemplate(tpl),
+    });
+  };
+
+  const handleRequestBlankSheet = () => {
+    const clearNow = () => {
+      commitChange([], []);
+      setCellName('CUSTOM_SCH');
+      setSelectedCompIds([]);
+      setSelectedWireId(null);
+      setWireDraftPts([]);
+      setHighlightedNet(null);
+    };
+    if (comps.length === 0 && wires.length === 0) {
+      clearNow();
+      return;
+    }
+    setPendingSheetConfirm({
+      titleEn: 'Clear Entire Schematic Sheet?',
+      titleTr: 'Tüm Şema Sayfası Temizlensin mi?',
+      subtitle: cellName,
+      bodyEn: `All ${comps.length} symbol(s) and ${wires.length} wire(s) on "${cellName}" will be removed to start a blank schematic. (You can still undo with Ctrl+Z.)`,
+      bodyTr: `"${cellName}" üzerindeki ${comps.length} sembol ve ${wires.length} kablo temizlenip boş şema açılacak. (Ctrl+Z ile geri alabilirsiniz.)`,
+      confirmEn: 'Yes, Clear Sheet',
+      confirmTr: 'Evet, Sayfayı Temizle',
+      onConfirm: clearNow,
+    });
+  };
+
+  const handleRequestFullLayoutPush = (autoRoute: boolean) => {
+    const runReplace = () => {
+      lastSyncedSpiceRef.current = analysis.spiceText;
+      setShowSyncPrompt(false);
+      onPushSchematicToLayout(analysis.spiceText, autoRoute, cellName);
+      onClose();
+    };
+    if (!hasExistingLayout) {
+      runReplace();
+      return;
+    }
+    setPendingSheetConfirm({
+      titleEn: autoRoute
+        ? 'Replace Existing Layout & Auto-Route?'
+        : 'Replace Existing Layout with Unrouted Devices?',
+      titleTr: autoRoute
+        ? 'Mevcut Layout Silinip Sıfırdan Kurulsun mu?'
+        : 'Mevcut Layout Silinip Kablosuz Elemanlar Konsun mu?',
+      subtitle: `${cellName} (${analysis.mosCount} MOS${analysis.passiveCount > 0 ? ` + ${analysis.passiveCount} R/C` : ''})`,
+      bodyEn:
+        'Your current Layout shapes and manual routing on the canvas will be completely replaced by a newly generated layout. To keep your existing routing, choose Sync ECO instead.',
+      bodyTr:
+        'Tuvaldeki mevcut Layout çiziminiz ve elle yaptığınız bağlantılar tamamen silinip sıfırdan kurulacak. Mevcut bağlantılarınızı korumak için ECO Senkron seçeneğini kullanabilirsiniz.',
+      confirmEn: autoRoute ? 'Yes, Replace & Auto-Route' : 'Yes, Replace Layout',
+      confirmTr: autoRoute ? 'Evet, Sıfırdan Kur & Bağla' : 'Evet, Mevcut Layout’u Değiştir',
+      onConfirm: runReplace,
+      altLabelEn: 'Sync Changes Instead (ECO — Keep Existing Routing ✓)',
+      altLabelTr: 'Bunun Yerine ECO Senkronla (Mevcut Routing Korunur ✓)',
+      onAlt: () => {
+        lastSyncedSpiceRef.current = analysis.spiceText;
+        setShowSyncPrompt(false);
+        onAppendSchematicDevices(analysis.spiceText, cellName);
+        onClose();
+      },
+    });
   };
 
   const handleExportSvg = () => {
@@ -2004,10 +2326,14 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
         : [c.id];
       setSelectedCompIds(nextSel);
       setSelectedWireId(null);
+      const snapComps: SchematicComp[] = JSON.parse(JSON.stringify(comps));
+      const snapWires: SchematicWire[] = JSON.parse(JSON.stringify(wires));
       setDragState({
         startWorld: pt,
-        initialComps: JSON.parse(JSON.stringify(comps)),
-        initialWires: JSON.parse(JSON.stringify(wires)),
+        initialComps: snapComps,
+        initialWires: snapWires,
+        originComps: snapComps,
+        originWires: snapWires,
         movingIds: nextSel,
       });
     };
@@ -2347,23 +2673,23 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 bg-slate-950 flex flex-col text-xs text-slate-200 select-none">
       {/* ==================== TOP INDUSTRIAL SCHEMATIC TOOLBAR ==================== */}
-      <header className="h-12 px-4 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center shadow shrink-0">
+      <header className="h-12 px-2.5 xl:px-4 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
+        <div className="flex items-center gap-2 min-w-0 shrink">
+          <div className="w-7 h-7 xl:w-8 xl:h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center shadow shrink-0">
             <Waypoints className="w-4 h-4 text-white" />
           </div>
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="font-bold text-sm text-white whitespace-nowrap">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="hidden 2xl:inline font-bold text-sm text-white whitespace-nowrap">
               {lang === 'en' ? 'Schematic Composer' : 'Şema Editörü (Composer)'}
             </span>
             <input
               type="text"
               value={cellName}
               onChange={(e) => setCellName(e.target.value.toUpperCase())}
-              className="bg-slate-950 border border-slate-700 rounded-md px-2 py-1 font-mono text-xs font-bold text-emerald-300 w-36 focus:outline-none focus:border-emerald-400"
+              className="bg-slate-950 border border-slate-700 rounded-md px-2 py-1 font-mono text-xs font-bold text-emerald-300 w-24 xl:w-32 2xl:w-36 focus:outline-none focus:border-emerald-400"
               title={lang === 'en' ? 'Schematic Cell Name' : 'Şema Hücre Adı'}
             />
-            <span className="hidden xl:inline text-[10.5px] font-mono text-slate-400 bg-slate-950 px-2 py-0.5 rounded border border-slate-800 whitespace-nowrap truncate max-w-[200px]">
+            <span className="hidden 2xl:inline text-[10.5px] font-mono text-slate-400 bg-slate-950 px-2 py-0.5 rounded border border-slate-800 whitespace-nowrap truncate max-w-[180px]">
               {tech.name} (1λ={tech.lambdaUm}µm)
             </span>
           </div>
@@ -2510,6 +2836,33 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
 
         {/* Right Exports & Close */}
         <div className="flex items-center gap-1.5">
+          {liveLvs && liveLvs.status !== 'empty' && (
+            <div
+              className={`px-2 py-1 rounded-lg border font-mono text-[10.5px] font-bold flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                liveLvs.status === 'pass'
+                  ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300'
+                  : 'bg-rose-500/15 border-rose-500/45 text-rose-300'
+              }`}
+              title={
+                liveLvs.status === 'pass'
+                  ? lang === 'en'
+                    ? 'Current schematic matches physical Layout (LVS Clean)'
+                    : 'Mevcut şema fiziksel Layout ile birebir eşleşiyor (LVS Temiz)'
+                  : lang === 'en'
+                  ? `Schematic vs Layout: ${liveLvs.issues.length} LVS difference(s)`
+                  : `Şema vs Layout: ${liveLvs.issues.length} LVS farkı`
+              }
+            >
+              <GitCompare className="w-3 h-3 shrink-0" />
+              <span>
+                {liveLvs.status === 'pass'
+                  ? lang === 'en'
+                    ? 'LVS ✓'
+                    : 'LVS ✓'
+                  : `LVS: ${liveLvs.issues.length}`}
+              </span>
+            </div>
+          )}
           {hasAnyLayoutDevices && (
             <button
               onClick={() => setShowLayoutSyncPrompt(true)}
@@ -2521,15 +2874,20 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
               }`}
               title={
                 lang === 'en'
-                  ? 'Import or ECO-append newly added MOSFETs, Resistors & Capacitors from Layout into Schematic'
-                  : 'Layout’a eklenen yeni MOSFET, Direnç ve Kapasitörleri Şematiğe aktar'
+                  ? 'Import or ECO-sync MOSFETs, Resistors & Capacitors from Layout into Schematic'
+                  : 'Layout’taki MOSFET, Direnç ve Kapasitör değişikliklerini Şematiğe aktar'
               }
             >
               <Sparkles className="w-3.5 h-3.5 text-teal-300 shrink-0" />
               <span>{lang === 'en' ? 'From Layout' : 'Layout’tan Al'}</span>
-              {layoutDiff.totalAddedSymbolCount > 0 ? (
+              {layoutDiff.totalAddedSymbolCount > 0 || layoutDiff.removedCompIds.length > 0 ? (
                 <span className="px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 text-[10px] font-extrabold font-mono leading-tight">
-                  +{layoutDiff.totalAddedSymbolCount}
+                  {[
+                    layoutDiff.totalAddedSymbolCount > 0 ? `+${layoutDiff.totalAddedSymbolCount}` : '',
+                    layoutDiff.removedCompIds.length > 0 ? `-${layoutDiff.removedCompIds.length}` : '',
+                  ]
+                    .filter(Boolean)
+                    .join('/')}
                 </span>
               ) : hasUnsyncedLayoutChanges ? (
                 <span className="w-2 h-2 rounded-full bg-amber-300 animate-pulse" />
@@ -2538,7 +2896,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
           )}
           <button
             onClick={handleExportSvg}
-            className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-semibold flex items-center gap-1"
+            className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-semibold flex items-center gap-1 shrink-0"
             title={
               lang === 'en'
                 ? 'Export print-ready Black-on-White IEEE Vector SVG (auto-cropped)'
@@ -2546,18 +2904,19 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             }
           >
             <Download className="w-3.5 h-3.5" />
-            <span>SVG</span>
+            <span className="hidden xl:inline">SVG</span>
           </button>
           <button
             onClick={handleExportCir}
-            className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-emerald-300 font-semibold flex items-center gap-1"
+            className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-emerald-300 font-semibold flex items-center gap-1 shrink-0"
+            title={lang === 'en' ? 'Download SPICE .cir netlist' : 'SPICE .cir netlist indir'}
           >
             <Download className="w-3.5 h-3.5" />
-            <span>.cir</span>
+            <span className="hidden xl:inline">.cir</span>
           </button>
           <button
             onClick={handleRequestSwitchToLayout}
-            className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow transition relative"
+            className="px-2.5 xl:px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow transition relative"
             title={
               lang === 'en'
                 ? 'Close Schematic Composer and switch back to Layout View'
@@ -2565,8 +2924,11 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             }
           >
             <Layers className="w-3.5 h-3.5 shrink-0" />
-            <span>
+            <span className="hidden xl:inline">
               {lang === 'en' ? 'Switch to Layout View' : 'Layout Görünümüne Dön'}
+            </span>
+            <span className="xl:hidden">
+              {lang === 'en' ? 'Layout' : 'Layout'}
             </span>
             {hasUnsyncedChanges && (
               <span
@@ -2724,12 +3086,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                 </button>
               )}
               <button
-                onClick={() => {
-                  commitChange([], []);
-                  setCellName('CUSTOM_SCH');
-                  setSelectedCompIds([]);
-                  setSelectedWireId(null);
-                }}
+                onClick={handleRequestBlankSheet}
                 className="w-full px-2.5 py-1.5 rounded-lg text-left text-[11px] bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-400"
               >
                 {lang === 'en' ? 'Blank Schematic Sheet' : 'Boş Şema Sayfası'}
@@ -3126,13 +3483,17 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                     <input
                       type="text"
                       value={selectedComp.name}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        pushPropUndoOnce();
                         setComps((prev) =>
                           prev.map((c) =>
                             c.id === selectedComp.id ? { ...c, name: e.target.value } : c
                           )
-                        )
-                      }
+                        );
+                      }}
+                      onBlur={() => {
+                        propUndoArmedRef.current = false;
+                      }}
                       className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-white"
                     />
                   </label>
@@ -3142,13 +3503,17 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                       <input
                         type="text"
                         value={selectedComp.bulkNet ?? (selectedComp.kind === 'pmos' ? 'VDD' : 'GND')}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          pushPropUndoOnce();
                           setComps((prev) =>
                             prev.map((c) =>
                               c.id === selectedComp.id ? { ...c, bulkNet: e.target.value } : c
                             )
-                          )
-                        }
+                          );
+                        }}
+                        onBlur={() => {
+                          propUndoArmedRef.current = false;
+                        }}
                         className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-amber-300"
                       />
                     </label>
@@ -3162,13 +3527,17 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                       <input
                         type="text"
                         value={selectedComp.value ?? ''}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          pushPropUndoOnce();
                           setComps((prev) =>
                             prev.map((c) =>
                               c.id === selectedComp.id ? { ...c, value: e.target.value } : c
                             )
-                          )
-                        }
+                          );
+                        }}
+                        onBlur={() => {
+                          propUndoArmedRef.current = false;
+                        }}
                         className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-sky-300"
                       />
                     </label>
@@ -3194,10 +3563,11 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                         <select
                           value={activeModel.pdkModelName}
                           onChange={(e) =>
-                            setComps((prev) =>
-                              prev.map((c) =>
+                            commitChange(
+                              comps.map((c) =>
                                 c.id === selectedComp.id ? { ...c, pdkModel: e.target.value } : c
-                              )
+                              ),
+                              wires
                             )
                           }
                           className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-[10.5px] font-mono text-white"
@@ -3248,10 +3618,11 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                         <select
                           value={activeModel.pdkModelName}
                           onChange={(e) =>
-                            setComps((prev) =>
-                              prev.map((c) =>
+                            commitChange(
+                              comps.map((c) =>
                                 c.id === selectedComp.id ? { ...c, pdkModel: e.target.value } : c
-                              )
+                              ),
+                              wires
                             )
                           }
                           className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-[10.5px] font-mono text-white"
@@ -3309,15 +3680,19 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                         min={2}
                         max={80}
                         value={selectedComp.wLambda ?? 6}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          pushPropUndoOnce();
                           setComps((prev) =>
                             prev.map((c) =>
                               c.id === selectedComp.id
                                 ? { ...c, wLambda: Math.max(2, Number(e.target.value) || 2) }
                                 : c
                             )
-                          )
-                        }
+                          );
+                        }}
+                        onBlur={() => {
+                          propUndoArmedRef.current = false;
+                        }}
                         className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-white"
                       />
                     </label>
@@ -3330,15 +3705,19 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                         min={2}
                         max={24}
                         value={selectedComp.lLambda ?? 2}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          pushPropUndoOnce();
                           setComps((prev) =>
                             prev.map((c) =>
                               c.id === selectedComp.id
                                 ? { ...c, lLambda: Math.max(2, Number(e.target.value) || 2) }
                                 : c
                             )
-                          )
-                        }
+                          );
+                        }}
+                        onBlur={() => {
+                          propUndoArmedRef.current = false;
+                        }}
                         className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-white"
                       />
                     </label>
@@ -3349,15 +3728,19 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                         min={1}
                         max={16}
                         value={selectedComp.mult ?? 1}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          pushPropUndoOnce();
                           setComps((prev) =>
                             prev.map((c) =>
                               c.id === selectedComp.id
                                 ? { ...c, mult: Math.max(1, Number(e.target.value) || 1) }
                                 : c
                             )
-                          )
-                        }
+                          );
+                        }}
+                        onBlur={() => {
+                          propUndoArmedRef.current = false;
+                        }}
                         className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 font-mono text-white"
                       />
                     </label>
@@ -3380,10 +3763,14 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                 </div>
               </div>
             ) : (
-              <div className="grid grid-cols-3 gap-1.5 font-mono text-[10.5px]">
+              <div className="grid grid-cols-4 gap-1.5 font-mono text-[10.5px]">
                 <div className="bg-slate-900 p-2 rounded border border-slate-800">
-                  <div className="text-slate-400 text-[9.5px]">MOSFETs</div>
+                  <div className="text-slate-400 text-[9.5px]">MOS</div>
                   <div className="text-emerald-300 font-bold text-sm">{analysis.mosCount}</div>
+                </div>
+                <div className="bg-slate-900 p-2 rounded border border-slate-800">
+                  <div className="text-slate-400 text-[9.5px]">R/C</div>
+                  <div className="text-pink-300 font-bold text-sm">{analysis.passiveCount}</div>
                 </div>
                 <div className="bg-slate-900 p-2 rounded border border-slate-800">
                   <div className="text-slate-400 text-[9.5px]">NETS</div>
@@ -3493,25 +3880,21 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                 className="w-full py-2.5 px-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-40 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-lg shadow-emerald-950/60"
                 title={
                   lang === 'en'
-                    ? 'Non-destructive ECO: keeps 100% of your existing layout & routing, appends only newly added devices!'
-                    : 'Mevcut layout ve routing’e dokunmadan sadece yeni eklenen elemanları ekler!'
+                    ? 'Non-destructive ECO: keeps your existing layout & routing, adds new devices, removes deleted devices, and updates resized passives!'
+                    : 'Mevcut layout ve routing’i koruyarak yeni eleman ekler, silinenleri çıkarır ve değişen R/C değerlerini günceller!'
                 }
               >
                 <Plus className="w-4 h-4" />
                 <span>
                   {lang === 'en'
-                    ? 'Add New Devices (Keep Existing Routing)'
-                    : 'Yeni Elemanları Ekle (Routing Korunur)'}
+                    ? 'Sync Changes to Layout (ECO — Keep Routing)'
+                    : 'Değişiklikleri Layout’a Senkronla (ECO)'}
                 </span>
               </button>
             )}
             <button
               disabled={analysis.deviceCount === 0}
-              onClick={() => {
-                lastSyncedSpiceRef.current = analysis.spiceText;
-                onPushSchematicToLayout(analysis.spiceText, true, cellName);
-                onClose();
-              }}
+              onClick={() => handleRequestFullLayoutPush(true)}
               className={`w-full py-2 px-3 rounded-xl disabled:opacity-40 font-bold text-[11px] flex items-center justify-center gap-1.5 transition ${
                 hasExistingLayout
                   ? 'bg-slate-800 hover:bg-slate-700 border border-emerald-500/40 text-emerald-200'
@@ -3532,15 +3915,16 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             <div className="grid grid-cols-2 gap-1.5">
               <button
                 disabled={analysis.deviceCount === 0}
-                onClick={() => {
-                  lastSyncedSpiceRef.current = analysis.spiceText;
-                  onAppendSchematicDevices(analysis.spiceText, cellName);
-                  onClose();
-                }}
+                onClick={() => handleRequestFullLayoutPush(false)}
                 className="py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-sky-200 font-semibold text-[10.5px] flex items-center justify-center gap-1"
+                title={
+                  lang === 'en'
+                    ? 'Place devices cleanly without wires so you can route manually using Ratsnest Guides'
+                    : 'Elemanları kablosuz yerleştir — Ratsnest kılavuzlarıyla elle bağla'
+                }
               >
                 <Wrench className="w-3.5 h-3.5 text-sky-400" />
-                <span>{lang === 'en' ? 'Place Devices (Safe)' : 'Eleman Koy (Güvenli)'}</span>
+                <span>{lang === 'en' ? 'Place Only (Manual)' : 'Sadece Yerleştir'}</span>
               </button>
               <button
                 disabled={analysis.deviceCount === 0}
@@ -3550,6 +3934,11 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                   onClose();
                 }}
                 className="py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-amber-200 font-semibold text-[10.5px] flex items-center justify-center gap-1"
+                title={
+                  lang === 'en'
+                    ? 'Update Golden LVS Reference & show Ratsnest guides without modifying Layout shapes'
+                    : 'Layout şekillerine dokunmadan Altın LVS Referansını güncelle ve Ratsnest kılavuzlarını aç'
+                }
               >
                 <GitCompare className="w-3.5 h-3.5 text-amber-400" />
                 <span>{lang === 'en' ? 'Set LVS Golden' : 'LVS Referans Yap'}</span>
@@ -3580,14 +3969,28 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                     : 'Layout’taki Elemanlar Şematiğe Aktarılsın mı?'}
                 </h3>
                 <p className="text-[11px] text-slate-400 leading-snug mt-0.5">
-                  {layoutDiff.totalAddedSymbolCount > 0
+                  {layoutDiff.totalAddedSymbolCount > 0 || layoutDiff.removedCompIds.length > 0
                     ? lang === 'en'
-                      ? `Layout has ${layoutDiff.layoutFoldedCount} MOSFET(s) & ${layoutDiff.layoutPassiveCount} R/C passive(s) (+${layoutDiff.totalAddedSymbolCount} new symbol${layoutDiff.totalAddedSymbolCount > 1 ? 's' : ''}${layoutDiff.addedFingerCount > layoutDiff.addedDevices.length ? ` · ${layoutDiff.addedFingerCount} fingers folded` : ''}).`
-                      : `Layout’ta ${layoutDiff.layoutFoldedCount} MOSFET ve ${layoutDiff.layoutPassiveCount} R/C pasif var (+${layoutDiff.totalAddedSymbolCount} yeni sembol${layoutDiff.addedFingerCount > layoutDiff.addedDevices.length ? ` · ${layoutDiff.addedFingerCount} parmak katlandı` : ''}).`
-                    : layoutDiff.removedFingerCount > 0 || layoutDiff.removedPassiveCount > 0
-                    ? lang === 'en'
-                      ? `Layout now has ${layoutDiff.layoutFoldedCount} MOSFET(s) & ${layoutDiff.layoutPassiveCount} R/C — some devices were removed or resized on Layout.`
-                      : `Layout’ta artık ${layoutDiff.layoutFoldedCount} MOSFET ve ${layoutDiff.layoutPassiveCount} R/C var — bazı elemanlar silinmiş veya boyutu değişmiş.`
+                      ? `Layout has ${layoutDiff.layoutFoldedCount} MOSFET(s) & ${layoutDiff.layoutPassiveCount} R/C (${[
+                          layoutDiff.totalAddedSymbolCount > 0
+                            ? `+${layoutDiff.totalAddedSymbolCount} new`
+                            : '',
+                          layoutDiff.removedCompIds.length > 0
+                            ? `-${layoutDiff.removedCompIds.length} removed`
+                            : '',
+                        ]
+                          .filter(Boolean)
+                          .join(', ')}).`
+                      : `Layout’ta ${layoutDiff.layoutFoldedCount} MOSFET ve ${layoutDiff.layoutPassiveCount} R/C var (${[
+                          layoutDiff.totalAddedSymbolCount > 0
+                            ? `+${layoutDiff.totalAddedSymbolCount} yeni`
+                            : '',
+                          layoutDiff.removedCompIds.length > 0
+                            ? `-${layoutDiff.removedCompIds.length} silindi`
+                            : '',
+                        ]
+                          .filter(Boolean)
+                          .join(', ')}).`
                     : lang === 'en'
                     ? `Layout has ${layoutDiff.layoutFoldedCount} MOSFET(s) & ${layoutDiff.layoutPassiveCount} R/C — connections or labels were updated.`
                     : `Layout’ta ${layoutDiff.layoutFoldedCount} MOSFET ve ${layoutDiff.layoutPassiveCount} R/C var — bağlantılar veya etiketler güncellenmiş.`}
@@ -3596,7 +3999,9 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             </div>
 
             <div className="p-4 space-y-2">
-              {(layoutDiff.totalAddedSymbolCount > 0 || layoutDiff.multUpdates.length > 0) &&
+              {(layoutDiff.totalAddedSymbolCount > 0 ||
+                layoutDiff.multUpdates.length > 0 ||
+                layoutDiff.removedCompIds.length > 0) &&
                 comps.length > 0 && (
                   <button
                     onClick={handleAppendFromLayout}
@@ -3605,17 +4010,25 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                   >
                     <Plus className="w-4 h-4 shrink-0" />
                     <span>
-                      {layoutDiff.totalAddedSymbolCount > 0 && layoutDiff.multUpdates.length > 0
-                        ? lang === 'en'
-                          ? `Yes — Update ${layoutDiff.multUpdates.length} Mult + Add ${layoutDiff.totalAddedSymbolCount} New (Keep Schematic ✓)`
-                          : `Evet — ${layoutDiff.multUpdates.length} Çarpan Güncelle + ${layoutDiff.totalAddedSymbolCount} Yeni Ekle ✓`
-                        : layoutDiff.multUpdates.length > 0
-                        ? lang === 'en'
-                          ? `Yes — Update Finger Multipliers (${layoutDiff.multUpdates.map((u) => `${u.compName}×${u.newMult}`).join(', ')}, Keep Schematic ✓)`
-                          : `Evet — Parmak Çarpanlarını Güncelle (${layoutDiff.multUpdates.map((u) => `${u.compName}×${u.newMult}`).join(', ')}, Şema Korunur ✓)`
-                        : lang === 'en'
-                        ? `Yes — Add Only New Devices (+${layoutDiff.totalAddedSymbolCount}, Keep Schematic ✓)`
-                        : `Evet — Sadece Yeni Elemanları Ekle (+${layoutDiff.totalAddedSymbolCount}, Şema Korunur ✓)`}
+                      {(() => {
+                        const parts: string[] = [];
+                        if (layoutDiff.multUpdates.length > 0) {
+                          parts.push(
+                            lang === 'en'
+                              ? `Update ${layoutDiff.multUpdates.length} Mult`
+                              : `${layoutDiff.multUpdates.length} Çarpan`
+                          );
+                        }
+                        if (layoutDiff.totalAddedSymbolCount > 0) {
+                          parts.push(`+${layoutDiff.totalAddedSymbolCount}`);
+                        }
+                        if (layoutDiff.removedCompIds.length > 0) {
+                          parts.push(`-${layoutDiff.removedCompIds.length}`);
+                        }
+                        return lang === 'en'
+                          ? `Yes — Sync ECO (${parts.join(' · ')}, Keep Schematic ✓)`
+                          : `Evet — ECO Senkronla (${parts.join(' · ')}, Şema Korunur ✓)`;
+                      })()}
                     </span>
                   </button>
                 )}
@@ -3625,7 +4038,9 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                 data-testid="layout-sync-rebuild-btn"
                 className={`w-full py-2.5 px-3 rounded-xl font-bold flex items-center justify-center gap-2 transition ${
                   comps.length === 0 ||
-                  (layoutDiff.totalAddedSymbolCount === 0 && layoutDiff.multUpdates.length === 0)
+                  (layoutDiff.totalAddedSymbolCount === 0 &&
+                    layoutDiff.multUpdates.length === 0 &&
+                    layoutDiff.removedCompIds.length === 0)
                     ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow'
                     : 'bg-sky-600/20 hover:bg-sky-600/35 border border-sky-500/45 text-sky-200 font-semibold'
                 }`}
@@ -3642,45 +4057,68 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                 </span>
               </button>
 
-              {layoutDiff.totalAddedSymbolCount > 0 && (
-                <div className="px-2.5 py-2 rounded-lg bg-slate-950/90 border border-slate-800 text-[10.5px] text-slate-400 space-y-1">
-                  <div className="font-semibold text-teal-300">
-                    {lang === 'en'
-                      ? 'New devices detected on Layout:'
-                      : 'Layout’ta tespit edilen yeni elemanlar:'}
-                  </div>
-                  <div className="font-mono text-slate-300 flex flex-wrap gap-1.5 pt-0.5">
-                    {layoutDiff.addedDevices.slice(0, 6).map((d) => (
-                      <span
-                        key={d.id}
-                        className={`px-1.5 py-0.5 rounded border ${
-                          d.type === 'pmos'
-                            ? 'bg-orange-950/50 border-orange-500/35 text-orange-200'
-                            : 'bg-emerald-950/50 border-emerald-500/35 text-emerald-200'
-                        }`}
-                      >
-                        {d.type.toUpperCase()} {d.wLambda}λ/{d.lLambda}λ
-                        {d.mult > 1 ? ` ×${d.mult}` : ''}
-                      </span>
-                    ))}
-                    {layoutDiff.addedPassives.slice(0, 6).map((p) => (
-                      <span
-                        key={p.id}
-                        className={`px-1.5 py-0.5 rounded border ${
-                          p.kind === 'res'
-                            ? 'bg-amber-950/50 border-amber-500/40 text-amber-200'
-                            : 'bg-cyan-950/50 border-cyan-500/40 text-cyan-200'
-                        }`}
-                      >
-                        {p.kind === 'res' ? 'RES' : p.topology.toUpperCase()} {p.valueText}
-                      </span>
-                    ))}
-                    {layoutDiff.totalAddedSymbolCount > 12 && (
-                      <span className="px-1.5 py-0.5 text-slate-400">
-                        +{layoutDiff.totalAddedSymbolCount - 12}…
-                      </span>
-                    )}
-                  </div>
+              {(layoutDiff.totalAddedSymbolCount > 0 || layoutDiff.removedCompNames.length > 0) && (
+                <div className="px-2.5 py-2 rounded-lg bg-slate-950/90 border border-slate-800 text-[10.5px] text-slate-400 space-y-1.5">
+                  {layoutDiff.totalAddedSymbolCount > 0 && (
+                    <div className="space-y-1">
+                      <div className="font-semibold text-teal-300">
+                        {lang === 'en'
+                          ? 'New devices detected on Layout:'
+                          : 'Layout’ta tespit edilen yeni elemanlar:'}
+                      </div>
+                      <div className="font-mono text-slate-300 flex flex-wrap gap-1.5">
+                        {layoutDiff.addedDevices.slice(0, 6).map((d) => (
+                          <span
+                            key={d.id}
+                            className={`px-1.5 py-0.5 rounded border ${
+                              d.type === 'pmos'
+                                ? 'bg-orange-950/50 border-orange-500/35 text-orange-200'
+                                : 'bg-emerald-950/50 border-emerald-500/35 text-emerald-200'
+                            }`}
+                          >
+                            +{d.type.toUpperCase()} {d.wLambda}λ/{d.lLambda}λ
+                            {d.mult > 1 ? ` ×${d.mult}` : ''}
+                          </span>
+                        ))}
+                        {layoutDiff.addedPassives.slice(0, 6).map((p) => (
+                          <span
+                            key={p.id}
+                            className={`px-1.5 py-0.5 rounded border ${
+                              p.kind === 'res'
+                                ? 'bg-amber-950/50 border-amber-500/40 text-amber-200'
+                                : 'bg-cyan-950/50 border-cyan-500/40 text-cyan-200'
+                            }`}
+                          >
+                            +{p.kind === 'res' ? 'RES' : p.topology.toUpperCase()} {p.valueText}
+                          </span>
+                        ))}
+                        {layoutDiff.totalAddedSymbolCount > 12 && (
+                          <span className="px-1.5 py-0.5 text-slate-400">
+                            +{layoutDiff.totalAddedSymbolCount - 12}…
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                  {layoutDiff.removedCompNames.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="font-semibold text-rose-300">
+                        {lang === 'en'
+                          ? 'Removed from Layout:'
+                          : 'Layout’tan silinen elemanlar:'}
+                      </div>
+                      <div className="font-mono text-rose-200 flex flex-wrap gap-1.5">
+                        {layoutDiff.removedCompNames.slice(0, 8).map((nm, idx) => (
+                          <span
+                            key={`${nm}_${idx}`}
+                            className="px-1.5 py-0.5 rounded border bg-rose-950/50 border-rose-500/40"
+                          >
+                            −{nm}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   {layoutDiff.ignoredDummyFingerCount > 0 && (
                     <div className="text-[10px] text-slate-500 pt-0.5">
                       {lang === 'en'
@@ -3719,8 +4157,8 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
               <div>
                 <h3 className="text-sm font-bold text-white">
                   {lang === 'en'
-                    ? 'Add Schematic Components to Layout?'
-                    : 'Şemadaki Elemanlar Layout’a Eklensin mi?'}
+                    ? 'Sync Schematic Changes to Layout?'
+                    : 'Şema Değişiklikleri Layout’a Aktarılsın mı?'}
                 </h3>
                 <p className="text-[11px] text-slate-400">
                   {lang === 'en'
@@ -3744,8 +4182,8 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                 <span>
                   {hasExistingLayout
                     ? lang === 'en'
-                      ? 'Yes — Add Only New Devices (Keep Existing Routing ✓)'
-                      : 'Evet — Sadece Yeni Elemanları Ekle (Routing Korunur ✓)'
+                      ? 'Yes — Sync Changes to Layout (ECO, Keep Routing ✓)'
+                      : 'Evet — Değişiklikleri Senkronla (ECO, Routing Korunur ✓)'
                     : lang === 'en'
                     ? 'Yes — Place Devices on Layout (0 DRC)'
                     : 'Evet — Elemanları Layout’a Koy (0 DRC)'}
@@ -3753,12 +4191,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
               </button>
 
               <button
-                onClick={() => {
-                  lastSyncedSpiceRef.current = analysis.spiceText;
-                  setShowSyncPrompt(false);
-                  onPushSchematicToLayout(analysis.spiceText, true, cellName);
-                  onClose();
-                }}
+                onClick={() => handleRequestFullLayoutPush(true)}
                 className="w-full py-2 px-3 rounded-xl bg-sky-600/20 hover:bg-sky-600/35 border border-sky-500/45 text-sky-200 font-semibold flex items-center justify-center gap-2 transition"
               >
                 <Wand2 className="w-3.5 h-3.5" />
@@ -3772,6 +4205,25 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                     : 'Yerleştir & Otomatik Bağla (0 DRC)'}
                 </span>
               </button>
+
+              {hasExistingLayout && (
+                <button
+                  onClick={() => {
+                    lastSyncedSpiceRef.current = analysis.spiceText;
+                    setShowSyncPrompt(false);
+                    onSetGoldenLvsNetlist(analysis.spiceText);
+                    onClose();
+                  }}
+                  className="w-full py-2 px-3 rounded-xl bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/45 text-amber-200 font-semibold flex items-center justify-center gap-2 transition"
+                >
+                  <GitCompare className="w-3.5 h-3.5" />
+                  <span>
+                    {lang === 'en'
+                      ? 'Update LVS Reference Only (Show Ratsnest Guides)'
+                      : 'Sadece LVS Referansını Güncelle (Ratsnest Kılavuzları Açık)'}
+                  </span>
+                </button>
+              )}
 
               <div className="grid grid-cols-2 gap-2 pt-1">
                 <button
@@ -3788,6 +4240,76 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                   className="py-2 px-3 rounded-lg bg-slate-950 hover:bg-slate-800 border border-slate-800 text-slate-400 font-semibold transition"
                 >
                   {lang === 'en' ? 'Cancel (Stay Here)' : 'İptal (Şemada Kal)'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Destructive Overwrite Confirmation Guard (Templates, Blank Sheet, Full Layout Replace) */}
+      {pendingSheetConfirm && (
+        <div
+          data-testid="schematic-overwrite-confirm-modal"
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setPendingSheetConfirm(null);
+          }}
+        >
+          <div className="w-full max-w-md bg-slate-900 border border-amber-500/60 rounded-2xl shadow-2xl overflow-hidden text-xs text-slate-200">
+            <div className="px-5 py-3.5 bg-slate-950 border-b border-slate-800 flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-amber-500/20 border border-amber-400/40 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-4 h-4 text-amber-300" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold text-white">
+                  {lang === 'en' ? pendingSheetConfirm.titleEn : pendingSheetConfirm.titleTr}
+                </h3>
+                {pendingSheetConfirm.subtitle && (
+                  <p className="text-[11px] text-amber-300 font-semibold truncate">
+                    {pendingSheetConfirm.subtitle}
+                  </p>
+                )}
+              </div>
+            </div>
+            <div className="p-4 space-y-2.5">
+              <p className="text-slate-300 leading-relaxed">
+                {lang === 'en' ? pendingSheetConfirm.bodyEn : pendingSheetConfirm.bodyTr}
+              </p>
+              {pendingSheetConfirm.onAlt && (
+                <button
+                  data-testid="schematic-overwrite-alt-eco-btn"
+                  onClick={() => {
+                    const alt = pendingSheetConfirm.onAlt!;
+                    setPendingSheetConfirm(null);
+                    alt();
+                  }}
+                  className="w-full py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center justify-center gap-1.5 shadow transition"
+                >
+                  <Plus className="w-4 h-4 shrink-0" />
+                  <span>
+                    {lang === 'en' ? pendingSheetConfirm.altLabelEn : pendingSheetConfirm.altLabelTr}
+                  </span>
+                </button>
+              )}
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  data-testid="schematic-overwrite-cancel-btn"
+                  onClick={() => setPendingSheetConfirm(null)}
+                  className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold transition"
+                >
+                  {lang === 'en' ? 'Cancel' : 'İptal'}
+                </button>
+                <button
+                  data-testid="schematic-overwrite-confirm-btn"
+                  onClick={() => {
+                    const fn = pendingSheetConfirm.onConfirm;
+                    setPendingSheetConfirm(null);
+                    fn();
+                  }}
+                  className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold shadow transition"
+                >
+                  {lang === 'en' ? pendingSheetConfirm.confirmEn : pendingSheetConfirm.confirmTr}
                 </button>
               </div>
             </div>

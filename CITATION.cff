@@ -8,7 +8,7 @@ authors:
     affiliation: "Department of Electrical & Electronics Engineering, Istanbul Bilgi University"
     email: "baykal.sarioglu@bilgi.edu.tr"
 version: "2026.3"
-date-released: "2026-11-29"
+date-released: "2026-11-30"
 license: Apache-2.0
 url: "https://eeenhub.com/"
 repository-code: "https://github.com/baykalsarioglu/eeenhub-open-labs"
@@ -16,9 +16,10 @@ abstract: >
   EEENHUB Open Web Labs is a collection of zero-install, 100% client-side
   educational engineering studios developed at the Department of Electrical &
   Electronics Engineering, Istanbul Bilgi University. The suite includes
-  VLSI Studio v1.6.3 (CMOS IC layout, hierarchical Edit-in-Place, bidirectional
-  Schematic Composer with topology-aware multiplier ECO, physical split-net and
-  shorted-pin DRC/LVS/sign-off with open-net flylines, 2nd-order Trapezoidal SPICE
+  VLSI Studio v1.6.4 (CMOS IC layout, hierarchical Edit-in-Place, bidirectional
+  Schematic Composer with MOS/R/C passive ECO and topology-aware multiplier sync,
+  unified LVS and Ratsnest flylines with physical split-net and shorted-pin
+  DRC/LVS/sign-off, passive-safe merge and overwrite guards, 2nd-order Trapezoidal SPICE
   with Miller Cgd/Cgs feedthrough and on-demand simulation, 2-port S/Z-parameter,
   Smith Chart, adjoint .NOISE, 3D silicon packaging, and an interactive VLSI 101
   textbook), EM Studio v1.3.0 (WebGL2 GPU 2D and Web-Worker 3D Maxwell FDTD

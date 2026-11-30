@@ -216,12 +216,15 @@ export function instantiateClipboard(
     const gm = mapGroup(l.groupId, l.groupName);
     const upper = l.text.trim().toUpperCase();
     let nextText = l.text;
-    // If label belonged to a subcell instance and is not a power rail, update prefix U1_X -> U2_X
+    // If label belonged to a subcell/ECO device and is not a power rail, update prefix cleanly with ':'
     if (gm.groupName && !POWER_LABEL_NAMES.has(upper)) {
       const newPrefix = gm.groupName.split(':')[0];
       const oldPrefix = l.groupName?.split(':')[0];
-      if (oldPrefix && nextText.startsWith(`${oldPrefix}_`)) {
-        nextText = `${newPrefix}_${nextText.slice(oldPrefix.length + 1)}`;
+      if (oldPrefix && (nextText.startsWith(`${oldPrefix}_`) || nextText.startsWith(`${oldPrefix}:`))) {
+        nextText = `${newPrefix}:${nextText.slice(oldPrefix.length + 1)}`;
+      } else if (nextText.includes(':')) {
+        const pinPart = nextText.split(':').slice(-1)[0];
+        nextText = `${newPrefix}:${pinPart}`;
       }
     }
     return {
@@ -799,10 +802,12 @@ export function buildSubcircuitInstanceAt(
       const p = xformLocal(l.x - rawBounds.x1, l.y - rawBounds.y1);
       const upper = l.text.trim().toUpperCase();
       const isPower = POWER_LABEL_NAMES.has(upper);
+      const cleanTxt = l.text.trim();
+      const pinBase = cleanTxt.includes(':') ? cleanTxt.split(':').slice(-1)[0] : cleanTxt;
       const finalText =
         options.labelMode === 'prefix' && !isPower
-          ? `${prefix}_${l.text.trim()}`
-          : l.text.trim();
+          ? `${prefix}:${pinBase}`
+          : cleanTxt;
 
       labels.push({
         id: options.isPreview ? `prev-l-${li}` : makeUid('lbl'),

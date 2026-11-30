@@ -103,7 +103,7 @@ export function autoFixDrcViolation(
   if (code.includes('POLY') && code.includes('OVERHANG')) {
     const req = tech.drcRules.polyOverhangDiffLambda || 2;
     const polyIdx = nextBoxes.findIndex((b) => {
-      if (b.layer !== 'poly') return false;
+      if (b.layer !== 'poly' || b.isResistorBody) return false;
       const nb = normalizeBoxCoords(b);
       return rectsTouchOrOverlap(nb.x1, nb.y1, nb.x2, nb.y2, vb.x1, vb.y1, vb.x2, vb.y2);
     });
@@ -244,14 +244,25 @@ export function autoFixDrcViolation(
       );
 
     if (near.length >= 2) {
-      // Pick the smaller box to nudge cleanly away
-      near.sort(
-        (a, b) =>
+      // Never tear a single strip out of a calibrated passive PCell (R/C) — prefer nudging non-passive, smaller box!
+      near.sort((a, b) => {
+        const aPas = a.b.passiveMeta || a.b.isResistorBody ? 1 : 0;
+        const bPas = b.b.passiveMeta || b.b.isResistorBody ? 1 : 0;
+        if (aPas !== bPas) return aPas - bPas;
+        return (
           (a.nb.x2 - a.nb.x1) * (a.nb.y2 - a.nb.y1) -
           (b.nb.x2 - b.nb.x1) * (b.nb.y2 - b.nb.y1)
-      );
+        );
+      });
       const target = near[0];
       const other = near[1];
+      if (target.b.passiveMeta || target.b.isResistorBody) {
+        return {
+          fixed: false,
+          boxes,
+          summary: 'Move passive device as a group to satisfy spacing rule',
+        };
+      }
       const cxT = (target.nb.x1 + target.nb.x2) / 2;
       const cyT = (target.nb.y1 + target.nb.y2) / 2;
       const cxO = (other.nb.x1 + other.nb.x2) / 2;

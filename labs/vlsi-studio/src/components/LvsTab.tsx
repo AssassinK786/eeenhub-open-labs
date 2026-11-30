@@ -82,9 +82,20 @@ export const LvsTab: React.FC<LvsTabProps> = ({
                 : 'Referans SPICE Netlist Yükleyin veya Yapıştırın'}
             </div>
             <div className="text-[11px] opacity-85 font-mono mt-0.5">
-              {lang === 'en'
-                ? `Ref: ${lvsReport.refDeviceCount} MOS | Layout: ${lvsReport.layoutFoldedDeviceCount} (${lvsReport.layoutRawDeviceCount} raw) | Matched: ${lvsReport.matchedCount}/${lvsReport.refDeviceCount}`
-                : `Ref: ${lvsReport.refDeviceCount} MOS | Çizim: ${lvsReport.layoutFoldedDeviceCount} (${lvsReport.layoutRawDeviceCount} ham) | Eşleşen: ${lvsReport.matchedCount}/${lvsReport.refDeviceCount}`}
+              {(() => {
+                const hasPas = lvsReport.refPassiveCount > 0 || lvsReport.layoutPassiveCount > 0;
+                const refTxt = hasPas
+                  ? `${lvsReport.refMosCount}M + ${lvsReport.refPassiveCount}RC`
+                  : `${lvsReport.refMosCount} MOS`;
+                const layTxt = hasPas
+                  ? `${lvsReport.layoutMosCount}M + ${lvsReport.layoutPassiveCount}RC`
+                  : `${lvsReport.layoutMosCount} (${lvsReport.layoutRawDeviceCount} ${
+                      lang === 'en' ? 'raw' : 'ham'
+                    })`;
+                return lang === 'en'
+                  ? `Ref: ${refTxt} | Layout: ${layTxt} | Matched: ${lvsReport.matchedCount}/${lvsReport.refDeviceCount}`
+                  : `Ref: ${refTxt} | Çizim: ${layTxt} | Eşleşen: ${lvsReport.matchedCount}/${lvsReport.refDeviceCount}`;
+              })()}
             </div>
           </div>
         </div>
@@ -196,13 +207,13 @@ export const LvsTab: React.FC<LvsTabProps> = ({
         </div>
       )}
 
-      {/* Device-to-Device Matching Table */}
-      {lvsReport.matchedPairs.length > 0 && (
+      {/* Device-to-Device Matching Table (MOSFETs + R/C Passives!) */}
+      {(lvsReport.matchedPairs.length > 0 || lvsReport.matchedPassives.length > 0) && (
         <div className="space-y-1.5">
           <div className="font-bold uppercase tracking-wider text-[10px] text-sky-400">
             {lang === 'en'
-              ? 'Device Correspondence (Parallel Folding Enabled)'
-              : 'Cihaz Eşleşmeleri (Paralel Parmak Birleştirme Aktif)'}
+              ? 'Device Correspondence (Parallel Folding + R/C)'
+              : 'Cihaz Eşleşmeleri (Paralel Parmak + R/C)'}
           </div>
           <div className="space-y-1">
             {lvsReport.matchedPairs.map((mp, i) => (
@@ -238,6 +249,45 @@ export const LvsTab: React.FC<LvsTabProps> = ({
                     }`}
                   >
                     {mp.wMatch && mp.lMatch ? 'W/L ✓' : 'W/L !'}
+                  </span>
+                </div>
+              </div>
+            ))}
+            {lvsReport.matchedPassives.map((mp, i) => (
+              <div
+                key={`pas-${mp.ref.id}-${i}`}
+                onMouseEnter={() => onHighlightNet(mp.layout.netA)}
+                onMouseLeave={() => onHighlightNet(null)}
+                className="px-2.5 py-1.5 rounded-lg bg-slate-800/60 border border-slate-700/70 hover:border-amber-500/70 flex items-center justify-between gap-2 font-mono text-[11px] cursor-pointer"
+              >
+                <div className="flex items-center gap-1.5 min-w-0 truncate">
+                  <span className="font-bold text-white">{mp.ref.id}</span>
+                  <span className="text-slate-500">↔</span>
+                  <span className={mp.ref.kind === 'res' ? 'text-amber-300' : 'text-cyan-300'}>
+                    {mp.layout.id}
+                  </span>
+                  <span className="text-[10px] text-slate-400">
+                    ({mp.ref.kind === 'res' ? 'RES' : mp.layout.topology.toUpperCase()} {mp.layout.valueText})
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <span
+                    className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${
+                      mp.pinMatch
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-rose-500/20 text-rose-300'
+                    }`}
+                  >
+                    {mp.pinMatch ? 'PIN ✓' : 'PIN ✗'}
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.2 rounded text-[10px] font-bold ${
+                      mp.valueMatch
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : 'bg-amber-500/20 text-amber-300'
+                    }`}
+                  >
+                    {mp.valueMatch ? 'VAL ✓' : 'VAL !'}
                   </span>
                 </div>
               </div>

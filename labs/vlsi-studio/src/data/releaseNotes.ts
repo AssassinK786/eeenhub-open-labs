@@ -1,4 +1,4 @@
-export const APP_VERSION = '1.6.3';
+export const APP_VERSION = '1.6.4';
 export const SEEN_VERSION_STORAGE_KEY = 'vlsi-studio-seen-version';
 
 export interface ReleaseHighlight {
@@ -25,9 +25,58 @@ export interface ReleaseEntry {
 
 export const RELEASE_NOTES: ReleaseEntry[] = [
   {
-    version: '1.6.3',
+    version: '1.6.4',
     dateEn: 'Latest Release',
     dateTr: 'Son Sürüm',
+    headlineEn: 'Unified LVS/Ratsnest Passive ECO, Passive-Safe Merge, Overwrite Guards & Rock-Solid Rotation/Flip',
+    headlineTr: 'Birleşik LVS/Ratsnest Pasif ECO, Güvenli Merge, Proje Koruma Onayları & Sorunsuz Döndürme/Aynalama',
+    highlights: [
+      {
+        tagEn: 'LVS & Passives',
+        tagTr: 'LVS & Pasifler',
+        titleEn: 'Unified LVS ↔ Ratsnest Flylines & Full Passive (R/C) Bidirectional ECO',
+        titleTr: 'Birleşik LVS ↔ Ratsnest Kılavuzları & Tam Pasif (R/C) Çift Yönlü ECO',
+        detailEn:
+          'Ratsnest flylines and LVS now share the exact same canonical MOSFET + R/C passive topology solver across all 7 PDKs: flylines never vanish while LVS still expects a connection, passive-only and mixed MOS+R+C circuits round-trip cleanly between Schematic Composer and Layout, and non-destructive ECO adds/updates/removes resistors and capacitors without breaking existing routing.',
+        detailTr:
+          'Ratsnest kılavuz çizgileri ile LVS artık 7 PDK’nın tamamında aynı MOSFET + R/C pasif topoloji çözücüsünü paylaşır: LVS bir bağlantı isterken kılavuz çizgileri kaybolmaz, pasif ve karışık MOS+R+C devreler Şematik ile Layout arasında hatasız gider gelir ve ECO senkronizasyonu mevcut bağlantıları bozmadan direnç/kapasitör ekler, günceller veya siler.',
+      },
+      {
+        tagEn: 'Editing Safety',
+        tagTr: 'Düzenleme Güvenliği',
+        titleEn: 'Passive-Safe Merge (M) & Project Overwrite Confirmation Guards',
+        titleTr: 'Pasif Korumalı Merge (M) & Proje Üzerine Yazma Onay Kalkanı',
+        detailEn:
+          'Merge Same-Layer (M) now respects device group boundaries, resistor bodies, and MIM/MOM passive metadata so selecting a resistor or whole circuit and pressing Merge never collapses passives or creates false shorts. Every destructive replace action across SPICE→Layout, Schematic templates, Blank Sheet, RTL→GDS, and file imports now prompts for confirmation with a safe ECO Sync option.',
+        detailTr:
+          'Aynı Katmanı Birleştir (M) artık eleman grup sınırlarını, direnç gövdelerini ve MIM/MOM pasif üstverilerini korur; direnç veya tüm devre seçilip Merge basıldığında sahte kısa devre oluşmaz. SPICE→Layout, Şematik şablonları, Boş Sayfa, RTL→GDS ve dosya içe aktarmalarının tamamı mevcut projeyi silmeden önce güvenli ECO seçeneğiyle onay ister.',
+      },
+      {
+        tagEn: 'UX & Shortcuts',
+        tagTr: 'UX & Kısayollar',
+        titleEn: 'Zero-Snap-Back Mid-Drag Rotation (R), Exact D4 World-Space Flip (H) & Shortcut Isolation',
+        titleTr: 'Sürüklerken Geri Atmayan Döndürme (R), Tam Dünya-Ekseni Aynalama (H) & Kısayol İzolasyonu',
+        detailEn:
+          'Fixed rotation snap-back on mouse move for both flat grouped devices and hierarchical PCell SREFs (including mid-drag R/H in both Layout and Schematic Composer), aligned rotated ghost-to-stamp SREF placement, fixed D4 world-space Horizontal/Vertical Flip on 90°/270° rotated SREFs, and moved LayoutCanvas editing hotkeys to capture-phase so R/W never collide with Via 3 / Metal 3 layer keys or bleed behind open modals.',
+        detailTr:
+          'Hem düz/gruplu elemanlarda hem de hiyerarşik PCell SREF’lerde (Layout ve Şematik sürükleme anı dahil) R sonrası fare hareketinde eski açıya dönme hatası giderildi; döndürülmüş PCell hayalet yerleşimi hizalandı, 90°/270° dönük SREF’lerde H/Shift+V dünya eksenine sabitlendi ve R/W kısayollarının Via 3 / Metal 3 katmanlarıyla veya açık modallarla çakışması engellendi.',
+      },
+      {
+        tagEn: 'Verification',
+        tagTr: 'Doğrulama',
+        titleEn: '5,920-Assertion Automated Workflow & Chaotic Beginner-User Fuzzer Suite',
+        titleTr: '5.920 Kontrollü Otomatik Akış & Kaotik Kullanıcı Fuzz Test Paketi',
+        detailEn:
+          'Added permanent automated regression suites (npm run verify:all) spanning multi-PDK circuits, 1,500 stochastic chaotic beginner actions (add/delete/merge/undo/short/recover), and exhaustive D4 SREF transform checks — verified at 5,920/5,920 passing.',
+        detailTr:
+          'Tüm PDK devrelerini, 1.500 rastgele kaotik kullanıcı adımını (ekle/sil/birleştir/geri al/kısa devre/toparlama) ve tüm D4 SREF döndürme-aynalama kombinasyonlarını doğrulayan kalıcı test paketleri (npm run verify:all) eklendi — 5.920/5.920 geçti.',
+      },
+    ],
+  },
+  {
+    version: '1.6.3',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
     headlineEn: 'Hard Shorted-Pin / Multi-Label Conflict Detection in ERC/DRC & LVS (NET_SHORT)',
     headlineTr: 'ERC/DRC & LVS İçin Kesin Çoklu Pin/Etiket Kısa Devre Algılama (SHORT.LABEL & NET_SHORT)',
     highlights: [

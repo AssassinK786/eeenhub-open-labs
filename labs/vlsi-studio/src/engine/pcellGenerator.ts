@@ -1358,7 +1358,22 @@ export function generatePolyResPCell(
   const strips = Math.max(1, Math.min(16, Math.round(params.strips)));
   const len = Math.max(8, Math.round(params.stripLengthLambda));
   const w = Math.max(2, Math.round(params.stripWidthLambda));
-  const sp = Math.max(4, (tech.layers.poly.minSpacingLambda || 3) + 1);
+  const cSz = Math.max(2, tech.drcRules.contactMinSizeLambda || 2);
+  const pEnc = Math.max(1, tech.drcRules.contactEnclosurePolyLambda || 1);
+  const m1Enc = Math.max(1, tech.drcRules.contactEnclosureMetal1Lambda || 1);
+  const halfC = Math.floor(cSz / 2);
+  const padMaxHalf = Math.max(
+    halfC + pEnc,
+    Math.ceil(tech.layers.metal1.minWidthLambda / 2),
+    halfC + m1Enc
+  );
+  const minPadClear = Math.max(
+    tech.layers.poly.minSpacingLambda || 3,
+    tech.layers.metal1.minSpacingLambda || 3
+  );
+  // For 2-strip resistors, both bottom contact pads sit at the same Y — ensure clear pitch >= 2*padMaxHalf + minPadClear (0 DRC on all PDKs!)
+  const minTwoStripSp = strips === 2 ? Math.max(0, 2 * padMaxHalf + minPadClear - w) : 0;
+  const sp = Math.max(4, (tech.layers.poly.minSpacingLambda || 3) + 1, minTwoStripSp);
   const pitch = w + sp;
 
   // Effective squares: N strips * (len / w) + (N-1) bends * (sp/w + 2 * 0.559 corner factor)
@@ -1403,9 +1418,10 @@ export function generatePolyResPCell(
     }
   }
 
-  // Contact pads well clear (>= 4λ) of adjacent U-turn bridges and dummy strips
+  // Contact pads well clear (>= minPadClear) of adjacent U-turn bridges and dummy strips
+  const padOffset = Math.max(w + sp + 2, w + padMaxHalf + minPadClear + 1);
   const startCx = Math.round(w / 2);
-  const startCy = -(w + sp + 2);
+  const startCy = -padOffset;
   b.add('poly', 0, startCy, w, 0, true, resMeta);
   b.addPolyContactPad(startCx, startCy, tech);
   b.label('metal1', startCx, startCy, 'R_IN');
@@ -1413,7 +1429,7 @@ export function generatePolyResPCell(
   const lastX1 = (strips - 1) * pitch;
   const endCx = Math.round(lastX1 + w / 2);
   const endsAtTop = strips % 2 === 1;
-  const endCy = endsAtTop ? len + w + sp + 2 : -(w + sp + 2);
+  const endCy = endsAtTop ? len + padOffset : -padOffset;
   if (endsAtTop) {
     b.add('poly', lastX1, len, lastX1 + w, endCy, true, resMeta);
   } else {

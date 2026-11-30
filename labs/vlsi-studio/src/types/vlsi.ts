@@ -343,18 +343,30 @@ export interface DrcViolation {
   bbox: Rect;
 }
 
+export interface PassiveTerminalAnchor {
+  x: number;
+  y: number;
+  layer: LayerId;
+  netId?: string;
+}
+
 export interface ExtractedPassive {
   id: string;
   kind: 'res' | 'cap';
   topology: 'poly_res' | 'mim' | 'mom';
   netA: string;
   netB: string;
+  /** Physical layout coordinates & layer of Terminal A (for accurate LVS & Ratsnest flylines) */
+  pinA?: PassiveTerminalAnchor;
+  /** Physical layout coordinates & layer of Terminal B (for accurate LVS & Ratsnest flylines) */
+  pinB?: PassiveTerminalAnchor;
   /** Formatted SPICE engineering value string (e.g. "2k", "200f", "15.4f") */
   valueText: string;
   /** Physical value in SI units (Ohms for res, Farads for cap) */
   valueSi: number;
   pdkModel?: string;
   bbox: Rect;
+  groupId?: string;
   groupName?: string;
 }
 

@@ -470,7 +470,7 @@ export const PcbEvalBoardView: React.FC<PcbEvalBoardViewProps> = ({
                 {tech.name} · {pkg.name} ({pkg.jedecCode}) · {mosfetCount} MOS · 4-LAYER FR-4 ENIG
               </text>
               <text x={BX + BW - 58} y={BY + 34} textAnchor="end" fill="rgba(253,224,71,0.9)" fontSize="10" fontWeight="bold">
-                VDD = {vddVoltage.toFixed(1)}V · REV 1.6.3
+                VDD = {vddVoltage.toFixed(1)}V · REV 1.6.4
               </text>
               <text x={BX + 58} y={BY + BH - 18} fill="rgba(226,232,240,0.65)" fontSize="9">
                 75.0 × 54.0 mm · 1.6mm FR-4 · 1oz Cu · CLICK ANY HEADER PIN OR TRACE TO PROBE / TOGGLE INPUTS

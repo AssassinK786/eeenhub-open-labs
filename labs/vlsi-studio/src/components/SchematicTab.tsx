@@ -13,6 +13,7 @@ import {
 import {
   ExtractedMosfet,
   ExtractedNet,
+  ExtractedPassive,
   Language,
   TechFile,
 } from '../types/vlsi';
@@ -29,6 +30,7 @@ interface SchematicTabProps {
   lang: Language;
   cellName: string;
   mosfets: ExtractedMosfet[];
+  passives?: ExtractedPassive[];
   nets: ExtractedNet[];
   tech: TechFile;
   simResult?: SimResult;
@@ -178,6 +180,7 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
   lang,
   cellName,
   mosfets,
+  passives = [],
   nets,
   simResult,
   vddVoltage,
@@ -269,8 +272,18 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
         ? nStartCenterY + (nRowCount - 1) * rowSpacing + 72
         : midOutputY + 110;
 
-    const width = Math.max(440, leftMargin + maxCols * colSpacing + rightMargin);
-    const height = gndY + 62;
+    const pasCols = Math.min(4, Math.max(1, passives.length));
+    const pasRows = passives.length > 0 ? Math.ceil(passives.length / pasCols) : 0;
+    const pasStartY = mosfets.length > 0 ? gndY + 76 : 64;
+    const pasRowH = 112;
+    const pasSectionH = pasRows > 0 ? pasRows * pasRowH + 28 : 0;
+
+    const width = Math.max(
+      440,
+      leftMargin + maxCols * colSpacing + rightMargin,
+      passives.length > 0 ? 100 + pasCols * 145 : 440
+    );
+    const height = mosfets.length > 0 ? gndY + 62 + pasSectionH : Math.max(240, pasStartY + pasSectionH + 20);
     const centerX = leftMargin + ((maxCols - 1) * colSpacing) / 2 + 30;
 
     const placedPmos: PlacedMosfet[] = [];
@@ -360,8 +373,11 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
       allPlaced,
       gateNetOrder,
       primaryOutNet,
+      pasStartY,
+      pasCols,
+      pasRowH,
     };
-  }, [mosfets, nets]);
+  }, [mosfets, passives, nets]);
 
   const getNetColor = (netName: string): string => {
     if (highlightedNetName === netName) return '#fde047';
@@ -402,6 +418,9 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
       allPlaced,
       gateNetOrder,
       primaryOutNet,
+      pasStartY,
+      pasCols,
+      pasRowH,
     } = schematic;
 
     const vddColor = getNetColor('VDD');
@@ -1030,6 +1049,122 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
             </g>
           );
         })}
+        {/* ==================== 6. EXTRACTED ON-CHIP PASSIVES (POLY R, MIM & MOM CAPS) ==================== */}
+        {passives.length > 0 && (
+          <g>
+            {mosfets.length > 0 && (
+              <line
+                x1={28}
+                y1={pasStartY - 22}
+                x2={width - 28}
+                y2={pasStartY - 22}
+                stroke="rgba(148,163,184,0.22)"
+                strokeWidth={1}
+                strokeDasharray="4 4"
+              />
+            )}
+            <text
+              x={32}
+              y={pasStartY - 7}
+              fill="#94a3b8"
+              fontSize="9.5"
+              fontWeight="bold"
+            >
+              {lang === 'en'
+                ? `ON-CHIP PASSIVES (${passives.length})`
+                : `YONGA İÇİ PASİFLER (${passives.length})`}
+            </text>
+            {passives.map((p, idx) => {
+              const col = idx % pasCols;
+              const row = Math.floor(idx / pasCols);
+              const px = 92 + col * 145;
+              const py = pasStartY + 46 + row * pasRowH;
+              const colA = getNetColor(p.netA);
+              const colB = getNetColor(p.netB);
+              const symColor = p.kind === 'res' ? '#f472b6' : '#38bdf8';
+              const hiA = highlightedNetName === p.netA;
+              const hiB = highlightedNetName === p.netB;
+              return (
+                <g key={p.id}>
+                  {/* Top terminal wire & clickable net badge */}
+                  <g onClick={() => handleClickNetName(p.netA)} className="cursor-pointer">
+                    <line
+                      x1={px}
+                      y1={py - 32}
+                      x2={px}
+                      y2={py - (p.kind === 'res' ? 16 : 5)}
+                      stroke={colA}
+                      strokeWidth={hiA ? 3.2 : 2}
+                    />
+                    <circle cx={px} cy={py - 32} r={3} fill={colA} />
+                    <text
+                      x={px}
+                      y={py - 38}
+                      textAnchor="middle"
+                      fill={colA}
+                      fontSize="9.5"
+                      fontWeight="bold"
+                    >
+                      {p.netA === '0' ? 'GND' : p.netA}
+                    </text>
+                  </g>
+                  {/* Bottom terminal wire & clickable net badge */}
+                  <g onClick={() => handleClickNetName(p.netB)} className="cursor-pointer">
+                    <line
+                      x1={px}
+                      y1={py + (p.kind === 'res' ? 16 : 5)}
+                      x2={px}
+                      y2={py + 32}
+                      stroke={colB}
+                      strokeWidth={hiB ? 3.2 : 2}
+                    />
+                    <circle cx={px} cy={py + 32} r={3} fill={colB} />
+                    <text
+                      x={px}
+                      y={py + 44}
+                      textAnchor="middle"
+                      fill={colB}
+                      fontSize="9.5"
+                      fontWeight="bold"
+                    >
+                      {p.netB === '0' ? 'GND' : p.netB}
+                    </text>
+                  </g>
+                  {/* IEEE Resistor or Capacitor body */}
+                  {p.kind === 'res' ? (
+                    <polyline
+                      points={`${px},${py - 16} ${px + 7},${py - 12} ${px - 7},${py - 6} ${px + 7},${py} ${px - 7},${py + 6} ${px + 7},${py + 12} ${px},${py + 16}`}
+                      fill="none"
+                      stroke={symColor}
+                      strokeWidth={2.2}
+                      strokeLinejoin="round"
+                    />
+                  ) : (
+                    <>
+                      <line x1={px - 12} y1={py - 5} x2={px + 12} y2={py - 5} stroke={symColor} strokeWidth={2.8} />
+                      <line x1={px - 12} y1={py + 5} x2={px + 12} y2={py + 5} stroke={symColor} strokeWidth={2.8} />
+                    </>
+                  )}
+                  <text
+                    x={px + 16}
+                    y={py - 4}
+                    fill={symColor}
+                    fontSize="10"
+                    fontWeight="bold"
+                  >
+                    {p.id}
+                  </text>
+                  <text x={px + 16} y={py + 8} fill="#e2e8f0" fontSize="9.5">
+                    {p.valueText}
+                  </text>
+                  <text x={px + 16} y={py + 19} fill="#64748b" fontSize="8">
+                    {p.topology.toUpperCase()}
+                  </text>
+                </g>
+              );
+            })}
+          </g>
+        )}
       </svg>
     );
   };
@@ -1204,7 +1339,7 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
       </div>
 
       {/* Main Schematic Viewport */}
-      {mosfets.length === 0 ? (
+      {mosfets.length === 0 && passives.length === 0 ? (
         <div className="p-6 text-center bg-slate-800/40 rounded-lg border border-slate-800 text-xs text-slate-400">
           {lang === 'en' ? (
             <>

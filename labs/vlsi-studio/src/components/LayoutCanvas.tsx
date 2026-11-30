@@ -55,6 +55,7 @@ import {
 import { RatsnestFlyline } from '../engine/lvsEngine';
 import { SignoffReport } from '../engine/signoffEngine';
 import {
+  applyWorldOrthoAction,
   buildInstanceTransform,
   computeCellLocalBounds,
   computeInstanceBounds,
@@ -669,6 +670,7 @@ interface LayoutCanvasProps {
   onDeleteSelection?: (boxIds: string[], labelIds: string[], instIds?: string[]) => void;
   onSelectNet: (netId: string | null) => void;
   onCursorMove: (pos: { x: number; y: number }) => void;
+  disableShortcuts?: boolean;
 }
 
 export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
@@ -739,6 +741,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   onDeleteSelection,
   onSelectNet,
   onCursorMove,
+  disableShortcuts = false,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -773,6 +776,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     boxIds: new Set(),
     instIds: new Set(),
   });
+  const dragOriginRef = useRef<{
+    boxes: LayoutBox[];
+    labels: LayoutLabel[];
+    instances: CellInstance[];
+  } | null>(null);
   const lastInternalInstSyncRef = useRef<string | null | undefined>(undefined);
 
   const syncSelectedInstances = useCallback(
@@ -1666,10 +1674,29 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     if (res.changed) {
       onCommitBoxesMove(boxes, res.boxes);
       setSelectedBoxIds(res.mergedIds);
-    } else if (res.mergedIds.length > 0) {
-      setSelectedBoxIds(res.mergedIds);
+      showToast(
+        lang === 'en'
+          ? 'Merged overlapping same-layer shapes (R/C passives protected)'
+          : 'Aynı katmandaki çakışan şekiller birleştirildi (R/C pasifler korundu)'
+      );
+    } else {
+      const selSet = new Set(selectedBoxIds);
+      const hasPassive = (selectedBoxIds.length > 0
+        ? boxes.filter((b) => selSet.has(b.id))
+        : boxes
+      ).some((b) => Boolean(b.passiveMeta || b.isResistorBody));
+      if (hasPassive) {
+        showToast(
+          lang === 'en'
+            ? 'Already clean — passive R/C shapes stay separate to prevent short circuits'
+            : 'Zaten temiz — kısa devreyi önlemek için pasif R/C yapıları korunur'
+        );
+      }
+      if (res.mergedIds.length > 0) {
+        setSelectedBoxIds(res.mergedIds);
+      }
     }
-  }, [boxes, selectedBoxIds, onCommitBoxesMove]);
+  }, [boxes, selectedBoxIds, onCommitBoxesMove, showToast, lang]);
 
   // --- COPY / PASTE / DUPLICATE / ARRAY (Supports Boxes + Hierarchical CellInstances + Labels!) ---
   const handleCopySelection = useCallback(() => {
@@ -1836,16 +1863,194 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     showToast,
   ]);
 
-  // --- TRANSFORM (FLIP X, FLIP Y, ROTATE 90 CW) ---
+  // --- TRANSFORM (FLIP X, FLIP Y, ROTATE 90 CW) — Supports flat boxes, grouped devices, hierarchical SREFs, AND mid-drag rotation! ---
   const handleTransform = useCallback(
     (action: 'flipX' | 'flipY' | 'rotate90') => {
-      if (selectedBoxIds.length === 0) return;
-      const res = transformSelection(boxes, labels, selectedBoxIds, action);
-      if (res.changed) {
-        onCommitBoxesMove(boxes, res.boxes, labels, res.labels);
+      if (selectedBoxIds.length === 0 && selectedInstanceIds.length === 0) return;
+
+      // 1. If >40 items are currently in wireframe ghost-drag mode (dragPreviewDelta active),
+      //    bake the current preview offset into working copies first so rotating mid-drag never snaps back!
+      const previewDx = moveStartLambda && dragPreviewDelta ? dragPreviewDelta.dx : 0;
+      const previewDy = moveStartLambda && dragPreviewDelta ? dragPreviewDelta.dy : 0;
+      const moveBoxSet =
+        dragMoveTargetRef.current.boxIds.size > 0
+          ? dragMoveTargetRef.current.boxIds
+          : new Set(selectedBoxIds);
+      const moveInstSet =
+        dragMoveTargetRef.current.instIds.size > 0
+          ? dragMoveTargetRef.current.instIds
+          : new Set(selectedInstanceIds);
+      const workBoxes =
+        previewDx !== 0 || previewDy !== 0
+          ? boxes.map((b) =>
+              moveBoxSet.has(b.id)
+                ? { ...b, x1: b.x1 + previewDx, x2: b.x2 + previewDx, y1: b.y1 + previewDy, y2: b.y2 + previewDy }
+                : b
+            )
+          : boxes;
+      const workLabels =
+        (previewDx !== 0 || previewDy !== 0) && moveAssocLabelIds.size > 0
+          ? labels.map((l) =>
+              moveAssocLabelIds.has(l.id) ? { ...l, x: l.x + previewDx, y: l.y + previewDy } : l
+            )
+          : labels;
+      const workInstances =
+        previewDx !== 0 || previewDy !== 0
+          ? instances.map((inst) =>
+              moveInstSet.has(inst.id) ? { ...inst, x: inst.x + previewDx, y: inst.y + previewDy } : inst
+            )
+          : instances;
+
+      // 2. Compute shared bounding box across all selected boxes + selected hierarchical SREF instances
+      const selBoxSet = new Set(selectedBoxIds);
+      const selInstSet = new Set(selectedInstanceIds);
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const b of workBoxes) {
+        if (!selBoxSet.has(b.id)) continue;
+        minX = Math.min(minX, b.x1, b.x2);
+        minY = Math.min(minY, b.y1, b.y2);
+        maxX = Math.max(maxX, b.x1, b.x2);
+        maxY = Math.max(maxY, b.y1, b.y2);
+      }
+      for (const inst of workInstances) {
+        if (!selInstSet.has(inst.id)) continue;
+        const ib = computeInstanceBounds(inst, cellLibrary);
+        if (!ib) continue;
+        minX = Math.min(minX, ib.x1, ib.x2);
+        minY = Math.min(minY, ib.y1, ib.y2);
+        maxX = Math.max(maxX, ib.x1, ib.x2);
+        maxY = Math.max(maxY, ib.y1, ib.y2);
+      }
+      if (!Number.isFinite(minX)) return;
+
+      const cx = (minX + maxX) / 2;
+      const cy = (minY + maxY) / 2;
+      const sumX = minX + maxX;
+      const sumY = minY + maxY;
+      const xformPt = (x: number, y: number): { x: number; y: number } => {
+        if (action === 'flipX') return { x: sumX - x, y };
+        if (action === 'flipY') return { x, y: sumY - y };
+        const dx = x - cx;
+        const dy = y - cy;
+        return { x: Math.round(cx + dy), y: Math.round(cy - dx) };
+      };
+
+      // 3. Transform selected flat boxes + associated labels
+      let nextBoxes = workBoxes;
+      let nextLabels = workLabels;
+      let boxesChanged = false;
+      if (selectedBoxIds.length > 0) {
+        if (selectedInstanceIds.length === 0) {
+          const res = transformSelection(workBoxes, workLabels, selectedBoxIds, action);
+          if (res.changed) {
+            nextBoxes = res.boxes;
+            nextLabels = res.labels;
+            boxesChanged = true;
+          }
+        } else {
+          // Mixed selection: transform boxes & associated labels around shared (cx, cy)
+          const assocLblIds = new Set(
+            findAssociatedLabels(
+              workBoxes.filter((b) => selBoxSet.has(b.id)),
+              workLabels
+            ).map((l) => l.id)
+          );
+          nextBoxes = workBoxes.map((b) => {
+            if (!selBoxSet.has(b.id)) return b;
+            const p1 = xformPt(Math.min(b.x1, b.x2), Math.min(b.y1, b.y2));
+            const p2 = xformPt(Math.max(b.x1, b.x2), Math.max(b.y1, b.y2));
+            const nx1 = Math.min(p1.x, p2.x);
+            const nx2 = Math.max(p1.x, p2.x);
+            const ny1 = Math.min(p1.y, p2.y);
+            const ny2 = Math.max(p1.y, p2.y);
+            return { ...b, x1: nx1, y1: ny1, x2: Math.max(nx1 + 1, nx2), y2: Math.max(ny1 + 1, ny2) };
+          });
+          nextLabels = workLabels.map((l) => {
+            if (!assocLblIds.has(l.id)) return l;
+            const p = xformPt(l.x, l.y);
+            return { ...l, x: Math.round(p.x), y: Math.round(p.y) };
+          });
+          boxesChanged = true;
+        }
+      }
+
+      // 4. Transform selected hierarchical SREF instances (keeping each centered around its transformed bbox center!)
+      let nextInstances = workInstances;
+      let instsChanged = false;
+      if (selectedInstanceIds.length > 0) {
+        nextInstances = workInstances.map((inst) => {
+          if (!selInstSet.has(inst.id)) return inst;
+          const oldB = computeInstanceBounds(inst, cellLibrary);
+          const oldCx = oldB ? (oldB.x1 + oldB.x2) / 2 : inst.x;
+          const oldCy = oldB ? (oldB.y1 + oldB.y2) / 2 : inst.y;
+          const targetCenter = xformPt(oldCx, oldCy);
+          const nextOrient = applyWorldOrthoAction(inst, action);
+          const updated: CellInstance = {
+            ...inst,
+            ...nextOrient,
+          };
+          const newB = computeInstanceBounds(updated, cellLibrary);
+          if (newB) {
+            const newCx = (newB.x1 + newB.x2) / 2;
+            const newCy = (newB.y1 + newB.y2) / 2;
+            updated.x = Math.round(updated.x + (targetCenter.x - newCx));
+            updated.y = Math.round(updated.y + (targetCenter.y - newCy));
+          }
+          return updated;
+        });
+        instsChanged = true;
+      }
+
+      if (!boxesChanged && !instsChanged) return;
+
+      // 5. CRITICAL: If user pressed R/H/V MID-DRAG (while moveStartLambda is active),
+      //    update live geometry AND re-base moveInitial* + moveStartLambda so moving the mouse
+      //    continues dragging the ROTATED shape instead of snapping back to the unrotated snapshot!
+      if (moveStartLambda) {
+        if (boxesChanged) {
+          onUpdateBoxes(nextBoxes);
+          onUpdateLabels(nextLabels);
+        }
+        if (instsChanged) {
+          const liveInstUpdater = onUpdateInstancesLive ?? onUpdateInstances;
+          liveInstUpdater?.(nextInstances);
+        }
+        setMoveInitialBoxes(nextBoxes);
+        setMoveInitialLabels(nextLabels);
+        setMoveInitialInstances(nextInstances);
+        setMoveStartLambda(hoverPoint);
+        setDragPreviewDelta(null);
+      } else {
+        onCommitBoxesMove(
+          boxes,
+          nextBoxes,
+          labels,
+          nextLabels,
+          instsChanged ? instances : undefined,
+          instsChanged ? nextInstances : undefined
+        );
       }
     },
-    [boxes, labels, selectedBoxIds, onCommitBoxesMove]
+    [
+      boxes,
+      labels,
+      instances,
+      cellLibrary,
+      selectedBoxIds,
+      selectedInstanceIds,
+      moveStartLambda,
+      dragPreviewDelta,
+      moveAssocLabelIds,
+      hoverPoint,
+      onUpdateBoxes,
+      onUpdateLabels,
+      onUpdateInstancesLive,
+      onUpdateInstances,
+      onCommitBoxesMove,
+    ]
   );
 
   // --- ALIGNMENT & DISTRIBUTE ---
@@ -2025,14 +2230,17 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   }, [boxes, instances, labels, selectedGroupIds, onCommitBoxesMove, lang, showToast]);
 
   // Keyboard navigation & editing shortcuts (Ctrl+C/V/D/A, Flip, Rotate, Delete, Tab, I, M, F, Esc, Arrows)
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (
-        document.activeElement &&
-        ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)
-      ) {
-        return;
-      }
+  // Uses a ref + capture-phase listener mounted once so LayoutCanvas ALWAYS handles editing keys (R/H/V/O/I/M)
+  // BEFORE App.tsx's bubble-phase layer hotkeys (e.g. Via 3 = 'r'), with zero stale closures or listener churn!
+  const keyDownHandlerRef = useRef<(e: KeyboardEvent) => void>(() => {});
+  keyDownHandlerRef.current = (e: KeyboardEvent) => {
+    if (disableShortcuts) return;
+    if (
+      document.activeElement &&
+      ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)
+    ) {
+      return;
+    }
 
       const mod = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
@@ -2046,20 +2254,17 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         }
         if (!mod && k === 'r') {
           e.preventDefault();
-          setPlaceTransform((t) => ({
-            ...t,
-            rot90: ((t.rot90 + 1) % 4) as 0 | 1 | 2 | 3,
-          }));
+          setPlaceTransform((t) => applyWorldOrthoAction(t, 'rotate90'));
           return;
         }
         if (!mod && (k === 'h' || k === 'f')) {
           e.preventDefault();
-          setPlaceTransform((t) => ({ ...t, flipX: !t.flipX }));
+          setPlaceTransform((t) => applyWorldOrthoAction(t, 'flipX'));
           return;
         }
         if (!mod && k === 'v') {
           e.preventDefault();
-          setPlaceTransform((t) => ({ ...t, flipY: !t.flipY }));
+          setPlaceTransform((t) => applyWorldOrthoAction(t, 'flipY'));
           return;
         }
         return;
@@ -2175,7 +2380,9 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         return;
       }
 
-      // Instance edit shortcuts when a single ungrouped instance is selected
+      // Instance delete shortcut when a single ungrouped instance is selected
+      // (Note: R / H / Shift+V intentionally fall through to unified handleTransform below so
+      //  single SREF instances rotate around their bbox center AND preserve orientation mid-drag!)
       if (
         selectedInstanceIds.length === 1 &&
         selectedBoxIds.length === 0 &&
@@ -2183,43 +2390,12 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         onUpdateInstances
       ) {
         const selInst = instances.find((i) => i.id === selectedInstanceIds[0]);
-        if (selInst) {
-          if (e.key === 'Delete' || e.key === 'Backspace') {
-            e.preventDefault();
-            onUpdateInstances(instances.filter((i) => i.id !== selInst.id));
-            onSelectInstanceId?.(null);
-            showToast(lang === 'en' ? `Deleted instance ${selInst.name}` : `${selInst.name} örneği silindi`);
-            return;
-          }
-          if (k === 'r') {
-            e.preventDefault();
-            onUpdateInstances(
-              instances.map((i) =>
-                i.id === selInst.id
-                  ? { ...i, rot90: (((i.rot90 ?? 0) + 1) % 4) as 0 | 1 | 2 | 3 }
-                  : i
-              )
-            );
-            return;
-          }
-          if (k === 'h') {
-            e.preventDefault();
-            onUpdateInstances(
-              instances.map((i) =>
-                i.id === selInst.id ? { ...i, flipX: !i.flipX } : i
-              )
-            );
-            return;
-          }
-          if (k === 'v' && e.shiftKey) {
-            e.preventDefault();
-            onUpdateInstances(
-              instances.map((i) =>
-                i.id === selInst.id ? { ...i, flipY: !i.flipY } : i
-              )
-            );
-            return;
-          }
+        if (selInst && (e.key === 'Delete' || e.key === 'Backspace')) {
+          e.preventDefault();
+          onUpdateInstances(instances.filter((i) => i.id !== selInst.id));
+          onSelectInstanceId?.(null);
+          showToast(lang === 'en' ? `Deleted instance ${selInst.name}` : `${selInst.name} örneği silindi`);
+          return;
         }
       }
 
@@ -2317,13 +2493,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         if (nextId) {
           setSelectedBoxIds([nextId]);
         }
-      } else if (k === 'r' && selectedBoxIds.length > 0) {
+      } else if (k === 'r' && (selectedBoxIds.length > 0 || selectedInstanceIds.length > 0)) {
         e.preventDefault();
         handleTransform('rotate90');
-      } else if (k === 'h' && selectedBoxIds.length > 0) {
+      } else if (k === 'h' && (selectedBoxIds.length > 0 || selectedInstanceIds.length > 0)) {
         e.preventDefault();
         handleTransform('flipX');
-      } else if (k === 'v' && e.shiftKey && selectedBoxIds.length > 0) {
+      } else if (k === 'v' && e.shiftKey && (selectedBoxIds.length > 0 || selectedInstanceIds.length > 0)) {
         e.preventDefault();
         handleTransform('flipY');
       } else if (k === 'i' && selectedBoxIds.length > 0) {
@@ -2339,6 +2515,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         setAnchorPoint(null);
         setWireAnchor(null);
         setMouseDownPoint(null);
+        setMoveStartLambda(null);
+        setMoveInitialBoxes([]);
+        setMoveInitialInstances([]);
+        setMoveInitialLabels([]);
+        setDragPreviewDelta(null);
+        dragMoveTargetRef.current = { boxIds: new Set(), instIds: new Set() };
+        dragOriginRef.current = null;
         setSelectedBoxIds([]);
         syncSelectedInstances([]);
         setSelectedLabelIds([]);
@@ -2359,56 +2542,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       } else if (e.key === 'ArrowDown') {
         setPan((p) => ({ ...p, y: p.y - zoom * 2 }));
       }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [
-    placingCell,
-    onCancelPlaceCell,
-    activeTool,
-    wireLayer,
-    wireAnchor,
-    tech.layers,
-    handleWireStepDelta,
-    selectedLabelIds,
-    onDeleteLabel,
-    onDeleteSelection,
-    showToast,
-    lang,
-    selectedBoxIds,
-    selectedInstanceIds,
-    selectedGroupIds,
-    syncSelectedInstances,
-    labels,
-    handleGroupSelection,
-    handleFlattenSelection,
-    overlappingBoxIds,
-    clipboard,
-    boxes,
-    visibleLayers,
-    onDeleteBoxIds,
-    handleCopySelection,
-    handlePasteClipboard,
-    handleDuplicateSelection,
-    handleTransform,
-    handleSelectIntersectingSameLayer,
-    handleMergeSameLayer,
-    fitViewToLayout,
-    onMagicBoxChange,
-    onSelectNet,
-    zoom,
-    onToggleHierarchyDisplayMode,
-    selectedInstanceId,
-    onUpdateInstances,
-    instances,
-    cellLibrary,
-    onSelectInstanceId,
-    editStack.length,
-    onPopEditInPlace,
-    onEnterEditInPlace,
-    persistentRulers.length,
-    handleInsertMultiViaArray,
-  ]);
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => keyDownHandlerRef.current(e);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, []);
 
   // Clear pending anchor and stale magicBox if user switches tools
   useEffect(() => {
@@ -4371,6 +4511,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
 
     const pt = screenToLambda(e.clientX, e.clientY, true);
     const rawPt = screenToLambda(e.clientX, e.clientY, false);
+    setHoverPoint(pt);
 
     // RIGHT CLICK (button === 2): Cancel placement, current drawing, wire run, ruler, or selection
     if (e.button === 2) {
@@ -4664,6 +4805,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           }
         }
         dragMoveTargetRef.current = { boxIds: bSet, instIds: iSet };
+        dragOriginRef.current = { boxes, labels, instances };
         setMoveStartLambda(pt);
         setMoveInitialBoxes(boxes);
         setMoveInitialInstances(instances);
@@ -4912,6 +5054,20 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     }
 
     if (placingCell) {
+      return;
+    }
+
+    // Safety guard: if mouse button was released outside the canvas or over a floating overlay,
+    // never continue a ghost drag that would overwrite mid-drag/post-click R/H/V transforms!
+    if (
+      (e.buttons & 1) === 0 &&
+      (moveStartLambda ||
+        draggingLabelId ||
+        activeResizeHandle ||
+        activeStretchEdge ||
+        draggingCutHandle)
+    ) {
+      handleMouseUp(e);
       return;
     }
 
@@ -5246,6 +5402,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     }
 
     if (moveStartLambda) {
+      const origin = dragOriginRef.current;
+      const beforeBoxes = origin ? origin.boxes : moveInitialBoxes;
+      const beforeLabels = origin ? origin.labels : moveInitialLabels;
+      const beforeInstances = origin ? origin.instances : moveInitialInstances;
+
       if (dragPreviewDelta && (dragPreviewDelta.dx !== 0 || dragPreviewDelta.dy !== 0)) {
         const { dx, dy } = dragPreviewDelta;
         const moveBoxSet =
@@ -5279,19 +5440,19 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             : moveInitialLabels;
 
         onCommitBoxesMove(
-          moveInitialBoxes,
+          beforeBoxes,
           finalBoxes,
-          moveAssocLabelIds.size > 0 ? moveInitialLabels : undefined,
+          moveAssocLabelIds.size > 0 ? beforeLabels : undefined,
           moveAssocLabelIds.size > 0 ? finalLabels : undefined,
-          moveInstSet.size > 0 ? moveInitialInstances : undefined,
+          moveInstSet.size > 0 ? beforeInstances : undefined,
           moveInstSet.size > 0 ? finalInsts : undefined
         );
         setDragPreviewDelta(null);
       } else {
         setDragPreviewDelta(null);
         const boxChanged =
-          moveInitialBoxes.length === boxes.length &&
-          moveInitialBoxes.some((initB, idx) => {
+          beforeBoxes.length === boxes.length &&
+          beforeBoxes.some((initB, idx) => {
             const curB = boxes[idx];
             return (
               initB.x1 !== curB.x1 ||
@@ -5301,23 +5462,29 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             );
           });
         const instChanged =
-          moveInitialInstances.length === instances.length &&
-          moveInitialInstances.some((initI, idx) => {
+          beforeInstances.length === instances.length &&
+          beforeInstances.some((initI, idx) => {
             const curI = instances[idx];
-            return initI.x !== curI.x || initI.y !== curI.y;
+            return (
+              initI.x !== curI.x ||
+              initI.y !== curI.y ||
+              initI.rot90 !== curI.rot90 ||
+              initI.flipX !== curI.flipX ||
+              initI.flipY !== curI.flipY
+            );
           });
         const lblChanged =
-          moveInitialLabels.length === labels.length &&
-          moveInitialLabels.some(
+          beforeLabels.length === labels.length &&
+          beforeLabels.some(
             (initL, idx) => initL.x !== labels[idx].x || initL.y !== labels[idx].y
           );
         if (boxChanged || instChanged || lblChanged) {
           onCommitBoxesMove(
-            moveInitialBoxes,
+            beforeBoxes,
             boxes,
-            lblChanged || moveAssocLabelIds.size > 0 ? moveInitialLabels : undefined,
+            lblChanged || moveAssocLabelIds.size > 0 ? beforeLabels : undefined,
             lblChanged || moveAssocLabelIds.size > 0 ? labels : undefined,
-            instChanged ? moveInitialInstances : undefined,
+            instChanged ? beforeInstances : undefined,
             instChanged ? instances : undefined
           );
         } else if (cycleOnMouseUpId) {
@@ -5325,6 +5492,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         }
       }
       dragMoveTargetRef.current = { boxIds: new Set(), instIds: new Set() };
+      dragOriginRef.current = null;
       setCycleOnMouseUpId(null);
       setMoveStartLambda(null);
       setMoveInitialBoxes([]);
@@ -5593,7 +5761,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           </span>
           <div className="flex items-center gap-1 ml-1">
             <button
-              onClick={() => setPlaceTransform((t) => ({ ...t, flipX: !t.flipX }))}
+              onClick={() => setPlaceTransform((t) => applyWorldOrthoAction(t, 'flipX'))}
               className="px-2 py-0.5 rounded bg-cyan-900 hover:bg-cyan-800 border border-cyan-500/50 text-[11px] font-semibold flex items-center gap-1"
               title={lang === 'en' ? 'Flip Horizontal (H)' : 'Yatay Aynala (H)'}
             >
@@ -5601,7 +5769,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
               <span>H</span>
             </button>
             <button
-              onClick={() => setPlaceTransform((t) => ({ ...t, flipY: !t.flipY }))}
+              onClick={() => setPlaceTransform((t) => applyWorldOrthoAction(t, 'flipY'))}
               className="px-2 py-0.5 rounded bg-cyan-900 hover:bg-cyan-800 border border-cyan-500/50 text-[11px] font-semibold flex items-center gap-1"
               title={lang === 'en' ? 'Flip Vertical (V)' : 'Dikey Aynala (V)'}
             >
@@ -5609,12 +5777,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
               <span>V</span>
             </button>
             <button
-              onClick={() =>
-                setPlaceTransform((t) => ({
-                  ...t,
-                  rot90: ((t.rot90 + 1) % 4) as 0 | 1 | 2 | 3,
-                }))
-              }
+              onClick={() => setPlaceTransform((t) => applyWorldOrthoAction(t, 'rotate90'))}
               className="px-2 py-0.5 rounded bg-cyan-900 hover:bg-cyan-800 border border-cyan-500/50 text-[11px] font-semibold flex items-center gap-1"
               title={lang === 'en' ? 'Rotate 90° CW (R)' : '90° Döndür (R)'}
             >
@@ -6976,23 +7139,21 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             )}
 
             <button
-              onClick={() =>
-                updateInst({ rot90: (((selInst.rot90 ?? 0) + 1) % 4) as 0 | 1 | 2 | 3 })
-              }
+              onClick={() => handleTransform('rotate90')}
               className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200"
               title={lang === 'en' ? 'Rotate 90° CW (R)' : '90° Döndür (R)'}
             >
               <RotateCw className="w-3.5 h-3.5" />
             </button>
             <button
-              onClick={() => updateInst({ flipX: !selInst.flipX })}
+              onClick={() => handleTransform('flipX')}
               className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200"
               title={lang === 'en' ? 'Flip Horizontal (H)' : 'Yatay Aynala (H)'}
             >
               <FlipHorizontal2 className="w-3.5 h-3.5" />
             </button>
             <button
-              onClick={() => updateInst({ flipY: !selInst.flipY })}
+              onClick={() => handleTransform('flipY')}
               className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200"
               title={lang === 'en' ? 'Flip Vertical (Shift+V)' : 'Dikey Aynala (Shift+V)'}
             >

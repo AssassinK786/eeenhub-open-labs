@@ -270,7 +270,6 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
             onClick={() => {
               if (!preview.result) return;
               onApplySynthesizedLayout(preview.result);
-              onClose();
             }}
             disabled={!preview.result}
             className="px-5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 disabled:opacity-40 text-white font-bold flex items-center gap-2 shadow-lg transition"

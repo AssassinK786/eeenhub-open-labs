@@ -348,6 +348,13 @@ export function pickDefaultCapacitorModel(
       (c) => c.pdkModelName.toLowerCase() === low || c.id.toLowerCase() === low
     );
     if (match) return match;
+    if (/mom|vpp|finger|interdig/i.test(low)) {
+      const mom = cat.capacitors.find((c) => c.topology === 'mom');
+      if (mom) return mom;
+    } else if (/mim|cmim/i.test(low)) {
+      const mim = cat.capacitors.find((c) => c.topology === 'mim');
+      if (mim) return mim;
+    }
   }
   return cat.capacitors[0];
 }

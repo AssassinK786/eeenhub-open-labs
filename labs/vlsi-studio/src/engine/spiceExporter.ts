@@ -22,7 +22,7 @@ export function generateSpiceNetlist(
   const extractedPassives = extraction.passives ?? [];
   if (lang === 'en') {
     lines.push(
-      `* VLSI Studio v1.6.3 (by Baykal Sarıoğlu) — Extracted SPICE Netlist`
+      `* VLSI Studio v1.6.4 (by Baykal Sarıoğlu) — Extracted SPICE Netlist`
     );
     lines.push(`* Simulator  : Standard SPICE / ngspice compatible`);
     lines.push(`* Cell Name  : ${cellName}`);
@@ -32,7 +32,7 @@ export function generateSpiceNetlist(
     );
   } else {
     lines.push(
-      `* VLSI Studio v1.6.3 (Baykal Sarıoğlu) — Otomatik Çıkarılan SPICE Netlist`
+      `* VLSI Studio v1.6.4 (Baykal Sarıoğlu) — Otomatik Çıkarılan SPICE Netlist`
     );
     lines.push(`* Simülatör  : Standart SPICE / ngspice uyumlu`);
     lines.push(`* Hücre Adı  : ${cellName}`);
@@ -191,6 +191,7 @@ export function generateSpiceNetlist(
         n.isLabeled &&
         !n.isGround &&
         !n.isSupply &&
+        !n.name.includes(':') &&
         !['OUT', 'Y', 'Z', 'Q', 'OUT_N'].includes(n.name.toUpperCase())
     );
 
