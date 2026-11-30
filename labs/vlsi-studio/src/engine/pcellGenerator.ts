@@ -88,11 +88,19 @@ export interface MimCapPCellParams {
   pdkModelName?: string;
 }
 
+export interface SubstrateTapPCellParams {
+  kind: 'substrate_tap';
+  tapType: 'ptap' | 'ntap';
+  cols: number;
+  rows: number;
+}
+
 export type AnyPCellParams =
   | MosfetPCellParams
   | DiffPairPCellParams
   | CurrentMirrorPCellParams
   | GuardRingPCellParams
+  | SubstrateTapPCellParams
   | MomCapPCellParams
   | MimCapPCellParams
   | PolyResPCellParams;
@@ -1418,6 +1426,14 @@ export function generatePolyResPCell(
     }
   }
 
+  // Emit authentic foundry Salicide-Block / High-R / XHigh-R mask covering the serpentine body!
+  // (Visually distinguishes High-R / XHigh-R resistors from standard gate poly & enables true mask-driven extraction + GDSII!)
+  if (rSheet >= 150) {
+    const markerLayer: LayerId = rSheet >= 900 ? 'res_xhigh' : 'res_high';
+    const bodyMaxX = (strips - 1) * pitch + w;
+    b.add(markerLayer, -1, 0, bodyMaxX + 1, len);
+  }
+
   // Contact pads well clear (>= minPadClear) of adjacent U-turn bridges and dummy strips
   const padOffset = Math.max(w + sp + 2, w + padMaxHalf + minPadClear + 1);
   const startCx = Math.round(w / 2);
@@ -1493,6 +1509,9 @@ export function generateMimCapPCell(
   b.add(botMetal, -4, 0, w + 2 * enc, l + 2 * enc, false, { ...mimBaseMeta, role: 'bot' });
   b.label(botMetal, -2, Math.round((l + 2 * enc) / 2), 'CM');
 
+  // Authentic Foundry MIM High-K Dielectric / CAPM Mask between bottom & top plates!
+  b.add('mim_cap', enc, enc, enc + w, enc + l);
+
   // Top MIM Plate (centered inside bottom plate, extends right by 4λ for top-plate terminal tab)
   b.add(topMetal, enc, enc, enc + w + 4, enc + l, false, { ...mimBaseMeta, role: 'top' });
   b.label(topMetal, enc + w + 2, Math.round((l + 2 * enc) / 2), 'CP');
@@ -1511,6 +1530,73 @@ export function generateMimCapPCell(
   );
 }
 
+// ============================================================================
+// 8. COMPACT SUBSTRATE / N-WELL TAP CELL PCELL (P-Tap GND / N-Tap VDD)
+// ============================================================================
+export function generateSubstrateTapPCell(
+  params: SubstrateTapPCellParams,
+  tech: TechFile
+): PCellResult {
+  const b = new PCellBuilder('pcell-tap');
+  const cols = Math.max(1, Math.min(4, Math.round(params.cols)));
+  const rows = Math.max(1, Math.min(4, Math.round(params.rows)));
+  const isNtap = params.tapType === 'ntap';
+
+  const cSz = Math.max(2, tech.drcRules.contactMinSizeLambda || 2);
+  const cSp = Math.max(2, tech.layers.contact.minSpacingLambda || 2);
+  const diffEnc = Math.max(1, tech.drcRules.contactEnclosureDiffLambda || 1);
+  const m1Enc = Math.max(1, tech.drcRules.contactEnclosureMetal1Lambda || 1);
+  const tapMinW = Math.max(4, tech.layers[params.tapType].minWidthLambda || 4);
+  const m1MinW = Math.max(3, tech.layers.metal1.minWidthLambda || 3);
+
+  const spanX = cols * cSz + (cols - 1) * cSp;
+  const spanY = rows * cSz + (rows - 1) * cSp;
+  const tapW = Math.max(tapMinW, spanX + 2 * diffEnc);
+  const tapH = Math.max(tapMinW, spanY + 2 * diffEnc);
+  const m1W = Math.max(m1MinW, spanX + 2 * m1Enc);
+  const m1H = Math.max(m1MinW, spanY + 2 * m1Enc);
+
+  const cx0 = Math.round((tapW - spanX) / 2);
+  const cy0 = Math.round((tapH - spanY) / 2);
+  const m1x0 = Math.round((tapW - m1W) / 2);
+  const m1y0 = Math.round((tapH - m1H) / 2);
+
+  if (isNtap) {
+    const nwEnc = Math.max(3, tech.drcRules.nwellEnclosurePdiffLambda || 4);
+    const nwMinW = tech.layers.nwell.minWidthLambda || 12;
+    const nwW = Math.max(tapW + 2 * nwEnc, nwMinW);
+    const nwH = Math.max(tapH + 2 * nwEnc, nwMinW);
+    const nwX1 = Math.floor((tapW - nwW) / 2);
+    const nwY1 = Math.floor((tapH - nwH) / 2);
+    b.add('nwell', nwX1, nwY1, nwX1 + nwW, nwY1 + nwH);
+  }
+  b.add(params.tapType, 0, 0, tapW, tapH);
+  b.add('metal1', m1x0, m1y0, m1x0 + m1W, m1y0 + m1H);
+
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const x1 = cx0 + c * (cSz + cSp);
+      const y1 = cy0 + r * (cSz + cSp);
+      b.add('contact', x1, y1, x1 + cSz, y1 + cSz);
+    }
+  }
+
+  b.label('metal1', Math.round(tapW / 2), Math.round(tapH / 2), isNtap ? 'VDD' : 'GND');
+
+  const count = cols * rows;
+  return b.finalize(
+    `pcell-tap-${params.tapType}-${cols}x${rows}`,
+    `${isNtap ? 'NTAP' : 'PTAP'}_${cols}X${rows}`,
+    `${isNtap ? 'N-Well Tap (VDD)' : 'P-Sub Tap (GND)'} (${cols}×${rows} contacts)`,
+    `${isNtap ? 'N-Kuyu Bağlantısı (VDD)' : 'P-Alttaş Bağlantısı (GND)'} (${cols}×${rows} kontak)`,
+    tech,
+    [
+      { label: 'Contacts', value: `${count} (${cols}×${rows})` },
+      { label: 'Tie', value: isNtap ? 'N-Tap + N-Well' : 'P-Tap Substrate' },
+    ]
+  );
+}
+
 export function generatePCell(params: AnyPCellParams, tech: TechFile): PCellResult {
   switch (params.kind) {
     case 'mosfet':
@@ -1521,6 +1607,8 @@ export function generatePCell(params: AnyPCellParams, tech: TechFile): PCellResu
       return generateCurrentMirrorPCell(params, tech);
     case 'guard_ring':
       return generateGuardRingPCell(params, tech);
+    case 'substrate_tap':
+      return generateSubstrateTapPCell(params, tech);
     case 'mom_cap':
       return generateMomCapPCell(params, tech);
     case 'mim_cap':

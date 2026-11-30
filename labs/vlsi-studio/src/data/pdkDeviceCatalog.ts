@@ -4,7 +4,9 @@ export interface PdkResistorModel {
   id: string;
   pdkModelName: string;
   displayName: string;
-  layer: 'poly' | 'ndiff' | 'pdiff';
+  layer: 'poly' | 'ndiff' | 'pdiff' | 'nwell';
+  /** Authentic foundry implant / salicide-block mask layer defining this resistor on silicon */
+  markerLayer?: 'res_high' | 'res_xhigh';
   sheetResOhmPerSq: number;
   contactResOhm: number;
   minWidthUm: number;
@@ -58,24 +60,50 @@ export function getPdkPassiveCatalog(tech: TechFile): PdkPassiveCatalog {
         {
           id: 'sky130_res_high_po',
           pdkModelName: 'sky130_fd_pr__res_high_po_0p35',
-          displayName: 'High-R Poly (300 Ω/□)',
+          displayName: 'High-R Poly · rpm (300 Ω/□)',
           layer: 'poly',
+          markerLayer: 'res_high',
           sheetResOhmPerSq: 300,
           contactResOhm: 25,
           minWidthUm: 0.35,
           maxRecommendedOhm: 25000,
-          notes: 'Unsalicided precision P+ poly (1 kΩ – 25 kΩ).',
+          notes: 'Unsalicided precision P+ poly with rpm (86/20) mask (1 kΩ – 25 kΩ).',
         },
         {
           id: 'sky130_res_xhigh_po',
           pdkModelName: 'sky130_fd_pr__res_xhigh_po_0p35',
-          displayName: 'XHigh-R Poly (2000 Ω/□)',
+          displayName: 'XHigh-R Poly · urpm (2000 Ω/□)',
           layer: 'poly',
+          markerLayer: 'res_xhigh',
           sheetResOhmPerSq: 2000,
           contactResOhm: 40,
           minWidthUm: 0.35,
           maxRecommendedOhm: 500000,
-          notes: 'Extra-high-R analog poly (10 kΩ – 500 kΩ).',
+          notes: 'Extra-high-R analog poly with urpm (79/20) mask (10 kΩ – 500 kΩ).',
+        },
+        {
+          id: 'sky130_res_generic_nd',
+          pdkModelName: 'sky130_fd_pr__res_generic_nd',
+          displayName: 'N+ Diff Resistor (120 Ω/□)',
+          layer: 'ndiff',
+          markerLayer: 'res_high',
+          sheetResOhmPerSq: 120,
+          contactResOhm: 18,
+          minWidthUm: 0.42,
+          maxRecommendedOhm: 4000,
+          notes: 'N+ active diffusion resistor with salicide-block marker.',
+        },
+        {
+          id: 'sky130_res_nwell',
+          pdkModelName: 'sky130_fd_pr__res_iso_pw',
+          displayName: 'N-Well Resistor (900 Ω/□)',
+          layer: 'nwell',
+          markerLayer: 'res_high',
+          sheetResOhmPerSq: 900,
+          contactResOhm: 30,
+          minWidthUm: 0.84,
+          maxRecommendedOhm: 40000,
+          notes: 'Classic CMOS N-Well bulk resistor with N-Tap end ties.',
         },
       ],
       capacitors: [
@@ -109,46 +137,50 @@ export function getPdkPassiveCatalog(tech: TechFile): PdkPassiveCatalog {
         {
           id: 'gf180_nplus_u',
           pdkModelName: 'nplus_u',
-          displayName: 'N+ Diff Unsalicided (60 Ω/□)',
-          layer: 'poly',
+          displayName: 'N+ Diff Unsalicided · SAB (60 Ω/□)',
+          layer: 'ndiff',
+          markerLayer: 'res_high',
           sheetResOhmPerSq: 60,
           contactResOhm: 12,
           minWidthUm: 0.4,
           maxRecommendedOhm: 2000,
-          notes: 'Low-value unsalicided diffusion/poly resistor.',
+          notes: 'Low-value unsalicided N+ diffusion resistor under SAB (49/0) mask.',
         },
         {
           id: 'gf180_ppolyf_u',
           pdkModelName: 'ppolyf_u',
-          displayName: 'P+ Poly Unsalicided (350 Ω/□)',
+          displayName: 'P+ Poly Unsalicided · SAB (350 Ω/□)',
           layer: 'poly',
+          markerLayer: 'res_high',
           sheetResOhmPerSq: 350,
           contactResOhm: 22,
           minWidthUm: 0.8,
           maxRecommendedOhm: 25000,
-          notes: 'Standard GF180 analog poly resistor.',
+          notes: 'Standard GF180 analog poly resistor under SAB (49/0) mask.',
         },
         {
           id: 'gf180_ppolyf_u_1k',
           pdkModelName: 'ppolyf_u_1k',
-          displayName: 'High-R Poly 1k (1000 Ω/□)',
+          displayName: 'High-R Poly 1k · RES_MK (1000 Ω/□)',
           layer: 'poly',
+          markerLayer: 'res_xhigh',
           sheetResOhmPerSq: 1000,
           contactResOhm: 30,
           minWidthUm: 0.8,
           maxRecommendedOhm: 100000,
-          notes: 'High-sheet-resistance 1 kΩ/□ poly resistor.',
+          notes: 'High-sheet-resistance 1 kΩ/□ poly resistor with RES_MK.',
         },
         {
           id: 'gf180_ppolyf_u_3k',
           pdkModelName: 'ppolyf_u_3k',
-          displayName: 'XHigh-R Poly 3k (3000 Ω/□)',
+          displayName: 'XHigh-R Poly 3k · RES_MK (3000 Ω/□)',
           layer: 'poly',
+          markerLayer: 'res_xhigh',
           sheetResOhmPerSq: 3000,
           contactResOhm: 45,
           minWidthUm: 0.8,
           maxRecommendedOhm: 600000,
-          notes: 'Ultra-compact 3 kΩ/□ high-R poly resistor.',
+          notes: 'Ultra-compact 3 kΩ/□ high-R poly resistor with RES_MK.',
         },
       ],
       capacitors: [
@@ -193,24 +225,26 @@ export function getPdkPassiveCatalog(tech: TechFile): PdkPassiveCatalog {
         {
           id: 'sg13_rppd',
           pdkModelName: 'rppd',
-          displayName: 'P+ Poly rppd (260 Ω/□)',
+          displayName: 'P+ Poly rppd · SalBlock (260 Ω/□)',
           layer: 'poly',
+          markerLayer: 'res_high',
           sheetResOhmPerSq: 260,
           contactResOhm: 20,
           minWidthUm: 0.5,
           maxRecommendedOhm: 20000,
-          notes: 'Precision unsalicided P+ poly resistor.',
+          notes: 'Precision unsalicided P+ poly resistor under SalBlock (28/0).',
         },
         {
           id: 'sg13_rhigh',
           pdkModelName: 'rhigh',
-          displayName: 'High-R Poly rhigh (1360 Ω/□)',
+          displayName: 'High-R Poly rhigh · PolyRes (1360 Ω/□)',
           layer: 'poly',
+          markerLayer: 'res_xhigh',
           sheetResOhmPerSq: 1360,
           contactResOhm: 35,
           minWidthUm: 0.5,
           maxRecommendedOhm: 300000,
-          notes: 'High-resistance IHP analog poly resistor.',
+          notes: 'High-resistance IHP analog poly resistor under PolyRes (128/0).',
         },
       ],
       capacitors: [
@@ -256,8 +290,9 @@ export function getPdkPassiveCatalog(tech: TechFile): PdkPassiveCatalog {
       {
         id: 'gen_res_hipoly',
         pdkModelName: 'res_high_poly',
-        displayName: 'High-R Poly (300 Ω/□)',
+        displayName: 'High-R Poly · SalBlock (300 Ω/□)',
         layer: 'poly',
+        markerLayer: 'res_high',
         sheetResOhmPerSq: 300,
         contactResOhm: 22,
         minWidthUm: tech.layers.poly.minWidthLambda * tech.lambdaUm,
@@ -267,8 +302,9 @@ export function getPdkPassiveCatalog(tech: TechFile): PdkPassiveCatalog {
       {
         id: 'gen_res_xhipoly',
         pdkModelName: 'res_xhigh_poly',
-        displayName: 'XHigh-R Poly (1500 Ω/□)',
+        displayName: 'XHigh-R Poly · XHigh Mask (1500 Ω/□)',
         layer: 'poly',
+        markerLayer: 'res_xhigh',
         sheetResOhmPerSq: 1500,
         contactResOhm: 35,
         minWidthUm: tech.layers.poly.minWidthLambda * tech.lambdaUm,
@@ -331,10 +367,12 @@ export function pickDefaultResistorModel(
     );
     if (match) return match;
   }
-  for (const r of cat.resistors) {
+  const polyPool = cat.resistors.filter((r) => r.layer === 'poly');
+  const pool = polyPool.length > 0 ? polyPool : cat.resistors;
+  for (const r of pool) {
     if (targetOhms <= r.maxRecommendedOhm) return r;
   }
-  return cat.resistors[cat.resistors.length - 1];
+  return pool[pool.length - 1];
 }
 
 export function pickDefaultCapacitorModel(

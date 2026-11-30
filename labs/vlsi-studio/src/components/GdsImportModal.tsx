@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { Language, LayerId, TechFile } from '../types/vlsi';
-import { getLayerDisplayName, LAYER_ORDER } from '../data/defaultTech';
+import { getActiveLayersForTech, getLayerDefSafe, getLayerDisplayName } from '../data/defaultTech';
 import {
   GdsImportResult,
   importGdsFile,
@@ -378,11 +378,15 @@ export const GdsImportModal: React.FC<GdsImportModalProps> = ({
                           <option value="skip">
                             {lang === 'en' ? '— Skip Layer —' : '— Katmanı Atla —'}
                           </option>
-                          {LAYER_ORDER.map((lid) => (
-                            <option key={lid} value={lid}>
-                              {getLayerDisplayName(tech.layers[lid], lang)}
-                            </option>
-                          ))}
+                          {getActiveLayersForTech(tech).map((lid) => {
+                            const lDef = getLayerDefSafe(tech, lid);
+                            return (
+                              <option key={lid} value={lid}>
+                                {getLayerDisplayName(lDef, lang)}
+                                {lDef.pdkLayerName ? ` (${lDef.pdkLayerName})` : ''}
+                              </option>
+                            );
+                          })}
                         </select>
                       </div>
                     );

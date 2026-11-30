@@ -8,6 +8,7 @@ import {
   TechFile,
 } from '../types/vlsi';
 import { LAYER_ORDER } from '../data/defaultTech';
+import { APP_VERSION } from '../data/releaseNotes';
 
 export function generateSpiceNetlist(
   extraction: ExtractionResult,
@@ -22,7 +23,7 @@ export function generateSpiceNetlist(
   const extractedPassives = extraction.passives ?? [];
   if (lang === 'en') {
     lines.push(
-      `* VLSI Studio v1.6.5 (by Baykal Sarıoğlu) — Extracted SPICE Netlist`
+      `* VLSI Studio v${APP_VERSION} (by Baykal Sarıoğlu) — Extracted SPICE Netlist`
     );
     lines.push(`* Simulator  : Standard SPICE / ngspice compatible`);
     lines.push(`* Cell Name  : ${cellName}`);
@@ -32,7 +33,7 @@ export function generateSpiceNetlist(
     );
   } else {
     lines.push(
-      `* VLSI Studio v1.6.5 (Baykal Sarıoğlu) — Otomatik Çıkarılan SPICE Netlist`
+      `* VLSI Studio v${APP_VERSION} (Baykal Sarıoğlu) — Otomatik Çıkarılan SPICE Netlist`
     );
     lines.push(`* Simülatör  : Standart SPICE / ngspice uyumlu`);
     lines.push(`* Hücre Adı  : ${cellName}`);
@@ -229,7 +230,10 @@ export function exportMagicMagFile(
     `timestamp ${Math.floor(Date.now() / 1000)}`,
   ];
 
-  for (const layerId of LAYER_ORDER) {
+  const orderedLayers = Array.from(
+    new Set<LayerId>([...LAYER_ORDER, ...Object.keys(_tech.layers || {}), ...boxes.map((b) => b.layer)])
+  );
+  for (const layerId of orderedLayers) {
     const lBoxes = boxes.filter((b) => b.layer === layerId);
     if (lBoxes.length === 0) continue;
     lines.push(`<< ${layerId} >>`);
@@ -263,9 +267,13 @@ export function importMagicMagFile(
   const labels: LayoutLabel[] = [];
 
   const aliasMap = new Map<string, LayerId>();
-  for (const layerId of LAYER_ORDER) {
+  for (const layerId of Object.keys(tech.layers || {})) {
     aliasMap.set(layerId.toLowerCase(), layerId);
-    for (const alias of tech.layers[layerId].magicAliases) {
+    const lDef = tech.layers[layerId];
+    if (lDef?.pdkLayerName) {
+      aliasMap.set(lDef.pdkLayerName.toLowerCase(), layerId);
+    }
+    for (const alias of lDef?.magicAliases || []) {
       aliasMap.set(alias.toLowerCase(), layerId);
     }
   }

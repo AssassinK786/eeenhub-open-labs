@@ -1,4 +1,7 @@
-export const APP_VERSION = '1.6.5';
+import pkg from '../../package.json';
+
+/** Single source of truth: automatically synced from package.json */
+export const APP_VERSION: string = pkg.version;
 export const SEEN_VERSION_STORAGE_KEY = 'vlsi-studio-seen-version';
 
 export interface ReleaseHighlight {
@@ -25,9 +28,38 @@ export interface ReleaseEntry {
 
 export const RELEASE_NOTES: ReleaseEntry[] = [
   {
-    version: '1.6.5',
+    version: '1.6.7',
     dateEn: 'Latest Release',
     dateTr: 'Son Sürüm',
+    headlineEn: 'Pro Open-PDK Multi-Tier Layer Architecture (400+ Layers, .lyp/.tlef/.layermap/.tf) & Flicker-Free Silicon Atelier Zen Mode',
+    headlineTr: 'Pro Açık-PDK Çok Kademeli Katman Mimarisi (400+ Katman, .lyp/.tlef/.layermap/.tf) & Kırpışmasız Silikon Atölyesi Zen Modu',
+    highlights: [
+      {
+        tagEn: 'Pro PDK Stack',
+        tagTr: 'Pro PDK Mimarisi',
+        titleEn: '3-Tier Foundry Masks + Universal .lyp / .lyt / .tlef / .layermap / .tf / .tech / BSIM4 Importer',
+        titleTr: '3 Kademeli Dökümhane Maskeleri + Evrensel .lyp / .lyt / .tlef / .layermap / .tf / .tech / BSIM4 Okuyucu',
+        detailEn:
+          'Added authentic Secondary & Tertiary masks (Deep N-Well, Thick Gate Oxide HV, Salicide Block / High-R, XHigh-R Poly, MIM Dielectric CAPM, Passivation/Pad, PRBoundary, RF Inductor/Block) with real mask-driven SPICE extraction, lossless binary GDSII round-trip, and instant search across 400+ imported open-PDK layers (tested on real IHP SG13G2, Sky130A, GF180MCU, FreePDK45, ASAP7 & GT2N decks).',
+        detailTr:
+          'Gerçek İkincil & Üçüncül dökümhane maskeleri (Deep N-Well, Kalın Oksit HV, SalBlock/Yüksek-R, Çok Yüksek-R Poly, MIM Dielektrik CAPM, Pasivasyon/Pad, PRBoundary, RF İndüktör/Blok), maske tabanlı gerçek SPICE çıkarımı, kayıpsız ikili GDSII akışı ve 400+ katmanlı açık-PDK dosyalarında anlık katman/GDS araması eklendi (gerçek IHP SG13G2, Sky130A, GF180MCU, FreePDK45, ASAP7 ve GT2N dosyalarıyla test edildi).',
+      },
+      {
+        tagEn: 'Silicon Atelier',
+        tagTr: 'Silikon Atölyesi',
+        titleEn: 'Choreographed Flicker-Free Zen Mode Entrance, Mobile Auto-Zen & Eye-Level Discovery',
+        titleTr: 'Kırpışmasız Koreografili Zen Modu Girişi, Mobil Otomatik Zen & Göz Hizası Tanıtım',
+        detailEn:
+          'Entering Zen Mode (Z) now smoothly dissolves all 4 engineering panels while keeping the circuit dead-center with atomic useLayoutEffect repaint (zero canvas flicker), blooms left-edge silicon paint beads in a staggered watercolor cascade, reveals a fleeting "ZEN · Silicon Atelier" whisper, and launches full-screen Zen automatically on mobile viewports.',
+        detailTr:
+          'Zen Moduna (Z) geçerken 4 panel sisli yumuşak geçişle çekilir, devre atomik useLayoutEffect çizimiyle kırpışmadan merkezde kalır, sol boya boncukları tek tek çiçeklenir, hafif "ZEN · Silikon Atölyesi" fısıltısı belirip sönerek yerini saf tuvale bırakır; mobil cihazlarda otomatik tam ekran Zen ile açılır.',
+      },
+    ],
+  },
+  {
+    version: '1.6.5',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
     headlineEn: 'Artisan Zen Mode (Z) & Studio Atelier Color Themes (Rosé Velvet, Sakura Blush, Lavender Atelier)',
     headlineTr: 'Sanatçı Zen Modu (Z) & Stüdyo Atölye Renk Temaları (Gül Kadife, Sakura Pembe, Lavanta Atölye)',
     highlights: [

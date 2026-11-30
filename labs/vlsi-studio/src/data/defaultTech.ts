@@ -1,6 +1,19 @@
-import { Language, LayerId, TechFile, TechLayerDef } from '../types/vlsi';
+import {
+  BuiltinLayerId,
+  Language,
+  LayerId,
+  LayerPattern,
+  PrimaryLayerId,
+  SecondaryLayerId,
+  TechFile,
+  TechImportResult,
+  TechLayerDef,
+  TechLayerRole,
+  TechLayerTier,
+  TertiaryLayerId,
+} from '../types/vlsi';
 
-export const LAYER_ORDER: LayerId[] = [
+export const PRIMARY_LAYER_ORDER: PrimaryLayerId[] = [
   'nwell',
   'ndiff',
   'pdiff',
@@ -21,7 +34,30 @@ export const LAYER_ORDER: LayerId[] = [
   'metal6',
 ];
 
-export function getActiveLayersForTech(tech: TechFile): LayerId[] {
+export const SECONDARY_LAYER_ORDER: SecondaryLayerId[] = [
+  'dnwell',
+  'hv_ox',
+  'res_high',
+  'res_xhigh',
+  'mim_cap',
+];
+
+export const TERTIARY_LAYER_ORDER: TertiaryLayerId[] = [
+  'passiv',
+  'prbndry',
+  'ind_mk',
+];
+
+export const LAYER_ORDER: BuiltinLayerId[] = [
+  ...PRIMARY_LAYER_ORDER,
+  ...SECONDARY_LAYER_ORDER,
+  ...TERTIARY_LAYER_ORDER,
+];
+
+const BUILTIN_LAYER_SET = new Set<string>(LAYER_ORDER);
+
+/** Core CMOS routing & active layers (Tier 1 — always visible in sidebar & Zen Mode) */
+export function getPrimaryLayersForTech(tech: TechFile): LayerId[] {
   const maxM = tech.maxMetalLayers ?? 6;
   const feol: LayerId[] = [
     'nwell',
@@ -33,7 +69,7 @@ export function getActiveLayersForTech(tech: TechFile): LayerId[] {
     'contact',
     'metal1',
   ];
-  const beolPairs: Array<[LayerId, LayerId]> = [
+  const beolPairs: Array<[PrimaryLayerId, PrimaryLayerId]> = [
     ['via1', 'metal2'],
     ['via2', 'metal3'],
     ['via3', 'metal4'],
@@ -46,11 +82,189 @@ export function getActiveLayersForTech(tech: TechFile): LayerId[] {
   return feol;
 }
 
-export function getLayerDisplayName(layer: TechLayerDef, lang: Language): string {
+/** Device, Implant & Analog Mask Layers (Tier 2 — Deep N-Well, ThickOx HV, SalBlock/High-R, XHigh-R, MIM CAPM) */
+export function getSecondaryLayersForTech(tech: TechFile): LayerId[] {
+  const list: LayerId[] = [];
+  for (const lid of SECONDARY_LAYER_ORDER) {
+    if (tech.layers[lid]) list.push(lid);
+  }
+  for (const lid of Object.keys(tech.layers)) {
+    const def = tech.layers[lid];
+    if (!BUILTIN_LAYER_SET.has(lid) && def && !def.isAuxiliary && def.tier === 'secondary') {
+      list.push(lid);
+    }
+  }
+  return list;
+}
+
+/** Packaging, Sign-Off & User/PDK-Imported Custom Drawing Layers (Tier 3 — Passivation/Pad, PR Boundary, RF Marker, Custom .lyp) */
+export function getTertiaryAndCustomLayersForTech(tech: TechFile): LayerId[] {
+  const list: LayerId[] = [];
+  for (const lid of TERTIARY_LAYER_ORDER) {
+    if (tech.layers[lid]) list.push(lid);
+  }
+  for (const lid of Object.keys(tech.layers)) {
+    const def = tech.layers[lid];
+    if (!BUILTIN_LAYER_SET.has(lid) && def && !def.isAuxiliary && def.tier !== 'secondary') {
+      list.push(lid);
+    }
+  }
+  return list;
+}
+
+/** Non-drawing Auxiliary Foundry Layers (.pin, .label, .text, .fill, .nofill, .obs, .opc) preserved for GDSII & search */
+export function getAuxiliaryLayersForTech(tech: TechFile): LayerId[] {
+  const list: LayerId[] = [];
+  for (const lid of Object.keys(tech.layers)) {
+    if (!BUILTIN_LAYER_SET.has(lid) && tech.layers[lid]?.isAuxiliary) {
+      list.push(lid);
+    }
+  }
+  return list;
+}
+
+/** All layers including Primary, Secondary, Tertiary, Custom Drawing, AND Auxiliary (lossless full stack for GDSII & search) */
+export function getAllLayersForTech(tech: TechFile): LayerId[] {
+  return [
+    ...getPrimaryLayersForTech(tech),
+    ...getSecondaryLayersForTech(tech),
+    ...getTertiaryAndCustomLayersForTech(tech),
+    ...getAuxiliaryLayersForTech(tech),
+  ];
+}
+
+/** Active physical drawing layers (Primary + Secondary + Tertiary + Custom Drawing; excludes .pin/.lbl/.fill clutter from dropdowns & 3D toggles) */
+export function getActiveLayersForTech(tech: TechFile): LayerId[] {
+  return [
+    ...getPrimaryLayersForTech(tech),
+    ...getSecondaryLayersForTech(tech),
+    ...getTertiaryAndCustomLayersForTech(tech),
+  ];
+}
+
+/** Safe layer definition lookup that never crashes on custom/imported layers */
+export function getLayerDefSafe(tech: TechFile, lid: LayerId): TechLayerDef {
+  const found = tech.layers[lid] ?? (BASE_LAYERS as Record<string, TechLayerDef>)[lid];
+  if (found) return found;
+  return {
+    id: lid,
+    name: String(lid),
+    enName: String(lid),
+    trName: String(lid),
+    magicAliases: [String(lid).toLowerCase()],
+    color: '#94a3b8',
+    borderColor: '#cbd5e1',
+    pattern: 'diag-right',
+    opacity: 0.45,
+    areaCapAfPerUm2: 0,
+    perimCapAfPerUm: 0,
+    sheetResOhmPerSq: 0,
+    minWidthLambda: 2,
+    minSpacingLambda: 2,
+    shortcut: '',
+    zOrder: 20,
+    tier: 'custom',
+    role: 'custom',
+    pdkLayerName: String(lid),
+    gdsLayer: 200,
+    gdsDatatype: 0,
+    enDescription: 'Custom PDK mask layer.',
+    description: 'Özel PDK maske katmanı.',
+  };
+}
+
+/** Backfills newly introduced Secondary/Tertiary layers onto saved older v1.6.x TechFiles while preserving all custom layers */
+export function normalizeTechFile(raw: TechFile): TechFile {
+  const preset = TECH_PRESETS.find((t) => t.id === raw.id);
+  const baseLayers = preset ? preset.layers : BASE_LAYERS;
+  const mergedLayers: Record<string, TechLayerDef> = {};
+  for (const lid of LAYER_ORDER) {
+    const defBase = baseLayers[lid] ?? BASE_LAYERS[lid];
+    const existing = raw.layers?.[lid];
+    mergedLayers[lid] = existing ? { ...defBase, ...existing } : JSON.parse(JSON.stringify(defBase));
+  }
+  if (raw.layers) {
+    for (const lid of Object.keys(raw.layers)) {
+      if (!mergedLayers[lid]) {
+        const cur = raw.layers[lid];
+        mergedLayers[lid] = {
+          tier: cur.tier ?? 'custom',
+          role: cur.role ?? 'custom',
+          ...cur,
+          shortcut: cur.shortcut ?? '',
+          zOrder: cur.zOrder ?? 20,
+          id: lid,
+        };
+      }
+    }
+  }
+  return { ...raw, layers: mergedLayers };
+}
+
+export function createCustomLayerDef(opts: {
+  id: string;
+  enName: string;
+  trName?: string;
+  pdkLayerName?: string;
+  gdsLayer: number;
+  gdsDatatype: number;
+  color?: string;
+  borderColor?: string;
+  pattern?: LayerPattern;
+  tier?: TechLayerTier;
+  role?: TechLayerRole;
+  purpose?: string;
+  isAuxiliary?: boolean;
+  minWidthLambda?: number;
+  minSpacingLambda?: number;
+  sheetResOhmPerSq?: number;
+  areaCapAfPerUm2?: number;
+  perimCapAfPerUm?: number;
+  zOrder?: number;
+}): TechLayerDef {
+  const cleanId = opts.id.toLowerCase().replace(/[^a-z0-9_]/g, '_') || `custom_${opts.gdsLayer}_${opts.gdsDatatype}`;
+  const color = opts.color || '#38bdf8';
+  return {
+    id: cleanId,
+    name: cleanId,
+    enName: opts.enName || cleanId,
+    trName: opts.trName || opts.enName || cleanId,
+    magicAliases: [cleanId, (opts.pdkLayerName || cleanId).toLowerCase()],
+    color,
+    borderColor: opts.borderColor || color,
+    pattern: opts.pattern || 'diag-right',
+    opacity:
+      opts.isAuxiliary || opts.role === 'auxiliary'
+        ? 0.24
+        : opts.role === 'boundary' || opts.role === 'well' || opts.role === 'implant'
+        ? 0.28
+        : 0.55,
+    areaCapAfPerUm2: opts.areaCapAfPerUm2 ?? 0,
+    perimCapAfPerUm: opts.perimCapAfPerUm ?? 0,
+    sheetResOhmPerSq: opts.sheetResOhmPerSq ?? 0,
+    minWidthLambda: opts.minWidthLambda ?? 2,
+    minSpacingLambda: opts.minSpacingLambda ?? 2,
+    shortcut: '',
+    zOrder: opts.zOrder ?? 20,
+    tier: opts.tier ?? 'custom',
+    role: opts.role ?? (opts.isAuxiliary ? 'auxiliary' : 'custom'),
+    pdkLayerName: opts.pdkLayerName || opts.enName || cleanId,
+    gdsLayer: opts.gdsLayer,
+    gdsDatatype: opts.gdsDatatype,
+    purpose: opts.purpose,
+    isAuxiliary: opts.isAuxiliary,
+    enDescription: `Custom PDK layer (${opts.pdkLayerName || cleanId}, GDS ${opts.gdsLayer}/${opts.gdsDatatype}).`,
+    description: `Özel PDK katmanı (${opts.pdkLayerName || cleanId}, GDS ${opts.gdsLayer}/${opts.gdsDatatype}).`,
+  };
+}
+
+export function getLayerDisplayName(layer: TechLayerDef | undefined, lang: Language): string {
+  if (!layer) return '';
   return lang === 'en' ? layer.enName || layer.trName : layer.trName;
 }
 
-export function getLayerDescription(layer: TechLayerDef, lang: Language): string {
+export function getLayerDescription(layer: TechLayerDef | undefined, lang: Language): string {
+  if (!layer) return '';
   return lang === 'en' ? layer.enDescription || layer.description : layer.description;
 }
 
@@ -420,7 +634,7 @@ const BASE_LAYERS: Record<LayerId, TechLayerDef> = {
     name: 'metal1',
     enName: 'Metal 1 (M1)',
     trName: 'Metal 1 (M1 İletken)',
-    magicAliases: ['metal1', 'm1', 'met1', 'li1'],
+    magicAliases: ['metal1', 'm1', 'met1', 'allm1'],
     color: '#3b82f6',
     borderColor: '#60a5fa',
     pattern: 'diag-left',
@@ -632,17 +846,228 @@ const BASE_LAYERS: Record<LayerId, TechLayerDef> = {
     minSpacingLambda: 5,
     shortcut: 'o',
     zOrder: 15,
+    tier: 'primary',
+    role: 'metal',
+    pdkLayerName: 'met6',
+    gdsLayer: 18,
+    gdsDatatype: 0,
     enDescription: 'Sixth-level thick top metal layer for low-resistance power/clock routing and inductors.',
     description: 'Altıncı seviye kalın üst metal (TopMetal) katmanı; düşük dirençli güç/saat hatları için kullanılır.',
+  },
+
+  // ==================== TIER 2: SECONDARY DEVICE, IMPLANT & ANALOG MASKS ====================
+  dnwell: {
+    id: 'dnwell',
+    name: 'dnwell',
+    enName: 'Deep N-Well (DNW)',
+    trName: 'Derin N-Kuyu (DNW)',
+    magicAliases: ['dnwell', 'dnw', 'nbulay', 'deepnwell'],
+    color: '#06b6d4',
+    borderColor: '#22d3ee',
+    pattern: 'well',
+    opacity: 0.22,
+    areaCapAfPerUm2: 18,
+    perimCapAfPerUm: 12,
+    sheetResOhmPerSq: 900,
+    minWidthLambda: 14,
+    minSpacingLambda: 10,
+    shortcut: '',
+    zOrder: 0,
+    tier: 'secondary',
+    role: 'well',
+    pdkLayerName: 'dnwell.drawing',
+    gdsLayer: 19,
+    gdsDatatype: 0,
+    enDescription: 'Triple-well buried N-layer isolating enclosed P-well / analog RF NMOS bulk from noisy digital substrate.',
+    description: 'Analog/RF NMOS gövdesini gürültülü sayısal P-alttaştan izole eden üçlü-kuyu gömülü Derin N-Kuyu maskesi.',
+  },
+  hv_ox: {
+    id: 'hv_ox',
+    name: 'hv_ox',
+    enName: 'Thick Gate Oxide (HV)',
+    trName: 'Kalın Oksit (HV / I/O)',
+    magicAliases: ['hv_ox', 'hvi', 'dualgate', 'thickgateox', 'mv_ox'],
+    color: '#f59e0b',
+    borderColor: '#fbbf24',
+    pattern: 'dots',
+    opacity: 0.24,
+    areaCapAfPerUm2: 0,
+    perimCapAfPerUm: 0,
+    sheetResOhmPerSq: 0,
+    minWidthLambda: 6,
+    minSpacingLambda: 4,
+    shortcut: '',
+    zOrder: 5.5,
+    tier: 'secondary',
+    role: 'implant',
+    pdkLayerName: 'hvi.drawing',
+    gdsLayer: 20,
+    gdsDatatype: 0,
+    enDescription: 'Thick gate-oxide / high-voltage implant marker converting enclosed MOSFETs to 3.3V–5V I/O transistors.',
+    description: 'İçindeki MOSFET’leri yüksek voltajlı (3.3V–5V I/O) kalın kapı oksitli transistörlere dönüştüren implant maskesi.',
+  },
+  res_high: {
+    id: 'res_high',
+    name: 'res_high',
+    enName: 'SalBlock / High-R',
+    trName: 'Salicide Blok / Yüksek-R',
+    magicAliases: ['res_high', 'rpm', 'sab', 'salblock', 'rppd', 'polyres'],
+    color: '#d946ef',
+    borderColor: '#f0abfc',
+    pattern: 'cross',
+    opacity: 0.44,
+    areaCapAfPerUm2: 0,
+    perimCapAfPerUm: 0,
+    sheetResOhmPerSq: 300,
+    minWidthLambda: 2,
+    minSpacingLambda: 2,
+    shortcut: '',
+    zOrder: 6.2,
+    tier: 'secondary',
+    role: 'res_marker',
+    pdkLayerName: 'rpm.drawing',
+    gdsLayer: 21,
+    gdsDatatype: 0,
+    enDescription: 'Salicide-block / precision high-R mask. Over Poly: High-R Poly resistor (~300 Ω/□). Over N+/P+ Diff or N-Well: unsalicided diffusion / well resistor.',
+    description: 'Salicide engel / hassas direnç maskesi. Poly üzerinde Yüksek-R Poly (~300 Ω/□), Diff veya N-Well üzerinde difüzyon/kuyu direnci oluşturur.',
+  },
+  res_xhigh: {
+    id: 'res_xhigh',
+    name: 'res_xhigh',
+    enName: 'XHigh-R Poly Mask',
+    trName: 'Çok Yüksek-R Poly Maskesi',
+    magicAliases: ['res_xhigh', 'urpm', 'rhigh', 'res_mk', 'xhpoly'],
+    color: '#fb7185',
+    borderColor: '#fda4af',
+    pattern: 'diag-left',
+    opacity: 0.48,
+    areaCapAfPerUm2: 0,
+    perimCapAfPerUm: 0,
+    sheetResOhmPerSq: 1500,
+    minWidthLambda: 2,
+    minSpacingLambda: 2,
+    shortcut: '',
+    zOrder: 6.4,
+    tier: 'secondary',
+    role: 'res_marker',
+    pdkLayerName: 'urpm.drawing',
+    gdsLayer: 22,
+    gdsDatatype: 0,
+    enDescription: 'Extra-high-resistance unsalicided poly implant mask (1.3–3 kΩ/□) for compact mega-ohm analog bias & feedback resistors.',
+    description: 'Kompakt analog öngerilim dirençleri için çok yüksek yüzey dirençli (1.3–3 kΩ/□) katkılı poly maskesi.',
+  },
+  mim_cap: {
+    id: 'mim_cap',
+    name: 'mim_cap',
+    enName: 'MIM Dielectric (CAPM)',
+    trName: 'MIM Dielektrik (CAPM)',
+    magicAliases: ['mim_cap', 'capm', 'cap2m', 'cmim', 'mim', 'mim_l_mk'],
+    color: '#14b8a6',
+    borderColor: '#5eead4',
+    pattern: 'cross',
+    opacity: 0.52,
+    areaCapAfPerUm2: 1800,
+    perimCapAfPerUm: 160,
+    sheetResOhmPerSq: 0,
+    minWidthLambda: 6,
+    minSpacingLambda: 4,
+    shortcut: '',
+    zOrder: 12.5,
+    tier: 'secondary',
+    role: 'cap_dielectric',
+    pdkLayerName: 'capm.drawing',
+    gdsLayer: 23,
+    gdsDatatype: 0,
+    enDescription: 'High-k thin insulator / top-plate mask defining physical Metal-Insulator-Metal (MIM) capacitors between upper metal layers.',
+    description: 'Üst metal katmanları arasında gerçek fiziksel MIM kapasitör tanımlayan ince yüksek-k dielektrik maskesi.',
+  },
+
+  // ==================== TIER 3: PACKAGING, SIGN-OFF & BOUNDARY LAYERS ====================
+  passiv: {
+    id: 'passiv',
+    name: 'passiv',
+    enName: 'Passivation / Pad',
+    trName: 'Pasivasyon / Pad Penceresi',
+    magicAliases: ['passiv', 'pad', 'glass', 'cbm', 'padopen'],
+    color: '#38bdf8',
+    borderColor: '#bae6fd',
+    pattern: 'well',
+    opacity: 0.28,
+    areaCapAfPerUm2: 0,
+    perimCapAfPerUm: 0,
+    sheetResOhmPerSq: 0,
+    minWidthLambda: 10,
+    minSpacingLambda: 6,
+    shortcut: '',
+    zOrder: 18,
+    tier: 'tertiary',
+    role: 'passivation',
+    pdkLayerName: 'pad.drawing',
+    gdsLayer: 24,
+    gdsDatatype: 0,
+    enDescription: 'Top SiN/SiO2 passivation glass opening exposing thick top metal for Au wirebonding or flip-chip bumps.',
+    description: 'Altın tel bağlama (wirebond) veya lehim topu için üst metali açığa çıkaran pasivasyon camı penceresi.',
+  },
+  prbndry: {
+    id: 'prbndry',
+    name: 'prbndry',
+    enName: 'PR Cell Boundary',
+    trName: 'Hücre Sınırı (PRBoundary)',
+    magicAliases: ['prbndry', 'prboundary', 'pr_bndry', 'boundary', 'outline'],
+    color: '#94a3b8',
+    borderColor: '#e2e8f0',
+    pattern: 'well',
+    opacity: 0.14,
+    areaCapAfPerUm2: 0,
+    perimCapAfPerUm: 0,
+    sheetResOhmPerSq: 0,
+    minWidthLambda: 4,
+    minSpacingLambda: 0,
+    shortcut: '',
+    zOrder: 19,
+    tier: 'tertiary',
+    role: 'boundary',
+    pdkLayerName: 'prBoundary',
+    gdsLayer: 25,
+    gdsDatatype: 0,
+    enDescription: 'Non-printed Place & Route cell abutment outline defining standard-cell pitch & macro footprint.',
+    description: 'Standart hücre ve makro yerleşim (Place & Route) hizalama sınır çerçevesi (silikona basılmaz).',
+  },
+  ind_mk: {
+    id: 'ind_mk',
+    name: 'ind_mk',
+    enName: 'RF Inductor / Block',
+    trName: 'RF İndüktör / Fill Blok',
+    magicAliases: ['ind_mk', 'ind', 'areaid', 'nofill', 'dum_ex'],
+    color: '#c084fc',
+    borderColor: '#e9d5ff',
+    pattern: 'dots',
+    opacity: 0.22,
+    areaCapAfPerUm2: 0,
+    perimCapAfPerUm: 0,
+    sheetResOhmPerSq: 0,
+    minWidthLambda: 6,
+    minSpacingLambda: 4,
+    shortcut: '',
+    zOrder: 17,
+    tier: 'tertiary',
+    role: 'boundary',
+    pdkLayerName: 'ind_mk',
+    gdsLayer: 26,
+    gdsDatatype: 0,
+    enDescription: 'RF planar spiral inductor recognition & dummy metal fill keep-out exclusion zone.',
+    description: 'RF spiral indüktör tanıma ve yapay metal dolgu (dummy fill) yasaklama bölgesi.',
   },
 };
 
 function buildCustomLayers(
-  overrides: Partial<Record<LayerId, Partial<TechLayerDef>>>
-): Record<LayerId, TechLayerDef> {
-  const copy: Record<LayerId, TechLayerDef> = JSON.parse(JSON.stringify(BASE_LAYERS));
-  for (const k of Object.keys(overrides) as LayerId[]) {
-    copy[k] = { ...copy[k], ...overrides[k] };
+  overrides: Partial<Record<BuiltinLayerId, Partial<TechLayerDef>>>
+): Record<string, TechLayerDef> {
+  const copy: Record<string, TechLayerDef> = JSON.parse(JSON.stringify(BASE_LAYERS));
+  for (const k of Object.keys(overrides) as BuiltinLayerId[]) {
+    if (copy[k]) {
+      copy[k] = { ...copy[k], ...overrides[k] };
+    }
   }
   return copy;
 }
@@ -663,11 +1088,19 @@ export const TECH_PRESETS: TechFile[] = [
     description:
       'Google / SkyWater 130nm Açık Kaynak PDK (Apache 2.0) tabanlı eğitim modeli — nfet_01v8 & pfet_01v8 (1λ=0.075µm, Lmin=0.15µm, VDD=1.8V).',
     layers: buildCustomLayers({
-      ndiff: { areaCapAfPerUm2: 930, perimCapAfPerUm: 215, sheetResOhmPerSq: 120 },
-      pdiff: { areaCapAfPerUm2: 1150, perimCapAfPerUm: 205, sheetResOhmPerSq: 197 },
-      poly: { areaCapAfPerUm2: 106, perimCapAfPerUm: 55, sheetResOhmPerSq: 48.2 },
-      metal1: { areaCapAfPerUm2: 37, perimCapAfPerUm: 41, sheetResOhmPerSq: 0.125 },
-      metal2: { areaCapAfPerUm2: 17, perimCapAfPerUm: 35, sheetResOhmPerSq: 0.047 },
+      ndiff: { areaCapAfPerUm2: 930, perimCapAfPerUm: 215, sheetResOhmPerSq: 120, pdkLayerName: 'diff+nsdm', gdsLayer: 65, gdsDatatype: 20 },
+      pdiff: { areaCapAfPerUm2: 1150, perimCapAfPerUm: 205, sheetResOhmPerSq: 197, pdkLayerName: 'diff+psdm', gdsLayer: 65, gdsDatatype: 20 },
+      poly: { areaCapAfPerUm2: 106, perimCapAfPerUm: 55, sheetResOhmPerSq: 48.2, pdkLayerName: 'poly.drawing', gdsLayer: 66, gdsDatatype: 20 },
+      metal1: { areaCapAfPerUm2: 37, perimCapAfPerUm: 41, sheetResOhmPerSq: 0.125, pdkLayerName: 'met1.drawing', gdsLayer: 68, gdsDatatype: 20 },
+      metal2: { areaCapAfPerUm2: 17, perimCapAfPerUm: 35, sheetResOhmPerSq: 0.047, pdkLayerName: 'met2.drawing', gdsLayer: 69, gdsDatatype: 20 },
+      dnwell: { pdkLayerName: 'dnwell.drawing', gdsLayer: 64, gdsDatatype: 18 },
+      hv_ox: { pdkLayerName: 'hvi.drawing', gdsLayer: 75, gdsDatatype: 20 },
+      res_high: { pdkLayerName: 'rpm.drawing', gdsLayer: 86, gdsDatatype: 20, sheetResOhmPerSq: 300 },
+      res_xhigh: { pdkLayerName: 'urpm.drawing', gdsLayer: 79, gdsDatatype: 20, sheetResOhmPerSq: 2000 },
+      mim_cap: { pdkLayerName: 'capm.drawing', gdsLayer: 89, gdsDatatype: 44, areaCapAfPerUm2: 2000, perimCapAfPerUm: 190 },
+      passiv: { pdkLayerName: 'pad.drawing', gdsLayer: 76, gdsDatatype: 20 },
+      prbndry: { pdkLayerName: 'prBoundary.boundary', gdsLayer: 235, gdsDatatype: 4 },
+      ind_mk: { pdkLayerName: 'areaid.rf', gdsLayer: 81, gdsDatatype: 14 },
     }),
     drcRules: {
       polyOverhangDiffLambda: 2,
@@ -734,11 +1167,19 @@ export const TECH_PRESETS: TechFile[] = [
     description:
       'Google / GlobalFoundries 180nm Açık Kaynak PDK (gf180mcuD) nfet_03v3 & pfet_03v3 modelleri ve DRC kuralları (1λ=0.10µm, VDD=3.3V).',
     layers: buildCustomLayers({
-      ndiff: { areaCapAfPerUm2: 780, perimCapAfPerUm: 240, sheetResOhmPerSq: 6.5 },
-      pdiff: { areaCapAfPerUm2: 920, perimCapAfPerUm: 220, sheetResOhmPerSq: 7.5 },
-      poly: { areaCapAfPerUm2: 92, perimCapAfPerUm: 52, sheetResOhmPerSq: 8.0 },
-      metal1: { areaCapAfPerUm2: 34, perimCapAfPerUm: 43, sheetResOhmPerSq: 0.09 },
-      metal2: { areaCapAfPerUm2: 16, perimCapAfPerUm: 36, sheetResOhmPerSq: 0.06 },
+      ndiff: { areaCapAfPerUm2: 780, perimCapAfPerUm: 240, sheetResOhmPerSq: 60, pdkLayerName: 'COMP+Nplus', gdsLayer: 22, gdsDatatype: 0 },
+      pdiff: { areaCapAfPerUm2: 920, perimCapAfPerUm: 220, sheetResOhmPerSq: 185, pdkLayerName: 'COMP+Pplus', gdsLayer: 22, gdsDatatype: 0 },
+      poly: { areaCapAfPerUm2: 92, perimCapAfPerUm: 52, sheetResOhmPerSq: 8.0, pdkLayerName: 'Poly2', gdsLayer: 30, gdsDatatype: 0 },
+      metal1: { areaCapAfPerUm2: 34, perimCapAfPerUm: 43, sheetResOhmPerSq: 0.09, pdkLayerName: 'Metal1', gdsLayer: 34, gdsDatatype: 0 },
+      metal2: { areaCapAfPerUm2: 16, perimCapAfPerUm: 36, sheetResOhmPerSq: 0.06, pdkLayerName: 'Metal2', gdsLayer: 36, gdsDatatype: 0 },
+      dnwell: { pdkLayerName: 'DNWELL', gdsLayer: 12, gdsDatatype: 0 },
+      hv_ox: { pdkLayerName: 'Dualgate', gdsLayer: 55, gdsDatatype: 0 },
+      res_high: { pdkLayerName: 'SAB', gdsLayer: 49, gdsDatatype: 0, sheetResOhmPerSq: 350 },
+      res_xhigh: { pdkLayerName: 'RES_MK', gdsLayer: 110, gdsDatatype: 5, sheetResOhmPerSq: 3000 },
+      mim_cap: { pdkLayerName: 'MIM_L_MK', gdsLayer: 117, gdsDatatype: 5, areaCapAfPerUm2: 2000, perimCapAfPerUm: 160 },
+      passiv: { pdkLayerName: 'PAD', gdsLayer: 37, gdsDatatype: 0 },
+      prbndry: { pdkLayerName: 'PR_bndry', gdsLayer: 0, gdsDatatype: 0 },
+      ind_mk: { pdkLayerName: 'IND_MK', gdsLayer: 151, gdsDatatype: 5 },
     }),
     drcRules: {
       polyOverhangDiffLambda: 2,
@@ -805,11 +1246,19 @@ export const TECH_PRESETS: TechFile[] = [
     description:
       'IHP 130nm Açık Kaynak PDK (SG13G2) sg13_lv_nmos & sg13_lv_pmos modelleri ve DRC kuralları (1λ=0.065µm, Lmin=0.13µm, VDD=1.2V).',
     layers: buildCustomLayers({
-      ndiff: { areaCapAfPerUm2: 1250, perimCapAfPerUm: 210, sheetResOhmPerSq: 7.5 },
-      pdiff: { areaCapAfPerUm2: 1380, perimCapAfPerUm: 195, sheetResOhmPerSq: 8.5 },
-      poly: { areaCapAfPerUm2: 118, perimCapAfPerUm: 58, sheetResOhmPerSq: 7.0 },
-      metal1: { areaCapAfPerUm2: 42, perimCapAfPerUm: 45, sheetResOhmPerSq: 0.095 },
-      metal2: { areaCapAfPerUm2: 21, perimCapAfPerUm: 38, sheetResOhmPerSq: 0.065 },
+      ndiff: { areaCapAfPerUm2: 1250, perimCapAfPerUm: 210, sheetResOhmPerSq: 75, pdkLayerName: 'Activ+nSD', gdsLayer: 1, gdsDatatype: 0 },
+      pdiff: { areaCapAfPerUm2: 1380, perimCapAfPerUm: 195, sheetResOhmPerSq: 150, pdkLayerName: 'Activ+pSD', gdsLayer: 1, gdsDatatype: 0 },
+      poly: { areaCapAfPerUm2: 118, perimCapAfPerUm: 58, sheetResOhmPerSq: 7.0, pdkLayerName: 'GatPoly', gdsLayer: 5, gdsDatatype: 0 },
+      metal1: { areaCapAfPerUm2: 42, perimCapAfPerUm: 45, sheetResOhmPerSq: 0.095, pdkLayerName: 'Metal1', gdsLayer: 8, gdsDatatype: 0 },
+      metal2: { areaCapAfPerUm2: 21, perimCapAfPerUm: 38, sheetResOhmPerSq: 0.065, pdkLayerName: 'Metal2', gdsLayer: 10, gdsDatatype: 0 },
+      dnwell: { pdkLayerName: 'nBuLay', gdsLayer: 32, gdsDatatype: 0 },
+      hv_ox: { pdkLayerName: 'ThickGateOx', gdsLayer: 44, gdsDatatype: 0 },
+      res_high: { pdkLayerName: 'SalBlock', gdsLayer: 28, gdsDatatype: 0, sheetResOhmPerSq: 260 },
+      res_xhigh: { pdkLayerName: 'PolyRes', gdsLayer: 128, gdsDatatype: 0, sheetResOhmPerSq: 1360 },
+      mim_cap: { pdkLayerName: 'MIM', gdsLayer: 36, gdsDatatype: 0, areaCapAfPerUm2: 1500, perimCapAfPerUm: 150 },
+      passiv: { pdkLayerName: 'Passiv', gdsLayer: 9, gdsDatatype: 0 },
+      prbndry: { pdkLayerName: 'prBoundary', gdsLayer: 189, gdsDatatype: 0 },
+      ind_mk: { pdkLayerName: 'IND', gdsLayer: 27, gdsDatatype: 0 },
     }),
     drcRules: {
       polyOverhangDiffLambda: 2,
@@ -1140,15 +1589,1172 @@ export const TECH_PRESETS: TechFile[] = [
   },
 ];
 
-export function parseTechFileInput(
+// ============================================================================
+// UNIVERSAL PRO OPEN-PDK PARSER SUITE
+// Supports: KLayout (.lyp / .lyt), Technology LEF (.tlef / .lef),
+//           Stream Layer Map (.layermap / .map), Standard S-Expr (.tf),
+//           Magic (.tech), and SPICE MOSFET Models (.prm / .lib / .spice / .mdl)
+// ============================================================================
+
+const AUXILIARY_PURPOSE_RE =
+  /^(pin|label|lbl|text|txt|net|fill|filler|nofill|fillopc|viafill|viafillopc|obs|lefobs|blk|block|blockage|opc|iopc|lvs|drc|mask|maskadd|maskdrop|dummy|slit|slot|norcx|short|err|error|check|probe|port|comment|doc|info|debug|pass|fail|violation|rule|case|lefpin|spnet|via_pin|res|cap|hv|marker)$/i;
+
+const PHYSICAL_RECOGNITION_MK_RE =
+  /^(ind_mk|res_mk|mim_l_mk|cap_mk|esd_mk|bjt_mk|diode_mk|hv_mk|mos_mk|fuse_mk|polyres|salblock)$/i;
+
+/** Canonical name -> built-in layer ID map spanning Sky130A, GF180MCU, IHP SG13G2, FreePDK45, ASAP7, GT2N, SCMOS */
+const CANONICAL_BUILTIN_ALIAS_MAP: Record<string, BuiltinLayerId> = {
+  // Tier 1: Core CMOS FEOL & BEOL
+  nwell: 'nwell',
+  nw: 'nwell',
+  well: 'nwell',
+  allnwell: 'nwell',
+  ndiff: 'ndiff',
+  ndiffusion: 'ndiff',
+  activ: 'ndiff',
+  active: 'ndiff',
+  act: 'ndiff',
+  diff: 'ndiff',
+  comp: 'ndiff',
+  od: 'ndiff',
+  rx: 'ndiff',
+  allnactive: 'ndiff',
+  pdiff: 'pdiff',
+  pdiffusion: 'pdiff',
+  allpactive: 'pdiff',
+  ntap: 'ntap',
+  nsc: 'ntap',
+  nsubdiff: 'ntap',
+  ptap: 'ptap',
+  psc: 'ptap',
+  psubdiff: 'ptap',
+  poly: 'poly',
+  poly1: 'poly',
+  poly2: 'poly',
+  polysilicon: 'poly',
+  gatpoly: 'poly',
+  gate: 'poly',
+  po: 'poly',
+  allpoly: 'poly',
+  contact: 'contact',
+  cont: 'contact',
+  licon1: 'contact',
+  licon: 'contact',
+  ca: 'contact',
+  co: 'contact',
+  ct: 'contact',
+  sdcon: 'contact',
+  ndc: 'contact',
+  pdc: 'contact',
+  pc: 'contact',
+  metal1: 'metal1',
+  met1: 'metal1',
+  m1: 'metal1',
+  allm1: 'metal1',
+  via1: 'via1',
+  via: 'via1',
+  v1: 'via1',
+  m2c: 'via1',
+  m2contact: 'via1',
+  metal2: 'metal2',
+  met2: 'metal2',
+  m2: 'metal2',
+  allm2: 'metal2',
+  via2: 'via2',
+  v2: 'via2',
+  m3c: 'via2',
+  metal3: 'metal3',
+  met3: 'metal3',
+  m3: 'metal3',
+  allm3: 'metal3',
+  via3: 'via3',
+  v3: 'via3',
+  m4c: 'via3',
+  metal4: 'metal4',
+  met4: 'metal4',
+  m4: 'metal4',
+  allm4: 'metal4',
+  via4: 'via4',
+  v4: 'via4',
+  m5c: 'via4',
+  metal5: 'metal5',
+  met5: 'metal5',
+  m5: 'metal5',
+  allm5: 'metal5',
+  via5: 'via5',
+  v5: 'via5',
+  topvia1: 'via5',
+  m6c: 'via5',
+  metal6: 'metal6',
+  met6: 'metal6',
+  m6: 'metal6',
+  topmetal1: 'metal6',
+  metaltop: 'metal6',
+  allm6: 'metal6',
+  // Tier 2: Secondary Device, Implant & Analog Masks
+  dnwell: 'dnwell',
+  dnw: 'dnwell',
+  nbulay: 'dnwell',
+  deepnwell: 'dnwell',
+  deep_nwell: 'dnwell',
+  hv_ox: 'hv_ox',
+  hvi: 'hv_ox',
+  dualgate: 'hv_ox',
+  thickgateox: 'hv_ox',
+  mv_ox: 'hv_ox',
+  res_high: 'res_high',
+  rpm: 'res_high',
+  sab: 'res_high',
+  salblock: 'res_high',
+  rppd: 'res_high',
+  res_xhigh: 'res_xhigh',
+  urpm: 'res_xhigh',
+  polyres: 'res_xhigh',
+  rhigh: 'res_xhigh',
+  res_mk: 'res_xhigh',
+  xhpoly: 'res_xhigh',
+  mim_cap: 'mim_cap',
+  capm: 'mim_cap',
+  mim: 'mim_cap',
+  cmim: 'mim_cap',
+  mim_l_mk: 'mim_cap',
+  cap2m: 'mim_cap',
+  // Tier 3: Packaging, Sign-Off & Boundaries
+  passiv: 'passiv',
+  pad: 'passiv',
+  glass: 'passiv',
+  cbm: 'passiv',
+  padopen: 'passiv',
+  passivation: 'passiv',
+  prbndry: 'prbndry',
+  prboundary: 'prbndry',
+  pr_bndry: 'prbndry',
+  outline: 'prbndry',
+  cellbound: 'prbndry',
+  bound: 'prbndry',
+  ind_mk: 'ind_mk',
+  ind: 'ind_mk',
+  inductor: 'ind_mk',
+};
+
+interface ParsedFoundryLayerIdentity {
+  layerBase: string;
+  purpose: string;
+  displayName: string;
+  isAuxiliary: boolean;
+}
+
+/**
+ * Normalizes layer names from all major real-world KLayout .lyp / .layermap / .tf conventions:
+ * - Sky130:    "met1.drawing - 68/20"
+ * - IHP:       "Activ.drawing", "Metal1.filler"
+ * - GF180:     <name/> empty, <source>COMP 22/0@1</source>
+ * - ASAP7/GT2: "19   / 0     M1 drawing", "1 / 251 NWELL pin"
+ */
+function parseFoundryLayerIdentity(
+  rawName: string,
+  rawSource: string,
+  gdsLayer: number,
+  gdsDatatype: number,
+  explicitPurpose?: string
+): ParsedFoundryLayerIdentity {
+  let working = rawName.trim();
+  // Fallback: extract embedded name prefix from KLayout <source>, e.g. "COMP 22/0@1" or "'met1.drawing' 68/20@1"
+  if (!working && rawSource) {
+    const srcPrefix = rawSource
+      .replace(/\d+\s*\/\s*\d+(?:@\S+)?/g, '')
+      .replace(/['"]/g, '')
+      .trim();
+    if (srcPrefix) working = srcPrefix;
+  }
+
+  // Strip trailing "- 68/20" or "(68/20)" and leading "19 / 0  " (ASAP7/GT2N style)
+  working = working
+    .replace(/^\s*\d+\s*\/\s*\d+\s+/g, '')
+    .replace(/\s*[-–]\s*\d+\s*\/\s*\d+.*$/g, '')
+    .replace(/\s*\(\s*\d+\s*\/\s*\d+\s*\)\s*$/g, '')
+    .trim();
+
+  if (!working) {
+    working = `L${gdsLayer}_${gdsDatatype}`;
+  }
+
+  let layerBase = working;
+  let purpose = (explicitPurpose || '').trim();
+
+  if (!purpose) {
+    // Pattern A: "met1.drawing", "Activ.OPC", "prBoundary.boundary", "areaid.rf"
+    const dotIdx = working.indexOf('.');
+    if (dotIdx > 0 && dotIdx < working.length - 1) {
+      layerBase = working.slice(0, dotIdx).trim();
+      purpose = working.slice(dotIdx + 1).trim();
+    } else {
+      // Pattern B: space-separated "M1 drawing", "NWELL pin", "Gate label", "M1 obs"
+      const spParts = working.split(/\s+/);
+      if (spParts.length >= 2) {
+        const last = spParts[spParts.length - 1];
+        if (
+          /^(drawing|drw|dg|boundary|rf|stdcell|core|frame)$/i.test(last) ||
+          AUXILIARY_PURPOSE_RE.test(last)
+        ) {
+          purpose = last;
+          layerBase = spParts.slice(0, -1).join('_');
+        }
+      }
+    }
+  }
+
+  const baseLower = layerBase.toLowerCase();
+  const purpLower = purpose.toLowerCase();
+  const fullLower = purpose ? `${baseLower}.${purpLower}` : baseLower;
+
+  // Special non-auxiliary recognition exceptions
+  const isSpecialBuiltin =
+    fullLower === 'prboundary.boundary' ||
+    fullLower === 'areaid.rf' ||
+    baseLower === 'prboundary' ||
+    baseLower === 'pr_bndry';
+
+  let isAuxiliary = false;
+  if (!isSpecialBuiltin) {
+    if (purpLower && AUXILIARY_PURPOSE_RE.test(purpLower)) {
+      isAuxiliary = true;
+    } else if (purpLower === 'boundary' && baseLower !== 'prboundary') {
+      isAuxiliary = true;
+    } else if (
+      gdsDatatype === 222 || // GF180 DRC verification marker datatype
+      (/(?:_mk|_txt|_lbl|_pin|_obs|_blk|_fill|_nofill|_drc|_lvs|_opc)$/i.test(baseLower) &&
+        !PHYSICAL_RECOGNITION_MK_RE.test(baseLower)) ||
+      /^(pass|fail|violation|polygon|rule_txt|case_txt)_mk$/i.test(baseLower) ||
+      /^(fillblock|text|comment|err|drc_|lvs_|obs)/i.test(baseLower)
+    ) {
+      isAuxiliary = true;
+    }
+  }
+
+  const displayName =
+    purpose && purpLower !== 'drawing' && purpLower !== 'drw'
+      ? `${layerBase}.${purpose}`
+      : purpose
+      ? `${layerBase}.${purpose}`
+      : layerBase;
+
+  return {
+    layerBase,
+    purpose: purpose || 'drawing',
+    displayName,
+    isAuxiliary,
+  };
+}
+
+function mapKLayoutDitherToPattern(dither: string, role: TechLayerRole): LayerPattern {
+  const d = dither.trim().toUpperCase();
+  if (role === 'via' || role === 'contact') return 'via-cut';
+  if (role === 'well' || role === 'boundary' || role === 'passivation') return 'well';
+  if (d === 'I0' || d === 'C0') return 'solid';
+  if (d === 'I1') return 'well';
+  if (d === 'I2' || d === 'I3') return 'dots';
+  if (d === 'I4' || d === 'I5') return 'diag-left';
+  if (d === 'I6' || d === 'I7') return 'diag-right';
+  if (d === 'I8' || d === 'I9') return 'cross';
+  if (role === 'res_marker' || role === 'cap_dielectric') return 'cross';
+  if (role === 'implant') return 'dots';
+  return 'diag-right';
+}
+
+function classifyCustomLayerRoleAndTier(
+  layerBase: string,
+  purpose: string,
+  isAuxiliary: boolean
+): { role: TechLayerRole; tier: TechLayerTier } {
+  if (isAuxiliary) {
+    return { role: 'auxiliary', tier: 'custom' };
+  }
+  const lower = layerBase.toLowerCase();
+  const full = `${lower}.${purpose.toLowerCase()}`;
+  if (full === 'areaid.rf') return { role: 'boundary', tier: 'tertiary' };
+
+  const role: TechLayerRole = /^(v\d+|via\d*|topvia\d*|mcon|licon\d*|v0|vbpr|vsd|vg|cont)/i.test(lower) ||
+    /(?:via|con|cut)$/i.test(lower)
+    ? 'via'
+    : /^(m\d+|met\d*|metal\d*|topmetal\d*|li1|lig|lisd|bpr|rdl|al|cu)/i.test(lower)
+    ? 'metal'
+    : /(?:res|sab|rpm|urpm|sal|rppd|rhigh|heatres)/i.test(lower)
+    ? 'res_marker'
+    : /(?:cap|mim|cmim|cmm)/i.test(lower)
+    ? 'cap_dielectric'
+    : /(?:well|bulay|iso|dnw|pwell|lvpwell|sub)/i.test(lower)
+    ? 'well'
+    : /(?:pad|passiv|glass|cbm|bump|ubm)/i.test(lower)
+    ? 'passivation'
+    : /(?:bndry|bound|prb|areaid|ind|seal|ring|frame|outline|keepout)/i.test(lower)
+    ? 'boundary'
+    : /(?:imp|hv|dual|thick|nplus|pplus|nsd|psd|nsel|psel|nselect|pselect|slvt|lvt|hvt|rvt|sramvt|bjt|esd|emit|coll|base|npc|fin|fom|poly)/i.test(
+        lower
+      )
+    ? 'implant'
+    : 'custom';
+
+  const tier: TechLayerTier =
+    role === 'res_marker' || role === 'cap_dielectric' || role === 'implant' || role === 'well'
+      ? 'secondary'
+      : 'custom';
+
+  return { role, tier };
+}
+
+function matchCanonicalBuiltinLayer(
+  idInfo: ParsedFoundryLayerIdentity,
+  alreadyMatched: Set<string>
+): BuiltinLayerId | undefined {
+  const baseLower = idInfo.layerBase.toLowerCase();
+  const fullLower = `${baseLower}.${idInfo.purpose.toLowerCase()}`;
+
+  if (fullLower === 'areaid.rf' && !alreadyMatched.has('ind_mk')) return 'ind_mk';
+  if ((fullLower === 'prboundary.boundary' || baseLower === 'prboundary' || baseLower === 'pr_bndry') && !alreadyMatched.has('prbndry')) {
+    return 'prbndry';
+  }
+  if (idInfo.isAuxiliary) return undefined;
+
+  // Reject non-primary purposes like ".net" or ".short" from overwriting core drawing masks
+  const p = idInfo.purpose.toLowerCase();
+  if (p && p !== 'drawing' && p !== 'drw' && p !== 'dg' && p !== 'default' && p !== 'net' && p !== 'via' && p !== 'comp') {
+    return undefined;
+  }
+
+  const direct = CANONICAL_BUILTIN_ALIAS_MAP[baseLower];
+  if (direct && !alreadyMatched.has(direct)) return direct;
+  return undefined;
+}
+
+interface RawLypEntry {
+  rawName: string;
+  rawSource: string;
+  fillColor: string;
+  frameColor: string;
+  ditherPattern: string;
+  visible: boolean;
+  groupName?: string;
+}
+
+/**
+ * Stack-based balanced XML extractor for KLayout .lyp files.
+ * Properly handles both flat <properties> AND nested <group-members><properties>...</properties></group-members>!
+ */
+function extractKLayoutLypLeafProperties(xmlText: string): RawLypEntry[] {
+  const cleaned = xmlText.replace(/<!--[\s\S]*?-->/g, '');
+  const tagRe = /<(\/?)([a-zA-Z0-9_-]+)(?:\s[^>]*)?(\/?)>/g;
+  const entries: RawLypEntry[] = [];
+
+  interface Frame {
+    startIdx: number;
+    innerStart: number;
+    hasChildProps: boolean;
+    groupName: string;
+    visible: boolean;
+  }
+  const propStack: Frame[] = [];
+
+  const readDirectTag = (snippet: string, tag: string): string => {
+    // Strip nested <group-members>...</group-members> before reading own tags
+    const own = snippet.replace(/<group-members\b[\s\S]*<\/group-members>/gi, '');
+    const m = own.match(new RegExp(`<${tag}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/${tag}>`, 'i'));
+    return m ? m[1].trim() : '';
+  };
+
+  let match: RegExpExecArray | null;
+  while ((match = tagRe.exec(cleaned)) !== null) {
+    const isClose = match[1] === '/';
+    const tagName = match[2].toLowerCase();
+    const isSelfClose = match[3] === '/';
+    if (isSelfClose) continue;
+
+    if (tagName === 'properties') {
+      if (!isClose) {
+        if (propStack.length > 0) {
+          propStack[propStack.length - 1].hasChildProps = true;
+        }
+        propStack.push({
+          startIdx: match.index,
+          innerStart: tagRe.lastIndex,
+          hasChildProps: false,
+          groupName: '',
+          visible: true,
+        });
+      } else if (propStack.length > 0) {
+        const frame = propStack.pop()!;
+        const inner = cleaned.slice(frame.innerStart, match.index);
+        const rawSource = readDirectTag(inner, 'source');
+        const rawName = readDirectTag(inner, 'name');
+        const visStr = readDirectTag(inner, 'visible');
+        const selfVis = visStr.toLowerCase() !== 'false';
+        const parentFrame = propStack.length > 0 ? propStack[propStack.length - 1] : undefined;
+
+        if (!frame.hasChildProps && rawSource) {
+          entries.push({
+            rawName,
+            rawSource,
+            fillColor: readDirectTag(inner, 'fill-color'),
+            frameColor: readDirectTag(inner, 'frame-color'),
+            ditherPattern: readDirectTag(inner, 'dither-pattern'),
+            visible: selfVis && (parentFrame ? parentFrame.visible : true),
+            groupName: parentFrame?.groupName || undefined,
+          });
+        } else if (frame.hasChildProps && rawName) {
+          frame.groupName = rawName;
+          frame.visible = selfVis;
+        }
+      }
+    }
+  }
+
+  return entries;
+}
+
+/**
+ * Registers or updates a single parsed foundry layer onto a normalized TechFile.
+ */
+function upsertFoundryLayer(
+  updated: TechFile,
+  alreadyMatchedBuiltinIds: Set<string>,
+  seenGdsStreams: Set<string>,
+  opts: {
+    rawName: string;
+    rawSource?: string;
+    explicitPurpose?: string;
+    gdsLayer: number;
+    gdsDatatype: number;
+    hexColor?: string;
+    borderHex?: string;
+    ditherPattern?: string;
+    minWidthLambda?: number;
+    minSpacingLambda?: number;
+    sheetResOhmPerSq?: number;
+    areaCapAfPerUm2?: number;
+    nextCustomZ: { value: number };
+  }
+): 'matched' | 'drawing' | 'auxiliary' | 'skipped' {
+  const { gdsLayer, gdsDatatype } = opts;
+  const idInfo = parseFoundryLayerIdentity(
+    opts.rawName,
+    opts.rawSource || '',
+    gdsLayer,
+    gdsDatatype,
+    opts.explicitPurpose
+  );
+
+  // 1. Name-first canonical built-in matching (immune to cross-PDK GDS collisions!)
+  const builtinMatch = matchCanonicalBuiltinLayer(idInfo, alreadyMatchedBuiltinIds);
+  if (builtinMatch && updated.layers[builtinMatch]) {
+    const cur = updated.layers[builtinMatch];
+    updated.layers[builtinMatch] = {
+      ...cur,
+      gdsLayer,
+      gdsDatatype,
+      pdkLayerName: idInfo.displayName || cur.pdkLayerName,
+      purpose: idInfo.purpose,
+      isAuxiliary: false,
+      ...(opts.hexColor ? { color: opts.hexColor, borderColor: opts.borderHex || opts.hexColor } : {}),
+      ...(typeof opts.minWidthLambda === 'number' && opts.minWidthLambda > 0
+        ? { minWidthLambda: opts.minWidthLambda }
+        : {}),
+      ...(typeof opts.minSpacingLambda === 'number' && opts.minSpacingLambda > 0
+        ? { minSpacingLambda: opts.minSpacingLambda }
+        : {}),
+      ...(typeof opts.sheetResOhmPerSq === 'number' && opts.sheetResOhmPerSq > 0
+        ? { sheetResOhmPerSq: opts.sheetResOhmPerSq }
+        : {}),
+      ...(typeof opts.areaCapAfPerUm2 === 'number' && opts.areaCapAfPerUm2 > 0
+        ? { areaCapAfPerUm2: opts.areaCapAfPerUm2 }
+        : {}),
+    };
+    alreadyMatchedBuiltinIds.add(builtinMatch);
+    seenGdsStreams.add(`${gdsLayer}/${gdsDatatype}`);
+    if (builtinMatch === 'metal6' || builtinMatch === 'via5') {
+      updated.maxMetalLayers = 6;
+    }
+    return 'matched';
+  }
+
+  // Deduplicate identical (layer/datatype + displayName) rows (common in P&R .layermap files)
+  const dedupeKey = `${gdsLayer}/${gdsDatatype}:${idInfo.displayName.toLowerCase()}`;
+  if (seenGdsStreams.has(dedupeKey)) return 'skipped';
+  seenGdsStreams.add(dedupeKey);
+
+  // 2. Register as a first-class Custom Drawing or Auxiliary Foundry Layer
+  const safeIdBase = idInfo.displayName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 28);
+  const customId =
+    safeIdBase && !updated.layers[safeIdBase]
+      ? safeIdBase
+      : `${safeIdBase || 'gds'}_${gdsLayer}_${gdsDatatype}`;
+  if (updated.layers[customId]) return 'skipped';
+
+  const { role, tier } = classifyCustomLayerRoleAndTier(
+    idInfo.layerBase,
+    idInfo.purpose,
+    idInfo.isAuxiliary
+  );
+  const pattern = mapKLayoutDitherToPattern(opts.ditherPattern || '', role);
+
+  updated.layers[customId] = createCustomLayerDef({
+    id: customId,
+    enName: idInfo.displayName,
+    trName: idInfo.displayName,
+    pdkLayerName: idInfo.displayName,
+    gdsLayer,
+    gdsDatatype,
+    color: opts.hexColor || (idInfo.isAuxiliary ? '#64748b' : '#38bdf8'),
+    borderColor: opts.borderHex || opts.hexColor || (idInfo.isAuxiliary ? '#94a3b8' : '#38bdf8'),
+    pattern,
+    tier,
+    role,
+    purpose: idInfo.purpose,
+    isAuxiliary: idInfo.isAuxiliary,
+    minWidthLambda: opts.minWidthLambda,
+    minSpacingLambda: opts.minSpacingLambda,
+    sheetResOhmPerSq: opts.sheetResOhmPerSq,
+    areaCapAfPerUm2: opts.areaCapAfPerUm2,
+    zOrder: idInfo.isAuxiliary ? 200 + opts.nextCustomZ.value++ : 20 + opts.nextCustomZ.value++,
+  });
+
+  return idInfo.isAuxiliary ? 'auxiliary' : 'drawing';
+}
+
+/**
+ * Parses a standard KLayout Layer Properties (.lyp) XML file from ANY open or custom PDK
+ * (Sky130A, GF180MCU, IHP SG13G2, FreePDK45, ASAP7, GT2N, or custom foundry decks):
+ * - Stack-based XML parser supporting nested <group-members><properties>...</properties></group-members>.
+ * - Name-first 2-pass matching across all 4 real foundry naming conventions (zero cross-PDK GDS collisions).
+ * - Cleanly separates physical drawing layers from auxiliary (.pin, .label, .fill, .opc, .obs) layers
+ *   while preserving 100% of layers in tech.layers for lossless GDSII export/import & instant search!
+ */
+export function parseKLayoutLypXml(
+  xmlText: string,
+  baseTech: TechFile,
+  fileName = 'foundry.lyp'
+): {
+  tech: TechFile;
+  matchedCount: number;
+  addedCustomCount: number;
+  addedDrawingCount: number;
+  addedAuxiliaryCount: number;
+} {
+  const updated = normalizeTechFile(JSON.parse(JSON.stringify(baseTech)) as TechFile);
+  // Clear previously imported custom layers from earlier .lyp imports so switching PDK .lyp files stays clean
+  for (const lid of Object.keys(updated.layers)) {
+    if (!BUILTIN_LAYER_SET.has(lid)) {
+      delete updated.layers[lid];
+    }
+  }
+
+  let matchedCount = 0;
+  let addedDrawingCount = 0;
+  let addedAuxiliaryCount = 0;
+
+  const rawEntries = extractKLayoutLypLeafProperties(xmlText);
+  const alreadyMatchedBuiltinIds = new Set<string>();
+  const seenGdsStreams = new Set<string>();
+  const nextCustomZ = { value: 0 };
+
+  interface ParsedEntry {
+    entry: RawLypEntry;
+    gdsLayer: number;
+    gdsDatatype: number;
+    idInfo: ParsedFoundryLayerIdentity;
+    hexColor?: string;
+    borderHex?: string;
+  }
+
+  const parsedEntries: ParsedEntry[] = [];
+  for (const entry of rawEntries) {
+    const srcMatch = entry.rawSource.match(/(\d+)\s*\/\s*(\d+)/);
+    if (!srcMatch) continue;
+    const gdsLayer = parseInt(srcMatch[1], 10);
+    const gdsDatatype = parseInt(srcMatch[2], 10);
+    if (!Number.isFinite(gdsLayer) || !Number.isFinite(gdsDatatype)) continue;
+
+    const hexColor =
+      /^#[0-9a-f]{6}$/i.test(entry.fillColor)
+        ? entry.fillColor
+        : /^#[0-9a-f]{6}$/i.test(entry.frameColor)
+        ? entry.frameColor
+        : undefined;
+    const borderHex = /^#[0-9a-f]{6}$/i.test(entry.frameColor) ? entry.frameColor : hexColor;
+    const idInfo = parseFoundryLayerIdentity(entry.rawName, entry.rawSource, gdsLayer, gdsDatatype);
+    parsedEntries.push({ entry, gdsLayer, gdsDatatype, idInfo, hexColor, borderHex });
+  }
+
+  // Pass 1: Match drawing built-in layers FIRST (so primary .drawing always claims its slot before any other entry!)
+  const claimedIdx = new Set<number>();
+  for (let i = 0; i < parsedEntries.length; i++) {
+    const pe = parsedEntries[i];
+    const builtinMatch = matchCanonicalBuiltinLayer(pe.idInfo, alreadyMatchedBuiltinIds);
+    if (builtinMatch) {
+      const res = upsertFoundryLayer(updated, alreadyMatchedBuiltinIds, seenGdsStreams, {
+        rawName: pe.entry.rawName,
+        rawSource: pe.entry.rawSource,
+        gdsLayer: pe.gdsLayer,
+        gdsDatatype: pe.gdsDatatype,
+        hexColor: pe.hexColor,
+        borderHex: pe.borderHex,
+        ditherPattern: pe.entry.ditherPattern,
+        nextCustomZ,
+      });
+      if (res === 'matched') {
+        matchedCount++;
+        claimedIdx.add(i);
+      }
+    }
+  }
+
+  // Pass 2: Register ALL remaining drawing and auxiliary foundry layers without dropping a single one!
+  for (let i = 0; i < parsedEntries.length; i++) {
+    if (claimedIdx.has(i)) continue;
+    const pe = parsedEntries[i];
+    const res = upsertFoundryLayer(updated, alreadyMatchedBuiltinIds, seenGdsStreams, {
+      rawName: pe.entry.rawName,
+      rawSource: pe.entry.rawSource,
+      gdsLayer: pe.gdsLayer,
+      gdsDatatype: pe.gdsDatatype,
+      hexColor: pe.hexColor,
+      borderHex: pe.borderHex,
+      ditherPattern: pe.entry.ditherPattern,
+      nextCustomZ,
+    });
+    if (res === 'drawing') addedDrawingCount++;
+    else if (res === 'auxiliary') addedAuxiliaryCount++;
+    else if (res === 'matched') matchedCount++;
+  }
+
+  const addedCustomCount = addedDrawingCount + addedAuxiliaryCount;
+  const slug = fileName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  updated.id = `imported_${slug || 'lyp'}`;
+  updated.name = `${fileName} (${matchedCount + addedCustomCount} layers)`;
+  if (/sg13g2|ihp/i.test(fileName)) {
+    updated.lambdaUm = 0.065;
+    updated.defaultVdd = 1.2;
+  } else if (/gf180/i.test(fileName)) {
+    updated.lambdaUm = 0.1;
+    updated.defaultVdd = 3.3;
+  } else if (/asap7/i.test(fileName)) {
+    updated.lambdaUm = 0.014;
+    updated.defaultVdd = 0.7;
+  } else if (/freepdk45|nangate45/i.test(fileName)) {
+    updated.lambdaUm = 0.025;
+    updated.defaultVdd = 1.1;
+  } else if (/sky130/i.test(fileName)) {
+    updated.lambdaUm = 0.075;
+    updated.defaultVdd = 1.8;
+  }
+  return { tech: updated, matchedCount, addedCustomCount, addedDrawingCount, addedAuxiliaryCount };
+}
+
+/**
+ * Parses a KLayout Technology (.lyt) XML file (<dbu>, <name>, <description>, <connectivity>).
+ */
+function parseKLayoutLytXml(
+  xmlText: string,
+  baseTech: TechFile,
+  fileName: string
+): TechImportResult {
+  const updated = normalizeTechFile(JSON.parse(JSON.stringify(baseTech)) as TechFile);
+  const getTag = (tag: string): string => {
+    const m = xmlText.match(new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, 'i'));
+    return m ? m[1].trim() : '';
+  };
+  const techName = getTag('name') || fileName.replace(/\.lyt$/i, '');
+  const desc = getTag('description');
+  const dbuStr = getTag('dbu');
+  const dbu = parseFloat(dbuStr);
+
+  let matchedCoreCount = 0;
+  let addedDrawingCount = 0;
+  const connMatches = xmlText.match(/<connection>([\s\S]*?)<\/connection>/gi) || [];
+  const alreadyMatched = new Set<string>();
+  const seen = new Set<string>();
+  const nextCustomZ = { value: 0 };
+  let synthGds = 190;
+
+  for (const c of connMatches) {
+    const body = c.replace(/<\/?connection>/gi, '').trim();
+    const parts = body
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const part of parts) {
+      const idInfo = parseFoundryLayerIdentity(part, '', synthGds, 0);
+      const bm = matchCanonicalBuiltinLayer(idInfo, alreadyMatched);
+      if (bm && updated.layers[bm]) {
+        updated.layers[bm] = {
+          ...updated.layers[bm],
+          pdkLayerName: part,
+        };
+        alreadyMatched.add(bm);
+        matchedCoreCount++;
+        if (bm === 'metal6' || bm === 'via5') updated.maxMetalLayers = 6;
+      } else {
+        const cleanId = part.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+        if (cleanId && !updated.layers[cleanId] && !seen.has(cleanId)) {
+          seen.add(cleanId);
+          const { role, tier } = classifyCustomLayerRoleAndTier(part, 'drawing', false);
+          updated.layers[cleanId] = createCustomLayerDef({
+            id: cleanId,
+            enName: part,
+            trName: part,
+            pdkLayerName: part,
+            gdsLayer: synthGds++,
+            gdsDatatype: 0,
+            role,
+            tier,
+            zOrder: 20 + nextCustomZ.value++,
+          });
+          addedDrawingCount++;
+        }
+      }
+    }
+  }
+
+  updated.name = `${techName} (.lyt${Number.isFinite(dbu) ? `, dbu=${dbu}µm` : ''})`;
+  if (desc) {
+    updated.enDescription = desc;
+    updated.description = desc;
+  }
+
+  return {
+    tech: updated,
+    format: 'klayout-lyt',
+    matchedCoreCount,
+    addedDrawingCount,
+    addedAuxiliaryCount: 0,
+    updatedRulesCount: connMatches.length,
+    summaryEn: `Imported KLayout .lyt "${fileName}": ${connMatches.length} stack connections, matched ${matchedCoreCount} core layers + ${addedDrawingCount} extra stack layers${Number.isFinite(dbu) ? ` (DBU=${dbu}µm)` : ''}.`,
+    summaryTr: `KLayout .lyt "${fileName}" okundu: ${connMatches.length} yığın bağlantısı, ${matchedCoreCount} temel katman + ${addedDrawingCount} ek yığın katmanı${Number.isFinite(dbu) ? ` (DBU=${dbu}µm)` : ''}.`,
+  };
+}
+
+/**
+ * Parses a standard Technology LEF (.tlef / .lef) file:
+ * Extracts MANUFACTURINGGRID, routing/cut LAYER blocks, WIDTH, SPACING / SPACINGTABLE,
+ * RESISTANCE RPERSQ, CAPACITANCE CPERSQDIST, and registers extra BEOL layers (li1, mcon, TopMetal2, M7..M9).
+ */
+function parseTechLef(
+  content: string,
+  baseTech: TechFile,
+  fileName: string
+): TechImportResult {
+  const updated = normalizeTechFile(JSON.parse(JSON.stringify(baseTech)) as TechFile);
+  let matchedCoreCount = 0;
+  let addedDrawingCount = 0;
+  let updatedRulesCount = 0;
+
+  // Strip # line comments
+  const noComments = content.replace(/#[^\r\n]*/g, '');
+
+  const gridMatch = noComments.match(/\bMANUFACTURINGGRID\s+([0-9.eE+-]+)/i);
+  const mfgGrid = gridMatch ? parseFloat(gridMatch[1]) : NaN;
+  if (Number.isFinite(mfgGrid) && mfgGrid > 0 && mfgGrid <= 0.002) {
+    // Ultra-scaled sub-10nm LEF (e.g. ASAP7 0.001µm grid) -> sensible educational lambda
+    updated.lambdaUm = Math.min(updated.lambdaUm, 0.014);
+  }
+
+  const layerBlockRe = /\bLAYER\s+([A-Za-z0-9_.-]+)\s+([\s\S]*?)\bEND\s+\1\b/gi;
+  const alreadyMatched = new Set<string>();
+  const seen = new Set<string>();
+  const nextCustomZ = { value: 0 };
+  let synthGds = 170;
+
+  let m: RegExpExecArray | null;
+  while ((m = layerBlockRe.exec(noComments)) !== null) {
+    const layerName = m[1].trim();
+    const body = m[2];
+    const typeMatch = body.match(/\bTYPE\s+(ROUTING|CUT|MASTERSLICE|OVERLAP|IMPLANT)\b/i);
+    if (!typeMatch) continue;
+    const lefType = typeMatch[1].toUpperCase();
+
+    const widthMatch = body.match(/\bWIDTH\s+([0-9.eE+-]+)\s*;/i);
+    const spacingDirect = body.match(/\bSPACING\s+([0-9.eE+-]+)\s*(?:;|RANGE)/i);
+    const spacingTable = body.match(/\bSPACINGTABLE\b[\s\S]*?\bWIDTH\s+[0-9.eE+-]+\s+([0-9.eE+-]+)/i);
+    const resMatch = body.match(/\bRESISTANCE\s+RPERSQ\s+([0-9.eE+-]+)/i);
+    const capMatch = body.match(/\bCAPACITANCE\s+CPERSQDIST\s+([0-9.eE+-]+)/i);
+
+    const widthUm = widthMatch ? parseFloat(widthMatch[1]) : NaN;
+    const spacingUm = spacingDirect
+      ? parseFloat(spacingDirect[1])
+      : spacingTable
+      ? parseFloat(spacingTable[1])
+      : NaN;
+    const rPerSq = resMatch ? parseFloat(resMatch[1]) : NaN;
+    // LEF CPERSQDIST is typically in pF/µm² -> convert to aF/µm² (× 1e6)
+    const cPerSqUm = capMatch ? parseFloat(capMatch[1]) : NaN;
+
+    const minWLambda =
+      Number.isFinite(widthUm) && widthUm > 0
+        ? Math.max(1, Math.round(widthUm / updated.lambdaUm))
+        : undefined;
+    const minSLambda =
+      Number.isFinite(spacingUm) && spacingUm > 0
+        ? Math.max(1, Math.round(spacingUm / updated.lambdaUm))
+        : undefined;
+    const areaCapAf =
+      Number.isFinite(cPerSqUm) && cPerSqUm > 0
+        ? Math.round(cPerSqUm < 0.01 ? cPerSqUm * 1e6 : cPerSqUm)
+        : undefined;
+
+    if (minWLambda) updatedRulesCount++;
+    if (minSLambda) updatedRulesCount++;
+    if (Number.isFinite(rPerSq)) updatedRulesCount++;
+
+    const idInfo = parseFoundryLayerIdentity(layerName, '', synthGds, 0);
+    const bm = matchCanonicalBuiltinLayer(idInfo, alreadyMatched);
+    if (bm && updated.layers[bm]) {
+      const cur = updated.layers[bm];
+      updated.layers[bm] = {
+        ...cur,
+        pdkLayerName: layerName,
+        ...(minWLambda ? { minWidthLambda: minWLambda } : {}),
+        ...(minSLambda ? { minSpacingLambda: minSLambda } : {}),
+        ...(Number.isFinite(rPerSq) && rPerSq > 0 ? { sheetResOhmPerSq: rPerSq } : {}),
+        ...(areaCapAf && areaCapAf > 0 ? { areaCapAfPerUm2: areaCapAf } : {}),
+      };
+      alreadyMatched.add(bm);
+      matchedCoreCount++;
+      if (bm === 'metal6' || bm === 'via5') updated.maxMetalLayers = 6;
+    } else if (lefType === 'ROUTING' || lefType === 'CUT') {
+      const cleanId = layerName.toLowerCase().replace(/[^a-z0-9]+/g, '_');
+      if (cleanId && !updated.layers[cleanId] && !seen.has(cleanId)) {
+        seen.add(cleanId);
+        const role: TechLayerRole = lefType === 'CUT' ? 'via' : 'metal';
+        updated.layers[cleanId] = createCustomLayerDef({
+          id: cleanId,
+          enName: layerName,
+          trName: layerName,
+          pdkLayerName: layerName,
+          gdsLayer: synthGds++,
+          gdsDatatype: 0,
+          color: lefType === 'CUT' ? '#e879f9' : '#38bdf8',
+          pattern: lefType === 'CUT' ? 'via-cut' : 'diag-right',
+          role,
+          tier: 'custom',
+          minWidthLambda: minWLambda ?? 2,
+          minSpacingLambda: minSLambda ?? 2,
+          sheetResOhmPerSq: Number.isFinite(rPerSq) ? rPerSq : 0,
+          areaCapAfPerUm2: areaCapAf ?? 0,
+          zOrder: 20 + nextCustomZ.value++,
+        });
+        addedDrawingCount++;
+      }
+    }
+  }
+
+  updated.id = `imported_${fileName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'lef'}`;
+  updated.name = `${fileName} (LEF: ${matchedCoreCount + addedDrawingCount} layers)`;
+  return {
+    tech: updated,
+    format: 'tech-lef',
+    matchedCoreCount,
+    addedDrawingCount,
+    addedAuxiliaryCount: 0,
+    updatedRulesCount,
+    summaryEn: `Imported Tech LEF "${fileName}": matched ${matchedCoreCount} core layers + added ${addedDrawingCount} extra routing/via layers (${updatedRulesCount} physical rules applied).`,
+    summaryTr: `Tech LEF "${fileName}" okundu: ${matchedCoreCount} temel katman eşlendi + ${addedDrawingCount} ek metal/via katmanı eklendi (${updatedRulesCount} fiziksel kural uygulandı).`,
+  };
+}
+
+/**
+ * Parses universal Stream Layer Map (.layermap / .map) files:
+ * Supports both 4-column standard ("NWELL drawing 1 0") AND EDI/P&R multi-type tables
+ * ("Metal1 NET,SPNET,PIN,LEFPIN,VIA 8 0" / "NAME Metal1/PIN 8 25").
+ */
+function parseStreamLayerMap(
+  content: string,
+  baseTech: TechFile,
+  fileName: string
+): TechImportResult {
+  const updated = normalizeTechFile(JSON.parse(JSON.stringify(baseTech)) as TechFile);
+  for (const lid of Object.keys(updated.layers)) {
+    if (!BUILTIN_LAYER_SET.has(lid)) delete updated.layers[lid];
+  }
+
+  interface MapRow {
+    layerName: string;
+    purpose: string;
+    gdsLayer: number;
+    gdsDatatype: number;
+  }
+  const rows: MapRow[] = [];
+
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.replace(/[#;].*$/, '').trim();
+    if (!line) continue;
+    const tokens = line.split(/\s+/);
+    if (tokens.length < 4) continue;
+    const gdsLayer = parseInt(tokens[tokens.length - 2], 10);
+    const gdsDatatype = parseInt(tokens[tokens.length - 1], 10);
+    if (!Number.isFinite(gdsLayer) || !Number.isFinite(gdsDatatype)) continue;
+
+    let layerName = tokens[0];
+    let rawPurpose = tokens[1];
+
+    // EDI "NAME Metal1/PIN 8 25" -> layerName="Metal1", purpose="label"
+    if (layerName.toUpperCase() === 'NAME' && rawPurpose.includes('/')) {
+      const [ln, p] = rawPurpose.split('/');
+      layerName = ln;
+      rawPurpose = p ? p.toLowerCase() : 'label';
+    } else if (layerName.toUpperCase() === 'NAME') {
+      // EDI "NAME COMP 63 0" -> text label layer
+      layerName = `${rawPurpose}_text`;
+      rawPurpose = 'text';
+    } else if ((layerName.toUpperCase() === 'COMP' || layerName.toUpperCase() === 'DIEAREA') && rawPurpose.toUpperCase() === 'ALL') {
+      // EDI "COMP ALL 189 0" / "DIEAREA ALL 189 4" = cell/die boundary (NOT GF180 active COMP!)
+      layerName = layerName.toUpperCase() === 'COMP' ? 'prBoundary' : 'DIEAREA';
+      rawPurpose = 'boundary';
+    } else if (rawPurpose.includes(',')) {
+      // EDI "NET,SPNET,PIN,LEFPIN,VIA" -> primary drawing if contains NET/SPNET/VIA/COMP
+      const parts = rawPurpose.split(',').map((s) => s.trim().toUpperCase());
+      rawPurpose = parts.some((p) => p === 'NET' || p === 'SPNET' || p === 'VIA' || p === 'DRAWING')
+        ? 'drawing'
+        : parts[0].toLowerCase();
+    } else if (/^(NET|SPNET|VIA|ALL|COMP)$/i.test(rawPurpose)) {
+      rawPurpose = 'drawing';
+    }
+
+    rows.push({ layerName, purpose: rawPurpose, gdsLayer, gdsDatatype });
+  }
+
+  // Deduplicate same (layerName, gdsLayer, gdsDatatype) keeping 'drawing' ahead of 'pin'/'obs'
+  const bestByStream = new Map<string, MapRow>();
+  for (const r of rows) {
+    const key = `${r.layerName.toLowerCase()}:${r.gdsLayer}/${r.gdsDatatype}`;
+    const existing = bestByStream.get(key);
+    if (!existing || (existing.purpose !== 'drawing' && r.purpose === 'drawing')) {
+      bestByStream.set(key, r);
+    }
+  }
+
+  const deduped = Array.from(bestByStream.values());
+  const alreadyMatched = new Set<string>();
+  const seen = new Set<string>();
+  const nextCustomZ = { value: 0 };
+  let matchedCoreCount = 0;
+  let addedDrawingCount = 0;
+  let addedAuxiliaryCount = 0;
+
+  // Pass 1: drawing core matches
+  const claimed = new Set<number>();
+  for (let i = 0; i < deduped.length; i++) {
+    const r = deduped[i];
+    const idInfo = parseFoundryLayerIdentity(r.layerName, '', r.gdsLayer, r.gdsDatatype, r.purpose);
+    if (matchCanonicalBuiltinLayer(idInfo, alreadyMatched)) {
+      const res = upsertFoundryLayer(updated, alreadyMatched, seen, {
+        rawName: r.layerName,
+        explicitPurpose: r.purpose,
+        gdsLayer: r.gdsLayer,
+        gdsDatatype: r.gdsDatatype,
+        nextCustomZ,
+      });
+      if (res === 'matched') {
+        matchedCoreCount++;
+        claimed.add(i);
+      }
+    }
+  }
+  // Pass 2: remaining layers
+  for (let i = 0; i < deduped.length; i++) {
+    if (claimed.has(i)) continue;
+    const r = deduped[i];
+    const res = upsertFoundryLayer(updated, alreadyMatched, seen, {
+      rawName: r.layerName,
+      explicitPurpose: r.purpose,
+      gdsLayer: r.gdsLayer,
+      gdsDatatype: r.gdsDatatype,
+      nextCustomZ,
+    });
+    if (res === 'drawing') addedDrawingCount++;
+    else if (res === 'auxiliary') addedAuxiliaryCount++;
+    else if (res === 'matched') matchedCoreCount++;
+  }
+
+  updated.id = `imported_${fileName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'map'}`;
+  updated.name = `${fileName} (${matchedCoreCount + addedDrawingCount + addedAuxiliaryCount} layers)`;
+  return {
+    tech: updated,
+    format: 'stream-layermap',
+    matchedCoreCount,
+    addedDrawingCount,
+    addedAuxiliaryCount,
+    updatedRulesCount: 0,
+    summaryEn: `Imported Stream Layer Map "${fileName}": matched ${matchedCoreCount} core layers + added ${addedDrawingCount} drawing & ${addedAuxiliaryCount} auxiliary layers.`,
+    summaryTr: `Stream Layer Map "${fileName}" okundu: ${matchedCoreCount} temel katman eşlendi + ${addedDrawingCount} çizim ve ${addedAuxiliaryCount} yardımcı katman eklendi.`,
+  };
+}
+
+/**
+ * Parses standard parenthesized S-expression open-PDK technology files (.tf):
+ * Extracts streamLayers( ( (layerName purpose) gdsLayer gdsDatatype ... ) ),
+ * techLayers( (layerName layerNum ...) ), and minWidth / minSpacing physical rules.
+ */
+function parseSexpTechFile(
+  content: string,
+  baseTech: TechFile,
+  fileName: string
+): TechImportResult {
+  const updated = normalizeTechFile(JSON.parse(JSON.stringify(baseTech)) as TechFile);
+  for (const lid of Object.keys(updated.layers)) {
+    if (!BUILTIN_LAYER_SET.has(lid)) delete updated.layers[lid];
+  }
+
+  // Strip semicolon comments
+  const noComments = content.replace(/;[^\r\n]*/g, '');
+  const alreadyMatched = new Set<string>();
+  const seen = new Set<string>();
+  const nextCustomZ = { value: 0 };
+  let matchedCoreCount = 0;
+  let addedDrawingCount = 0;
+  let addedAuxiliaryCount = 0;
+  let updatedRulesCount = 0;
+
+  interface TfRow {
+    layerName: string;
+    purpose: string;
+    gdsLayer: number;
+    gdsDatatype: number;
+  }
+  const rows: TfRow[] = [];
+
+  // 1. Parse streamLayers entries: ( ("met1" "drawing") 68 20 t ) or ( (met1 drawing) 68 20 )
+  const streamRowRe =
+    /\(\s*\(\s*"?([A-Za-z0-9_.-]+)"?\s+"?([A-Za-z0-9_.-]+)"?\s*\)\s+(\d+)\s+(\d+)\b/g;
+  let sm: RegExpExecArray | null;
+  while ((sm = streamRowRe.exec(noComments)) !== null) {
+    rows.push({
+      layerName: sm[1],
+      purpose: sm[2],
+      gdsLayer: parseInt(sm[3], 10),
+      gdsDatatype: parseInt(sm[4], 10),
+    });
+  }
+
+  // 2. Fallback: techLayers entries if no streamLayers table: ( layerName layerNum ... )
+  if (rows.length === 0) {
+    const tlMatch = noComments.match(/techLayers\s*\(([\s\S]*?)\)\s*;/i) || noComments.match(/techLayers\s*\(([\s\S]*?)\n\s*\)/i);
+    if (tlMatch) {
+      const pairRe = /\(\s*"?([A-Za-z][A-Za-z0-9_.-]*)"?\s+(\d+)\b/g;
+      let pm: RegExpExecArray | null;
+      while ((pm = pairRe.exec(tlMatch[1])) !== null) {
+        rows.push({
+          layerName: pm[1],
+          purpose: 'drawing',
+          gdsLayer: parseInt(pm[2], 10),
+          gdsDatatype: 0,
+        });
+      }
+    }
+  }
+
+  const claimed = new Set<number>();
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const idInfo = parseFoundryLayerIdentity(r.layerName, '', r.gdsLayer, r.gdsDatatype, r.purpose);
+    if (matchCanonicalBuiltinLayer(idInfo, alreadyMatched)) {
+      const res = upsertFoundryLayer(updated, alreadyMatched, seen, {
+        rawName: r.layerName,
+        explicitPurpose: r.purpose,
+        gdsLayer: r.gdsLayer,
+        gdsDatatype: r.gdsDatatype,
+        nextCustomZ,
+      });
+      if (res === 'matched') {
+        matchedCoreCount++;
+        claimed.add(i);
+      }
+    }
+  }
+  for (let i = 0; i < rows.length; i++) {
+    if (claimed.has(i)) continue;
+    const r = rows[i];
+    const res = upsertFoundryLayer(updated, alreadyMatched, seen, {
+      rawName: r.layerName,
+      explicitPurpose: r.purpose,
+      gdsLayer: r.gdsLayer,
+      gdsDatatype: r.gdsDatatype,
+      nextCustomZ,
+    });
+    if (res === 'drawing') addedDrawingCount++;
+    else if (res === 'auxiliary') addedAuxiliaryCount++;
+    else if (res === 'matched') matchedCoreCount++;
+  }
+
+  // 3. Parse physical minWidth / minSpacing rules: ( minWidth "met1" 0.14 ) / ( minSpacing "met1" 0.14 )
+  const ruleRe = /\(\s*(minWidth|minSpacing)\s+"?([A-Za-z0-9_.-]+)"?(?:\s+"?[A-Za-z0-9_.-]+"?)?\s+([0-9.eE+-]+)\s*\)/gi;
+  let rm: RegExpExecArray | null;
+  while ((rm = ruleRe.exec(noComments)) !== null) {
+    const kind = rm[1].toLowerCase();
+    const lName = rm[2].toLowerCase();
+    const valUm = parseFloat(rm[3]);
+    if (!Number.isFinite(valUm) || valUm <= 0) continue;
+    const targetId = CANONICAL_BUILTIN_ALIAS_MAP[lName] || (updated.layers[lName] ? lName : undefined);
+    if (targetId && updated.layers[targetId]) {
+      const valLambda = Math.max(1, Math.round(valUm / updated.lambdaUm));
+      if (kind === 'minwidth') updated.layers[targetId].minWidthLambda = valLambda;
+      else updated.layers[targetId].minSpacingLambda = valLambda;
+      updatedRulesCount++;
+    }
+  }
+
+  updated.id = `imported_${fileName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'map'}`;
+  updated.name = `${fileName} (${matchedCoreCount + addedDrawingCount + addedAuxiliaryCount} layers)`;
+  return {
+    tech: updated,
+    format: 'sexp-tf',
+    matchedCoreCount,
+    addedDrawingCount,
+    addedAuxiliaryCount,
+    updatedRulesCount,
+    summaryEn: `Imported S-Expr Tech File "${fileName}": matched ${matchedCoreCount} core layers + added ${addedDrawingCount} drawing & ${addedAuxiliaryCount} auxiliary layers (${updatedRulesCount} rules).`,
+    summaryTr: `Teknoloji Dosyası (.tf) "${fileName}" okundu: ${matchedCoreCount} temel katman + ${addedDrawingCount} çizim ve ${addedAuxiliaryCount} yardımcı katman (${updatedRulesCount} kural).`,
+  };
+}
+
+/** Extracts a leading numeric constant from SPICE values including braced expressions like "{0.519+...}" */
+function parseSpiceNumericConstant(raw: string | undefined): number {
+  if (!raw) return NaN;
+  const m = raw.match(/^[{'"]*\s*([+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)([fpnumkMgT]?)/);
+  if (!m) return NaN;
+  const num = parseFloat(m[1]);
+  if (!Number.isFinite(num)) return NaN;
+  const suffix = m[2];
+  const scale: Record<string, number> = {
+    f: 1e-15,
+    p: 1e-12,
+    n: 1e-9,
+    u: 1e-6,
+    m: 1e-3,
+    k: 1e3,
+    M: 1e6,
+    g: 1e9,
+    T: 1e12,
+  };
+  return suffix && scale[suffix] ? num * scale[suffix] : num;
+}
+
+/**
+ * Full diagnostic multi-format open-PDK parser used by TechFileModal and parseTechFileInput.
+ */
+export function parseTechFileDetailed(
   content: string,
   baseTech: TechFile,
   fileName = 'custom.prm'
-): TechFile {
+): TechImportResult {
   const trimmed = content.trim();
+
+  // 1. JSON TechFile
   if (trimmed.startsWith('{')) {
     const parsed = JSON.parse(trimmed) as Partial<TechFile>;
-    return {
+    const tech = normalizeTechFile({
       ...baseTech,
       ...parsed,
       layers: {
@@ -1163,90 +2769,236 @@ export function parseTechFileInput(
         ...baseTech.models,
         ...(parsed.models || {}),
       },
+    });
+    return {
+      tech,
+      format: 'json',
+      matchedCoreCount: getPrimaryLayersForTech(tech).length,
+      addedDrawingCount: getTertiaryAndCustomLayersForTech(tech).length,
+      addedAuxiliaryCount: getAuxiliaryLayersForTech(tech).length,
+      updatedRulesCount: 0,
+      summaryEn: `Imported JSON technology "${fileName}" (${getAllLayersForTech(tech).length} layers, 1λ=${tech.lambdaUm}µm).`,
+      summaryTr: `JSON teknoloji dosyası "${fileName}" okundu (${getAllLayersForTech(tech).length} katman, 1λ=${tech.lambdaUm}µm).`,
     };
   }
 
-  const updated: TechFile = JSON.parse(JSON.stringify(baseTech));
+  // 2. KLayout Layer Properties XML (.lyp)
+  if (
+    /<layer-properties\b/i.test(trimmed) ||
+    (/<properties\b/i.test(trimmed) && /<source>/i.test(trimmed))
+  ) {
+    const res = parseKLayoutLypXml(trimmed, baseTech, fileName);
+    return {
+      tech: res.tech,
+      format: 'klayout-lyp',
+      matchedCoreCount: res.matchedCount,
+      addedDrawingCount: res.addedDrawingCount,
+      addedAuxiliaryCount: res.addedAuxiliaryCount,
+      updatedRulesCount: 0,
+      summaryEn: `Imported KLayout .lyp "${fileName}": matched ${res.matchedCount} core layers + added ${res.addedDrawingCount} drawing & ${res.addedAuxiliaryCount} auxiliary (.pin/.lbl/.fill) layers.`,
+      summaryTr: `KLayout .lyp "${fileName}" okundu: ${res.matchedCount} temel katman eşlendi + ${res.addedDrawingCount} çizim ve ${res.addedAuxiliaryCount} yardımcı (.pin/.lbl/.fill) katman eklendi.`,
+    };
+  }
 
-  if (/\.model\s+/i.test(trimmed)) {
+  // 3. KLayout Technology XML (.lyt)
+  if (/<technology\b/i.test(trimmed) && /<dbu>/i.test(trimmed)) {
+    return parseKLayoutLytXml(trimmed, baseTech, fileName);
+  }
+
+  // 4. Technology LEF (.tlef / .lef)
+  if (
+    /\bLAYER\s+\S+[\s\S]{0,200}\bTYPE\s+(ROUTING|CUT|MASTERSLICE)\b/i.test(trimmed) ||
+    (/\bMANUFACTURINGGRID\b/i.test(trimmed) && /\bEND\s+UNITS\b/i.test(trimmed))
+  ) {
+    return parseTechLef(trimmed, baseTech, fileName);
+  }
+
+  // 5. Standard S-Expression Tech File (.tf)
+  if (
+    /\b(techLayers|streamLayers|layerRules|physicalRules|orderedSpacingRules)\s*\(/i.test(trimmed)
+  ) {
+    return parseSexpTechFile(trimmed, baseTech, fileName);
+  }
+
+  // 6. Universal Stream Layer Map (.layermap / .map)
+  if (
+    /\.(layermap|map)$/i.test(fileName) ||
+    (/^(?:[A-Za-z0-9_./-]+\s+[A-Za-z0-9_,./-]+\s+\d+\s+\d+\s*)$/m.test(trimmed) &&
+      !/^\s*(tech|planes|types|drc|extract|cifoutput)\b/m.test(trimmed) &&
+      !/\.model\s+/i.test(trimmed))
+  ) {
+    return parseStreamLayerMap(trimmed, baseTech, fileName);
+  }
+
+  // 7. SPICE MOSFET Model / Corner Library (.prm / .lib / .spice / .mod / .mdl)
+  if (
+    /\.model\s+/i.test(trimmed) ||
+    (/\.(lib|subckt|param|include)\s+/i.test(trimmed) && /\.(lib|spice|sp|prm|mod|mdl)$/i.test(fileName))
+  ) {
+    const updated: TechFile = normalizeTechFile(JSON.parse(JSON.stringify(baseTech)) as TechFile);
     updated.rawSpiceModels = trimmed;
     updated.prmFileName = fileName;
     updated.name = `${fileName} (${updated.lambdaUm}µm λ)`;
 
+    // Unfold '+' continuation lines and strip '*' & '//' comments
     const unfolded = trimmed
       .split(/\r?\n/)
-      .filter((l) => !l.trim().startsWith('*'))
+      .filter((l) => {
+        const s = l.trim();
+        return s.length > 0 && !s.startsWith('*') && !s.startsWith('//');
+      })
       .join('\n')
       .replace(/\n\s*\+/g, ' ');
 
-    const modelRegex = /\.model\s+(\S+)\s+(nmos|pmos)\s*\(?([^)]*)\)?/gi;
+    const seenNmos = { done: false };
+    const seenPmos = { done: false };
+    let updatedRulesCount = 0;
+
+    // Match both `.model name nmos ( ... )` AND unparenthesized `.model name nmos level=54 ...` until next line
+    const modelRegex = /\.model\s+(\S+)\s+(nmos|pmos|psp103[np]?|bsim\S*)\s*(?:\(([^)]*)\)|([^\n]*))/gi;
     let match: RegExpExecArray | null;
     while ((match = modelRegex.exec(unfolded)) !== null) {
-      const mName = match[1];
-      const mType = match[2].toUpperCase() as 'NMOS' | 'PMOS';
-      const body = match[3];
+      const rawModelName = match[1];
+      const rawKind = match[2].toLowerCase();
+      const body = match[3] || match[4] || '';
+      const isPmos =
+        rawKind === 'pmos' ||
+        rawKind.endsWith('p') ||
+        /(pmos|pfet|pch)/i.test(rawModelName);
+      const mType: 'NMOS' | 'PMOS' = isPmos ? 'PMOS' : 'NMOS';
+
+      // For multi-bin foundry files (e.g. Sky130 .model ...model.0 .. .179), lock onto the FIRST nominal bin!
+      if (mType === 'NMOS' && seenNmos.done) continue;
+      if (mType === 'PMOS' && seenPmos.done) continue;
 
       const getParam = (key: string): string | undefined => {
-        const r = new RegExp(`\\b${key}\\s*=\\s*([^\\s)]+)`, 'i');
-        const m = body.match(r);
-        return m ? m[1] : undefined;
+        const r = new RegExp(`\\b${key}\\s*=\\s*(\\{[^}]*\\}|[^\\s)]+)`, 'i');
+        const pm = body.match(r);
+        return pm ? pm[1] : undefined;
       };
 
       const target = mType === 'NMOS' ? updated.models.nmos : updated.models.pmos;
-      target.modelName = mName;
+      // Clean binned suffix like "__model.0" -> keep readable model card name
+      target.modelName = rawModelName.replace(/__model\.\d+$/i, '');
 
-      const lvl = getParam('LEVEL');
-      if (lvl && !isNaN(parseInt(lvl, 10))) target.level = parseInt(lvl, 10);
+      const lvl = parseSpiceNumericConstant(getParam('LEVEL'));
+      if (Number.isFinite(lvl)) {
+        target.level = Math.round(lvl);
+        updatedRulesCount++;
+      }
 
-      const vth = getParam('VTH0') || getParam('VTO');
-      if (vth && !isNaN(parseFloat(vth))) target.vto = parseFloat(vth);
+      const vth = parseSpiceNumericConstant(getParam('VTH0') || getParam('VTO'));
+      if (Number.isFinite(vth)) {
+        target.vto = Number(vth.toFixed(4));
+        updatedRulesCount++;
+      }
 
-      const tox = getParam('TOX');
-      if (tox) target.tox = tox;
+      const toxRaw = getParam('TOXE') || getParam('TOX');
+      const toxVal = parseSpiceNumericConstant(toxRaw);
+      if (Number.isFinite(toxVal) && toxVal > 0) {
+        target.tox = toxVal.toExponential(3);
+        updatedRulesCount++;
+      }
 
-      const cj = getParam('CJ');
-      if (cj) {
-        target.cj = cj;
-        const cjVal = parseFloat(cj);
-        if (!isNaN(cjVal)) {
-          updated.layers[mType === 'NMOS' ? 'ndiff' : 'pdiff'].areaCapAfPerUm2 =
-            Math.round(cjVal * 1e6);
+      // Derive KP = u0 * eps_ox / tox if U0 is present (handles both BSIM4 m²/Vs and BSIM3 cm²/Vs!)
+      const u0Val = parseSpiceNumericConstant(getParam('U0'));
+      if (Number.isFinite(u0Val) && u0Val > 0 && Number.isFinite(toxVal) && toxVal > 0) {
+        const u0Si = u0Val > 1 ? u0Val * 1e-4 : u0Val; // cm²/Vs -> m²/Vs if > 1
+        const epsOx = 3.9 * 8.8541878e-12;
+        const kpSi = (u0Si * epsOx) / toxVal;
+        if (kpSi > 1e-6 && kpSi < 1e-1) {
+          target.kp = `${Math.round(kpSi * 1e6)}u`;
+          updatedRulesCount++;
         }
       }
 
-      const cjsw = getParam('CJSW');
-      if (cjsw) {
-        target.cjsw = cjsw;
-        const cjswVal = parseFloat(cjsw);
-        if (!isNaN(cjswVal)) {
-          updated.layers[mType === 'NMOS' ? 'ndiff' : 'pdiff'].perimCapAfPerUm =
-            Math.round(cjswVal * 1e12);
-        }
+      const cjVal = parseSpiceNumericConstant(getParam('CJ'));
+      if (Number.isFinite(cjVal) && cjVal > 0) {
+        target.cj = cjVal.toExponential(2);
+        updated.layers[mType === 'NMOS' ? 'ndiff' : 'pdiff'].areaCapAfPerUm2 = Math.round(
+          cjVal * 1e6
+        );
+        updatedRulesCount++;
       }
 
-      const cgso = getParam('CGSO');
-      if (cgso) target.cgso = cgso;
-      const cgdo = getParam('CGDO');
-      if (cgdo) target.cgdo = cgdo;
+      const cjswVal = parseSpiceNumericConstant(getParam('CJSW'));
+      if (Number.isFinite(cjswVal) && cjswVal > 0) {
+        target.cjsw = cjswVal.toExponential(2);
+        updated.layers[mType === 'NMOS' ? 'ndiff' : 'pdiff'].perimCapAfPerUm = Math.round(
+          cjswVal * 1e12
+        );
+        updatedRulesCount++;
+      }
 
-      const rsh = getParam('RSH');
-      if (rsh && !isNaN(parseFloat(rsh))) {
-        updated.layers[mType === 'NMOS' ? 'ndiff' : 'pdiff'].sheetResOhmPerSq =
-          parseFloat(rsh);
+      const cgsoVal = parseSpiceNumericConstant(getParam('CGSO'));
+      if (Number.isFinite(cgsoVal) && cgsoVal > 0) {
+        target.cgso = cgsoVal.toExponential(2);
+        updatedRulesCount++;
+      }
+      const cgdoVal = parseSpiceNumericConstant(getParam('CGDO'));
+      if (Number.isFinite(cgdoVal) && cgdoVal > 0) {
+        target.cgdo = cgdoVal.toExponential(2);
+        updatedRulesCount++;
+      }
+
+      const rshVal = parseSpiceNumericConstant(getParam('RSH'));
+      if (Number.isFinite(rshVal) && rshVal > 0) {
+        updated.layers[mType === 'NMOS' ? 'ndiff' : 'pdiff'].sheetResOhmPerSq = rshVal;
+        updatedRulesCount++;
+      }
+
+      if (mType === 'NMOS') seenNmos.done = true;
+      else seenPmos.done = true;
+    }
+
+    // Fallback for corner wrapper .lib files (e.g. IHP cornerMOSlv.lib with .lib mos_tt / sg13_lv_nmos)
+    if (!seenNmos.done && !seenPmos.done) {
+      const subMatchN = unfolded.match(/\b(sg13_[a-z0-9_]*nmos|nfet_[a-z0-9_]+)\b/i);
+      const subMatchP = unfolded.match(/\b(sg13_[a-z0-9_]*pmos|pfet_[a-z0-9_]+)\b/i);
+      if (subMatchN) {
+        updated.models.nmos.modelName = subMatchN[1];
+        updatedRulesCount++;
+      }
+      if (subMatchP) {
+        updated.models.pmos.modelName = subMatchP[1];
+        updatedRulesCount++;
       }
     }
 
-    if (/180|0\.18|scmos180/i.test(fileName) || /4\.1e-9/i.test(trimmed)) {
+    if (/180|0\.18|scmos180/i.test(fileName)) {
       updated.lambdaUm = 0.09;
       updated.defaultVdd = 1.8;
       updated.processNode = `180 nm CMOS (${fileName})`;
+    } else if (/sky130|130/i.test(fileName)) {
+      updated.lambdaUm = 0.075;
+      updated.defaultVdd = 1.8;
+      updated.processNode = `130 nm CMOS (${fileName})`;
+    } else if (/sg13/i.test(fileName)) {
+      updated.lambdaUm = 0.065;
+      updated.defaultVdd = 1.2;
+      updated.processNode = `130 nm BiCMOS (${fileName})`;
     }
-    return updated;
+
+    return {
+      tech: updated,
+      format: 'spice-model',
+      matchedCoreCount: (seenNmos.done ? 1 : 0) + (seenPmos.done ? 1 : 0),
+      addedDrawingCount: 0,
+      addedAuxiliaryCount: 0,
+      updatedRulesCount,
+      summaryEn: `Imported SPICE Model "${fileName}": NMOS=${updated.models.nmos.modelName} (L=${updated.models.nmos.level}, Vto=${updated.models.nmos.vto}V, Tox=${updated.models.nmos.tox}), PMOS=${updated.models.pmos.modelName} (${updatedRulesCount} params).`,
+      summaryTr: `SPICE Modeli "${fileName}" okundu: NMOS=${updated.models.nmos.modelName} (L=${updated.models.nmos.level}, Vto=${updated.models.nmos.vto}V), PMOS=${updated.models.pmos.modelName} (${updatedRulesCount} parametre).`,
+    };
   }
 
+  // 8. Production Magic Technology File (.tech) — supports scalefactor, units microns, cifoutput/calma, drc, extract!
+  const updated: TechFile = normalizeTechFile(JSON.parse(JSON.stringify(baseTech)) as TechFile);
   const lines = trimmed.split(/\r?\n/);
 
   const aliasToLayer = new Map<string, LayerId>();
+  for (const [alias, lid] of Object.entries(CANONICAL_BUILTIN_ALIAS_MAP)) {
+    aliasToLayer.set(alias, lid);
+  }
   for (const layerId of LAYER_ORDER) {
     const def = updated.layers[layerId];
     aliasToLayer.set(layerId.toLowerCase(), layerId);
@@ -1255,84 +3007,167 @@ export function parseTechFileInput(
     }
   }
 
+  const hasUnitsMicrons = /^\s*units\s+microns\b/im.test(trimmed);
+  let activeSection = '';
+  let drcScaleNm = 0; // Magic `scalefactor 10` in modern PDK DRC -> values in nanometers!
+  let currentCifLayerName = '';
+  const alreadyMatchedCif = new Set<string>();
+  const seenCif = new Set<string>();
+  const nextCustomZ = { value: 0 };
+  let matchedCoreCount = 0;
+  let addedDrawingCount = 0;
+  let addedAuxiliaryCount = 0;
+  let updatedRulesCount = 0;
+
+  const resolveMagicTokens = (rawSpec: string): LayerId[] => {
+    // Handles "(allm1)/metal1", "ndc/m1", "ndiff,pdiff"
+    const cleaned = rawSpec.replace(/[()]/g, '');
+    const out = new Set<LayerId>();
+    for (const part of cleaned.split(/[,/]+/)) {
+      const lId = aliasToLayer.get(part.trim().toLowerCase());
+      if (lId) out.add(lId);
+    }
+    return Array.from(out);
+  };
+
   for (const rawLine of lines) {
     const line = rawLine.replace(/[#;].*$/, '').trim();
     if (!line) continue;
     const tokens = line.split(/\s+/);
     const cmd = tokens[0].toLowerCase();
 
-    if (cmd === 'format' || cmd === 'version') {
+    if (/^(tech|version|planes|types|contact|styles|compose|connect|cifoutput|cifinput|mzrouter|drc|extract|wiring|router|plowing|plot)$/.test(cmd) && tokens.length === 1) {
+      activeSection = cmd;
+      currentCifLayerName = '';
       continue;
     }
+    if (cmd === 'end' && tokens.length === 1) {
+      activeSection = '';
+      currentCifLayerName = '';
+      continue;
+    }
+    if (cmd === 'format' || cmd === 'version') continue;
+
+    if (cmd === 'scalefactor' && tokens.length >= 2) {
+      const sf = parseFloat(tokens[1]);
+      if (Number.isFinite(sf) && sf > 0) {
+        drcScaleNm = sf;
+      }
+      continue;
+    }
+
+    // Parse cifoutput `layer <NAME>` + `calma <L> <DT>` for real Magic GDS stream tables!
+    if (activeSection === 'cifoutput' || !activeSection) {
+      if (cmd === 'layer' && tokens.length >= 2) {
+        currentCifLayerName = tokens[1];
+        continue;
+      }
+      if (cmd === 'calma' && tokens.length >= 3 && currentCifLayerName) {
+        const gdsL = parseInt(tokens[1], 10);
+        const gdsD = parseInt(tokens[2], 10);
+        if (Number.isFinite(gdsL) && Number.isFinite(gdsD)) {
+          const res = upsertFoundryLayer(updated, alreadyMatchedCif, seenCif, {
+            rawName: currentCifLayerName,
+            gdsLayer: gdsL,
+            gdsDatatype: gdsD,
+            nextCustomZ,
+          });
+          if (res === 'matched') matchedCoreCount++;
+          else if (res === 'drawing') addedDrawingCount++;
+          else if (res === 'auxiliary') addedAuxiliaryCount++;
+        }
+        continue;
+      }
+    }
+
     if (cmd === 'lambda' && tokens.length >= 2) {
       if (tokens.length >= 3) {
         const num = parseFloat(tokens[1]);
         const den = parseFloat(tokens[2]);
         if (!isNaN(num) && !isNaN(den) && num > 0) {
           updated.lambdaUm = (den / num) * 0.01;
+          updatedRulesCount++;
         }
       } else {
         const val = parseFloat(tokens[1]);
-        if (!isNaN(val) && val > 0) {
+        // Guard: modern Magic `units microns` + `lambda 1.0` does NOT mean 1λ = 1.0µm!
+        if (!isNaN(val) && val > 0 && !(hasUnitsMicrons && Math.abs(val - 1.0) < 1e-6)) {
           updated.lambdaUm = val;
+          updatedRulesCount++;
         }
       }
     } else if (cmd === 'width' && tokens.length >= 3) {
-      const layerList = tokens[1].split(',');
       const val = parseFloat(tokens[2]);
-      if (!isNaN(val)) {
-        for (const lName of layerList) {
-          const lId = aliasToLayer.get(lName.toLowerCase());
-          if (lId) {
-            updated.layers[lId].minWidthLambda = val;
-          }
+      if (!isNaN(val) && val > 0) {
+        // Modern Magic DRC files with scalefactor 10 express dimensions in nanometers (e.g. 160 -> 0.16µm)
+        const valLambda =
+          drcScaleNm >= 5 && val >= 20
+            ? Math.max(1, Math.round((val / 1000) / updated.lambdaUm))
+            : val;
+        for (const lId of resolveMagicTokens(tokens[1])) {
+          updated.layers[lId].minWidthLambda = valLambda;
+          updatedRulesCount++;
         }
       }
     } else if (cmd === 'spacing' && tokens.length >= 4) {
-      const l1 = aliasToLayer.get(tokens[1].split(',')[0].toLowerCase());
-      const l2 = aliasToLayer.get(tokens[2].split(',')[0].toLowerCase());
+      const s1 = resolveMagicTokens(tokens[1]);
+      const s2 = resolveMagicTokens(tokens[2]);
       const val = parseFloat(tokens[3]);
-      if (!isNaN(val) && l1 && l1 === l2) {
-        updated.layers[l1].minSpacingLambda = val;
+      if (!isNaN(val) && val > 0 && s1.length > 0 && s2.length > 0 && s1[0] === s2[0]) {
+        const valLambda =
+          drcScaleNm >= 5 && val >= 20
+            ? Math.max(1, Math.round((val / 1000) / updated.lambdaUm))
+            : val;
+        updated.layers[s1[0]].minSpacingLambda = valLambda;
+        updatedRulesCount++;
       }
     } else if (cmd === 'areacap' && tokens.length >= 3) {
-      const layerList = tokens[1].split('/');
       const val = parseFloat(tokens[2]);
-      if (!isNaN(val)) {
-        for (const lName of layerList) {
-          const lId = aliasToLayer.get(lName.toLowerCase());
-          if (lId) {
-            updated.layers[lId].areaCapAfPerUm2 = val;
-          }
+      if (!isNaN(val) && val >= 0) {
+        for (const lId of resolveMagicTokens(tokens[1])) {
+          updated.layers[lId].areaCapAfPerUm2 = val;
+          updatedRulesCount++;
         }
       }
     } else if (cmd === 'perimcap' && tokens.length >= 3) {
-      const layerList = tokens[1].split('/');
       const val = parseFloat(tokens[2]);
-      if (!isNaN(val)) {
-        for (const lName of layerList) {
-          const lId = aliasToLayer.get(lName.toLowerCase());
-          if (lId) {
-            updated.layers[lId].perimCapAfPerUm = val;
-          }
+      if (!isNaN(val) && val >= 0) {
+        for (const lId of resolveMagicTokens(tokens[1])) {
+          updated.layers[lId].perimCapAfPerUm = val;
+          updatedRulesCount++;
         }
       }
     } else if (cmd === 'resist' && tokens.length >= 3) {
-      const layerList = tokens[1].split('/');
       const val = parseFloat(tokens[2]);
-      if (!isNaN(val)) {
-        for (const lName of layerList) {
-          const lId = aliasToLayer.get(lName.toLowerCase());
-          if (lId) {
-            updated.layers[lId].sheetResOhmPerSq = val / 1000;
-          }
+      if (!isNaN(val) && val > 0) {
+        for (const lId of resolveMagicTokens(tokens[1])) {
+          // Only overwrite first nominal corner (don't let later high-R corner variants clobber typ!)
+          updated.layers[lId].sheetResOhmPerSq = val / 1000;
+          updatedRulesCount++;
         }
       }
     }
   }
 
-  updated.name = `${fileName} (Imported)`;
-  return updated;
+  updated.name = `${fileName} (Magic .tech)`;
+  return {
+    tech: updated,
+    format: 'magic-tech',
+    matchedCoreCount,
+    addedDrawingCount,
+    addedAuxiliaryCount,
+    updatedRulesCount,
+    summaryEn: `Imported Magic .tech "${fileName}": updated ${updatedRulesCount} DRC/extraction rules${matchedCoreCount + addedDrawingCount > 0 ? `, mapped ${matchedCoreCount} core + ${addedDrawingCount} custom GDS layers` : ''} (1λ=${updated.lambdaUm}µm).`,
+    summaryTr: `Magic .tech "${fileName}" okundu: ${updatedRulesCount} DRC/çıkarım kuralı güncellendi${matchedCoreCount + addedDrawingCount > 0 ? `, ${matchedCoreCount} temel + ${addedDrawingCount} özel GDS katmanı eşlendi` : ''} (1λ=${updated.lambdaUm}µm).`,
+  };
+}
+
+export function parseTechFileInput(
+  content: string,
+  baseTech: TechFile,
+  fileName = 'custom.prm'
+): TechFile {
+  return parseTechFileDetailed(content, baseTech, fileName).tech;
 }
 
 export function exportMagicTechFormat(tech: TechFile, lang: Language = 'en'): string {

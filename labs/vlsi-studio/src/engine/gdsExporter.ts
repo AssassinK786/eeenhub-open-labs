@@ -92,6 +92,14 @@ const SKY130_GDS_MAP: Record<LayerId, GdsLayerSpec> = {
   metal5: { layer: 72, datatype: 20, textLayer: 72, textDatatype: 5 },
   via5: { layer: 72, datatype: 44 },
   metal6: { layer: 73, datatype: 20, textLayer: 73, textDatatype: 5 },
+  dnwell: { layer: 64, datatype: 18 }, // dnwell.drawing
+  hv_ox: { layer: 75, datatype: 20 }, // hvi.drawing
+  res_high: { layer: 86, datatype: 20 }, // rpm.drawing
+  res_xhigh: { layer: 79, datatype: 20 }, // urpm.drawing
+  mim_cap: { layer: 89, datatype: 44 }, // capm.drawing
+  passiv: { layer: 76, datatype: 20 }, // pad.drawing
+  prbndry: { layer: 235, datatype: 4 }, // prBoundary.boundary
+  ind_mk: { layer: 81, datatype: 14 }, // areaid.rf
 };
 
 const GF180MCU_GDS_MAP: Record<LayerId, GdsLayerSpec> = {
@@ -137,6 +145,14 @@ const GF180MCU_GDS_MAP: Record<LayerId, GdsLayerSpec> = {
   metal5: { layer: 81, datatype: 0, textLayer: 81, textDatatype: 10 },
   via5: { layer: 82, datatype: 0 },
   metal6: { layer: 53, datatype: 0, textLayer: 53, textDatatype: 10 },
+  dnwell: { layer: 12, datatype: 0 }, // DNWELL
+  hv_ox: { layer: 55, datatype: 0 }, // Dualgate
+  res_high: { layer: 49, datatype: 0 }, // SAB
+  res_xhigh: { layer: 110, datatype: 5 }, // RES_MK
+  mim_cap: { layer: 117, datatype: 5 }, // MIM_L_MK
+  passiv: { layer: 37, datatype: 0 }, // PAD
+  prbndry: { layer: 0, datatype: 0 }, // PR_bndry
+  ind_mk: { layer: 151, datatype: 5 }, // IND_MK
 };
 
 const IHP_SG13G2_GDS_MAP: Record<LayerId, GdsLayerSpec> = {
@@ -182,6 +198,14 @@ const IHP_SG13G2_GDS_MAP: Record<LayerId, GdsLayerSpec> = {
   metal5: { layer: 67, datatype: 0, textLayer: 67, textDatatype: 25 },
   via5: { layer: 125, datatype: 0 }, // TopVia1
   metal6: { layer: 126, datatype: 0, textLayer: 126, textDatatype: 25 }, // TopMetal1
+  dnwell: { layer: 32, datatype: 0 }, // nBuLay
+  hv_ox: { layer: 44, datatype: 0 }, // ThickGateOx
+  res_high: { layer: 28, datatype: 0 }, // SalBlock
+  res_xhigh: { layer: 128, datatype: 0 }, // PolyRes
+  mim_cap: { layer: 36, datatype: 0 }, // MIM
+  passiv: { layer: 9, datatype: 0 }, // Passiv
+  prbndry: { layer: 189, datatype: 0 }, // prBoundary
+  ind_mk: { layer: 27, datatype: 0 }, // IND
 };
 
 const GENERIC_SCMOS_GDS_MAP: Record<LayerId, GdsLayerSpec> = {
@@ -203,23 +227,58 @@ const GENERIC_SCMOS_GDS_MAP: Record<LayerId, GdsLayerSpec> = {
   metal5: { layer: 16, datatype: 0, textLayer: 16, textDatatype: 0 },
   via5: { layer: 17, datatype: 0 },
   metal6: { layer: 18, datatype: 0, textLayer: 18, textDatatype: 0 },
+  dnwell: { layer: 19, datatype: 0 },
+  hv_ox: { layer: 20, datatype: 0 },
+  res_high: { layer: 21, datatype: 0 },
+  res_xhigh: { layer: 22, datatype: 0 },
+  mim_cap: { layer: 23, datatype: 0 },
+  passiv: { layer: 24, datatype: 0 },
+  prbndry: { layer: 25, datatype: 0 },
+  ind_mk: { layer: 26, datatype: 0 },
 };
 
 export function getGdsLayerMapForTech(tech: TechFile): {
   mapName: string;
-  map: Record<LayerId, GdsLayerSpec>;
+  map: Record<string, GdsLayerSpec>;
 } {
   const id = (tech.id || '').toLowerCase();
-  if (id.includes('sky130')) {
-    return { mapName: 'SkyWater 130nm (sky130A)', map: SKY130_GDS_MAP };
+  const base = id.includes('sky130')
+    ? { mapName: 'SkyWater 130nm (sky130A)', map: { ...SKY130_GDS_MAP } }
+    : id.includes('gf180')
+    ? { mapName: 'GlobalFoundries 180nm (gf180mcu)', map: { ...GF180MCU_GDS_MAP } }
+    : id.includes('ihp') || id.includes('sg13')
+    ? { mapName: 'IHP 130nm (SG13G2)', map: { ...IHP_SG13G2_GDS_MAP } }
+    : { mapName: 'Generic SCMOS / FreePDK', map: { ...GENERIC_SCMOS_GDS_MAP } };
+
+  // Merge per-layer custom GDS stream overrides & arbitrary custom/KLayout .lyp layers!
+  const merged: Record<string, GdsLayerSpec> = { ...base.map };
+  let fallbackStream = 200;
+  let hasImportedOverrides = false;
+  for (const lid of Object.keys(tech.layers || {})) {
+    const lDef = tech.layers[lid];
+    if (!lDef) continue;
+    if (typeof lDef.gdsLayer === 'number') {
+      const existing = merged[lid];
+      const targetDt = lDef.gdsDatatype ?? existing?.datatype ?? 0;
+      const streamChanged =
+        existing && (existing.layer !== lDef.gdsLayer || existing.datatype !== targetDt);
+      if (streamChanged || !existing) hasImportedOverrides = true;
+      merged[lid] = streamChanged
+        ? { layer: lDef.gdsLayer, datatype: targetDt }
+        : {
+            ...(existing || {}),
+            layer: lDef.gdsLayer,
+            datatype: targetDt,
+          };
+    } else if (!merged[lid]) {
+      merged[lid] = { layer: fallbackStream++, datatype: 0 };
+      hasImportedOverrides = true;
+    }
   }
-  if (id.includes('gf180')) {
-    return { mapName: 'GlobalFoundries 180nm (gf180mcu)', map: GF180MCU_GDS_MAP };
-  }
-  if (id.includes('ihp') || id.includes('sg13')) {
-    return { mapName: 'IHP 130nm (SG13G2)', map: IHP_SG13G2_GDS_MAP };
-  }
-  return { mapName: 'Generic SCMOS / FreePDK', map: GENERIC_SCMOS_GDS_MAP };
+  return {
+    mapName: hasImportedOverrides && tech.name ? tech.name : base.mapName,
+    map: merged,
+  };
 }
 
 // ============================================================================
@@ -1257,11 +1316,13 @@ function detectBestGdsLayerMap(
   // Detect real Sky130 standard cells containing li1 (67/20)
   const hasSky130Li1 = flatBounds.some((b) => b.layer === 67 && b.datatype === 20);
 
+  const hasCustomLoadedLayers = Object.keys(tech.layers || {}).length > 26;
   const candidates: Array<{ mapName: string; map: Record<LayerId, GdsLayerSpec> }> = [
+    ...(hasCustomLoadedLayers ? [active] : []),
     ...(hasSky130Li1
       ? [{ mapName: 'SkyWater 130nm (sky130A + li1)', map: SKY130_LI1_GDS_MAP }]
       : []),
-    active,
+    ...(!hasCustomLoadedLayers ? [active] : []),
     { mapName: 'SkyWater 130nm (sky130A)', map: SKY130_GDS_MAP },
     { mapName: 'GlobalFoundries 180nm (gf180mcu)', map: GF180MCU_GDS_MAP },
     { mapName: 'IHP 130nm (SG13G2)', map: IHP_SG13G2_GDS_MAP },

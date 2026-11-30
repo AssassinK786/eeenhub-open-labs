@@ -1,4 +1,4 @@
-# VLSI Studio (`v1.6.5`)
+# VLSI Studio (`v1.6.7`)
 
 Part of **[EEENHUB Open Web Labs](../../README.md)** — developed at the **Department of Electrical & Electronics Engineering, Istanbul Bilgi University** ([eeenhub.com/vlsi](https://eeenhub.com/vlsi/)).
 
@@ -7,13 +7,14 @@ Part of **[EEENHUB Open Web Labs](../../README.md)** — developed at the **Depa
 ```bash
 npm install
 npm run dev         # Start local dev server
-npm run verify:all  # Run 5,920+ workflow & chaotic user regression checks
+npm run verify:all  # Run 5,954+ workflow & chaotic user regression checks
 npm run build       # Typecheck & build static bundle into dist/
 ```
 
-## Key Highlights (`v1.6.5`)
+## Key Highlights (`v1.6.7`)
 
-- **Artisan Zen Mode (`Z`) & 12 Layer-Safe Color Themes (`v1.6.5`):** Toggle a full-viewport distraction-free silicon drafting canvas (`Z` key or top-bar feather button) with floating layer color beads, a whisper-quiet icon dock, and minimal live DRC indicator — paired with 3 new Studio Atelier themes (**Rosé Velvet**, **Sakura Blush**, **Lavender Atelier**) bringing the workspace to 12 layer-safe Dark & Light palettes.
+- **3-Tier Pro Open-PDK Layer Architecture & Universal Foundry Importer (`v1.6.7`):** Full 3-tier + auxiliary mask architecture (**Tier 1 Core CMOS**, **Tier 2 Device & Analog Masks**: `Deep N-Well`, `Thick Gate Oxide HV`, `SalBlock / High-R`, `XHigh-R Poly`, `MIM CAPM`, **Tier 3 Sign-Off & Custom Layers**: `Passivation/Pad`, `PRBoundary`, `RF Inductor/Block` + unlimited custom layers, and **Tier 4 Auxiliary `.pin/.label/.fill/.OPC`**) with instant layer/GDS search across 400+ imported layers. Universal open-EDA parser natively imports **KLayout `.lyp`/`.lyt`** (including nested `<group-members>` XML), **Technology LEF (`.tlef`/`.lef`)**, **Stream Layer Maps (`.layermap`/`.map`)**, **Standard S-Expression `.tf`**, **Magic `.tech`** (`units microns`, `scalefactor`, `cifoutput/calma`), and **BSIM3/BSIM4 SPICE models** — stress-tested across real **IHP SG13G2**, **Sky130A**, **GF180MCU**, **FreePDK45**, **ASAP7**, and **GT2N** open-PDK decks with lossless binary **GDSII** export/re-import and mask-driven passive & HV extraction.
+- **Flicker-Free Silicon Atelier Zen Mode (`Z`), Mobile Auto-Zen & 12 Atelier Themes (`v1.6.7`):** Choreographed full-canvas **Zen Mode (`Z`)** featuring silky mist-dissolve panels, atomic `useLayoutEffect` canvas repaint (zero resize flicker, centered layout lock), staggered watercolor paint-bead bloom, fleeting `ZEN · Silicon Atelier` whisper, eye-level first-visit discovery callout, and automatic full-screen Zen on mobile devices — paired with 12 layer-safe Dark & Light palettes (**Rosé Velvet**, **Sakura Blush**, **Lavender Atelier**, **Industrial Paper Light**, etc.) and single-source-of-truth `package.json` versioning.
 - **Unified LVS ↔ Ratsnest Flylines, Passive (R/C) ECO, Passive-Safe Merge & Overwrite Guards (`v1.6.4`):** LVS and Ratsnest flylines share one canonical MOSFET + R/C passive solver across all 7 PDKs so expected nets never lose flylines; `Merge (M)` preserves resistor bodies, passive metadata, and device group boundaries without creating false shorts; destructive actions across SPICE→Layout, Schematic templates, Blank Sheet, RTL→GDS, and file imports prompt before overwriting (with safe ECO Sync); and capture-phase shortcuts + $D_4$ world-space transforms make `R`/`H`/`Shift+V` rotation/flip (including mid-drag and rotated PCell SREFs) snap-back-free.
 - **Hard Shorted-Pin / Multi-Label Conflict Detection (`v1.6.3`):** Placing two or more distinct port/pin labels (e.g., `VDD ↔ IN`, `IN ↔ OUT`, `VDD ↔ GND`) anywhere on the same continuous conductor island immediately flags `SHORT.LABEL` / `SHORT.VDD_GND` in DRC/ERC boxed around the conflicting pins, fails LVS with `NET_SHORT`, and highlights both nets red in LVS Net Equivalence — while permitting valid multi-point power pinning and hierarchical subcell pins.
 - **Physical Mask Layout, Smart Array & Hierarchy:** Full multi-layer CMOS canvas, live `SREF`/`AREF` instances, Edit-in-Place, smart wide-bus routing (`Shift+Scroll`, `[` / `]`, `PgUp` / `PgDn` auto-vias), partial-edge stretch, smart Array duplication with automatic signal-label numbering (`IN_2`, `OUT_2…`), and binary GDSII (`.gds`) import/export.

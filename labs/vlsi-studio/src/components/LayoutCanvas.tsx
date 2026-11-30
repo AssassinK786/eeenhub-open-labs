@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from 'react';
 import type { CanvasSurfaceColors } from '../data/themes';
 import {
   AlignCenterHorizontal,
@@ -67,6 +67,7 @@ import {
 } from '../engine/hierarchyEngine';
 import {
   getActiveLayersForTech,
+  getLayerDefSafe,
   getLayerDisplayName,
   LAYER_ORDER,
 } from '../data/defaultTech';
@@ -1391,7 +1392,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         if (areaA !== areaB) return areaA - areaB;
 
         // 4. Higher zOrder first
-        return tech.layers[b.layer].zOrder - tech.layers[a.layer].zOrder;
+        return getLayerDefSafe(tech, b.layer).zOrder - getLayerDefSafe(tech, a.layer).zOrder;
       });
     },
     [boxes, visibleLayers, activeLayer, tech.layers]
@@ -1400,9 +1401,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   const fitViewToLayout = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    const viewW = canvas.parentElement?.clientWidth || canvas.width || 800;
+    const viewH = canvas.parentElement?.clientHeight || canvas.height || 600;
     if (boxes.length === 0 && instances.length === 0) {
       setZoom(18);
-      setPan({ x: 120, y: canvas.height - 100 });
+      setPan({ x: 120, y: viewH - 100 });
       return;
     }
     let minX = Infinity;
@@ -1432,7 +1435,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     }
     if (!Number.isFinite(minX)) {
       setZoom(18);
-      setPan({ x: 120, y: canvas.height - 100 });
+      setPan({ x: 120, y: viewH - 100 });
       return;
     }
     const rawW = Math.max(14, maxX - minX);
@@ -1441,8 +1444,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     const padY = Math.max(14, rawH * 0.22);
     const spanX = rawW + padX;
     const spanY = rawH + padY;
-    const usableHeight = Math.max(200, canvas.height - 76);
-    const rawFitZoom = Math.min(canvas.width / spanX, usableHeight / spanY);
+    const usableHeight = Math.max(200, viewH - 76);
+    const rawFitZoom = Math.min(viewW / spanX, usableHeight / spanY);
     const newZoom = Math.max(
       0.2,
       Math.min(
@@ -1458,8 +1461,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     const centerY = (minY + maxY) / 2;
     setZoom(newZoom);
     setPan({
-      x: Math.round(canvas.width / 2 - centerX * newZoom),
-      y: Math.round((canvas.height + 36) / 2 + centerY * newZoom),
+      x: Math.round(viewW / 2 - centerX * newZoom),
+      y: Math.round((viewH + 36) / 2 + centerY * newZoom),
     });
   }, [boxes, labels, instances, cellLibrary]);
 
@@ -1625,24 +1628,37 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   });
   const hasInitialFitRef = useRef(false);
   const lastFitKeyRef = useRef(fitRequestKey);
+  const prevCanvasSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !canvas.parentElement) return;
+    // IMPORTANT: Never mutate canvas.width/height inside ResizeObserver!
+    // Setting canvas.width clears the bitmap immediately before React repaints, causing 1-frame flicker.
+    // Instead, update state here and resize + redraw synchronously inside useLayoutEffect before browser paint!
     const updateSize = () => {
       if (!canvas.parentElement) return;
       const w = canvas.parentElement.clientWidth;
       const h = canvas.parentElement.clientHeight;
-      if (canvas.width !== w || canvas.height !== h) {
-        canvas.width = w;
-        canvas.height = h;
+      const prev = prevCanvasSizeRef.current;
+      if (w > 0 && h > 0 && (prev.w !== w || prev.h !== h)) {
+        prevCanvasSizeRef.current = { w, h };
+        if (hasInitialFitRef.current && prev.w > 0 && prev.h > 0) {
+          const dw = w - prev.w;
+          const dh = h - prev.h;
+          if (dw !== 0 || dh !== 0) {
+            setPan((p) => ({ x: p.x + dw / 2, y: p.y + dh / 2 }));
+          }
+        }
         setCanvasSize({ w, h });
       }
     };
     const ro = new ResizeObserver(updateSize);
     ro.observe(canvas.parentElement);
     updateSize();
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+    };
   }, []);
 
   useEffect(() => {
@@ -2758,10 +2774,17 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     ]
   );
 
-  // Render Canvas
-  useEffect(() => {
+  // Render Canvas synchronously before browser paint (resizes bitmap & redraws atomically -> zero flicker!)
+  useLayoutEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
+    const targetW = canvasSize.w || canvas.parentElement?.clientWidth || canvas.width;
+    const targetH = canvasSize.h || canvas.parentElement?.clientHeight || canvas.height;
+    if (targetW <= 0 || targetH <= 0) return;
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
@@ -2842,13 +2865,20 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       }
     }
 
-    const sortedLayers = [...LAYER_ORDER].sort(
-      (a, b) => tech.layers[a].zOrder - tech.layers[b].zOrder
+    const allRenderableLayers = Array.from(
+      new Set<LayerId>([
+        ...LAYER_ORDER,
+        ...Object.keys(tech.layers || {}),
+        ...boxes.map((b) => b.layer),
+      ])
+    );
+    const sortedLayers = allRenderableLayers.sort(
+      (a, b) => getLayerDefSafe(tech, a).zOrder - getLayerDefSafe(tech, b).zOrder
     );
 
     const patternsCache = new Map<LayerId, CanvasPattern | string>();
     for (const lid of sortedLayers) {
-      const lDef = tech.layers[lid];
+      const lDef = getLayerDefSafe(tech, lid);
       patternsCache.set(lid, createHatchPattern(ctx, lDef.color, lDef.pattern));
     }
 
@@ -2857,8 +2887,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       ctx.save();
       ctx.globalAlpha = 0.24;
       for (const lid of sortedLayers) {
-        if (!visibleLayers[lid]) continue;
-        const lDef = tech.layers[lid];
+        if (visibleLayers[lid] === false) continue;
+        const lDef = getLayerDefSafe(tech, lid);
         const fillStyle = patternsCache.get(lid) || lDef.color;
         for (const cb of dimmedContextBoxes) {
           if (cb.layer !== lid) continue;
@@ -2885,8 +2915,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     if (instances.length > 0 && hierarchyDisplayMode === 'expanded') {
       const instFlat = flattenHierarchy([], [], instances, cellLibrary, 20000);
       for (const lid of sortedLayers) {
-        if (!visibleLayers[lid]) continue;
-        const lDef = tech.layers[lid];
+        if (visibleLayers[lid] === false) continue;
+        const lDef = getLayerDefSafe(tech, lid);
         const fillStyle = patternsCache.get(lid) || lDef.color;
         for (const ib of instFlat.boxes) {
           if (ib.layer !== lid) continue;
@@ -2913,8 +2943,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     }
 
     for (const lid of sortedLayers) {
-      if (!visibleLayers[lid]) continue;
-      const lDef = tech.layers[lid];
+      if (visibleLayers[lid] === false) continue;
+      const lDef = getLayerDefSafe(tech, lid);
       const layerBoxes = boxes.filter((b) => b.layer === lid);
       if (layerBoxes.length === 0) continue;
 
@@ -3417,7 +3447,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
 
     for (const lbl of labels) {
       const pt = lambdaToScreen(lbl.x, lbl.y);
-      const lDef = tech.layers[lbl.layer];
+      const lDef = getLayerDefSafe(tech, lbl.layer);
       const isLblSelected = selectedLabelIds.includes(lbl.id);
 
       ctx.save();
@@ -3826,7 +3856,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       ctx.fill();
 
       if (activeTool === 'draw') {
-        const lDef = tech.layers[activeLayer];
+        const lDef = getLayerDefSafe(tech, activeLayer);
         ctx.fillStyle = lDef.color + '66';
         ctx.strokeStyle = '#ffffff';
         ctx.lineWidth = 2;
@@ -4356,7 +4386,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       ctx.save();
       ctx.globalAlpha = 0.65;
       for (const gb of ghost.boxes) {
-        const lDef = tech.layers[gb.layer];
+        const lDef = getLayerDefSafe(tech, gb.layer);
         const p1 = lambdaToScreen(gb.x1, gb.y2);
         const p2 = lambdaToScreen(gb.x2, gb.y1);
         ctx.fillStyle = lDef?.color || '#38bdf8';
@@ -5638,6 +5668,178 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     return () => canvas.removeEventListener('wheel', handleWheelNative);
   }, [handleWheelNative]);
 
+  // Native Multi-Touch Support (Mobile & Tablet):
+  // - 2-finger Pinch-to-Zoom & 2-finger Pan in EVERY tool (anchored around finger midpoint)
+  // - 1-finger Draw / Wire / Erase / Label / Ruler, or Select/Drag (empty-space 1-finger drag pans smoothly!)
+  const handleMouseDownRef = useRef(handleMouseDown);
+  handleMouseDownRef.current = handleMouseDown;
+  const handleMouseMoveRef = useRef(handleMouseMove);
+  handleMouseMoveRef.current = handleMouseMove;
+  const touchStateRef = useRef<{
+    pinching: boolean;
+    suppressUntilZero: boolean;
+    dist0: number;
+    zoom0: number;
+    lx0: number;
+    ly0: number;
+    singleActive: boolean;
+    singleButton: number;
+    lastX: number;
+    lastY: number;
+  }>({
+    pinching: false,
+    suppressUntilZero: false,
+    dist0: 1,
+    zoom0: 18,
+    lx0: 0,
+    ly0: 0,
+    singleActive: false,
+    singleButton: 0,
+    lastX: 0,
+    lastY: 0,
+  });
+  const touchCameraRef = useRef({ zoom, pan, activeTool, boxes, labels, instances, placingCell });
+  touchCameraRef.current = { zoom, pan, activeTool, boxes, labels, instances, placingCell };
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const mkMouseEvt = (clientX: number, clientY: number, button = 0) =>
+      ({
+        clientX,
+        clientY,
+        button,
+        buttons: button === 1 ? 4 : 1,
+        altKey: false,
+        shiftKey: false,
+        ctrlKey: false,
+        metaKey: false,
+        preventDefault: () => {},
+        stopPropagation: () => {},
+      }) as unknown as React.MouseEvent<HTMLCanvasElement>;
+
+    const onTouchStart = (e: TouchEvent) => {
+      e.preventDefault();
+      const ts = touchStateRef.current;
+      const rect = canvas.getBoundingClientRect();
+      const cam = touchCameraRef.current;
+
+      if (e.touches.length >= 2) {
+        // Cancel any accidental 1-finger draft when 2nd finger lands for pinch/pan
+        if (ts.singleActive) {
+          ts.singleActive = false;
+          setAnchorPoint(null);
+          setMouseDownPoint(null);
+          setIsPanning(false);
+        }
+        const t0 = e.touches[0];
+        const t1 = e.touches[1];
+        const mx = (t0.clientX + t1.clientX) * 0.5 - rect.left;
+        const my = (t0.clientY + t1.clientY) * 0.5 - rect.top;
+        ts.pinching = true;
+        ts.suppressUntilZero = true;
+        ts.dist0 = Math.max(12, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+        ts.zoom0 = cam.zoom;
+        ts.lx0 = (mx - cam.pan.x) / cam.zoom;
+        ts.ly0 = (cam.pan.y - my) / cam.zoom;
+        return;
+      }
+
+      if (e.touches.length === 1 && !ts.suppressUntilZero) {
+        const t = e.touches[0];
+        ts.lastX = t.clientX;
+        ts.lastY = t.clientY;
+        ts.singleActive = true;
+
+        // In Select mode on touch (when not placing a device/subcell), dragging empty background pans smoothly!
+        let btn = 0;
+        if (cam.activeTool === 'select' && !cam.placingCell) {
+          const sx = t.clientX - rect.left;
+          const sy = t.clientY - rect.top;
+          const lx = (sx - cam.pan.x) / cam.zoom;
+          const ly = (cam.pan.y - sy) / cam.zoom;
+          const tol = Math.max(1.2, 14 / cam.zoom);
+          const hitBox = cam.boxes.some(
+            (b) => lx >= b.x1 - tol && lx <= b.x2 + tol && ly >= b.y1 - tol && ly <= b.y2 + tol
+          );
+          const hitLbl = cam.labels.some(
+            (l) => Math.abs(lx - l.x) <= tol * 1.4 && Math.abs(ly - l.y) <= tol * 1.4
+          );
+          const hitInst = cam.instances.length > 0;
+          if (!hitBox && !hitLbl && !hitInst) {
+            btn = 1; // middle-click pan path -> instant 1-finger pan!
+          }
+        }
+        ts.singleButton = btn;
+        handleMouseDownRef.current(mkMouseEvt(t.clientX, t.clientY, btn));
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      e.preventDefault();
+      const ts = touchStateRef.current;
+      const rect = canvas.getBoundingClientRect();
+
+      if (e.touches.length >= 2 && ts.pinching) {
+        const t0 = e.touches[0];
+        const t1 = e.touches[1];
+        const dist1 = Math.max(12, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+        const mx1 = (t0.clientX + t1.clientX) * 0.5 - rect.left;
+        const my1 = (t0.clientY + t1.clientY) * 0.5 - rect.top;
+        const rawNext = ts.zoom0 * (dist1 / ts.dist0);
+        const nextZoom = Math.max(
+          0.2,
+          Math.min(60, rawNext >= 1 ? Number(rawNext.toFixed(2)) : Number(rawNext.toFixed(3)))
+        );
+        setZoom(nextZoom);
+        setPan({
+          x: mx1 - ts.lx0 * nextZoom,
+          y: my1 + ts.ly0 * nextZoom,
+        });
+        return;
+      }
+
+      if (e.touches.length === 1 && ts.singleActive && !ts.pinching) {
+        const t = e.touches[0];
+        ts.lastX = t.clientX;
+        ts.lastY = t.clientY;
+        handleMouseMoveRef.current(mkMouseEvt(t.clientX, t.clientY, ts.singleButton));
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      const ts = touchStateRef.current;
+      if (ts.pinching) {
+        if (e.touches.length < 2) {
+          ts.pinching = false;
+        }
+        if (e.touches.length === 0) {
+          ts.suppressUntilZero = false;
+        }
+        return;
+      }
+      if (ts.singleActive && e.touches.length === 0) {
+        ts.singleActive = false;
+        handleMouseUpRef.current(mkMouseEvt(ts.lastX, ts.lastY, ts.singleButton));
+      }
+      if (e.touches.length === 0) {
+        ts.suppressUntilZero = false;
+      }
+    };
+
+    canvas.addEventListener('touchstart', onTouchStart, { passive: false });
+    canvas.addEventListener('touchmove', onTouchMove, { passive: false });
+    canvas.addEventListener('touchend', onTouchEnd, { passive: false });
+    canvas.addEventListener('touchcancel', onTouchEnd, { passive: false });
+    return () => {
+      canvas.removeEventListener('touchstart', onTouchStart);
+      canvas.removeEventListener('touchmove', onTouchMove);
+      canvas.removeEventListener('touchend', onTouchEnd);
+      canvas.removeEventListener('touchcancel', onTouchEnd);
+    };
+  }, []);
+
   const activeHandleForCursor =
     activeResizeHandle || hoveredResizeHandle || activeStretchEdge || hoveredStretchEdge;
   const resizeCursorClass =
@@ -5710,7 +5912,10 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   const activeVdd = vddVoltage ?? tech.defaultVdd ?? 1.8;
 
   return (
-    <div className="relative flex-1 h-full overflow-hidden bg-slate-950 select-none">
+    <div
+      className="relative flex-1 h-full overflow-hidden bg-slate-950 select-none"
+      style={{ backgroundColor: canvasColors?.bg ?? '#090d16' }}
+    >
       <canvas
         ref={canvasRef}
         onMouseDown={handleMouseDown}
@@ -5736,7 +5941,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           }
         }}
         onContextMenu={(e) => e.preventDefault()}
-        className={`w-full h-full block ${
+        className={`w-full h-full block touch-none ${
           isPanning
             ? 'cursor-grabbing'
             : resizeCursorClass
@@ -5751,7 +5956,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
 
       {/* Top-Left Placement Bar, Active PDK Physical Scale HUD, or Studio Instruction Pill */}
       {placingCell ? (
-        <div className="absolute top-3 left-3 flex items-center gap-2 bg-cyan-950/95 border border-cyan-400/80 rounded-xl px-3 py-1.5 shadow-2xl text-xs text-cyan-100 backdrop-blur-md z-20 flex-wrap">
+        <div
+          className={`absolute ${
+            zenMode
+              ? 'top-3 left-3 sm:top-auto sm:bottom-4 sm:left-1/2 sm:-translate-x-1/2'
+              : 'top-3 left-3'
+          } max-w-[calc(100%-24px)] sm:max-w-[92vw] flex items-center gap-2 bg-cyan-950/95 border border-cyan-400/80 rounded-xl px-3 py-1.5 shadow-2xl text-xs text-cyan-100 backdrop-blur-md z-20 flex-wrap`}
+        >
           <span className="inline-block w-2.5 h-2.5 rounded-full bg-cyan-400 animate-pulse" />
           <span className="font-bold text-cyan-200">
             {lang === 'en' ? `Placing: ${placingCell.name}` : `Yerleştiriliyor: ${placingCell.name}`}
@@ -5835,12 +6046,17 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             </div>
           )}
 
-          {/* Live Physical PDK & Die Footprint HUD Pill (hidden in Zen Mode for pure canvas focus) */}
-          {!zenMode && (
+          {/* Live Physical PDK & Die Footprint HUD Pill (smoothly dissolves in Zen Mode) */}
           <button
             type="button"
+            tabIndex={zenMode ? -1 : 0}
+            aria-hidden={zenMode}
             onClick={() => onOpenTechModal?.()}
-            className="pointer-events-auto flex items-center gap-1.5 bg-slate-900/90 hover:bg-slate-800/95 border border-sky-500/35 rounded-lg px-2 py-1 shadow-lg text-[11px] text-slate-200 backdrop-blur-sm transition max-w-[195px] 2xl:max-w-[350px] overflow-hidden"
+            className={`flex items-center gap-1.5 bg-slate-900/90 hover:bg-slate-800/95 border border-sky-500/35 rounded-lg px-2 py-1 shadow-lg text-[11px] text-slate-200 backdrop-blur-sm transition-all duration-300 ease-out max-w-[195px] 2xl:max-w-[350px] overflow-hidden ${
+              zenMode
+                ? 'opacity-0 -translate-y-2.5 scale-95 pointer-events-none'
+                : 'opacity-100 translate-y-0 scale-100 pointer-events-auto'
+            }`}
             title={
               lang === 'en'
                 ? `${tech.name} • 1λ=${lambdaNm}nm • Lmin=${minGateNm}nm • VDD=${activeVdd}V${layoutDieBounds ? ` • Die: ${diePhysicalW}×${diePhysicalH}µm` : ''} — click to edit Tech/DRC`
@@ -5865,7 +6081,6 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
               </>
             )}
           </button>
-          )}
 
           {/* Live Interactive Wire Routing & Auto-Via HUD Bar */}
           {activeTool === 'wire' && (
@@ -6117,9 +6332,15 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         </div>
       )}
 
-      {/* Top-Right Zoom, Fit, Paste & Merge Controls (hidden in Zen Mode) */}
-      {!zenMode && (
-      <div className="absolute top-3 right-3 flex items-center gap-1 bg-slate-900/90 border border-slate-700/80 rounded-lg px-2 py-1 shadow-lg text-[11px] text-slate-200 backdrop-blur-sm z-10">
+      {/* Top-Right Zoom, Fit, Paste & Merge Controls (smoothly dissolves in Zen Mode) */}
+      <div
+        aria-hidden={zenMode}
+        className={`absolute top-3 right-3 flex items-center gap-1 bg-slate-900/90 border border-slate-700/80 rounded-lg px-2 py-1 shadow-lg text-[11px] text-slate-200 backdrop-blur-sm z-10 transition-all duration-300 ease-out ${
+          zenMode
+            ? 'opacity-0 -translate-y-2.5 scale-95 pointer-events-none'
+            : 'opacity-100 translate-y-0 scale-100'
+        }`}
+      >
         {clipboard && (
           <>
             <button
@@ -6251,7 +6472,6 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           {lang === 'en' ? 'Fit' : 'Sığdır'}
         </button>
       </div>
-      )}
 
       {/* Bottom Selected Rectangle / Multi-Unit Inspector, Alignment, Copy/Paste, Transform & Group Controls */}
       {(selectedBoxIds.length > 0 ||
@@ -6644,7 +6864,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                   : `Tıklanan noktadaki katmanlar (${validOverlappingBoxes.length} — Tıkla veya Tab):`}
               </span>
               {validOverlappingBoxes.map((ob) => {
-                const lDef = tech.layers[ob.layer];
+                const lDef = getLayerDefSafe(tech, ob.layer);
                 const isCur = ob.id === selectedBox.id;
                 const ow = Math.abs(ob.x2 - ob.x1);
                 const oh = Math.abs(ob.y2 - ob.y1);
@@ -6678,7 +6898,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                 <span className="font-bold text-amber-400 flex items-center gap-1.5">
                   <span
                     className="inline-block w-3 h-3 rounded-sm border border-white/40"
-                    style={{ backgroundColor: tech.layers[selectedBox.layer].color }}
+                    style={{ backgroundColor: getLayerDefSafe(tech, selectedBox.layer).color }}
                   />
                   {lang === 'en' ? 'Selected Box:' : 'Seçili Kutu:'}
                 </span>

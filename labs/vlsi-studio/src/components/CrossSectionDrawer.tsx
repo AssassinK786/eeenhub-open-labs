@@ -81,14 +81,18 @@ function mergeIntervals(intervals: Array<[number, number]>): Array<[number, numb
 
 // Vertical Z-stack band coordinates in SVG Y space (smaller Y = higher in silicon!)
 const STACK_BANDS: Record<
-  LayerId,
+  string,
   { yTop: number; yBot: number; label: string; isVia?: boolean }
 > = {
+  prbndry: { yTop: 4, yBot: 8, label: 'PR' },
+  passiv: { yTop: 6, yBot: 14, label: 'Pad' },
+  ind_mk: { yTop: 10, yBot: 16, label: 'IND' },
   metal6: { yTop: 14, yBot: 26, label: 'M6' },
   via5: { yTop: 26, yBot: 36, label: 'V5', isVia: true },
   metal5: { yTop: 36, yBot: 47, label: 'M5' },
   via4: { yTop: 47, yBot: 57, label: 'V4', isVia: true },
   metal4: { yTop: 57, yBot: 67, label: 'M4' },
+  mim_cap: { yTop: 67, yBot: 77, label: 'CAPM' },
   via3: { yTop: 67, yBot: 77, label: 'V3', isVia: true },
   metal3: { yTop: 77, yBot: 87, label: 'M3' },
   via2: { yTop: 87, yBot: 97, label: 'V2', isVia: true },
@@ -96,12 +100,16 @@ const STACK_BANDS: Record<
   via1: { yTop: 107, yBot: 118, label: 'V1', isVia: true },
   metal1: { yTop: 118, yBot: 128, label: 'M1' },
   contact: { yTop: 128, yBot: 151, label: 'CO', isVia: true },
+  res_high: { yTop: 133, yBot: 138, label: 'R-Hi' },
+  res_xhigh: { yTop: 133, yBot: 138, label: 'R-XHi' },
+  hv_ox: { yTop: 148, yBot: 152, label: 'HV-Ox' },
   poly: { yTop: 138, yBot: 149, label: 'Poly' },
   ndiff: { yTop: 152, yBot: 165, label: 'N+' },
   pdiff: { yTop: 152, yBot: 165, label: 'P+' },
   ntap: { yTop: 152, yBot: 165, label: 'N+Tap' },
   ptap: { yTop: 152, yBot: 165, label: 'P+Tap' },
   nwell: { yTop: 152, yBot: 185, label: 'N-Well' },
+  dnwell: { yTop: 185, yBot: 198, label: 'DNW' },
 };
 
 export const CrossSectionDrawer: React.FC<CrossSectionDrawerProps> = ({
@@ -186,7 +194,7 @@ export const CrossSectionDrawer: React.FC<CrossSectionDrawerProps> = ({
   const topMetalLayer: LayerId = (
     ['metal1', 'metal2', 'metal3', 'metal4', 'metal5', 'metal6'] as LayerId[]
   )[highestMetalIdx];
-  const minY = Math.max(6, STACK_BANDS[topMetalLayer].yTop - 10);
+  const minY = Math.max(6, (STACK_BANDS[topMetalLayer]?.yTop ?? 14) - 10);
   const maxY = 208;
   const vbH = maxY - minY;
 
@@ -411,7 +419,7 @@ export const CrossSectionDrawer: React.FC<CrossSectionDrawerProps> = ({
           {(['ndiff', 'pdiff', 'ntap', 'ptap'] as LayerId[]).map((lid) => {
             const color = tech.layers[lid]?.color || '#22c55e';
             const border = tech.layers[lid]?.borderColor || '#86efac';
-            const band = STACK_BANDS[lid];
+            const band = STACK_BANDS[lid]!;
             return (intervalsByLayer.get(lid) || []).map(([t1, t2], idx) => {
               const x = tToX(t1);
               const w = Math.max(1.5, tToX(t2) - x);
@@ -538,7 +546,7 @@ export const CrossSectionDrawer: React.FC<CrossSectionDrawerProps> = ({
 
           {/* 8. Inter-Metal Via1..Via5 Plugs */}
           {activeVias.map((vid) => {
-            const band = STACK_BANDS[vid];
+            const band = STACK_BANDS[vid]!;
             return (intervalsByLayer.get(vid) || []).map(([t1, t2], idx) => {
               const x = tToX(t1);
               const w = Math.max(2, tToX(t2) - x);
@@ -559,7 +567,7 @@ export const CrossSectionDrawer: React.FC<CrossSectionDrawerProps> = ({
 
           {/* 9. Metal 1 .. Metal 6 Interconnect Cross-Sections */}
           {activeMetals.map((ml) => {
-            const band = STACK_BANDS[ml];
+            const band = STACK_BANDS[ml]!;
             const color = tech.layers[ml]?.color || '#3b82f6';
             const border = tech.layers[ml]?.borderColor || '#93c5fd';
             return (intervalsByLayer.get(ml) || []).map(([t1, t2], idx) => {
@@ -584,7 +592,7 @@ export const CrossSectionDrawer: React.FC<CrossSectionDrawerProps> = ({
 
           {/* Left Z-Axis Layer Legend Labels */}
           {activeMetals.map((ml) => {
-            const band = STACK_BANDS[ml];
+            const band = STACK_BANDS[ml]!;
             return (
               <text
                 key={`lbl-${ml}`}

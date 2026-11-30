@@ -14,8 +14,51 @@ import {
   SplitNetIssue,
   TechFile,
 } from '../types/vlsi';
-import { getLayerDisplayName, LAYER_ORDER } from '../data/defaultTech';
+import { getLayerDefSafe, getLayerDisplayName, LAYER_ORDER } from '../data/defaultTech';
 import { getPdkPassiveCatalog } from '../data/pdkDeviceCatalog';
+
+const CORE_CONDUCTING_LAYER_SET = new Set<string>([
+  'nwell',
+  'ndiff',
+  'pdiff',
+  'ntap',
+  'ptap',
+  'poly',
+  'contact',
+  'metal1',
+  'via1',
+  'metal2',
+  'via2',
+  'metal3',
+  'via3',
+  'metal4',
+  'via4',
+  'metal5',
+  'via5',
+  'metal6',
+]);
+
+/** Resolves authentic LV vs Thick-Oxide HV/I/O PDK MOSFET model name from physical hv_ox mask overlap */
+function resolveMosfetModelName(
+  type: 'nmos' | 'pmos',
+  channelBbox: Rect,
+  hvOxBoxes: LayoutBox[],
+  tech: TechFile
+): string {
+  const base = type === 'nmos' ? tech.models.nmos.modelName : tech.models.pmos.modelName;
+  if (hvOxBoxes.length === 0) return base;
+  const isHv = hvOxBoxes.some(
+    (hv) =>
+      Math.min(channelBbox.x2, hv.x2) > Math.max(channelBbox.x1, hv.x1) &&
+      Math.min(channelBbox.y2, hv.y2) > Math.max(channelBbox.y1, hv.y1)
+  );
+  if (!isHv) return base;
+  const tid = (tech.id || '').toLowerCase();
+  if (tid.includes('sky130')) return type === 'nmos' ? 'nfet_g5v0d10v5' : 'pfet_g5v0d10v5';
+  if (tid.includes('gf180')) return type === 'nmos' ? 'nfet_06v0' : 'pfet_06v0';
+  if (tid.includes('ihp') || tid.includes('sg13')) return type === 'nmos' ? 'sg13_hv_nmos' : 'sg13_hv_pmos';
+  return `${base}_HV`;
+}
 
 function canonicalPinKey(label: string): string {
   const clean = label.trim().replace(/\s+/g, '_');
@@ -396,6 +439,177 @@ function extractLayoutPassives(
     }
   }
 
+  // Pass 1B: Pure Mask-Driven Resistors (Hand-drawn OR PCell poly/ndiff/pdiff/nwell covered by res_high / res_xhigh!)
+  const resMarkerBoxes = boxes.filter((b) => b.layer === 'res_high' || b.layer === 'res_xhigh');
+  if (resMarkerBoxes.length > 0) {
+    const claimedBodyIds = new Set(resBoxes.map((b) => b.id));
+    // Any res_high/res_xhigh marker already covering a Poly resistor (PCell or hand-drawn)
+    // is a polysilicon resistor mask — never double-extract a phantom N-Well/Diff resistor underneath it!
+    const allPolyBoxes = boxes.filter((b) => b.layer === 'poly');
+    const polyMarkerIds = new Set<string>();
+    for (const mk of resMarkerBoxes) {
+      if (allPolyBoxes.some((pb) => rectsStrictOverlap(pb, mk))) {
+        polyMarkerIds.add(mk.id);
+      }
+    }
+    const catalogRes = getPdkPassiveCatalog(tech).resistors;
+    const bodyLayers: Array<'poly' | 'ndiff' | 'pdiff' | 'nwell'> = ['poly', 'ndiff', 'pdiff', 'nwell'];
+    const condPolyForMask = boxes.filter((b) => b.layer === 'poly' && !b.isResistorBody);
+
+    for (const bodyLayer of bodyLayers) {
+      const segs: Array<{
+        x1: number;
+        y1: number;
+        x2: number;
+        y2: number;
+        marker: 'res_high' | 'res_xhigh';
+        groupId?: string;
+        groupName?: string;
+      }> = [];
+
+      for (const bb of boxes) {
+        if (bb.layer !== bodyLayer || claimedBodyIds.has(bb.id)) continue;
+        for (const mk of resMarkerBoxes) {
+          if (bodyLayer !== 'poly' && polyMarkerIds.has(mk.id)) continue;
+          const ix1 = Math.max(bb.x1, mk.x1);
+          const iy1 = Math.max(bb.y1, mk.y1);
+          const ix2 = Math.min(bb.x2, mk.x2);
+          const iy2 = Math.min(bb.y2, mk.y2);
+          if (ix2 <= ix1 || iy2 <= iy1) continue;
+          // Exclude diffusion regions that are MOSFET gates (poly overlaps diffusion)
+          if (bodyLayer === 'ndiff' || bodyLayer === 'pdiff') {
+            const ovRect = { x1: ix1, y1: iy1, x2: ix2, y2: iy2 };
+            if (condPolyForMask.some((pb) => rectsStrictOverlap(pb, ovRect))) continue;
+          }
+          segs.push({
+            x1: ix1,
+            y1: iy1,
+            x2: ix2,
+            y2: iy2,
+            marker: mk.layer as 'res_high' | 'res_xhigh',
+            groupId: bb.groupId,
+            groupName: bb.groupName,
+          });
+        }
+      }
+
+      if (segs.length === 0) continue;
+      const segVis = new Uint8Array(segs.length);
+      for (let i = 0; i < segs.length; i++) {
+        if (segVis[i]) continue;
+        const cluster: typeof segs = [];
+        const q = [i];
+        segVis[i] = 1;
+        while (q.length > 0) {
+          const cur = q.pop()!;
+          const cs = segs[cur];
+          cluster.push(cs);
+          for (let j = 0; j < segs.length; j++) {
+            if (segVis[j]) continue;
+            if (rectsTouchOrOverlap(cs, segs[j], 0)) {
+              segVis[j] = 1;
+              q.push(j);
+            }
+          }
+        }
+
+        const isXHigh = cluster.some((s) => s.marker === 'res_xhigh');
+        const touchLayers: LayerId[] =
+          bodyLayer === 'nwell'
+            ? ['nwell', 'ntap', 'contact']
+            : [bodyLayer, 'contact'];
+        const rawHits: Array<{ x1: number; y1: number; x2: number; y2: number; netName: string; netId: string; layer: LayerId }> = [];
+        for (const seg of cluster) {
+          for (const h of findTileHitsForRect(seg, touchLayers, true)) rawHits.push(h);
+        }
+        const padVis = new Uint8Array(rawHits.length);
+        const pads: Array<{ netName: string; netId: string; anchor: PassiveTerminalAnchor }> = [];
+        for (let pi = 0; pi < rawHits.length; pi++) {
+          if (padVis[pi]) continue;
+          const pc: typeof rawHits = [];
+          const pq = [pi];
+          padVis[pi] = 1;
+          while (pq.length > 0) {
+            const ch = rawHits[pq.pop()!];
+            pc.push(ch);
+            for (let pj = 0; pj < rawHits.length; pj++) {
+              if (!padVis[pj] && rectsTouchOrOverlap(ch, rawHits[pj], 1)) {
+                padVis[pj] = 1;
+                pq.push(pj);
+              }
+            }
+          }
+          const pb = computeBbox(pc);
+          const contHit = contactBoxes.find((cb) => rectsTouchOrOverlap(cb, pb, 2));
+          pads.push({
+            netName: pc[0].netName,
+            netId: pc[0].netId,
+            anchor: {
+              x: contHit ? Math.round((contHit.x1 + contHit.x2) / 2) : Math.round((pb.x1 + pb.x2) / 2),
+              y: contHit ? Math.round((contHit.y1 + contHit.y2) / 2) : Math.round((pb.y1 + pb.y2) / 2),
+              layer: contHit ? 'metal1' : bodyLayer,
+              netId: pc[0].netId,
+            },
+          });
+        }
+        pads.sort((a, b) => (a.anchor.x !== b.anchor.x ? a.anchor.x - b.anchor.x : a.anchor.y - b.anchor.y));
+        // A real N-Well resistor requires 2 distinct end-tie contacts (never flag a 1-contact PMOS well!)
+        if (bodyLayer === 'nwell' && pads.length < 2) continue;
+
+        let totalSq = 0;
+        for (const s of cluster) {
+          const w = Math.max(1, Math.min(s.x2 - s.x1, s.y2 - s.y1));
+          const l = Math.max(1, Math.max(s.x2 - s.x1, s.y2 - s.y1));
+          totalSq += l / w;
+        }
+        const rSheet =
+          bodyLayer === 'poly'
+            ? isXHigh
+              ? getLayerDefSafe(tech, 'res_xhigh').sheetResOhmPerSq || 1500
+              : getLayerDefSafe(tech, 'res_high').sheetResOhmPerSq || 300
+            : bodyLayer === 'nwell'
+            ? getLayerDefSafe(tech, 'nwell').sheetResOhmPerSq || 900
+            : getLayerDefSafe(tech, bodyLayer).sheetResOhmPerSq || 120;
+        const matchedCat = catalogRes.find(
+          (r) =>
+            r.layer === bodyLayer &&
+            (isXHigh ? r.markerLayer === 'res_xhigh' : r.markerLayer === 'res_high')
+        );
+        const rContact = matchedCat?.contactResOhm ?? 20;
+        const valueSi = Math.max(10, totalSq * rSheet + 2 * rContact);
+        const resBbox = computeBbox(cluster);
+        const id = allocPassiveId('res', cluster[0].groupName);
+        const padA = pads[0];
+        const padB = pads.length >= 2 ? pads[pads.length - 1] : undefined;
+        passives.push({
+          id,
+          kind: 'res',
+          topology: bodyLayer === 'poly' ? 'poly_res' : bodyLayer === 'nwell' ? 'nwell_res' : 'diff_res',
+          netA: padA?.netName ?? `${id}_A`,
+          netB: padB?.netName ?? `${id}_B`,
+          pinA: padA?.anchor ?? { x: resBbox.x1, y: resBbox.y1, layer: bodyLayer },
+          pinB: padB?.anchor ?? { x: resBbox.x2, y: resBbox.y2, layer: bodyLayer },
+          valueText: formatSpicePassiveValue('res', valueSi),
+          valueSi,
+          pdkModel:
+            matchedCat?.pdkModelName ??
+            (bodyLayer === 'nwell'
+              ? 'res_nwell'
+              : bodyLayer === 'ndiff'
+              ? 'res_ndiff'
+              : bodyLayer === 'pdiff'
+              ? 'res_pdiff'
+              : isXHigh
+              ? 'res_xhigh_poly'
+              : 'res_high_poly'),
+          bbox: resBbox,
+          groupId: cluster[0].groupId,
+          groupName: cluster[0].groupName,
+        });
+      }
+    }
+  }
+
   // --------------------------------------------------------------------------
   // 2. MIM PARALLEL-PLATE CAPACITORS (PCell-tagged + hand-drawn enclosed plates)
   // --------------------------------------------------------------------------
@@ -460,6 +674,87 @@ function extractLayoutPassives(
       groupId,
       groupName,
     });
+  }
+
+  // Pass 2A-Mask: Pure Mask-Driven MIM Capacitors (explicit `mim_cap` / CAPM dielectric layer between adjacent metals!)
+  const mimMaskBoxes = boxes.filter((b) => b.layer === 'mim_cap');
+  if (mimMaskBoxes.length > 0) {
+    const mimDef = getLayerDefSafe(tech, 'mim_cap');
+    const mimCatalogModel = getPdkPassiveCatalog(tech).capacitors.find((c) => c.topology === 'mim');
+    const cArea =
+      mimDef.areaCapAfPerUm2 > 0
+        ? mimDef.areaCapAfPerUm2 / 1000
+        : mimCatalogModel?.areaCapFfPerUm2 ?? 2.0;
+    const cPerim =
+      mimDef.perimCapAfPerUm > 0
+        ? mimDef.perimCapAfPerUm / 1000
+        : mimCatalogModel?.perimCapFfPerUm ?? 0.16;
+    const metalPairs: Array<{ bot: LayerId; top: LayerId; via: LayerId }> = [
+      { bot: 'metal4', top: 'metal5', via: 'via4' },
+      { bot: 'metal3', top: 'metal4', via: 'via3' },
+      { bot: 'metal2', top: 'metal3', via: 'via2' },
+      { bot: 'metal1', top: 'metal2', via: 'via1' },
+    ];
+    for (const mk of mimMaskBoxes) {
+      let matchedPair = false;
+      for (const pair of metalPairs) {
+        const bots = boxes.filter(
+          (b) => b.layer === pair.bot && !claimedMimBoxIds.has(b.id) && rectsStrictOverlap(b, mk)
+        );
+        const tops = boxes.filter(
+          (b) => b.layer === pair.top && !claimedMimBoxIds.has(b.id) && rectsStrictOverlap(b, mk)
+        );
+        if (bots.length === 0 || tops.length === 0) continue;
+        const bot = bots[0];
+        const top = tops[0];
+        const ox1 = Math.max(mk.x1, bot.x1, top.x1);
+        const oy1 = Math.max(mk.y1, bot.y1, top.y1);
+        const ox2 = Math.min(mk.x2, bot.x2, top.x2);
+        const oy2 = Math.min(mk.y2, bot.y2, top.y2);
+        if (ox2 <= ox1 || oy2 <= oy1) continue;
+        const ovRect: Rect = { x1: ox1, y1: oy1, x2: ox2, y2: oy2 };
+        if (boxes.some((v) => v.layer === pair.via && rectsStrictOverlap(v, ovRect))) continue;
+
+        const netBotInfo = findNetInfoTouchingRect(bot, [pair.bot], false)[0];
+        const netTopInfo = findNetInfoTouchingRect(top, [pair.top], false)[0];
+        claimedMimBoxIds.add(bot.id);
+        claimedMimBoxIds.add(top.id);
+        const wUm = (ox2 - ox1) * tech.lambdaUm;
+        const lUm = (oy2 - oy1) * tech.lambdaUm;
+        const capFf = Number((wUm * lUm * cArea + 2 * (wUm + lUm) * cPerim).toFixed(2));
+        const valueSi = Math.max(0.5e-15, capFf * 1e-15);
+        const id = allocPassiveId('cap', top.groupName ?? bot.groupName ?? mk.groupName);
+
+        passives.push({
+          id,
+          kind: 'cap',
+          topology: 'mim',
+          netA: netBotInfo?.netName ?? `${id}_CM`,
+          netB: netTopInfo?.netName ?? `${id}_CP`,
+          pinA: {
+            x: Math.round((bot.x1 + bot.x2) / 2),
+            y: Math.round((bot.y1 + bot.y2) / 2),
+            layer: pair.bot,
+            netId: netBotInfo?.netId,
+          },
+          pinB: {
+            x: Math.round((top.x1 + top.x2) / 2),
+            y: Math.round((top.y1 + top.y2) / 2),
+            layer: pair.top,
+            netId: netTopInfo?.netId,
+          },
+          valueText: formatSpicePassiveValue('cap', valueSi),
+          valueSi,
+          pdkModel: mimCatalogModel?.pdkModelName ?? mimDef.pdkLayerName ?? 'cap_mim',
+          bbox: computeBbox([bot, top, mk]),
+          groupId: top.groupId ?? bot.groupId ?? mk.groupId,
+          groupName: top.groupName ?? bot.groupName ?? mk.groupName,
+        });
+        matchedPair = true;
+        break;
+      }
+      if (matchedPair) continue;
+    }
   }
 
   // Pass 2B: Hand-drawn MIM capacitors (M3 bottom plate enclosing M4 top plate on >=3 sides,
@@ -883,8 +1178,30 @@ function extractLayoutFastSpatial(
     (Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1) > 0 ||
       Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1) > 0);
 
-  // 1. Index conductive poly boxes (excluding resistor body recognition strips!) to detect MOSFET channels
-  const polyBoxes = boxes.filter((b) => b.layer === 'poly' && !b.isResistorBody);
+  // 1. Index conductive poly boxes (excluding resistor bodies & res_high/res_xhigh masked regions!) to detect MOSFET channels
+  const resMarkerBoxes = boxes.filter((b) => b.layer === 'res_high' || b.layer === 'res_xhigh');
+  const hvOxBoxes = boxes.filter((b) => b.layer === 'hv_ox');
+  const subtractMarkers = (rect: Rect): Rect[] => {
+    if (resMarkerBoxes.length === 0) return [rect];
+    let out: Rect[] = [rect];
+    for (const mk of resMarkerBoxes) {
+      const next: Rect[] = [];
+      for (const r of out) next.push(...subtractRectFromRect(r, mk));
+      out = next;
+      if (out.length === 0) break;
+    }
+    return out;
+  };
+
+  const polyBoxes: LayoutBox[] = [];
+  for (const b of boxes) {
+    if (b.layer === 'poly' && !b.isResistorBody) {
+      const parts = subtractMarkers(b);
+      for (const p of parts) {
+        polyBoxes.push({ ...b, x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2 });
+      }
+    }
+  }
   const polySpatial = new Map<string, number[]>();
   polyBoxes.forEach((pb, i) => addToSpatial(polySpatial, i, pb));
 
@@ -901,6 +1218,7 @@ function extractLayoutFastSpatial(
   const pieces: SpatialPiece[] = [];
 
   for (const b of boxes) {
+    if (!CORE_CONDUCTING_LAYER_SET.has(b.layer)) continue;
     if (b.layer === 'ndiff' || b.layer === 'pdiff') {
       const candPolys = querySpatial(polySpatial, b);
       const cuts: Rect[] = [];
@@ -921,7 +1239,7 @@ function extractLayoutFastSpatial(
         }
       }
 
-      let residuals: Rect[] = [{ x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 }];
+      let residuals: Rect[] = subtractMarkers({ x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 });
       for (const c of cuts) {
         const nextRes: Rect[] = [];
         for (const r of residuals) {
@@ -936,6 +1254,40 @@ function extractLayoutFastSpatial(
           idx: pieces.length,
           layer: condLayer,
           origLayer: b.layer,
+          x1: r.x1,
+          y1: r.y1,
+          x2: r.x2,
+          y2: r.y2,
+        });
+      }
+    } else if (b.layer === 'poly' && !b.isResistorBody) {
+      for (const r of subtractMarkers(b)) {
+        pieces.push({
+          idx: pieces.length,
+          layer: 'poly',
+          origLayer: 'poly',
+          x1: r.x1,
+          y1: r.y1,
+          x2: r.x2,
+          y2: r.y2,
+        });
+      }
+    } else if (b.layer === 'nwell') {
+      // Only subtract res_high/res_xhigh markers that are NOT poly-resistor masks sitting over field oxide
+      const nonPolyResMarkers = resMarkerBoxes.filter(
+        (mk) => !boxes.some((pb) => pb.layer === 'poly' && rectsOverlapStrict(pb, mk))
+      );
+      let nwParts: Rect[] = [b];
+      for (const mk of nonPolyResMarkers) {
+        const next: Rect[] = [];
+        for (const r of nwParts) next.push(...subtractRectFromRect(r, mk));
+        nwParts = next;
+      }
+      for (const r of nwParts) {
+        pieces.push({
+          idx: pieces.length,
+          layer: 'nwell',
+          origLayer: 'nwell',
           x1: r.x1,
           y1: r.y1,
           x2: r.x2,
@@ -1358,10 +1710,7 @@ function extractLayoutFastSpatial(
     }
 
     const mId = `M${idx + 1}`;
-    const modelName =
-      ch.type === 'nmos'
-        ? tech.models.nmos.modelName
-        : tech.models.pmos.modelName;
+    const modelName = resolveMosfetModelName(ch.type, cb, hvOxBoxes, tech);
 
     mosfets.push({
       id: mId,
@@ -1405,10 +1754,10 @@ function extractLayoutFastSpatial(
   ];
   for (const b of boxes) {
     if (drcViolations.length >= 100) break;
-    const lDef = tech.layers[b.layer];
+    const lDef = getLayerDefSafe(tech, b.layer);
     const w = b.x2 - b.x1;
     const h = b.y2 - b.y1;
-    if (w < lDef.minWidthLambda || h < lDef.minWidthLambda) {
+    if (lDef.minWidthLambda > 0 && (w < lDef.minWidthLambda || h < lDef.minWidthLambda)) {
       drcViolations.push({
         id: `drc-w-${drcViolations.length}`,
         ruleCode: 'MIN_WIDTH',
@@ -1500,9 +1849,14 @@ export function extractLayout(
     return extractLayoutFastSpatial(boxes, labels, tech, lang);
   }
 
-  const hasLayer: Record<LayerId, boolean[][]> = {} as Record<LayerId, boolean[][]>;
+  const hasLayer: Record<string, boolean[][]> = {};
   for (const l of LAYER_ORDER) {
     hasLayer[l] = Array.from({ length: nx }, () => Array(ny).fill(false));
+  }
+  for (const b of boxes) {
+    if (!hasLayer[b.layer]) {
+      hasLayer[b.layer] = Array.from({ length: nx }, () => Array(ny).fill(false));
+    }
   }
   const hasCondPoly: boolean[][] = Array.from({ length: nx }, () => Array(ny).fill(false));
 
@@ -1521,7 +1875,7 @@ export function extractLayout(
     }
   }
 
-  // Derived semiconductor masks on tiles
+  // Derived semiconductor masks on tiles (including pure mask-driven SalBlock / High-R resistor cuts!)
   const isNmosChan: boolean[][] = Array.from({ length: nx }, () => Array(ny).fill(false));
   const isPmosChan: boolean[][] = Array.from({ length: nx }, () => Array(ny).fill(false));
   const hasCond: Record<CondLayer, boolean[][]> = {} as Record<CondLayer, boolean[][]>;
@@ -1531,16 +1885,18 @@ export function extractLayout(
 
   for (let i = 0; i < nx; i++) {
     for (let j = 0; j < ny; j++) {
+      const isResMask = Boolean(hasLayer.res_high?.[i]?.[j] || hasLayer.res_xhigh?.[i]?.[j]);
       const nd = hasLayer.ndiff[i][j];
       const pd = hasLayer.pdiff[i][j];
-      const po = hasCondPoly[i][j];
+      const po = hasCondPoly[i][j] && !isResMask;
+      const isPolyAtTile = hasLayer.poly[i][j];
 
       isNmosChan[i][j] = nd && po;
       isPmosChan[i][j] = pd && po;
 
-      hasCond.nwell[i][j] = hasLayer.nwell[i][j];
-      hasCond.ndiff_sd[i][j] = nd && !po;
-      hasCond.pdiff_sd[i][j] = pd && !po;
+      hasCond.nwell[i][j] = hasLayer.nwell[i][j] && !(isResMask && !isPolyAtTile);
+      hasCond.ndiff_sd[i][j] = nd && !po && !isResMask;
+      hasCond.pdiff_sd[i][j] = pd && !po && !isResMask;
       hasCond.ntap[i][j] = hasLayer.ntap[i][j];
       hasCond.ptap[i][j] = hasLayer.ptap[i][j];
       hasCond.poly[i][j] = po;
@@ -1687,7 +2043,7 @@ export function extractLayout(
   const rootLabels = new Map<string, string[]>();
   const rootLabelPoints = new Map<string, Array<{ label: string; x: number; y: number }>>();
 
-  const condPriorityForLayer: Record<LayerId, CondLayer[]> = {
+  const condPriorityForLayer: Partial<Record<LayerId, CondLayer[]>> = {
     metal6: ['metal6', 'via5', 'metal5'],
     via5: ['via5', 'metal6', 'metal5'],
     metal5: ['metal5', 'via4', 'metal4', 'via5', 'metal6'],
@@ -2165,13 +2521,16 @@ export function extractLayout(
       gateRoot: rm.gateRoot,
       sourceRoot: sourceTerm?.netRoot,
     });
+    const hvOxBoxesGrid = boxes.filter((b) => b.layer === 'hv_ox');
     mosfets.push({
       id: mId,
       type: rm.type,
-      modelName:
-        rm.type === 'nmos'
-          ? tech.models.nmos.modelName
-          : tech.models.pmos.modelName,
+      modelName: resolveMosfetModelName(
+        rm.type,
+        { x1: minX, y1: minY, x2: maxX, y2: maxY },
+        hvOxBoxesGrid,
+        tech
+      ),
       drainNet,
       gateNet,
       sourceNet,
@@ -2361,10 +2720,11 @@ function runDrcChecks(
   const nx = xs.length - 1;
   const ny = ys.length - 1;
 
-  for (const layerId of LAYER_ORDER) {
-    const def = tech.layers[layerId];
+  for (const layerId of Object.keys(hasLayer)) {
+    const def = getLayerDefSafe(tech, layerId);
     const lName = getLayerDisplayName(def, lang);
     const minW = def.minWidthLambda;
+    if (minW <= 0) continue;
 
     for (let i = 0; i < nx; i++) {
       for (let j = 0; j < ny; j++) {
@@ -2420,6 +2780,7 @@ function runDrcChecks(
 
     const layerBoxes = boxes.filter((b) => b.layer === layerId);
     const minS = def.minSpacingLambda;
+    if (minS <= 0 || def.role === 'boundary') continue;
     for (let a = 0; a < layerBoxes.length; a++) {
       for (let b = a + 1; b < layerBoxes.length; b++) {
         const b1 = layerBoxes[a];

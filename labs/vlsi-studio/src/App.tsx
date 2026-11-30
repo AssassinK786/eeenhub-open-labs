@@ -19,9 +19,16 @@ import {
 } from './types/vlsi';
 import {
   getActiveLayersForTech,
+  getAllLayersForTech,
+  getAuxiliaryLayersForTech,
+  getLayerDefSafe,
   getLayerDescription,
   getLayerDisplayName,
+  getPrimaryLayersForTech,
+  getSecondaryLayersForTech,
+  getTertiaryAndCustomLayersForTech,
   LAYER_ORDER,
+  normalizeTechFile,
   TECH_PRESETS,
 } from './data/defaultTech';
 import { EXAMPLE_CELLS } from './data/exampleLayouts';
@@ -158,13 +165,15 @@ import {
   Minimize2,
   Moon,
   Palette,
+  Plus,
   Radio,
   Sun,
   X,
 } from 'lucide-react';
 
 const EM_STUDIO_PROMO_SEEN_KEY = 'vlsi-studio-seen-em-promo-v1';
-const VLSI_SPLASH_SEEN_KEY = 'vlsi-studio-splash-seen-v1.6.5';
+const ZEN_TIP_SEEN_KEY = 'vlsi-studio-zen-tip-seen-v2';
+const VLSI_SPLASH_SEEN_KEY = `vlsi-studio-splash-seen-v${APP_VERSION}`;
 const GITHUB_REPO_URL = 'https://github.com/baykalsarioglu/eeenhub-open-labs';
 
 interface HistorySnapshot {
@@ -181,12 +190,58 @@ export function App() {
   // Unified industrial Clean workspace mode
   const uiMode: 'clean' | 'studio' = 'clean';
 
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
   const [isRightPanelOpen, setIsRightPanelOpen] = useState<boolean>(true);
-  const [isZenMode, setIsZenMode] = useState<boolean>(false);
+  const [isMobileInspectorOpen, setIsMobileInspectorOpen] = useState<boolean>(false);
+  // Auto-launch Mobile-First Artisan Zen Mode on phone/narrow screens so the silicon canvas stays 100% full-screen!
+  const [isZenMode, setIsZenMode] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth < 768 : false
+  );
+  // Tracks intentional entries into Zen Mode (false -> true) for poetic Silicon Atelier reveal
+  const [zenEntrySeq, setZenEntrySeq] = useState<number>(0);
+  const prevZenModeRef = useRef<boolean>(isZenMode);
+  useEffect(() => {
+    if (!prevZenModeRef.current && isZenMode) {
+      setZenEntrySeq((n) => n + 1);
+    }
+    prevZenModeRef.current = isZenMode;
+  }, [isZenMode]);
+  const [showZenTip, setShowZenTip] = useState<boolean>(false);
+
+  const dismissZenTip = useCallback(() => {
+    setShowZenTip(false);
+    try {
+      localStorage.setItem(ZEN_TIP_SEEN_KEY, '1');
+    } catch {
+      /* ignore storage errors */
+    }
+  }, []);
+
+  const enterZenMode = useCallback(() => {
+    dismissZenTip();
+    setIsMobileInspectorOpen(false);
+    setIsZenMode(true);
+  }, [dismissZenTip]);
+
+  useEffect(() => {
+    const onResize = () => {
+      const narrow = window.innerWidth < 768;
+      setIsMobileViewport(narrow);
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
   const [isFileMenuOpen, setIsFileMenuOpen] = useState<boolean>(false);
   const [isBuildMenuOpen, setIsBuildMenuOpen] = useState<boolean>(false);
   const [leftPortsOpen, setLeftPortsOpen] = useState<boolean>(false);
   const [leftOverlaysOpen, setLeftOverlaysOpen] = useState<boolean>(false);
+  const [secondaryLayersOpen, setSecondaryLayersOpen] = useState<boolean>(false);
+  const [tertiaryLayersOpen, setTertiaryLayersOpen] = useState<boolean>(false);
+  const [auxLayersOpen, setAuxLayersOpen] = useState<boolean>(false);
+  const [sidebarLayerSearch, setSidebarLayerSearch] = useState<string>('');
+  const [zenExtraLayersOpen, setZenExtraLayersOpen] = useState<boolean>(false);
   const [fitRequestKey, setFitRequestKey] = useState<number>(0);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [pendingGdsImport, setPendingGdsImport] = useState<{
@@ -1614,7 +1669,12 @@ export function App() {
     if (e.ctrlKey || e.metaKey || placingCell) return;
 
     const k = e.key.toLowerCase();
-    if (k === 'z' && !e.shiftKey) { e.preventDefault(); setIsZenMode((v) => !v); return; }
+    if (k === 'z' && !e.shiftKey) {
+      e.preventDefault();
+      dismissZenTip();
+      setIsZenMode((v) => !v);
+      return;
+    }
     if (k === 'd' || k === 'b') { setActiveTool('draw'); return; }
     if (k === 'w') { setActiveTool('wire'); return; }
     if (k === 'v' && !e.shiftKey) { setActiveTool('select'); return; }
@@ -1635,7 +1695,8 @@ export function App() {
     }
 
     for (const lid of getActiveLayersForTech(tech)) {
-      if (tech.layers[lid].shortcut === k) {
+      const sh = getLayerDefSafe(tech, lid).shortcut;
+      if (sh && sh === k) {
         setActiveLayer(lid);
         if (magicBox && !autoPaintOnBox) {
           handlePaintMagicBox(lid);
@@ -1734,7 +1795,7 @@ export function App() {
         }
       }
       const presentLayers = Array.from(hitSet).sort(
-        (a, b) => tech.layers[b].zOrder - tech.layers[a].zOrder
+        (a, b) => getLayerDefSafe(tech, b).zOrder - getLayerDefSafe(tech, a).zOrder
       );
 
       let chosenLayer = preferredLayer;
@@ -1795,7 +1856,8 @@ export function App() {
   );
 
   const handleSelectTech = useCallback(
-    (nextTech: TechFile) => {
+    (rawNextTech: TechFile) => {
+      const nextTech = normalizeTechFile(rawNextTech);
       const prevTech = tech;
       setTech(nextTech);
       if (nextTech.defaultVdd) {
@@ -1805,7 +1867,18 @@ export function App() {
         }));
       }
       // Clamp activeLayer if switching from e.g. 6M PDK to a 3M/4M/5M PDK
-      const validLayers = getActiveLayersForTech(nextTech);
+      const validLayers = getAllLayersForTech(nextTech);
+      setVisibleLayers((prev) => {
+        const nextVis = { ...prev };
+        for (const lid of validLayers) {
+          if (nextVis[lid] === undefined) nextVis[lid] = true;
+        }
+        return nextVis;
+      });
+      setSidebarLayerSearch('');
+      if (Object.keys(nextTech.layers).length > LAYER_ORDER.length) {
+        setTertiaryLayersOpen(true);
+      }
       if (!validLayers.includes(activeLayer)) {
         setActiveLayer('metal1');
       }
@@ -2192,7 +2265,24 @@ export function App() {
   };
 
   const isClean = uiMode === 'clean';
-  const showRightSidebar = !isZenMode && (!isClean || isRightPanelOpen);
+  const showRightSidebar = isMobileViewport
+    ? isMobileInspectorOpen
+    : !isZenMode && (!isClean || isRightPanelOpen);
+
+  // One-time eye-level "Did you try Zen Mode?" callout anchored under the top-right Zen button
+  // (only waits for splash/modals — sits at top-right so it never collides with bottom-right toasts!)
+  useEffect(() => {
+    if (isMobileViewport || isZenMode || isWelcomeOpen || isAnyModalOpen) {
+      return;
+    }
+    try {
+      if (localStorage.getItem(ZEN_TIP_SEEN_KEY)) return;
+    } catch {
+      return;
+    }
+    const timer = window.setTimeout(() => setShowZenTip(true), 700);
+    return () => window.clearTimeout(timer);
+  }, [isMobileViewport, isZenMode, isWelcomeOpen, isAnyModalOpen]);
 
   return (
     <div className="h-screen w-screen flex flex-col bg-slate-950 text-slate-100 overflow-hidden font-sans">
@@ -2206,7 +2296,14 @@ export function App() {
       />
 
       {/* ==================== TOP HEADER & TOOLBAR ==================== */}
-      {!isZenMode && (
+      <div
+        aria-hidden={isZenMode}
+        className={`zen-chrome-top shrink-0 relative z-30 ${
+          isZenMode
+            ? 'zen-entering max-h-0 opacity-0 -translate-y-full overflow-hidden pointer-events-none'
+            : 'zen-exiting max-h-20 opacity-100 translate-y-0 overflow-visible'
+        }`}
+      >
       <header
         className={`min-h-12 px-2 py-1.5 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-1 shrink-0 relative z-30 ${
           isClean ? 'overflow-visible' : 'overflow-x-auto'
@@ -3034,20 +3131,93 @@ export function App() {
             </button>
           )}
 
-          {/* Zen Mode (Minimal Artisan Canvas Prototype — Shortcut: Z) */}
-          <button
-            type="button"
-            onClick={() => setIsZenMode(true)}
-            className="flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800/90 hover:bg-indigo-600/30 border border-slate-700 hover:border-indigo-400/60 text-[11px] font-semibold text-slate-200 hover:text-indigo-200 shrink-0 transition"
-            title={
-              lang === 'en'
-                ? 'Zen Mode — distraction-free artisan silicon canvas (Shortcut: Z)'
-                : 'Zen Modu — sadece sanatçı ruhlu çip tasarımcıları için saf tuval (Kısayol: Z)'
-            }
-          >
-            <Feather className="w-3.5 h-3.5 text-indigo-300" />
-            <span className="hidden xl:inline">Zen</span>
-          </button>
+          {/* Zen Mode (Minimal Artisan Canvas — Shortcut: Z) + Anchored One-Time Discovery Callout */}
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              onClick={enterZenMode}
+              className={`flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold shrink-0 transition ${
+                showZenTip && !isZenMode && !isMobileViewport && !isWelcomeOpen && !isAnyModalOpen
+                  ? 'bg-indigo-600/35 border-indigo-400 text-indigo-100 ring-2 ring-indigo-400/70 shadow-[0_0_16px_rgba(129,140,248,0.45)]'
+                  : 'bg-slate-800/90 hover:bg-indigo-600/30 border-slate-700 hover:border-indigo-400/60 text-slate-200 hover:text-indigo-200'
+              }`}
+              title={
+                lang === 'en'
+                  ? 'Zen Mode — distraction-free artisan silicon canvas (Shortcut: Z)'
+                  : 'Zen Modu — sadece sanatçı ruhlu çip tasarımcıları için saf tuval (Kısayol: Z)'
+              }
+            >
+              <Feather className="w-3.5 h-3.5 text-indigo-300" />
+              <span className="hidden xl:inline">Zen</span>
+            </button>
+
+            {showZenTip &&
+              !isZenMode &&
+              !isMobileViewport &&
+              !isWelcomeOpen &&
+              !isAnyModalOpen && (
+                <div
+                  role="status"
+                  className="absolute top-11 right-0 z-40 w-[308px] rounded-2xl bg-slate-900/96 border border-indigo-400/65 shadow-[0_16px_42px_rgba(0,0,0,0.55),0_0_0_1px_rgba(129,140,248,0.2)] backdrop-blur-xl text-left overflow-visible"
+                >
+                  {/* Upward Pointer Caret aimed straight at the Zen button */}
+                  <div
+                    aria-hidden="true"
+                    className="absolute -top-1.5 right-4 w-3 h-3 rotate-45 bg-slate-900 border-l border-t border-indigo-400/65"
+                  />
+
+                  <div className="relative p-3.5 space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center shadow-md shrink-0">
+                          <Feather className="w-3.5 h-3.5 text-white" />
+                        </div>
+                        <div>
+                          <div className="text-[12.5px] font-bold text-slate-100 leading-tight">
+                            {lang === 'en' ? 'Did you try Zen Mode?' : 'Zen Modu’nu denediniz mi?'}
+                          </div>
+                          <div className="text-[10px] font-semibold text-indigo-300">
+                            {lang === 'en' ? 'Artisan Silicon Canvas · Shortcut Z' : 'Saf Silikon Tuvali · Kısayol Z'}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={dismissZenTip}
+                        aria-label={lang === 'en' ? 'Dismiss Zen tip' : 'İpucunu kapat'}
+                        className="p-1 rounded-full text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <p className="text-[11px] leading-relaxed text-slate-300">
+                      {lang === 'en'
+                        ? 'Clear every sidebar for a full-screen silicon canvas with tactile layer beads and clean floating tools.'
+                        : 'Tüm yan panelleri gizleyip dokunsal katman boncukları ve sade araçlarla tam ekran silikon çizin.'}
+                    </p>
+
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={enterZenMode}
+                        className="flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-violet-500 hover:from-indigo-400 hover:to-violet-400 text-white text-[11.5px] font-bold shadow-lg shadow-indigo-500/25 transition cursor-pointer"
+                      >
+                        <Feather className="w-3.5 h-3.5" />
+                        <span>{lang === 'en' ? 'Try Zen Mode (Z)' : 'Zen Modu’nu Dene (Z)'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={dismissZenTip}
+                        className="px-2.5 py-1.5 rounded-xl text-[11px] font-medium text-slate-400 hover:text-slate-100 hover:bg-slate-800/80 transition cursor-pointer"
+                      >
+                        {lang === 'en' ? 'Later' : 'Sonra'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+          </div>
 
           {/* Quick Light / Dark Toggle (Synced across EEENHUB Suite!) */}
           <button
@@ -3107,7 +3277,7 @@ export function App() {
           )}
         </div>
       </header>
-      )}
+      </div>
 
       {/* ==================== MAIN 3-COLUMN WORKSPACE ==================== */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
@@ -3124,12 +3294,20 @@ export function App() {
         )}
 
         {/* ---------- LEFT SIDEBAR: ACTIVE PDK, LAYER PALETTE & LABELS ---------- */}
-        {!isZenMode && !(isTextbookOpen && textbookViewMode === 'dock-left') && (
+        {!(isTextbookOpen && textbookViewMode === 'dock-left') && (
         <aside
-          className={`${
-            isClean ? 'w-56' : 'w-64'
-          } bg-slate-900 border-r border-slate-800 flex flex-col shrink-0 select-none overflow-hidden`}
+          aria-hidden={isZenMode}
+          className={`zen-chrome-side hidden md:flex bg-slate-900 flex-col shrink-0 select-none overflow-hidden ${
+            isZenMode
+              ? 'zen-entering w-0 border-r-0 opacity-0 pointer-events-none'
+              : `zen-exiting ${isClean ? 'w-56' : 'w-64'} border-r border-slate-800 opacity-100`
+          }`}
         >
+          <div
+            className={`zen-chrome-side-inner flex flex-col flex-1 min-h-0 overflow-hidden ${
+              isClean ? 'w-56' : 'w-64'
+            } ${isZenMode ? '-translate-x-6' : 'translate-x-0'}`}
+          >
           {/* Prominent Live PDK Switcher Card (Always Visible in the Layout Window!) */}
           <div className="p-2.5 border-b border-slate-800 bg-slate-950/60 space-y-1.5 shrink-0">
             <div className="flex items-center justify-between">
@@ -3184,141 +3362,364 @@ export function App() {
               </span>
             </div>
             <span className="text-[10px] text-slate-500 font-mono">
-              {lang === 'en' ? '0-9, Q-O' : '0-9, Q-O'}
+              {Object.keys(tech.layers).length > LAYER_ORDER.length
+                ? `${Object.keys(tech.layers).length} PDK`
+                : '0-9, Q-O'}
             </span>
           </div>
 
-          {/* Scrollable Layer List */}
+          {/* Instant PDK Layer Search Bar (auto-appears when a large Pro PDK with custom layers is loaded) */}
+          {Object.keys(tech.layers).length > LAYER_ORDER.length && (
+            <div className="px-2 py-1.5 border-b border-slate-800/80 shrink-0">
+              <div className="relative">
+                <input
+                  type="text"
+                  value={sidebarLayerSearch}
+                  onChange={(e) => setSidebarLayerSearch(e.target.value)}
+                  placeholder={
+                    lang === 'en'
+                      ? 'Filter layer or GDS (134/0)...'
+                      : 'Katman veya GDS (134/0) ara...'
+                  }
+                  className="w-full bg-slate-950/80 border border-slate-700/80 focus:border-sky-500 rounded-md px-2 py-1 pr-6 text-[11px] text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                />
+                {sidebarLayerSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setSidebarLayerSearch('')}
+                    className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                    title={lang === 'en' ? 'Clear filter' : 'Filtreyi temizle'}
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Scrollable 3-Tier (+ Auxiliary) Pro PDK Layer List */}
           <div className="p-2 space-y-1 flex-1 overflow-y-auto min-h-0">
-            {getActiveLayersForTech(tech).map((lid) => {
-              const l = tech.layers[lid];
-              const isSelected = activeLayer === lid;
-              const isVis = visibleLayers[lid];
+            {(() => {
+              const primaryIds = getPrimaryLayersForTech(tech);
+              const secondaryIds = getSecondaryLayersForTech(tech);
+              const tertiaryIds = getTertiaryAndCustomLayersForTech(tech);
+              const auxIds = getAuxiliaryLayersForTech(tech);
+              const usedLayerCounts = new Map<string, number>();
+              for (const b of flattened.boxes) {
+                usedLayerCounts.set(b.layer, (usedLayerCounts.get(b.layer) ?? 0) + 1);
+              }
+              const secUsedCount = secondaryIds.reduce((s, id) => s + (usedLayerCounts.get(id) ?? 0), 0);
+              const terUsedCount = tertiaryIds.reduce((s, id) => s + (usedLayerCounts.get(id) ?? 0), 0);
+              const auxUsedCount = auxIds.reduce((s, id) => s + (usedLayerCounts.get(id) ?? 0), 0);
+              const q = sidebarLayerSearch.trim().toLowerCase();
 
-              return (
-                <div
-                  key={lid}
-                  onClick={() => {
-                    setActiveLayer(lid);
-                    if (activeTool !== 'draw' && activeTool !== 'label') {
-                      setActiveTool('draw');
-                    }
-                  }}
-                  title={`${getLayerDisplayName(l, lang)} • min:${l.minWidthLambda}λ (${(
-                    l.minWidthLambda * tech.lambdaUm
-                  ).toFixed(3)}µm) • space:${l.minSpacingLambda}λ`}
-                  className={`group flex items-center justify-between px-2 ${
-                    isClean ? 'py-1.5' : 'py-1.5'
-                  } rounded-lg cursor-pointer border transition ${
-                    isSelected
-                      ? 'bg-slate-800 border-sky-500/80 shadow-sm'
-                      : 'bg-slate-900/40 border-transparent hover:bg-slate-800/60'
-                  }`}
-                >
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span
-                      className="w-3.5 h-3.5 rounded shrink-0 border shadow-inner flex items-center justify-center text-[9px] font-bold"
-                      style={{
-                        backgroundColor: l.color,
-                        borderColor: l.borderColor,
-                        color:
-                          l.pattern === 'contact-cut' || l.pattern === 'via-cut'
-                            ? '#0f172a'
-                            : '#ffffff',
-                      }}
-                    >
-                      {l.pattern === 'contact-cut' || l.pattern === 'via-cut'
-                        ? '×'
-                        : ''}
-                    </span>
-                    <div className="truncate">
-                      <div className="text-xs font-semibold text-slate-100 truncate">
-                        {getLayerDisplayName(l, lang)}
-                      </div>
-                      {!isClean && (
-                        <div className="text-[10px] text-slate-400 font-mono">
-                          min:{l.minWidthLambda}λ |{' '}
-                          {lang === 'en' ? 'space' : 'boşluk'}:{l.minSpacingLambda}λ
+              const renderLayerRow = (lid: LayerId, showPdkTag = false) => {
+                const l = getLayerDefSafe(tech, lid);
+                const isSelected = activeLayer === lid;
+                const isVis = visibleLayers[lid] !== false;
+                const boxCnt = usedLayerCounts.get(lid) ?? 0;
+
+                return (
+                  <div
+                    key={lid}
+                    onClick={() => {
+                      setActiveLayer(lid);
+                      if (activeTool !== 'draw' && activeTool !== 'label') {
+                        setActiveTool('draw');
+                      }
+                    }}
+                    title={`${getLayerDisplayName(l, lang)}${l.pdkLayerName ? ` [${l.pdkLayerName}]` : ''}${typeof l.gdsLayer === 'number' ? ` · GDS ${l.gdsLayer}/${l.gdsDatatype ?? 0}` : ''} • min:${l.minWidthLambda}λ (${(
+                      l.minWidthLambda * tech.lambdaUm
+                    ).toFixed(3)}µm) • space:${l.minSpacingLambda}λ`}
+                    className={`group flex items-center justify-between px-2 py-1.5 rounded-lg cursor-pointer border transition ${
+                      isSelected
+                        ? 'bg-slate-800 border-sky-500/80 shadow-sm'
+                        : 'bg-slate-900/40 border-transparent hover:bg-slate-800/60'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="w-3.5 h-3.5 rounded shrink-0 border shadow-inner flex items-center justify-center text-[9px] font-bold"
+                        style={{
+                          backgroundColor: l.color,
+                          borderColor: l.borderColor,
+                          color:
+                            l.pattern === 'contact-cut' || l.pattern === 'via-cut'
+                              ? '#0f172a'
+                              : '#ffffff',
+                        }}
+                      >
+                        {l.pattern === 'contact-cut' || l.pattern === 'via-cut'
+                          ? '×'
+                          : ''}
+                      </span>
+                      <div className="truncate">
+                        <div className="text-xs font-semibold text-slate-100 truncate flex items-center gap-1">
+                          <span className="truncate">{getLayerDisplayName(l, lang)}</span>
+                          {boxCnt > 0 && showPdkTag && (
+                            <span className="text-[9px] font-mono px-1 rounded bg-sky-500/20 text-sky-300 shrink-0">
+                              {boxCnt}
+                            </span>
+                          )}
                         </div>
-                      )}
+                        {showPdkTag && (l.pdkLayerName || typeof l.gdsLayer === 'number') ? (
+                          <div className="text-[9.5px] text-slate-400 font-mono truncate">
+                            {l.pdkLayerName || l.name}
+                            {typeof l.gdsLayer === 'number' ? ` · ${l.gdsLayer}/${l.gdsDatatype ?? 0}` : ''}
+                          </div>
+                        ) : !isClean ? (
+                          <div className="text-[10px] text-slate-400 font-mono">
+                            min:{l.minWidthLambda}λ |{' '}
+                            {lang === 'en' ? 'space' : 'boşluk'}:{l.minSpacingLambda}λ
+                          </div>
+                        ) : null}
+                      </div>
                     </div>
-                  </div>
 
-                  <div className="flex items-center gap-1 shrink-0">
-                    {magicBox && (
+                    <div className="flex items-center gap-1 shrink-0">
+                      {magicBox && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handlePaintMagicBox(lid);
+                          }}
+                          title={
+                            lang === 'en'
+                              ? 'Paint Selection Box with this layer'
+                              : 'Seçili Kutuyu bu katmanla boya'
+                          }
+                          className="opacity-0 group-hover:opacity-100 px-1.5 py-0.5 rounded bg-sky-600 hover:bg-sky-500 text-[10px] text-white font-semibold"
+                        >
+                          {lang === 'en' ? 'Paint' : 'Boya'}
+                        </button>
+                      )}
+                      {l.shortcut ? (
+                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800/90 text-slate-400">
+                          {l.shortcut}
+                        </span>
+                      ) : null}
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
-                          handlePaintMagicBox(lid);
+                          setVisibleLayers((prev) => ({
+                            ...prev,
+                            [lid]: prev[lid] === false ? true : false,
+                          }));
                         }}
+                        className="p-0.5 rounded hover:bg-slate-700 text-slate-400 hover:text-white"
                         title={
-                          lang === 'en'
-                            ? 'Paint Selection Box with this layer'
-                            : 'Seçili Kutuyu bu katmanla boya'
+                          isVis
+                            ? lang === 'en'
+                              ? 'Hide Layer'
+                              : 'Katmanı Gizle'
+                            : lang === 'en'
+                            ? 'Show Layer'
+                            : 'Katmanı Göster'
                         }
-                        className="opacity-0 group-hover:opacity-100 px-1.5 py-0.5 rounded bg-sky-600 hover:bg-sky-500 text-[10px] text-white font-semibold"
                       >
-                        {lang === 'en' ? 'Paint' : 'Boya'}
+                        {isVis ? (
+                          <Eye className="w-3.5 h-3.5" />
+                        ) : (
+                          <EyeOff className="w-3.5 h-3.5 text-slate-600" />
+                        )}
                       </button>
-                    )}
-                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800/90 text-slate-400">
-                      {l.shortcut}
-                    </span>
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setVisibleLayers((prev) => ({
-                          ...prev,
-                          [lid]: !prev[lid],
-                        }));
-                      }}
-                      className="p-0.5 rounded hover:bg-slate-700 text-slate-400 hover:text-white"
-                      title={
-                        isVis
-                          ? lang === 'en'
-                            ? 'Hide Layer'
-                            : 'Katmanı Gizle'
-                          : lang === 'en'
-                          ? 'Show Layer'
-                          : 'Katmanı Göster'
-                      }
-                    >
-                      {isVis ? (
-                        <Eye className="w-3.5 h-3.5" />
-                      ) : (
-                        <EyeOff className="w-3.5 h-3.5 text-slate-600" />
-                      )}
-                    </button>
+                    </div>
                   </div>
-                </div>
+                );
+              };
+
+              if (q.length > 0) {
+                const allMatchIds = getAllLayersForTech(tech).filter((lid) => {
+                  const l = getLayerDefSafe(tech, lid);
+                  const gdsStr =
+                    typeof l.gdsLayer === 'number'
+                      ? `${l.gdsLayer}/${l.gdsDatatype ?? 0}`
+                      : '';
+                  return (
+                    lid.toLowerCase().includes(q) ||
+                    (l.enName || '').toLowerCase().includes(q) ||
+                    (l.trName || '').toLowerCase().includes(q) ||
+                    (l.pdkLayerName || '').toLowerCase().includes(q) ||
+                    gdsStr.includes(q)
+                  );
+                });
+                return (
+                  <div className="space-y-1">
+                    <div className="px-1.5 py-0.5 text-[10px] font-mono text-sky-300/90 flex items-center justify-between">
+                      <span>
+                        {lang === 'en'
+                          ? `${allMatchIds.length} match${allMatchIds.length === 1 ? '' : 'es'}`
+                          : `${allMatchIds.length} eşleşme`}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSidebarLayerSearch('')}
+                        className="text-slate-400 hover:text-white underline"
+                      >
+                        {lang === 'en' ? 'Clear' : 'Temizle'}
+                      </button>
+                    </div>
+                    {allMatchIds.slice(0, 80).map((lid) => renderLayerRow(lid, true))}
+                    {allMatchIds.length > 80 && (
+                      <div className="px-2 py-1 text-[10px] text-slate-400 text-center">
+                        {lang === 'en'
+                          ? `+${allMatchIds.length - 80} more — refine search...`
+                          : `+${allMatchIds.length - 80} katman daha — aramayı daraltın...`}
+                      </div>
+                    )}
+                    {allMatchIds.length === 0 && (
+                      <div className="px-2 py-3 text-[11px] text-slate-500 text-center">
+                        {lang === 'en' ? 'No matching layers.' : 'Eşleşen katman yok.'}
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
+              return (
+                <>
+                  {/* Tier 1: Core CMOS Layers */}
+                  {primaryIds.map((lid) => renderLayerRow(lid, false))}
+
+                  {/* Tier 2: Secondary Device, Implant & Analog Masks */}
+                  <div className="pt-1.5 mt-1.5 border-t border-slate-800/90">
+                    <button
+                      type="button"
+                      onClick={() => setSecondaryLayersOpen((v) => !v)}
+                      className="w-full flex items-center justify-between px-1.5 py-1 rounded-md hover:bg-slate-800/60 text-[10px] font-bold uppercase tracking-wider text-fuchsia-300/90 transition"
+                    >
+                      <span className="flex items-center gap-1 min-w-0 truncate">
+                        {secondaryLayersOpen ? (
+                          <ChevronDown className="w-3 h-3 shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-3 h-3 shrink-0" />
+                        )}
+                        <span className="truncate">
+                          {lang === 'en' ? 'Device & Analog Masks' : 'Cihaz & Analog Maskeleri'}
+                        </span>
+                      </span>
+                      <span className="font-mono text-[9.5px] px-1.5 py-0 rounded bg-slate-800 text-slate-300 shrink-0">
+                        {secUsedCount > 0 ? `${secUsedCount} · ` : ''}
+                        {secondaryIds.length}
+                      </span>
+                    </button>
+                    {secondaryLayersOpen && (
+                      <div className="mt-1 space-y-1">
+                        {secondaryIds.map((lid) => renderLayerRow(lid, true))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Tier 3: Packaging, Sign-Off & Custom PDK Layers */}
+                  <div className="pt-1 mt-1 border-t border-slate-800/90">
+                    <button
+                      type="button"
+                      onClick={() => setTertiaryLayersOpen((v) => !v)}
+                      className="w-full flex items-center justify-between px-1.5 py-1 rounded-md hover:bg-slate-800/60 text-[10px] font-bold uppercase tracking-wider text-teal-300/90 transition"
+                    >
+                      <span className="flex items-center gap-1 min-w-0 truncate">
+                        {tertiaryLayersOpen ? (
+                          <ChevronDown className="w-3 h-3 shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-3 h-3 shrink-0" />
+                        )}
+                        <span className="truncate">
+                          {lang === 'en' ? 'Sign-Off & Custom PDK' : 'Sign-Off & Özel PDK'}
+                        </span>
+                      </span>
+                      <span className="font-mono text-[9.5px] px-1.5 py-0 rounded bg-slate-800 text-slate-300 shrink-0">
+                        {terUsedCount > 0 ? `${terUsedCount} · ` : ''}
+                        {tertiaryIds.length}
+                      </span>
+                    </button>
+                    {tertiaryLayersOpen && (
+                      <div className="mt-1 space-y-1">
+                        {tertiaryIds.map((lid) => renderLayerRow(lid, true))}
+                        <button
+                          type="button"
+                          onClick={() => setIsTechModalOpen(true)}
+                          className="w-full mt-1 py-1 px-2 rounded-lg border border-dashed border-slate-700 hover:border-sky-500/70 text-[10px] font-semibold text-sky-300 hover:bg-sky-500/10 flex items-center justify-center gap-1 transition"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>
+                            {lang === 'en'
+                              ? 'Add Custom Layer / Import PDK'
+                              : 'Özel Katman Ekle / PDK Yükle'}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Tier 4: Auxiliary Foundry Layers (.pin, .label, .fill, .obs) — only shown when imported */}
+                  {auxIds.length > 0 && (
+                    <div className="pt-1 mt-1 border-t border-slate-800/90">
+                      <button
+                        type="button"
+                        onClick={() => setAuxLayersOpen((v) => !v)}
+                        className="w-full flex items-center justify-between px-1.5 py-1 rounded-md hover:bg-slate-800/60 text-[10px] font-bold uppercase tracking-wider text-slate-400 transition"
+                      >
+                        <span className="flex items-center gap-1 min-w-0 truncate">
+                          {auxLayersOpen ? (
+                            <ChevronDown className="w-3 h-3 shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-3 h-3 shrink-0" />
+                          )}
+                          <span className="truncate">
+                            {lang === 'en' ? 'Aux (.pin / .lbl / .fill)' : 'Yardımcı (.pin / .lbl)'}
+                          </span>
+                        </span>
+                        <span className="font-mono text-[9.5px] px-1.5 py-0 rounded bg-slate-800 text-slate-400 shrink-0">
+                          {auxUsedCount > 0 ? `${auxUsedCount} · ` : ''}
+                          {auxIds.length}
+                        </span>
+                      </button>
+                      {auxLayersOpen && (
+                        <div className="mt-1 space-y-1">
+                          {auxIds.slice(0, 60).map((lid) => renderLayerRow(lid, true))}
+                          {auxIds.length > 60 && (
+                            <div className="px-2 py-1 text-[10px] text-slate-500 text-center">
+                              {lang === 'en'
+                                ? `+${auxIds.length - 60} more — use search box above`
+                                : `+${auxIds.length - 60} daha — yukarıdan arayın`}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
               );
-            })}
+            })()}
           </div>
 
           {/* Active Layer Rule Card (Full card in Studio UI; sleek single-line footer in Clean UI) */}
-          {isClean ? (
-            <div className="mx-2 my-1 px-2.5 py-1.5 rounded-lg bg-slate-800/50 border border-slate-800 text-[11px] flex items-center justify-between shrink-0">
-              <span className="font-semibold text-sky-300 truncate">
-                {getLayerDisplayName(tech.layers[activeLayer], lang)}
-              </span>
-              <span className="font-mono text-[10.5px] text-amber-300 shrink-0 ml-1">
-                min {tech.layers[activeLayer].minWidthLambda}λ (
-                {(tech.layers[activeLayer].minWidthLambda * tech.lambdaUm).toFixed(2)}µm)
-              </span>
-            </div>
-          ) : (
-            <div className="mx-2.5 my-1 p-2 rounded-lg bg-slate-800/60 border border-slate-700/70 text-xs space-y-0.5 shrink-0">
-              <div className="font-semibold text-sky-300 flex items-center justify-between">
-                <span>{getLayerDisplayName(tech.layers[activeLayer], lang)}</span>
-                <span className="font-mono text-[11px] text-amber-300">
-                  Min {tech.layers[activeLayer].minWidthLambda}λ
+          {(() => {
+            const actDef = getLayerDefSafe(tech, activeLayer);
+            return isClean ? (
+              <div className="mx-2 my-1 px-2.5 py-1.5 rounded-lg bg-slate-800/50 border border-slate-800 text-[11px] flex items-center justify-between shrink-0">
+                <span className="font-semibold text-sky-300 truncate">
+                  {getLayerDisplayName(actDef, lang)}
+                </span>
+                <span className="font-mono text-[10.5px] text-amber-300 shrink-0 ml-1">
+                  min {actDef.minWidthLambda}λ (
+                  {(actDef.minWidthLambda * tech.lambdaUm).toFixed(2)}µm)
                 </span>
               </div>
-              <p className="text-[11px] text-slate-300 leading-snug">
-                {getLayerDescription(tech.layers[activeLayer], lang)}
-              </p>
-            </div>
-          )}
+            ) : (
+              <div className="mx-2.5 my-1 p-2 rounded-lg bg-slate-800/60 border border-slate-700/70 text-xs space-y-0.5 shrink-0">
+                <div className="font-semibold text-sky-300 flex items-center justify-between">
+                  <span>{getLayerDisplayName(actDef, lang)}</span>
+                  <span className="font-mono text-[11px] text-amber-300">
+                    Min {actDef.minWidthLambda}λ
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-300 leading-snug">
+                  {getLayerDescription(actDef, lang)}
+                </p>
+              </div>
+            );
+          })()}
 
           {/* TRUE HIERARCHY NAVIGATOR (Cells, SREF/AREF Instances, Edit-in-Place & Shift+F / Ctrl+F!) */}
           <div className="px-3 py-2 border-t border-slate-800 shrink-0">
@@ -3606,6 +4007,7 @@ export function App() {
               </div>
             )}
           </div>
+          </div>
         </aside>
         )}
 
@@ -3694,54 +4096,195 @@ export function App() {
             zenMode={isZenMode}
           />
 
-          {/* ==================== ARTISAN ZEN MODE FLOATING HUD (PROTOTYPE) ==================== */}
-          {isZenMode && (
-            <>
-              {/* Left-Edge Tactile Artist Paint Swatch Beads */}
+          {/* ==================== ARTISAN ZEN MODE FLOATING HUD (SILICON ATELIER REVEAL) ==================== */}
+          {isZenMode && zenEntrySeq > 0 && (
+            <React.Fragment key={`zen-atelier-${zenEntrySeq}`}>
+              {/* Soft studio spotlight & frosted edge vignette breath */}
               <div
-                className="absolute left-3.5 top-1/2 -translate-y-1/2 z-20 flex flex-col items-center gap-1.5 py-2.5 px-1.5 rounded-full bg-slate-900/55 hover:bg-slate-900/85 border border-slate-700/45 shadow-2xl backdrop-blur-md transition-opacity opacity-80 hover:opacity-100"
+                aria-hidden="true"
+                className="zen-breath-overlay pointer-events-none absolute inset-0 z-10"
+              />
+              {/* Gossamer ink-mist "Z E N · Silicon Atelier" whisper — evaporates cleanly, never blocks canvas */}
+              <div
+                aria-hidden="true"
+                className="zen-atelier-whisper pointer-events-none select-none absolute top-16 sm:top-auto sm:bottom-8 left-1/2 z-20 flex flex-col items-center gap-1"
+              >
+                <span className="text-[11px] font-light tracking-[0.44em] pl-[0.44em] uppercase text-slate-200/85 drop-shadow-[0_1px_10px_rgba(99,102,241,0.45)]">
+                  ZEN
+                </span>
+                <span className="zen-atelier-line block w-16 h-px bg-gradient-to-r from-transparent via-indigo-300/80 to-transparent" />
+                <span className="text-[9.5px] tracking-[0.22em] pl-[0.22em] uppercase text-slate-400/85">
+                  {lang === 'en' ? 'Silicon Atelier' : 'Silikon Atölyesi'}
+                </span>
+              </div>
+            </React.Fragment>
+          )}
+
+          {/* Mobile-Only Top-Left Compact Studio Pill (Circuit Switcher + 3D + SPICE/LVS Drawer) */}
+          {!placingCell && (
+          <div
+            aria-hidden={!isZenMode}
+            className={`sm:hidden absolute top-2.5 left-2.5 z-20 flex items-center gap-1 px-1.5 py-1 rounded-full bg-slate-900/85 border border-slate-700/60 shadow-2xl backdrop-blur-md zen-hud-item ${
+              isZenMode
+                ? 'zen-hud-enter-1 opacity-100 translate-y-0 translate-x-0 scale-100 pointer-events-auto'
+                : 'zen-hud-leave opacity-0 -translate-y-4 -translate-x-2 scale-95 pointer-events-none'
+            }`}
+          >
+                <select
+                  value={currentExampleId}
+                  onChange={(e) => handleLoadExample(e.target.value)}
+                  aria-label={lang === 'en' ? 'Select circuit preset' : 'Devre örneği seç'}
+                  className="bg-transparent text-[11px] font-semibold text-slate-100 pl-1.5 pr-1 py-0.5 max-w-[112px] truncate focus:outline-none"
+                >
+                  {currentExampleId === 'custom' && (
+                    <option value="custom" disabled className="bg-slate-900">
+                      {cellName}
+                    </option>
+                  )}
+                  {EXAMPLE_CELLS.map((ex) => (
+                    <option key={ex.id} value={ex.id} className="bg-slate-900 text-slate-100">
+                      {lang === 'en' ? ex.enTitle : ex.trTitle}
+                    </option>
+                  ))}
+                </select>
+                <div className="w-px h-3.5 bg-slate-700/80" />
+                <button
+                  type="button"
+                  onClick={() => setIs3DModalOpen(true)}
+                  title={lang === 'en' ? '3D Silicon Stack' : '3B Silisyum Görünüm'}
+                  className="p-1.5 rounded-full text-sky-300 hover:text-white hover:bg-slate-800/90 transition"
+                >
+                  <Box className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsMobileInspectorOpen((v) => !v)}
+                  title={lang === 'en' ? 'SPICE / LVS / DRC Inspector' : 'SPICE / LVS / DRC Paneli'}
+                  className={`flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] font-bold transition ${
+                    isMobileInspectorOpen
+                      ? 'bg-sky-500 text-white'
+                      : 'bg-slate-800/90 text-slate-200 hover:text-white'
+                  }`}
+                >
+                  <Activity className="w-3 h-3 text-emerald-400" />
+                  <span>{lang === 'en' ? 'Sim/LVS' : 'Sim'}</span>
+                </button>
+              </div>
+              )}
+
+              {/* Left-Edge Tactile Artist Paint Swatch Beads (Core CMOS by default + subtle toggle for Secondary/Custom PDK masks!) */}
+              <div
+                aria-hidden={!isZenMode}
+                className={`absolute left-2 sm:left-3.5 top-1/2 -translate-y-1/2 z-20 flex flex-col items-center gap-1.5 py-2 sm:py-2.5 px-1.5 rounded-full bg-slate-900/65 sm:bg-slate-900/55 hover:bg-slate-900/90 border border-slate-700/45 shadow-2xl backdrop-blur-md max-h-[58vh] sm:max-h-[82vh] overflow-y-auto zen-hud-item ${
+                  isZenMode
+                    ? 'zen-hud-enter-1 opacity-90 sm:opacity-80 hover:opacity-100 translate-x-0 scale-100 pointer-events-auto'
+                    : 'zen-hud-leave opacity-0 -translate-x-7 scale-95 pointer-events-none'
+                }`}
                 title={lang === 'en' ? 'Silicon Palette (keys 0–9, Q–U)' : 'Silikon Paleti (tuşlar 0–9, Q–U)'}
               >
-                {getActiveLayersForTech(tech).map((lid) => {
-                  const lDef = tech.layers[lid];
-                  const isAct = activeLayer === lid;
-                  return (
-                    <button
-                      key={lid}
-                      type="button"
-                      onClick={() => {
-                        setActiveLayer(lid);
-                        if (activeTool === 'select' || activeTool === 'erase') {
-                          setActiveTool('draw');
-                        }
-                      }}
-                      title={`${getLayerDisplayName(lDef, lang)} (${lDef.shortcut.toUpperCase()})`}
-                      className={`group relative w-4 h-4 rounded-full border border-slate-500/45 transition-all duration-150 ${
-                        isAct
-                          ? 'scale-125 ring-2 ring-slate-100 border-transparent shadow-lg'
-                          : 'opacity-85 hover:opacity-100 hover:scale-110'
-                      }`}
-                      style={{
-                        backgroundColor: lDef.color,
-                        boxShadow: isAct ? `0 0 10px ${lDef.color}` : undefined,
-                      }}
-                    />
+                {(() => {
+                  const primaryBeads = getPrimaryLayersForTech(tech);
+                  const allExtraDrawing = [
+                    ...getSecondaryLayersForTech(tech),
+                    ...getTertiaryAndCustomLayersForTech(tech),
+                  ];
+                  // Keep Zen bead strip minimalist even when a 400+ layer Pro PDK .lyp is imported:
+                  // always show built-in secondary/tertiary + active/used layers + first 12 custom drawing layers
+                  const usedLayerSet = new Set(flattened.boxes.map((b) => b.layer));
+                  const prioritizedExtras = allExtraDrawing.filter(
+                    (lid, idx) =>
+                      idx < 20 ||
+                      lid === activeLayer ||
+                      usedLayerSet.has(lid)
                   );
-                })}
+                  if (
+                    !primaryBeads.includes(activeLayer) &&
+                    !prioritizedExtras.includes(activeLayer)
+                  ) {
+                    prioritizedExtras.push(activeLayer);
+                  }
+                  const extraBeads = prioritizedExtras;
+                  const showExtras = zenExtraLayersOpen || extraBeads.includes(activeLayer);
+                  const renderBead = (lid: LayerId, idx: number) => {
+                    const lDef = getLayerDefSafe(tech, lid);
+                    const isAct = activeLayer === lid;
+                    const animateBloom = isZenMode && zenEntrySeq > 0;
+                    return (
+                      <button
+                        key={animateBloom ? `${lid}-z${zenEntrySeq}` : lid}
+                        type="button"
+                        onClick={() => {
+                          setActiveLayer(lid);
+                          if (activeTool === 'select' || activeTool === 'erase') {
+                            setActiveTool('draw');
+                          }
+                        }}
+                        title={`${getLayerDisplayName(lDef, lang)}${lDef.pdkLayerName ? ` (${lDef.pdkLayerName})` : ''}${lDef.shortcut ? ` [${lDef.shortcut.toUpperCase()}]` : ''}`}
+                        className={`group relative w-5 h-5 sm:w-4 sm:h-4 shrink-0 rounded-full border border-slate-500/45 transition-all duration-150 ${
+                          animateBloom ? 'zen-bead-bloom' : ''
+                        } ${
+                          isAct
+                            ? 'scale-125 ring-2 ring-slate-100 border-transparent shadow-lg'
+                            : 'opacity-85 hover:opacity-100 hover:scale-110'
+                        }`}
+                        style={{
+                          backgroundColor: lDef.color,
+                          boxShadow: isAct ? `0 0 10px ${lDef.color}` : undefined,
+                          ...(animateBloom
+                            ? { animationDelay: `${250 + Math.min(idx, 20) * 24}ms` }
+                            : {}),
+                        }}
+                      />
+                    );
+                  };
+                  return (
+                    <>
+                      {primaryBeads.map((lid, idx) => renderBead(lid, idx))}
+                      <div className="w-3.5 h-px bg-slate-700/80 my-0.5 shrink-0" />
+                      {showExtras &&
+                        extraBeads.map((lid, idx) =>
+                          renderBead(lid, primaryBeads.length + idx)
+                        )}
+                      <button
+                        type="button"
+                        onClick={() => setZenExtraLayersOpen((v) => !v)}
+                        title={
+                          showExtras
+                            ? lang === 'en'
+                              ? 'Hide Secondary & Custom PDK Masks'
+                              : 'İkincil & Özel PDK Maskelerini Gizle'
+                            : lang === 'en'
+                            ? `Show Device, Analog & Custom PDK Masks (+${extraBeads.length})`
+                            : `Cihaz, Analog & Özel PDK Maskelerini Göster (+${extraBeads.length})`
+                        }
+                        className="w-5 h-5 sm:w-4 sm:h-4 shrink-0 rounded-full bg-slate-800/90 hover:bg-slate-700 border border-slate-600/80 text-slate-300 hover:text-white flex items-center justify-center text-[10px] font-bold transition"
+                      >
+                        {showExtras ? '−' : '+'}
+                      </button>
+                    </>
+                  );
+                })()}
               </div>
 
-              {/* Top-Center Whisper Minimalist Tool Dock (pure icons, never blocks bottom selection bar) */}
-              <div className="absolute top-3.5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1 px-2 py-1.5 rounded-full bg-slate-900/60 hover:bg-slate-900/90 border border-slate-700/50 shadow-2xl backdrop-blur-md transition-opacity opacity-75 hover:opacity-100">
+              {/* Minimalist Tool Dock: Bottom-Center thumb bar on Mobile (<640px), Top-Center whisper bar on Desktop (>=640px) */}
+              <div
+                aria-hidden={!isZenMode}
+                className={`absolute bottom-3 sm:bottom-auto sm:top-3.5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1 px-2 py-1.5 rounded-full bg-slate-900/85 sm:bg-slate-900/60 hover:bg-slate-900/95 border border-slate-700/55 shadow-2xl backdrop-blur-md max-w-[94vw] zen-hud-item ${
+                  isZenMode
+                    ? 'zen-hud-enter-2 opacity-95 sm:opacity-75 hover:opacity-100 translate-y-0 scale-100 pointer-events-auto'
+                    : 'zen-hud-leave opacity-0 translate-y-6 sm:-translate-y-6 scale-95 pointer-events-none'
+                }`}
+              >
                 {(
                   [
-                    { id: 'draw', icon: PenTool, tip: lang === 'en' ? 'Paint (D)' : 'Çiz (D)' },
-                    { id: 'wire', icon: Waypoints, tip: lang === 'en' ? 'Wire (W)' : 'Yol (W)' },
-                    { id: 'select', icon: MousePointer, tip: lang === 'en' ? 'Select (V)' : 'Seç (V)' },
-                    { id: 'erase', icon: Eraser, tip: lang === 'en' ? 'Erase (E)' : 'Sil (E)' },
-                    { id: 'label', icon: Tag, tip: lang === 'en' ? 'Port Label (L)' : 'Port Etiketi (L)' },
-                    { id: 'ruler', icon: Ruler, tip: lang === 'en' ? 'Measure (K)' : 'Ölç (K)' },
+                    { id: 'draw', icon: PenTool, tip: lang === 'en' ? 'Paint (D)' : 'Çiz (D)', mobile: true },
+                    { id: 'wire', icon: Waypoints, tip: lang === 'en' ? 'Wire (W)' : 'Yol (W)', mobile: true },
+                    { id: 'select', icon: MousePointer, tip: lang === 'en' ? 'Select / Pan (V)' : 'Seç / Kaydır (V)', mobile: true },
+                    { id: 'erase', icon: Eraser, tip: lang === 'en' ? 'Erase (E)' : 'Sil (E)', mobile: true },
+                    { id: 'label', icon: Tag, tip: lang === 'en' ? 'Port Label (L)' : 'Port Etiketi (L)', mobile: true },
+                    { id: 'ruler', icon: Ruler, tip: lang === 'en' ? 'Measure (K)' : 'Ölç (K)', mobile: false },
                   ] as const
-                ).map(({ id, icon: Icon, tip }) => {
+                ).map(({ id, icon: Icon, tip, mobile }) => {
                   const on = activeTool === id;
                   return (
                     <button
@@ -3749,13 +4292,13 @@ export function App() {
                       type="button"
                       onClick={() => setActiveTool(id)}
                       title={tip}
-                      className={`p-1.5 rounded-full transition ${
+                      className={`${mobile ? 'inline-flex' : 'hidden sm:inline-flex'} p-2 sm:p-1.5 rounded-full transition ${
                         on
                           ? 'bg-sky-500/90 text-white shadow'
                           : 'text-slate-300 hover:text-white hover:bg-slate-800/80'
                       }`}
                     >
-                      <Icon className="w-3.5 h-3.5" />
+                      <Icon className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                     </button>
                   );
                 })}
@@ -3767,16 +4310,16 @@ export function App() {
                   onClick={handleUndo}
                   disabled={past.length === 0}
                   title={lang === 'en' ? 'Undo (Ctrl+Z)' : 'Geri Al (Ctrl+Z)'}
-                  className="p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 disabled:opacity-25 transition"
+                  className="p-2 sm:p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 disabled:opacity-25 transition"
                 >
-                  <Undo2 className="w-3.5 h-3.5" />
+                  <Undo2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                 </button>
                 <button
                   type="button"
                   onClick={handleRedo}
                   disabled={future.length === 0}
                   title={lang === 'en' ? 'Redo (Ctrl+Y)' : 'İleri Al (Ctrl+Y)'}
-                  className="p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 disabled:opacity-25 transition"
+                  className="hidden sm:inline-flex p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 disabled:opacity-25 transition"
                 >
                   <Redo2 className="w-3.5 h-3.5" />
                 </button>
@@ -3784,9 +4327,9 @@ export function App() {
                   type="button"
                   onClick={() => setFitRequestKey((k) => k + 1)}
                   title={lang === 'en' ? 'Fit Canvas (F)' : 'Tuvale Sığdır (F)'}
-                  className="p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
+                  className="p-2 sm:p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
                 >
-                  <Maximize2 className="w-3.5 h-3.5" />
+                  <Maximize2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                 </button>
 
                 <div className="w-px h-4 bg-slate-700/70 mx-0.5" />
@@ -3797,26 +4340,33 @@ export function App() {
                     setThemeId((cur) => (isLightTheme(cur) ? lastDarkThemeRef.current : lastLightThemeRef.current))
                   }
                   title={lang === 'en' ? 'Quick Light / Dark Toggle' : 'Hızlı Aydınlık / Koyu Geçişi'}
-                  className="p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
+                  className="p-2 sm:p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
                 >
                   {isCurrentThemeLight ? (
-                    <Moon className="w-3.5 h-3.5 text-indigo-400" />
+                    <Moon className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-indigo-400" />
                   ) : (
-                    <Sun className="w-3.5 h-3.5 text-amber-300" />
+                    <Sun className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-amber-300" />
                   )}
                 </button>
                 <button
                   type="button"
                   onClick={() => setIsSettingsOpen(true)}
                   title={lang === 'en' ? 'Color Themes & Palette' : 'Renk Temaları & Palet'}
-                  className="p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
+                  className="hidden sm:inline-flex p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
                 >
                   <Palette className="w-3.5 h-3.5 text-sky-400" />
                 </button>
               </div>
 
-              {/* Top-Right Quiet Whisper Status & Exit Pill */}
-              <div className="absolute top-3.5 right-3.5 z-20 flex items-center gap-2 px-2.5 py-1.5 rounded-full bg-slate-900/50 hover:bg-slate-900/90 border border-slate-700/45 shadow-xl backdrop-blur-md text-[11px] text-slate-300 transition-opacity opacity-60 hover:opacity-100">
+              {/* Top-Right Quiet Whisper Status & Exit Pill (hidden on mobile while placing so Placing bar has full width) */}
+              <div
+                aria-hidden={!isZenMode}
+                className={`${placingCell ? 'hidden sm:flex' : 'flex'} absolute top-2.5 right-2.5 sm:top-3.5 sm:right-3.5 z-20 items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1.5 rounded-full bg-slate-900/85 sm:bg-slate-900/50 hover:bg-slate-900/90 border border-slate-700/55 sm:border-slate-700/45 shadow-xl backdrop-blur-md text-[11px] text-slate-300 zen-hud-item ${
+                  isZenMode
+                    ? 'zen-hud-enter-3 opacity-95 sm:opacity-60 hover:opacity-100 translate-y-0 translate-x-0 scale-100 pointer-events-auto'
+                    : 'zen-hud-leave opacity-0 -translate-y-4 translate-x-3 scale-95 pointer-events-none'
+                }`}
+              >
                 <span
                   className="w-2.5 h-2.5 rounded-full shrink-0"
                   style={{ backgroundColor: tech.layers[activeLayer]?.color }}
@@ -3829,28 +4379,46 @@ export function App() {
                 <span className="font-mono text-[10px] text-slate-400 hidden md:inline">
                   {cursorPos.x}λ,{cursorPos.y}λ
                 </span>
-                <span
-                  className={`w-2 h-2 rounded-full shrink-0 ${
-                    extraction.drcViolations.length === 0 ? 'bg-emerald-400' : 'bg-rose-400 animate-pulse'
-                  }`}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRightTab(extraction.drcViolations.length > 0 ? 'drc' : 'lvs');
+                    if (isMobileViewport) {
+                      setIsMobileInspectorOpen(true);
+                    } else {
+                      setIsZenMode(false);
+                      setIsRightPanelOpen(true);
+                    }
+                  }}
+                  className="p-0.5 rounded-full hover:bg-slate-800 transition"
                   title={
                     extraction.drcViolations.length === 0
                       ? 'DRC: 0'
                       : `DRC: ${extraction.drcViolations.length}`
                   }
-                />
+                >
+                  <span
+                    className={`block w-2 h-2 rounded-full shrink-0 ${
+                      extraction.drcViolations.length === 0 && lvsReport.status !== 'fail'
+                        ? 'bg-emerald-400'
+                        : 'bg-rose-400 animate-pulse'
+                    }`}
+                  />
+                </button>
                 <button
                   type="button"
-                  onClick={() => setIsZenMode(false)}
+                  onClick={() => {
+                    setIsMobileInspectorOpen(false);
+                    setIsZenMode(false);
+                  }}
                   className="flex items-center gap-1 pl-1.5 ml-0.5 border-l border-slate-700/70 text-slate-200 hover:text-white font-semibold transition"
                   title={lang === 'en' ? 'Exit Zen Mode (Z)' : 'Zen Modundan Çık (Z)'}
                 >
                   <Minimize2 className="w-3 h-3 text-indigo-300" />
-                  <span>{lang === 'en' ? 'Exit' : 'Çık'}</span>
+                  <span className="hidden sm:inline">{lang === 'en' ? 'Exit' : 'Çık'}</span>
+                  <span className="sm:hidden">{lang === 'en' ? 'Menu' : 'Menü'}</span>
                 </button>
               </div>
-            </>
-          )}
 
           {/* Interactive Live 2D Silicon Process Cross-Section Drawer (A ── B) */}
           {crossSectionCut && (
@@ -3881,9 +4449,52 @@ export function App() {
           />
         )}
 
-        {/* ---------- RIGHT SIDEBAR: SPICE NETLIST, MOSFETS, NETS, DRC, SIM ---------- */}
-        {showRightSidebar && !(isTextbookOpen && textbookViewMode === 'dock-right') && (
-          <aside className="w-[435px] xl:w-[455px] bg-slate-900 border-l border-slate-800 flex flex-col shrink-0">
+        {/* ---------- RIGHT SIDEBAR: SPICE NETLIST, MOSFETS, NETS, DRC, SIM (Smooth curtain glide on desktop, slide-over drawer on mobile!) ---------- */}
+        {(showRightSidebar || !isMobileViewport) && !(isTextbookOpen && textbookViewMode === 'dock-right') && (
+          <>
+          {isMobileViewport && showRightSidebar && (
+            <div
+              className="fixed inset-0 z-30 bg-black/55 backdrop-blur-[2px]"
+              onClick={() => setIsMobileInspectorOpen(false)}
+            />
+          )}
+          <aside
+            aria-hidden={!showRightSidebar}
+            className={
+              isMobileViewport
+                ? 'fixed inset-y-0 right-0 z-40 w-[92vw] max-w-[430px] bg-slate-900 border-l border-slate-700 flex flex-col shadow-2xl'
+                : `zen-chrome-side bg-slate-900 flex flex-col shrink-0 overflow-hidden ${
+                    showRightSidebar
+                      ? 'zen-exiting w-[435px] xl:w-[455px] border-l border-slate-800 opacity-100'
+                      : 'zen-entering w-0 border-l-0 opacity-0 pointer-events-none'
+                  }`
+            }
+          >
+          <div
+            className={
+              isMobileViewport
+                ? 'flex flex-col flex-1 min-h-0'
+                : `zen-chrome-side-inner flex flex-col flex-1 min-h-0 w-[435px] xl:w-[455px] ${
+                    showRightSidebar ? 'translate-x-0' : 'translate-x-6'
+                  }`
+            }
+          >
+          {isMobileViewport && (
+            <div className="flex items-center justify-between px-3 py-2 border-b border-slate-800 bg-slate-950/90 shrink-0">
+              <span className="text-xs font-bold text-slate-100 flex items-center gap-1.5">
+                <Activity className="w-3.5 h-3.5 text-emerald-400" />
+                <span>{lang === 'en' ? 'SPICE · LVS · DRC Inspector' : 'SPICE · LVS · DRC Paneli'}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setIsMobileInspectorOpen(false)}
+                className="flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800 text-slate-200 text-[11px] font-semibold"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>{lang === 'en' ? 'Back to Canvas' : 'Tuvale Dön'}</span>
+              </button>
+            </div>
+          )}
           {/* Right Panel Navigation Tabs */}
           <div className="grid grid-cols-7 border-b border-slate-800 bg-slate-950/60 px-1 pt-1.5 gap-0.5 shrink-0">
             <button
@@ -4681,12 +5292,21 @@ export function App() {
               requestedModeSignal={requestedSpiceModeSignal}
             />
           )}
+          </div>
         </aside>
+          </>
         )}
       </div>
 
       {/* ==================== UNIFIED FULL-WIDTH EEENHUB STATUS FOOTER ==================== */}
-      {!isZenMode && (
+      <div
+        aria-hidden={isZenMode}
+        className={`zen-chrome-bottom shrink-0 overflow-hidden ${
+          isZenMode
+            ? 'zen-entering max-h-0 opacity-0 translate-y-full pointer-events-none'
+            : 'zen-exiting max-h-9 opacity-100 translate-y-0'
+        }`}
+      >
       <footer className="h-7 px-3 bg-slate-900 border-t border-slate-800 flex items-center justify-between gap-3 text-[10.5px] text-slate-300 shrink-0 overflow-hidden">
         <div className="flex items-center gap-2 min-w-0 overflow-hidden">
           <span className="font-mono text-sky-400 font-semibold whitespace-nowrap">
@@ -4816,7 +5436,7 @@ export function App() {
           </a>
         </div>
       </footer>
-      )}
+      </div>
 
       {/* ==================== LABEL INPUT MODAL ==================== */}
       {pendingLabelCoord && (
@@ -4846,7 +5466,7 @@ export function App() {
               {pendingLabelCoord.presentLayers.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
                   {pendingLabelCoord.presentLayers.map((lid) => {
-                    const lDef = tech.layers[lid];
+                    const lDef = getLayerDefSafe(tech, lid);
                     const isSelected = pendingLabelCoord.layer === lid;
                     return (
                       <button
@@ -4889,7 +5509,7 @@ export function App() {
                 className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
               >
                 {getActiveLayersForTech(tech).map((lid) => {
-                  const lDef = tech.layers[lid];
+                  const lDef = getLayerDefSafe(tech, lid);
                   const isHere = pendingLabelCoord.presentLayers.includes(lid);
                   return (
                     <option key={lid} value={lid}>
@@ -5206,7 +5826,7 @@ export function App() {
           onStartLayout={(dontShow) => dismissWelcome(dontShow)}
           onEnterZenMode={(dontShow) => {
             dismissWelcome(dontShow);
-            setIsZenMode(true);
+            enterZenMode();
           }}
           onOpenSchematic={(dontShow) => {
             dismissWelcome(dontShow);

@@ -167,9 +167,9 @@ export const PCellModal: React.FC<PCellModalProps> = ({
   );
 
   const sortedBoxes = useMemo(() => {
-    const order = new Map(LAYER_ORDER.map((l, i) => [l, i]));
+    const order = new Map<string, number>(LAYER_ORDER.map((l, i) => [l, i]));
     return [...result.cell.boxes].sort(
-      (a, b) => (order.get(a.layer) ?? 0) - (order.get(b.layer) ?? 0)
+      (a, b) => (order.get(a.layer) ?? 99) - (order.get(b.layer) ?? 99)
     );
   }, [result.cell.boxes]);
 

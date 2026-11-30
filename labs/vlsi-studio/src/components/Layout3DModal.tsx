@@ -312,7 +312,8 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
     for (const n of nets) {
       for (const t of n.tiles) {
         if (t.layer === 'ndiff' || t.layer === 'pdiff') {
-          diffNetTiles[t.layer].push({
+          const diffKey: 'ndiff' | 'pdiff' = t.layer === 'ndiff' ? 'ndiff' : 'pdiff';
+          diffNetTiles[diffKey].push({
             x1: t.x1,
             y1: t.y1,
             x2: t.x2,
@@ -611,16 +612,20 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
         });
       }
 
-      const fastLayerSpec: Record<
+      const fastLayerSpec: Partial<Record<
         LayerId,
         { bZ1: number; bZ2: number; lvl: number; zRank: number; alpha: number; colorOverride?: string; borderOverride?: string }
-      > = {
+      >> = {
+        dnwell: { bZ1: -2.5, bZ2: -1.75, lvl: 0.2, zRank: 0.5, alpha: 0.35 },
         nwell: { bZ1: -1.75, bZ2: 0.0, lvl: 0.45, zRank: 1, alpha: nwellOpacity },
         ndiff: { bZ1: -0.88, bZ2: 0.06, lvl: 0.95, zRank: 2, alpha: 0.94 },
         pdiff: { bZ1: -0.88, bZ2: 0.06, lvl: 0.95, zRank: 2, alpha: 0.94 },
         ntap: { bZ1: -0.88, bZ2: 0.06, lvl: 0.95, zRank: 2, alpha: 0.94 },
         ptap: { bZ1: -0.88, bZ2: 0.06, lvl: 0.95, zRank: 2, alpha: 0.94 },
+        hv_ox: { bZ1: 0.06, bZ2: 0.22, lvl: 1.5, zRank: 4, alpha: 0.55 },
         poly: { bZ1: 0.2, bZ2: 1.32, lvl: 2.0, zRank: 5, alpha: 0.95 },
+        res_high: { bZ1: 1.32, bZ2: 1.56, lvl: 2.15, zRank: 5.5, alpha: 0.72 },
+        res_xhigh: { bZ1: 1.32, bZ2: 1.6, lvl: 2.2, zRank: 5.6, alpha: 0.78 },
         contact: {
           bZ1: 0.08,
           bZ2: 2.5,
@@ -635,12 +640,15 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
         metal2: { bZ1: 4.55, bZ2: 5.5, lvl: 4.0, zRank: 9, alpha: 0.92 },
         via2: { bZ1: 5.5, bZ2: 6.6, lvl: 4.5, zRank: 10, alpha: 0.98 },
         metal3: { bZ1: 6.6, bZ2: 7.55, lvl: 5.0, zRank: 11, alpha: 0.92 },
+        mim_cap: { bZ1: 7.55, bZ2: 8.65, lvl: 5.45, zRank: 11.5, alpha: 0.78 },
         via3: { bZ1: 7.55, bZ2: 8.65, lvl: 5.5, zRank: 12, alpha: 0.98 },
         metal4: { bZ1: 8.65, bZ2: 9.6, lvl: 6.0, zRank: 13, alpha: 0.92 },
         via4: { bZ1: 9.6, bZ2: 10.7, lvl: 6.5, zRank: 14, alpha: 0.98 },
         metal5: { bZ1: 10.7, bZ2: 11.65, lvl: 7.0, zRank: 15, alpha: 0.92 },
         via5: { bZ1: 11.65, bZ2: 12.75, lvl: 7.5, zRank: 16, alpha: 0.98 },
         metal6: { bZ1: 12.75, bZ2: 13.85, lvl: 8.0, zRank: 17, alpha: 0.92 },
+        ind_mk: { bZ1: 13.9, bZ2: 14.1, lvl: 8.2, zRank: 17.5, alpha: 0.35 },
+        passiv: { bZ1: 14.1, bZ2: 14.5, lvl: 8.6, zRank: 18, alpha: 0.4 },
       };
 
       for (let i = 0; i < normBoxes.length; i++) {
@@ -652,8 +660,15 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
         const by2 = Math.min(waferY2, b.y2);
         if (bx2 - bx1 < 1e-4 || by2 - by1 < 1e-4) continue;
 
-        const spec = fastLayerSpec[b.layer];
+        const spec = fastLayerSpec[b.layer] ?? {
+          bZ1: 14.0,
+          bZ2: 14.4,
+          lvl: 8.4,
+          zRank: 18,
+          alpha: 0.65,
+        };
         const lDef = tech.layers[b.layer];
+        if (!lDef) continue;
         const [z1, z2] = zRange(spec.bZ1, spec.bZ2, spec.lvl);
         fastVoxels.push({
           ix: i,
@@ -764,7 +779,7 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
             (nb) => bcx >= nb.x1 && bcx <= nb.x2 && bcy >= nb.y1 && bcy <= nb.y2
           );
           buriedIslands.push({
-            layer: b.layer,
+            layer: b.layer as 'ndiff' | 'pdiff' | 'ntap' | 'ptap',
             inNwell: inNw,
             bbox: { x1: bx1, y1: by1, x2: bx2, y2: by2 },
             zTop: diffZTop,
@@ -806,7 +821,7 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
     const nx = xs.length - 1;
     const ny = ys.length - 1;
 
-    const layerBitMap: Record<LayerId, number> = {
+    const layerBitMap: Partial<Record<LayerId, number>> = {
       nwell: 1 << 0,
       ndiff: 1 << 1,
       pdiff: 1 << 2,
@@ -825,6 +840,14 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
       metal5: 1 << 15,
       via5: 1 << 16,
       metal6: 1 << 17,
+      dnwell: 1 << 18,
+      hv_ox: 1 << 19,
+      res_high: 1 << 20,
+      res_xhigh: 1 << 21,
+      mim_cap: 1 << 22,
+      passiv: 1 << 23,
+      prbndry: 1 << 24,
+      ind_mk: 1 << 25,
     };
 
     const lowerBound = (arr: number[], val: number): number => {
@@ -840,14 +863,15 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
 
     const cellMask = new Uint32Array(nx * ny);
     for (const b of normBoxes) {
-      if (!visibleLayers[b.layer]) continue;
+      if (visibleLayers[b.layer] === false) continue;
+      const bit = layerBitMap[b.layer] ?? 0;
+      if (!bit) continue;
       const bx1 = Math.max(waferX1, b.x1);
       const bx2 = Math.min(cutMaxX, b.x2);
       const by1 = Math.max(cutMinY, b.y1);
       const by2 = Math.min(waferY2, b.y2);
       if (bx2 <= bx1 + 1e-5 || by2 <= by1 + 1e-5) continue;
 
-      const bit = layerBitMap[b.layer];
       const ix1 = lowerBound(xs, bx1);
       const ix2 = Math.min(nx, lowerBound(xs, bx2));
       const iy1 = lowerBound(ys, by1);
@@ -888,7 +912,7 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
         const cy = (y1 + y2) / 2;
 
         const mask = cellMask[rowOff + iy];
-        const has = (lid: LayerId): boolean => (mask & layerBitMap[lid]) !== 0;
+        const has = (lid: LayerId): boolean => (mask & (layerBitMap[lid] ?? 0)) !== 0;
 
         const hasNwell = has('nwell');
         const hasNdiff = has('ndiff');
@@ -1259,7 +1283,7 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
       );
 
       buriedIslands.push({
-        layer: b.layer,
+        layer: b.layer as 'ndiff' | 'pdiff' | 'ntap' | 'ptap',
         inNwell: inNw,
         bbox: { x1: bx1, y1: by1, x2: bx2, y2: by2 },
         zTop: diffZTop,
@@ -2149,25 +2173,33 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
 
     // Draw 3D Floating Port / Node Pins
     if (showLabels3D) {
-      const layerZMap: Record<LayerId, { z: number; lvl: number }> = {
+      const layerZMap: Partial<Record<LayerId, { z: number; lvl: number }>> = {
+        dnwell: { z: 0.02, lvl: 0.25 },
         nwell: { z: 0.05, lvl: 0.45 },
         ndiff: { z: 0.1, lvl: 0.95 },
         pdiff: { z: 0.1, lvl: 0.95 },
         ntap: { z: 0.1, lvl: 0.95 },
         ptap: { z: 0.1, lvl: 0.95 },
+        hv_ox: { z: 0.85, lvl: 1.45 },
         poly: { z: 1.38, lvl: 2.0 },
+        res_high: { z: 1.55, lvl: 2.15 },
+        res_xhigh: { z: 1.6, lvl: 2.2 },
         contact: { z: 2.5, lvl: 2.5 },
         metal1: { z: 3.5, lvl: 3.0 },
         via1: { z: 4.55, lvl: 3.5 },
         metal2: { z: 5.55, lvl: 4.0 },
         via2: { z: 6.6, lvl: 4.5 },
         metal3: { z: 7.6, lvl: 5.0 },
+        mim_cap: { z: 8.65, lvl: 5.45 },
         via3: { z: 8.65, lvl: 5.5 },
         metal4: { z: 9.65, lvl: 6.0 },
         via4: { z: 10.7, lvl: 6.5 },
         metal5: { z: 11.7, lvl: 7.0 },
         via5: { z: 12.75, lvl: 7.5 },
         metal6: { z: 13.9, lvl: 8.0 },
+        ind_mk: { z: 14.2, lvl: 8.2 },
+        passiv: { z: 14.8, lvl: 8.6 },
+        prbndry: { z: 15.0, lvl: 8.8 },
       };
 
       for (const lbl of labels) {

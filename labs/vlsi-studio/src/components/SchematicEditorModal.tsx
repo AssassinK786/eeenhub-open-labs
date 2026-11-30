@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { APP_VERSION } from '../data/releaseNotes';
 import {
   AlertTriangle,
   Check,
@@ -747,7 +748,7 @@ export function analyzeSchematic(
 
   // Generate SPICE Netlist & ERC
   const lines: string[] = [
-    `* VLSI Studio v1.6.5 Schematic Composer — ${cellName}`,
+    `* VLSI Studio v${APP_VERSION} Schematic Composer — ${cellName}`,
     `* PDK: ${tech.name} (1λ = ${tech.lambdaUm}µm)`,
   ];
   const ercWarnings: ErcWarning[] = [];

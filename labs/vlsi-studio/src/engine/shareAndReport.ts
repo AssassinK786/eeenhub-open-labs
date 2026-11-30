@@ -10,6 +10,7 @@ import {
 import { LvsReport } from './lvsEngine';
 import { SignoffReport } from './signoffEngine';
 import { computeBoxesBounds, normalizeBoxCoords } from './layoutEditUtils';
+import { APP_VERSION } from '../data/releaseNotes';
 import { runSpiceDcSweep, runSpiceTransient } from './spiceSimulator';
 
 export interface SharedCircuitPayload {
@@ -532,7 +533,7 @@ export function generateLabSignoffReportHtml(
   ${signatureBlock}
 
   <div class="footer">
-    <span>Generated with VLSI Studio v1.6.5${meta.organization.trim() ? ` · ${esc(meta.organization)}` : ''}</span>
+    <span>Generated with VLSI Studio v${APP_VERSION}${meta.organization.trim() ? ` · ${esc(meta.organization)}` : ''}</span>
     <span>Integrity Digest: <b>${hash}</b></span>
   </div>
 </body>

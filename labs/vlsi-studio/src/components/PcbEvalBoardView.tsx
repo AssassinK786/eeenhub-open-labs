@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Cpu, Eye, Tag, Zap } from 'lucide-react';
 import { Language, TechFile } from '../types/vlsi';
+import { APP_VERSION } from '../data/releaseNotes';
 
 export interface PcbPinInfo {
   pinNumber: number;
@@ -464,13 +465,13 @@ export const PcbEvalBoardView: React.FC<PcbEvalBoardViewProps> = ({
           {showLabels && (
             <g fontFamily="monospace">
               <text x={BX + 58} y={BY + 33} fill="rgba(248,250,252,0.92)" fontSize="13" fontWeight="bold">
-                VLSI STUDIO EVB-1.5 · {cellName}
+                VLSI STUDIO EVB · {cellName}
               </text>
               <text x={BX + 58} y={BY + 48} fill="rgba(203,213,225,0.75)" fontSize="9.5">
                 {tech.name} · {pkg.name} ({pkg.jedecCode}) · {mosfetCount} MOS · 4-LAYER FR-4 ENIG
               </text>
               <text x={BX + BW - 58} y={BY + 34} textAnchor="end" fill="rgba(253,224,71,0.9)" fontSize="10" fontWeight="bold">
-                VDD = {vddVoltage.toFixed(1)}V · REV 1.6.5
+                VDD = {vddVoltage.toFixed(1)}V · REV {APP_VERSION}
               </text>
               <text x={BX + 58} y={BY + BH - 18} fill="rgba(226,232,240,0.65)" fontSize="9">
                 75.0 × 54.0 mm · 1.6mm FR-4 · 1oz Cu · CLICK ANY HEADER PIN OR TRACE TO PROBE / TOGGLE INPUTS

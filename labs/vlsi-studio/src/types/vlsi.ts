@@ -1,6 +1,6 @@
 export type Language = 'en' | 'tr';
 
-export type LayerId =
+export type PrimaryLayerId =
   | 'nwell'
   | 'ndiff'
   | 'pdiff'
@@ -20,6 +20,38 @@ export type LayerId =
   | 'via5'
   | 'metal6';
 
+export type SecondaryLayerId =
+  | 'dnwell'
+  | 'hv_ox'
+  | 'res_high'
+  | 'res_xhigh'
+  | 'mim_cap';
+
+export type TertiaryLayerId = 'passiv' | 'prbndry' | 'ind_mk';
+
+export type BuiltinLayerId = PrimaryLayerId | SecondaryLayerId | TertiaryLayerId;
+
+/** Open-ended LayerId supporting all built-in 3-tier foundry layers plus arbitrary custom PDK/KLayout (.lyp) layers */
+export type LayerId = BuiltinLayerId | (string & {});
+
+export type TechLayerTier = 'primary' | 'secondary' | 'tertiary' | 'custom';
+
+export type TechLayerRole =
+  | 'well'
+  | 'diff'
+  | 'tap'
+  | 'poly'
+  | 'contact'
+  | 'metal'
+  | 'via'
+  | 'implant'
+  | 'res_marker'
+  | 'cap_dielectric'
+  | 'passivation'
+  | 'boundary'
+  | 'auxiliary'
+  | 'custom';
+
 export interface Rect {
   x1: number;
   y1: number;
@@ -29,7 +61,7 @@ export interface Rect {
 
 export interface LayoutPassiveMeta {
   kind: 'res' | 'cap';
-  topology: 'poly_res' | 'mim' | 'mom';
+  topology: 'poly_res' | 'diff_res' | 'nwell_res' | 'mim' | 'mom';
   /** Nominal SPICE engineering value string (e.g. "2k", "200f", "15.4f") */
   valueText: string;
   /** Nominal SI numeric value (Ohms for resistor, Farads for capacitor) */
@@ -194,8 +226,41 @@ export interface TechLayerDef {
   minSpacingLambda: number;
   shortcut: string;
   zOrder: number;
+  /** Foundry layer hierarchy tier: Core CMOS (primary), Device/Implant Masks (secondary), Sign-off/Packaging (tertiary), or user/PDK-added (custom) */
+  tier?: TechLayerTier;
+  /** Semantic physical role used by extractor, 3D stack, and GDSII mapping */
+  role?: TechLayerRole;
+  /** Authentic foundry PDK layer name (e.g. "rpm.drawing", "capm.drawing", "SalBlock", "DUALGATE") */
+  pdkLayerName?: string;
+  /** Authentic GDSII stream layer number (e.g. 86 for Sky130 rpm, 89 for capm) */
+  gdsLayer?: number;
+  /** Authentic GDSII stream datatype number (e.g. 20 for drawing, 44 for capm/via) */
+  gdsDatatype?: number;
+  /** Foundry layer purpose (e.g. "drawing", "pin", "label", "fill", "blockage", "boundary") */
+  purpose?: string;
+  /** True for non-drawing auxiliary foundry layers (.pin, .label, .text, .fill, .opc, .obs, .nofill) preserved for GDSII & search without cluttering the core palette */
+  isAuxiliary?: boolean;
   enDescription: string;
   description: string;
+}
+
+export interface TechImportResult {
+  tech: TechFile;
+  format:
+    | 'klayout-lyp'
+    | 'klayout-lyt'
+    | 'tech-lef'
+    | 'stream-layermap'
+    | 'sexp-tf'
+    | 'magic-tech'
+    | 'spice-model'
+    | 'json';
+  matchedCoreCount: number;
+  addedDrawingCount: number;
+  addedAuxiliaryCount: number;
+  updatedRulesCount: number;
+  summaryEn: string;
+  summaryTr: string;
 }
 
 export interface DrcRuleSet {
@@ -353,7 +418,7 @@ export interface PassiveTerminalAnchor {
 export interface ExtractedPassive {
   id: string;
   kind: 'res' | 'cap';
-  topology: 'poly_res' | 'mim' | 'mom';
+  topology: 'poly_res' | 'diff_res' | 'nwell_res' | 'mim' | 'mom';
   netA: string;
   netB: string;
   /** Physical layout coordinates & layer of Terminal A (for accurate LVS & Ratsnest flylines) */
