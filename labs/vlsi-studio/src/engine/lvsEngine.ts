@@ -1719,6 +1719,10 @@ export function generateSdlLayoutFromNetlist(
     return { boxes: [], labels: [], placedCount: 0, passiveCount: 0, routedNets: 0 };
   }
 
+  // Respect PDK upper-metal minimum widths (e.g. 5λ/6λ M3 or M4 decks); preserves exact 4λ width when minWidth <= 4λ.
+  const m3HalfW = Math.max(2, Math.ceil((tech.layers.metal3?.minWidthLambda ?? 4) / 2));
+  const m4HalfW = Math.max(2, Math.ceil((tech.layers.metal4?.minWidthLambda ?? 4) / 2));
+
   const pmosList = refDevices.filter((d) => d.type === 'pmos');
   const nmosList = refDevices.filter((d) => d.type === 'nmos');
 
@@ -1965,7 +1969,8 @@ export function generateSdlLayoutFromNetlist(
           if (tA && tA.netName && tA.netName !== 'NC') {
             const rx = placedMinX - 6;
             const ry = tA.y;
-            addPasBox(botLyr, rx - 2, ry - 2, placedMinX + 2, ry + 2);
+            const botHalfW = botLyr === 'metal3' ? m3HalfW : 2;
+            addPasBox(botLyr, rx - botHalfW, ry - botHalfW, placedMinX + 2, ry + botHalfW);
             if (botLyr === 'metal3') {
               addPasBox('via2', rx - 1, ry - 1, rx + 1, ry + 1);
               addPasBox('metal2', rx - 2, ry - 2, rx + 2, ry + 2);
@@ -1978,10 +1983,11 @@ export function generateSdlLayoutFromNetlist(
           if (tB && tB.netName && tB.netName !== 'NC') {
             const rx = placedMaxX + 6;
             const ry = tB.y;
-            addPasBox(topLyr, placedMaxX - 2, ry - 2, rx + 2, ry + 2);
+            const topHalfW = topLyr === 'metal4' ? m4HalfW : m3HalfW;
+            addPasBox(topLyr, placedMaxX - 2, ry - topHalfW, rx + topHalfW, ry + topHalfW);
             if (topLyr === 'metal4') {
               addPasBox('via3', rx - 1, ry - 1, rx + 1, ry + 1);
-              addPasBox('metal3', rx - 2, ry - 2, rx + 2, ry + 2);
+              addPasBox('metal3', rx - m3HalfW, ry - m3HalfW, rx + m3HalfW, ry + m3HalfW);
             }
             addPasBox('via2', rx - 1, ry - 1, rx + 1, ry + 1);
             addPasBox('metal2', rx - 2, ry - 2, rx + 2, ry + 2);
@@ -2221,8 +2227,8 @@ export function generateSdlLayoutFromNetlist(
         via1Cuts.push({ cx, cy, net });
       }
       if (toM3) {
-        addRouteBox('metal3', cx - 2, cy - 2, cx + 2, cy + 2);
-        m3Trunks.push({ x1: cx - 2, x2: cx + 2, y1: cy - 2, y2: cy + 2, net });
+        addRouteBox('metal3', cx - m3HalfW, cy - m3HalfW, cx + m3HalfW, cy + m3HalfW);
+        m3Trunks.push({ x1: cx - m3HalfW, x2: cx + m3HalfW, y1: cy - m3HalfW, y2: cy + m3HalfW, net });
         if (!hasNearbySameNetVia(via2Cuts, cx, cy, net)) {
           addRouteBox('via2', cx - 1, cy - 1, cx + 1, cy + 1);
           via2Cuts.push({ cx, cy, net });
@@ -2262,11 +2268,34 @@ export function generateSdlLayoutFromNetlist(
       }
 
       // Collision-free Metal 3 overpass jumping cleanly over M1 & M2!
-      const candidateOffsets = [0, 8, -8, 16, -16, 24, -24, 32, -32, 40, -40];
+      const m3Ry1 = yLo - m3HalfW;
+      const m3Ry2 = yHi + m3HalfW;
+      const m3PitchStep = Math.max(8, m3HalfW * 2 + m3MinSp + 1);
+      const candidateOffsets = [
+        0,
+        m3PitchStep,
+        -m3PitchStep,
+        m3PitchStep * 2,
+        -m3PitchStep * 2,
+        m3PitchStep * 3,
+        -m3PitchStep * 3,
+        m3PitchStep * 4,
+        -m3PitchStep * 4,
+        m3PitchStep * 5,
+        -m3PitchStep * 5,
+      ];
       let rx = pin.x;
       for (const off of candidateOffsets) {
         const cx = pin.x + off;
-        const m3Ok = !hasDrcConflict(m3Trunks, cx - 2, ry1, cx + 2, ry2, pin.netName, m3MinSp);
+        const m3Ok = !hasDrcConflict(
+          m3Trunks,
+          cx - m3HalfW,
+          m3Ry1,
+          cx + m3HalfW,
+          m3Ry2,
+          pin.netName,
+          m3MinSp
+        );
         const m2StartOk = !hasDrcConflict(m2Boxes, cx - 2, pin.y - 2, cx + 2, pin.y + 2, pin.netName, m2MinSp);
         const m2EndOk = !hasDrcConflict(m2Boxes, cx - 2, targetY - 2, cx + 2, targetY + 2, pin.netName, m2MinSp);
         const v1StartOk =
@@ -2304,8 +2333,8 @@ export function generateSdlLayoutFromNetlist(
         m1Trunks.push({ x1: jx1, x2: jx2, y1: pin.y - 2, y2: pin.y + 2, net: pin.netName });
       }
       addTrackedViaStack(rx, pin.y, pin.netName, true);
-      addRouteBox('metal3', rx - 2, ry1, rx + 2, ry2);
-      m3Trunks.push({ x1: rx - 2, x2: rx + 2, y1: ry1, y2: ry2, net: pin.netName });
+      addRouteBox('metal3', rx - m3HalfW, m3Ry1, rx + m3HalfW, m3Ry2);
+      m3Trunks.push({ x1: rx - m3HalfW, x2: rx + m3HalfW, y1: m3Ry1, y2: m3Ry2, net: pin.netName });
       if (targetLayer === 'metal2') {
         addRouteBox('metal2', rx - 2, targetY - 2, rx + 2, targetY + 2);
         m2Boxes.push({ x1: rx - 2, x2: rx + 2, y1: targetY - 2, y2: targetY + 2, net: pin.netName });

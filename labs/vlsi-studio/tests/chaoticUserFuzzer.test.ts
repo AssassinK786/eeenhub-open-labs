@@ -66,7 +66,18 @@ import {
   SchematicComp,
   SchematicWire,
 } from '../src/engine/schematicAutoLayout';
-import { analyzeSchematic } from '../src/components/SchematicEditorModal';
+import {
+  analyzeSchematic,
+  SCHEMATIC_TEMPLATES,
+  slideSchematicWireSegment,
+  stretchSchematicWiresForDrag,
+} from '../src/components/SchematicEditorModal';
+import { simulateCmosDc } from '../src/engine/quickSim';
+import {
+  createArcadeFxState,
+  DEFAULT_ARCADE_FX_SETTINGS,
+  syncArcadeEvents,
+} from '../src/engine/arcadeFx';
 import {
   CellDefinition,
   CellInstance,
@@ -1126,6 +1137,343 @@ console.log('\n[Suite D] D4 World-Space SREF Rotate/Flip & Ghost-vs-Stamp Alignm
       Math.sign(avgContactXAfter - cxBefore) === -Math.sign(avgContactXBefore - cxBefore),
     `cx=${cxBefore}, before=${avgContactXBefore}, after=${avgContactXAfter}`
   );
+}
+
+// ============================================================================
+// SUITE E: v1.7.0 CHAOTIC STRESS FUZZER
+//   E1. Stochastic chained Schematic Wire Sliding & Component Dragging (560 steps)
+//   E2. Arcade Lab FX Closed-Gate Barrier & Drop-Only Birth Invariants (incl. 338-MOS ALU)
+//   E3. Special Foundry Mask Inter-Layer DRC Fuzz (Triple-Well DNW, HV-Ox, SalBlock, MIM, Passiv)
+//   E4. Dynamic Metal 3 / Metal 4 SDL Width Stress Across All LVS Templates
+// ============================================================================
+console.log('\n=== SUITE E: v1.7.0 SCHEMATIC WIRE, ARCADE CRITTERS, SPECIAL DRC & SDL M3/M4 FUZZ ===');
+
+// E1: Stochastic chained Schematic Wire Sliding + Component Dragging (7 templates x 40 chained steps)
+{
+  const countNonPinStubs = (comps: SchematicComp[], wires: SchematicWire[]): number => {
+    const pinSet = new Set<string>();
+    const spPts: Array<{ x: number; y: number }> = [];
+    const seen = new Set<string>();
+    const addSp = (x: number, y: number) => {
+      const k = `${x},${y}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        spPts.push({ x, y });
+      }
+    };
+    for (const c of comps) {
+      for (const p of getWorldPins(c)) {
+        pinSet.add(`${p.x},${p.y}`);
+        addSp(p.x, p.y);
+      }
+    }
+    for (const w of wires) for (const p of w.points) addSp(p.x, p.y);
+    const edges = new Set<string>();
+    const deg = new Map<string, number>();
+    const addE = (x1: number, y1: number, x2: number, y2: number) => {
+      if (x1 === x2 && y1 === y2) return;
+      const k1 = `${x1},${y1}`;
+      const k2 = `${x2},${y2}`;
+      const ek = k1 < k2 ? `${k1}|${k2}` : `${k2}|${k1}`;
+      if (edges.has(ek)) return;
+      edges.add(ek);
+      deg.set(k1, (deg.get(k1) ?? 0) + 1);
+      deg.set(k2, (deg.get(k2) ?? 0) + 1);
+    };
+    for (const w of wires) {
+      for (let i = 0; i < w.points.length - 1; i++) {
+        const a = w.points[i];
+        const b = w.points[i + 1];
+        if (a.x === b.x) {
+          const y0 = Math.min(a.y, b.y);
+          const y1 = Math.max(a.y, b.y);
+          const ys = Array.from(
+            new Set([y0, y1, ...spPts.filter((p) => p.x === a.x && p.y > y0 && p.y < y1).map((p) => p.y)])
+          ).sort((u, v) => u - v);
+          for (let j = 0; j < ys.length - 1; j++) addE(a.x, ys[j], a.x, ys[j + 1]);
+        } else if (a.y === b.y) {
+          const x0 = Math.min(a.x, b.x);
+          const x1 = Math.max(a.x, b.x);
+          const xs = Array.from(
+            new Set([x0, x1, ...spPts.filter((p) => p.y === a.y && p.x > x0 && p.x < x1).map((p) => p.x)])
+          ).sort((u, v) => u - v);
+          for (let j = 0; j < xs.length - 1; j++) addE(xs[j], a.y, xs[j + 1], a.y);
+        }
+      }
+    }
+    let cnt = 0;
+    for (const [k, d] of deg.entries()) if (d === 1 && !pinSet.has(k)) cnt++;
+    return cnt;
+  };
+
+  let seedE = 2026170;
+  const rndE = () => {
+    seedE = (seedE * 1664525 + 1013904223) >>> 0;
+    return seedE / 4294967296;
+  };
+  const deltas = [-60, -40, -20, 20, 40, 60];
+
+  for (const tpl of SCHEMATIC_TEMPLATES) {
+    const baseAn = analyzeSchematic(tpl.comps, tpl.wires, tpl.cellName, sky130);
+    let curComps: SchematicComp[] = JSON.parse(JSON.stringify(tpl.comps));
+    let curWires: SchematicWire[] = JSON.parse(JSON.stringify(tpl.wires));
+
+    for (let step = 0; step < 40; step++) {
+      const doSlide = rndE() < 0.7;
+      if (doSlide && curWires.length > 0) {
+        const segCandidates: Array<{ id: string; sIdx: number; isV: boolean }> = [];
+        for (const w of curWires) {
+          for (let i = 0; i < w.points.length - 1; i++) {
+            const a = w.points[i];
+            const b = w.points[i + 1];
+            if (a.x === b.x && a.y !== b.y) segCandidates.push({ id: w.id, sIdx: i, isV: true });
+            else if (a.y === b.y && a.x !== b.x) segCandidates.push({ id: w.id, sIdx: i, isV: false });
+          }
+        }
+        if (segCandidates.length > 0) {
+          const pick = segCandidates[Math.floor(rndE() * segCandidates.length)];
+          const d = deltas[Math.floor(rndE() * deltas.length)];
+          curWires = slideSchematicWireSegment(
+            curComps,
+            curWires,
+            pick.id,
+            pick.sIdx,
+            pick.isV ? d : 0,
+            pick.isV ? 0 : d
+          );
+        }
+      } else if (curComps.length > 0) {
+        const pickC = curComps[Math.floor(rndE() * curComps.length)];
+        const dx = deltas[Math.floor(rndE() * deltas.length)];
+        const dy = deltas[Math.floor(rndE() * deltas.length)];
+        curWires = stretchSchematicWiresForDrag(curComps, curWires, new Set([pickC.id]), dx, dy);
+        curComps = curComps.map((c) => (c.id === pickC.id ? { ...c, x: c.x + dx, y: c.y + dy } : c));
+      }
+
+      const stubs = countNonPinStubs(curComps, curWires);
+      const an = analyzeSchematic(curComps, curWires, tpl.cellName, sky130);
+      const allFinite = curWires.every((w) =>
+        w.points.every((p) => Number.isFinite(p.x) && Number.isFinite(p.y))
+      );
+      assert(
+        `E1_SchFuzz_${tpl.cellName}_s${step}`,
+        stubs === 0 && allFinite && an.mosCount === baseAn.mosCount,
+        `stubs=${stubs}, finite=${allFinite}, mos=${an.mosCount}/${baseAn.mosCount}`
+      );
+    }
+  }
+}
+
+// E2: Arcade Lab FX Strict Closed-Gate Critter Barrier & Drop-Only Local Birth Fuzz
+{
+  const segIntersectsRect = (
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    r: { x1: number; y1: number; x2: number; y2: number },
+    eps = 0.04
+  ): boolean => {
+    const rx1 = Math.min(r.x1, r.x2) + eps;
+    const ry1 = Math.min(r.y1, r.y2) + eps;
+    const rx2 = Math.max(r.x1, r.x2) - eps;
+    const ry2 = Math.max(r.y1, r.y2) - eps;
+    if (rx2 <= rx1 || ry2 <= ry1) return false;
+    let t0 = 0;
+    let t1 = 1;
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const p = [-dx, dx, -dy, dy];
+    const q = [x1 - rx1, rx2 - x1, y1 - ry1, ry2 - y1];
+    for (let i = 0; i < 4; i++) {
+      if (Math.abs(p[i]) < 1e-9) {
+        if (q[i] < 0) return false;
+      } else {
+        const t = q[i] / p[i];
+        if (p[i] < 0) {
+          if (t > t1) return false;
+          if (t > t0) t0 = t;
+        } else {
+          if (t < t0) return false;
+          if (t < t1) t1 = t;
+        }
+      }
+    }
+    return t0 <= t1;
+  };
+
+  const arcadeSettings = { ...DEFAULT_ARCADE_FX_SETTINGS, enabled: true, soundFx: false };
+
+  for (const ex of EXAMPLE_CELLS) {
+    const flat = ex.instances?.length
+      ? flattenHierarchy(ex.boxes, ex.labels, ex.instances, ex.cellLibrary ?? {})
+      : { boxes: ex.boxes, labels: ex.labels };
+    const ext = extractLayout(flat.boxes, flat.labels, sky130, 'en');
+    const combos: Array<Record<string, boolean>> = [
+      { IN: false, A: false, B: false, S0: false, S1: false },
+      { IN: true, A: true, B: false, S0: true, S1: false },
+      { IN: false, A: false, B: true, S0: false, S1: true },
+      { IN: true, A: true, B: true, S0: true, S1: true },
+    ];
+    for (let ci = 0; ci < combos.length; ci++) {
+      const sim = simulateCmosDc(ext.mosfets, ext.nets, combos[ci], 1.8);
+      const st = createArcadeFxState();
+      syncArcadeEvents(st, arcadeSettings, flat.boxes, ext.mosfets, ext.nets, sim, ext.drcViolations, 'pass', 1.8, false);
+      const offMos = ext.mosfets.filter((m) => sim.mosfetStates[m.id] === 'OFF');
+      let offCrossings = 0;
+      for (const route of st.cachedRoutes) {
+        for (let i = 0; i < route.path.length - 1; i++) {
+          const p0 = route.path[i];
+          const p1 = route.path[i + 1];
+          for (const om of offMos) {
+            if (segIntersectsRect(p0.x, p0.y, p1.x, p1.y, om.channelBbox)) {
+              offCrossings++;
+            }
+          }
+        }
+      }
+      assert(
+        `E2_ArcadeClosedGate_${ex.id}_c${ci}`,
+        offCrossings === 0,
+        `offCrossings=${offCrossings}, routes=${st.cachedRoutes.length}`
+      );
+    }
+  }
+
+  // Drop-only MOSFET birth under 30 random poly-over-diff drag/drop cycles
+  const invEx = EXAMPLE_CELLS[0];
+  const stDrop = createArcadeFxState();
+  const baseBoxes: LayoutBox[] = [
+    ...invEx.boxes,
+    { id: 'fz_nd', layer: 'ndiff', x1: 60, y1: 10, x2: 72, y2: 18 },
+    { id: 'fz_poly', layer: 'poly', x1: 50, y1: 8, x2: 52, y2: 20 },
+  ];
+  const baseExt = extractLayout(baseBoxes, invEx.labels, sky130, 'en');
+  syncArcadeEvents(stDrop, arcadeSettings, baseBoxes, baseExt.mosfets, baseExt.nets, null, baseExt.drcViolations, 'pass', 1.8, false);
+
+  for (let k = 0; k < 30; k++) {
+    const xDrop = 62 + (k % 4) * 2;
+    const dragged = baseBoxes.map((b) =>
+      b.id === 'fz_poly' ? { ...b, x1: xDrop, x2: xDrop + 2 } : b
+    );
+    const extMid = extractLayout(dragged, invEx.labels, sky130, 'en');
+    stDrop.callouts = [];
+    // Mid-drag MUST emit 0 birth callouts
+    syncArcadeEvents(stDrop, arcadeSettings, dragged, extMid.mosfets, extMid.nets, null, extMid.drcViolations, 'pass', 1.8, true);
+    assert(`E2_MidDragSilent_${k}`, stDrop.callouts.length === 0, `midCallouts=${stDrop.callouts.length}`);
+    // Drop MUST emit exactly 1 local +NMOS callout right at (xDrop+1, 18.45)
+    syncArcadeEvents(stDrop, arcadeSettings, dragged, extMid.mosfets, extMid.nets, null, extMid.drcViolations, 'pass', 1.8, false);
+    const localOk =
+      stDrop.callouts.length === 1 &&
+      !stDrop.callouts[0].screenSpace &&
+      Math.abs(stDrop.callouts[0].x - (xDrop + 1)) <= 0.1 &&
+      Math.abs(stDrop.callouts[0].y - 18.45) <= 0.1;
+    assert(
+      `E2_DropLocalNMOS_${k}`,
+      localOk,
+      `callouts=${JSON.stringify(stDrop.callouts)}`
+    );
+    // Reset poly back off diff cleanly
+    stDrop.callouts = [];
+    syncArcadeEvents(stDrop, arcadeSettings, baseBoxes, baseExt.mosfets, baseExt.nets, null, baseExt.drcViolations, 'pass', 1.8, false);
+  }
+}
+
+// E3: Special Foundry Mask Inter-Layer DRC Fuzz (100 randomized geometries across DNW/HV/SalBlock/MIM/Passiv)
+{
+  let seedM = 900170;
+  const rndM = () => {
+    seedM = (seedM * 1664525 + 1013904223) >>> 0;
+    return seedM / 4294967296;
+  };
+  for (let i = 0; i < 50; i++) {
+    const ox = Math.floor(rndM() * 20) * 2;
+    const oy = Math.floor(rndM() * 20) * 2;
+    // Valid Triple-Well + HV-Ox + MIM + Passivation pad
+    const validBoxes: LayoutBox[] = [
+      { id: 'dnw', layer: 'dnwell', x1: ox + 4, y1: oy + 4, x2: ox + 32, y2: oy + 32 },
+      { id: 'nwl', layer: 'nwell', x1: ox, y1: oy, x2: ox + 10, y2: oy + 36 },
+      { id: 'nwr', layer: 'nwell', x1: ox + 26, y1: oy, x2: ox + 36, y2: oy + 36 },
+      { id: 'nd', layer: 'ndiff', x1: ox + 13, y1: oy + 14, x2: ox + 23, y2: oy + 20 },
+      { id: 'po', layer: 'poly', x1: ox + 17, y1: oy + 12, x2: ox + 19, y2: oy + 22 },
+      { id: 'hv', layer: 'hv_ox', x1: ox + 12, y1: oy + 11, x2: ox + 24, y2: oy + 23 },
+      { id: 'm3', layer: 'metal3', x1: ox + 44, y1: oy, x2: ox + 58, y2: oy + 14 },
+      { id: 'm4', layer: 'metal4', x1: ox + 44, y1: oy, x2: ox + 58, y2: oy + 14 },
+      { id: 'mc', layer: 'mim_cap', x1: ox + 46, y1: oy + 2, x2: ox + 56, y2: oy + 12 },
+      { id: 'm5', layer: 'metal5', x1: ox + 66, y1: oy, x2: ox + 82, y2: oy + 16 },
+      { id: 'pv', layer: 'passiv', x1: ox + 68, y1: oy + 2, x2: ox + 80, y2: oy + 14 },
+    ];
+    const extValid = extractLayout(validBoxes, [], sky130, 'en');
+    const specialErrs = extValid.drcViolations.filter(
+      (v) =>
+        v.ruleCode.startsWith('DNW.') ||
+        v.ruleCode.startsWith('HVOX.') ||
+        v.ruleCode.startsWith('SALBLOCK.') ||
+        v.ruleCode.startsWith('MIM.') ||
+        v.ruleCode.startsWith('PASSIV.')
+    );
+    assert(
+      `E3_ValidSpecialMasks_${i}`,
+      specialErrs.length === 0,
+      `unexpected: ${specialErrs.map((v) => v.ruleCode).join(',')}`
+    );
+
+    // Invalid Special Masks (floating DNW + split HV + contact in SalBlock + floating MIM + bare Passiv)
+    const invalidBoxes: LayoutBox[] = [
+      { id: 'dnw', layer: 'dnwell', x1: ox, y1: oy, x2: ox + 20, y2: oy + 20 },
+      { id: 'nd', layer: 'ndiff', x1: ox + 1, y1: oy + 6, x2: ox + 13, y2: oy + 12 },
+      { id: 'po', layer: 'poly', x1: ox + 6, y1: oy + 4, x2: ox + 8, y2: oy + 14 },
+      { id: 'hv', layer: 'hv_ox', x1: ox + 7, y1: oy + 4, x2: ox + 15, y2: oy + 14 },
+      { id: 'poR', layer: 'poly', x1: ox + 26, y1: oy, x2: ox + 38, y2: oy + 4 },
+      { id: 'sb', layer: 'res_high', x1: ox + 29, y1: oy, x2: ox + 35, y2: oy + 4 },
+      { id: 'co', layer: 'contact', x1: ox + 31, y1: oy + 1, x2: ox + 33, y2: oy + 3 },
+      { id: 'm1', layer: 'metal1', x1: ox + 30, y1: oy, x2: ox + 34, y2: oy + 4 },
+      { id: 'mc', layer: 'mim_cap', x1: ox + 44, y1: oy, x2: ox + 52, y2: oy + 8 },
+      { id: 'pv', layer: 'passiv', x1: ox + 60, y1: oy, x2: ox + 72, y2: oy + 12 },
+    ];
+    const codes = new Set(extractLayout(invalidBoxes, [], sky130, 'en').drcViolations.map((v) => v.ruleCode));
+    assert(
+      `E3_InvalidSpecialMasks_${i}`,
+      codes.has('DNW.NO_NWELL_RING') &&
+        codes.has('DNW.ENCLOSURE_NDIFF') &&
+        codes.has('HVOX.ENC_GATE') &&
+        codes.has('SALBLOCK.CONTACT') &&
+        codes.has('MIM.PLATES_MISSING') &&
+        codes.has('PASSIV.METAL_ENCLOSURE'),
+      `codes=${Array.from(codes).join(',')}`
+    );
+  }
+}
+
+// E4: SDL Dynamic Metal 3 / Metal 4 Width Torture across all LVS_TEMPLATES
+{
+  for (const m3W of [4, 5, 6]) {
+    for (const m4W of [4, 6]) {
+      const customTech: TechFile = {
+        ...sky130,
+        layers: {
+          ...sky130.layers,
+          metal3: { ...sky130.layers.metal3, minWidthLambda: m3W, minSpacingLambda: Math.max(4, m3W - 1) },
+          metal4: { ...sky130.layers.metal4, minWidthLambda: m4W, minSpacingLambda: Math.max(4, m4W - 1) },
+        },
+      };
+      for (const tpl of LVS_TEMPLATES) {
+        const refM = parseSpiceReferenceNetlist(tpl.netlist, customTech);
+        const refP = parseSpiceReferencePassives(tpl.netlist);
+        const sdl = generateSdlLayoutFromNetlist(refM, customTech, true, refP);
+        const ext = extractLayout(sdl.boxes, sdl.labels, customTech, 'en');
+        const lvs = runLvsVerification(refM, ext, 'en', 12, refP, sdl.boxes, sdl.labels);
+        const m34Drc = ext.drcViolations.filter(
+          (v) => v.ruleCode.includes('metal3') || v.ruleCode.includes('metal4')
+        );
+        assert(
+          `E4_SDL_${tpl.id}_M3=${m3W}_M4=${m4W}`,
+          m34Drc.length === 0 && ext.drcViolations.length === 0 && lvs.status === 'pass',
+          `drc=${ext.drcViolations.map((v) => v.ruleCode).join(',')}, lvs=${lvs.status}`
+        );
+      }
+    }
+  }
 }
 
 console.log(`\n========================================`);

@@ -228,6 +228,50 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
   const [selectedNetName, setSelectedNetName] = useState<string | null>(null);
   const [visibleLayers, setVisibleLayers] =
     useState<Record<LayerId, boolean>>(initialVisibleLayers);
+  const [soloLayer3D, setSoloLayer3D] = useState<LayerId | null>(null);
+  const preSolo3DRef = useRef<Record<LayerId, boolean> | null>(null);
+
+  const layerIds3D = useMemo(() => {
+    const used = new Set<LayerId>();
+    for (const b of boxes) used.add(b.layer);
+    const active = getActiveLayersForTech(tech);
+    return Array.from(new Set([...active, ...Array.from(used)])).filter((id) => Boolean(tech.layers[id]));
+  }, [tech, boxes]);
+
+  const handleSoloLayer3D = useCallback(
+    (lid: LayerId) => {
+      if (soloLayer3D === lid) {
+        const restored = preSolo3DRef.current;
+        const next = {} as Record<LayerId, boolean>;
+        for (const id of layerIds3D) next[id] = restored ? restored[id] !== false : true;
+        setVisibleLayers((prev) => ({ ...prev, ...next }));
+        setSoloLayer3D(null);
+        preSolo3DRef.current = null;
+        return;
+      }
+      if (!soloLayer3D) {
+        preSolo3DRef.current = { ...visibleLayers };
+      }
+      const next = {} as Record<LayerId, boolean>;
+      for (const id of layerIds3D) next[id] = id === lid;
+      setVisibleLayers((prev) => ({ ...prev, ...next }));
+      setSoloLayer3D(lid);
+    },
+    [soloLayer3D, visibleLayers, layerIds3D]
+  );
+
+  const handleShowAllLayers3D = useCallback(() => {
+    const next = {} as Record<LayerId, boolean>;
+    for (const id of layerIds3D) next[id] = true;
+    setVisibleLayers((prev) => ({ ...prev, ...next }));
+    setSoloLayer3D(null);
+    preSolo3DRef.current = null;
+  }, [layerIds3D]);
+
+  const hasHidden3DLayers = useMemo(
+    () => Boolean(soloLayer3D) || layerIds3D.some((id) => visibleLayers[id] === false),
+    [soloLayer3D, layerIds3D, visibleLayers]
+  );
 
   // Cross-section slicer (15..100% along X and Y)
   const [sliceXPercent, setSliceXPercent] = useState<number>(100);
@@ -914,12 +958,19 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
         const mask = cellMask[rowOff + iy];
         const has = (lid: LayerId): boolean => (mask & (layerBitMap[lid] ?? 0)) !== 0;
 
+        const hasDnwell = has('dnwell');
         const hasNwell = has('nwell');
         const hasNdiff = has('ndiff');
         const hasPdiff = has('pdiff');
         const hasNtap = has('ntap');
         const hasPtap = has('ptap');
         const hasPoly = has('poly');
+        const hasHvOx = has('hv_ox');
+        const hasResHigh = has('res_high');
+        const hasResXHigh = has('res_xhigh');
+        const hasMimCap = has('mim_cap');
+        const hasPassiv = has('passiv');
+        const hasIndMk = has('ind_mk');
 
         const isNmosChannel = hasNdiff && hasPoly && !hasNwell;
         const isPmosChannel = hasPdiff && hasPoly && hasNwell;
@@ -928,10 +979,11 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
         const hasBuriedInSub =
           !hasNwell && (hasNdiff || hasPtap || hasPdiff || hasNtap);
 
-        // 0. P-Substrate Base Wafer (z: -3.0 .. 0.0, carved around N-Well and buried diffusions!)
+        // 0. P-Substrate Base Wafer (z: -3.0 .. 0.0, carved around Deep N-Well, N-Well, and buried diffusions!)
         if (showSubstrate) {
           let subTop = 0.0;
-          if (hasNwell) subTop = -1.75;
+          if (hasDnwell) subTop = -2.55;
+          else if (hasNwell) subTop = -1.75;
           else if (isNmosChannel) subTop = -0.38;
           else if (hasBuriedInSub) subTop = -0.88;
 
@@ -951,6 +1003,49 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
             alpha: 0.68,
             netName: '0',
           });
+        }
+
+        // 0b. Deep N-Well (DNW) Buried Isolation Plate (z: -2.55 .. -1.75) + Isolated P-Well pocket above it!
+        if (hasDnwell) {
+          const dnwDef = tech.layers.dnwell;
+          const [dz1, dz2] = zRange(-2.55, -1.75, 0.2);
+          gridMap.set(keyOf('dnwell', ix, iy), {
+            ix,
+            iy,
+            x1,
+            x2,
+            y1,
+            y2,
+            z1: dz1,
+            z2: dz2,
+            layer: 'dnwell',
+            color: dnwDef?.color ?? '#06b6d4',
+            borderColor: dnwDef?.borderColor ?? '#22d3ee',
+            alpha: Math.max(0.42, nwellOpacity + 0.14),
+            netName: findNetAt('dnwell', cx, cy),
+          });
+          // Triple-Well Isolated P-Well pocket sitting between DNW floor (-1.75) and silicon surface (0.0)
+          if (showSubstrate && !hasNwell) {
+            let ipwTop = 0.0;
+            if (isNmosChannel) ipwTop = -0.38;
+            else if (hasBuriedInSub) ipwTop = -0.88;
+            const [pz1, pz2] = zRange(-1.75, ipwTop, 0.45);
+            gridMap.set(keyOf('ipwell', ix, iy), {
+              ix,
+              iy,
+              x1,
+              x2,
+              y1,
+              y2,
+              z1: pz1,
+              z2: pz2,
+              layer: 'substrate',
+              color: '#475569',
+              borderColor: '#64748b',
+              alpha: 0.56,
+              netName: null,
+            });
+          }
         }
 
         // 1. N-Well Tub implanted in top of wafer (z: -1.75 .. 0.0, carved around buried P+/N+ Tap & PMOS Channel!)
@@ -977,12 +1072,12 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
           });
         }
 
-        // 2. Active Buried Diffusions & Self-Aligned MOSFET Inversion Channel + Gate Oxide (tox)
+        // 2. Active Buried Diffusions & Self-Aligned MOSFET Inversion Channel + Gate Oxide (LV thin tox vs HV thick tox!)
         if (isNmosChannel || isPmosChannel) {
           const mp = findMosfetAt(cx, cy);
           const isChanOn = mp ? mp.isOn : true;
 
-          // 2a. Inversion Channel (channel_n in P-Sub or channel_p buried in N-Well: z: -0.38 .. 0.02)
+          // 2a. Inversion Channel (channel_n in P-Sub/IPW or channel_p buried in N-Well: z: -0.38 .. 0.02)
           if (showChannels) {
             const chanLayer = isNmosChannel ? 'channel_n' : 'channel_p';
             const [chZ1, chZ2] = zRange(-0.38, 0.02, 1.0);
@@ -1019,8 +1114,8 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
             });
           }
 
-          // 2b. Thin Gate Oxide (SiO2, tox) right above silicon channel (z: 0.02 .. 0.36)
-          const [oxZ1, oxZ2] = zRange(0.02, 0.36, 1.45);
+          // 2b. Gate Oxide (SiO2): physically thicker golden-amber dielectric under Thick Gate Oxide (hv_ox)!
+          const [oxZ1, oxZ2] = zRange(0.02, hasHvOx ? 0.58 : 0.36, 1.45);
           gridMap.set(keyOf('gate_oxide', ix, iy), {
             ix,
             iy,
@@ -1031,8 +1126,8 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
             z1: oxZ1,
             z2: oxZ2,
             layer: 'gate_oxide',
-            color: '#38bdf8',
-            borderColor: '#e0f2fe',
+            color: hasHvOx ? '#f59e0b' : '#38bdf8',
+            borderColor: hasHvOx ? '#fef08a' : '#e0f2fe',
             alpha: 0.96,
             netName: null,
             mosfetId: mp?.mosfet.id,
@@ -1126,10 +1221,31 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
           });
         }
 
-        // 3. Polysilicon Gate / Interconnect (steps up over Gate Oxide tox)
+        // 2c. Thick Gate Oxide (hv_ox) collar outside channel (z: 0.06 .. 0.24)
+        if (hasHvOx && !(isNmosChannel || isPmosChannel)) {
+          const hvDef = tech.layers.hv_ox;
+          const [hz1, hz2] = zRange(0.06, 0.24, 1.45);
+          gridMap.set(keyOf('hv_ox', ix, iy), {
+            ix,
+            iy,
+            x1,
+            x2,
+            y1,
+            y2,
+            z1: hz1,
+            z2: hz2,
+            layer: 'hv_ox',
+            color: hvDef?.color ?? '#f59e0b',
+            borderColor: hvDef?.borderColor ?? '#fbbf24',
+            alpha: 0.42,
+            netName: null,
+          });
+        }
+
+        // 3. Polysilicon Gate / Interconnect (steps cleanly up over LV or thicker HV Gate Oxide!)
         if (hasPoly) {
-          const baseBottom = isNmosChannel || isPmosChannel ? 0.36 : 0.16;
-          const baseTop = isNmosChannel || isPmosChannel ? 1.38 : 1.16;
+          const baseBottom = isNmosChannel || isPmosChannel ? (hasHvOx ? 0.58 : 0.36) : 0.16;
+          const baseTop = isNmosChannel || isPmosChannel ? (hasHvOx ? 1.56 : 1.38) : 1.16;
           const [z1, z2] = zRange(baseBottom, baseTop, 2.0);
           gridMap.set(keyOf('poly', ix, iy), {
             ix,
@@ -1145,6 +1261,29 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
             borderColor: tech.layers.poly.borderColor,
             alpha: 0.95,
             netName: findNetAt('poly', cx, cy),
+          });
+        }
+
+        // 3b. Salicide Block / High-R / XHigh-R Insulating Cap Film on top of Poly/Diffusion Resistor
+        if (hasResHigh || hasResXHigh) {
+          const rLid: LayerId = hasResXHigh ? 'res_xhigh' : 'res_high';
+          const rDef = tech.layers[rLid];
+          const rBot = hasPoly ? 1.18 : 0.08;
+          const [rz1, rz2] = zRange(rBot, rBot + 0.32, 2.2);
+          gridMap.set(keyOf(rLid, ix, iy), {
+            ix,
+            iy,
+            x1,
+            x2,
+            y1,
+            y2,
+            z1: rz1,
+            z2: rz2,
+            layer: rLid,
+            color: rDef?.color ?? '#d946ef',
+            borderColor: rDef?.borderColor ?? '#f0abfc',
+            alpha: 0.68,
+            netName: null,
           });
         }
 
@@ -1210,14 +1349,82 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
             });
           }
         }
+
+        // 5b. High-k MIM Capacitor Dielectric (CAPM) slab between upper metal plates
+        if (hasMimCap) {
+          const mimDef = tech.layers.mim_cap;
+          const useM2M3 = has('metal2') && has('metal3') && !has('metal4');
+          const [mz1, mz2] = useM2M3 ? zRange(5.5, 6.55, 4.45) : zRange(7.55, 8.6, 5.45);
+          gridMap.set(keyOf('mim_cap', ix, iy), {
+            ix,
+            iy,
+            x1,
+            x2,
+            y1,
+            y2,
+            z1: mz1,
+            z2: mz2,
+            layer: 'mim_cap',
+            color: mimDef?.color ?? '#14b8a6',
+            borderColor: mimDef?.borderColor ?? '#5eead4',
+            alpha: 0.78,
+            netName: null,
+          });
+        }
+
+        // 5c. RF Inductor Keep-out & Top Passivation Glass / Pad Window
+        if (hasIndMk) {
+          const indDef = tech.layers.ind_mk;
+          const [iz1, iz2] = zRange(13.88, 14.08, 8.2);
+          gridMap.set(keyOf('ind_mk', ix, iy), {
+            ix,
+            iy,
+            x1,
+            x2,
+            y1,
+            y2,
+            z1: iz1,
+            z2: iz2,
+            layer: 'ind_mk',
+            color: indDef?.color ?? '#22d3ee',
+            borderColor: indDef?.borderColor ?? '#67e8f9',
+            alpha: 0.32,
+            netName: null,
+          });
+        }
+        if (hasPassiv) {
+          const pDef = tech.layers.passiv;
+          const [pz1, pz2] = zRange(14.1, 14.48, 8.6);
+          gridMap.set(keyOf('passiv', ix, iy), {
+            ix,
+            iy,
+            x1,
+            x2,
+            y1,
+            y2,
+            z1: pz1,
+            z2: pz2,
+            layer: 'passiv',
+            color: pDef?.color ?? '#38bdf8',
+            borderColor: pDef?.borderColor ?? '#bae6fd',
+            alpha: 0.38,
+            netName: null,
+          });
+        }
       }
     }
 
     // Mark internal shared faces between contiguous cells of the same layer.
-    // For N-Well and P-Substrate, also cull internal grid seams where they wrap around buried pockets
-    // when explodeGap === 0 so the translucent N-Well looks like a clean continuous glass tub!
-    for (const v of gridMap.values()) {
-      const isTubLayer = v.layer === 'nwell' || v.layer === 'substrate';
+    // For Deep N-Well, N-Well, and P-Substrate, also cull internal grid seams where they wrap around buried pockets
+    // when explodeGap === 0 so the translucent wells look like clean continuous glass tubs!
+    for (const [entryKey, v] of gridMap.entries()) {
+      const lk = entryKey.slice(0, entryKey.indexOf(':'));
+      const isTubLayer =
+        v.layer === 'dnwell' ||
+        v.layer === 'nwell' ||
+        v.layer === 'substrate' ||
+        v.layer === 'hv_ox' ||
+        v.layer === 'passiv';
       const sameZOrTub = (nb: VoxelPrism | undefined) => {
         if (!nb) return false;
         if (Math.abs(nb.z1 - v.z1) < 1e-3 && Math.abs(nb.z2 - v.z2) < 1e-3) {
@@ -1229,16 +1436,16 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
         return false;
       };
 
-      const posX = gridMap.get(keyOf(v.layer, v.ix + 1, v.iy));
+      const posX = gridMap.get(keyOf(lk, v.ix + 1, v.iy));
       if (sameZOrTub(posX)) v.hidePosX = true;
 
-      const negX = gridMap.get(keyOf(v.layer, v.ix - 1, v.iy));
+      const negX = gridMap.get(keyOf(lk, v.ix - 1, v.iy));
       if (sameZOrTub(negX)) v.hideNegX = true;
 
-      const posY = gridMap.get(keyOf(v.layer, v.ix, v.iy + 1));
+      const posY = gridMap.get(keyOf(lk, v.ix, v.iy + 1));
       if (sameZOrTub(posY)) v.hidePosY = true;
 
-      const negY = gridMap.get(keyOf(v.layer, v.ix, v.iy - 1));
+      const negY = gridMap.get(keyOf(lk, v.ix, v.iy - 1));
       if (sameZOrTub(negY)) v.hideNegY = true;
 
       if (sliceXPercent < 100 && Math.abs(v.x2 - cutMaxX) < 1e-3) {
@@ -2364,26 +2571,26 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-3">
-      <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-7xl h-[92vh] flex flex-col shadow-2xl overflow-hidden">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-1.5 sm:p-3">
+      <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-7xl h-[94dvh] sm:h-[92dvh] flex flex-col shadow-2xl overflow-hidden vlsi-safe-bottom">
         {/* Top Header */}
-        <div className="px-4 py-2.5 bg-slate-950 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0 flex-wrap">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-indigo-500 to-sky-500 flex items-center justify-center shadow">
+        <div className="px-3 sm:px-4 py-2 sm:py-2.5 bg-slate-950 border-b border-slate-800 flex items-center justify-between gap-2 sm:gap-3 shrink-0 flex-wrap">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-gradient-to-br from-indigo-500 to-sky-500 flex items-center justify-center shadow shrink-0">
               <Box className="w-4 h-4 text-white" />
             </div>
-            <div>
-              <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                <span>
+            <div className="min-w-0">
+              <h2 className="text-xs sm:text-sm font-bold text-white flex items-center gap-1.5 flex-wrap">
+                <span className="truncate">
                   {lang === 'en'
-                    ? '3D Silicon Stack, Buried N-Well Diffusions, Capacitances & Carrier Flow'
-                    : '3B Silikon Yığını, Gömülü N-Well Difüzyonları, Kapasitanslar ve Akım Akışı'}
+                    ? '3D Silicon Stack & Carrier Flow'
+                    : '3B Silikon Yığını & Akım Akışı'}
                 </span>
-                <span className="text-[10px] px-2 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 font-mono">
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 font-mono">
                   {tech.name}
                 </span>
               </h2>
-              <p className="text-[11px] text-slate-400">
+              <p className="hidden md:block text-[11px] text-slate-400">
                 {lang === 'en'
                   ? 'Inspect P+ Diffusion buried in N-Well (xj), Gate Oxide (tox / Cox), Overlap & Junction Caps (Cgs0, Cgd0, Cj, Cjsw), Inversion Channels & Electron/Hole Flow'
                   : 'N-Well içine gömülü P+ difüzyonu (xj), Gate Oksit (tox / Cox), Örtüşme/Eklem Kapasitanslarını, Kanal oluşumunu ve Elektron/Boşluk (e⁻/h⁺) akışını inceleyin'}
@@ -2541,10 +2748,10 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
           </div>
         </div>
 
-        {/* Main 3D Content + Right Educational Control Sidebar */}
-        <div className="flex-1 flex min-h-0 overflow-hidden">
+        {/* Main 3D Content + Right Educational Control Sidebar (stacked cleanly on mobile!) */}
+        <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-y-auto lg:overflow-hidden">
           {/* 3D Viewport */}
-          <div className="flex-1 relative bg-slate-950 overflow-hidden select-none">
+          <div className="min-h-[300px] h-[52dvh] lg:h-auto lg:flex-1 relative bg-slate-950 overflow-hidden select-none shrink-0">
             <canvas
               ref={canvasRef}
               onMouseDown={handleMouseDown}
@@ -2553,11 +2760,11 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
               onMouseLeave={handleMouseUp}
               onWheel={handleWheel}
               onContextMenu={(e) => e.preventDefault()}
-              className="w-full h-full block cursor-grab active:cursor-grabbing"
+              className="w-full h-full block cursor-grab active:cursor-grabbing touch-none"
             />
 
-            {/* Floating Physics & Buried CMOS Legend */}
-            <div className="absolute top-3 left-3 bg-slate-900/92 border border-slate-700/80 rounded-xl px-3.5 py-2.5 text-xs text-slate-200 shadow-xl backdrop-blur-sm max-w-md pointer-events-none space-y-1.5">
+            {/* Floating Physics & Buried CMOS Legend (desktop only so phone 3D view stays unobstructed) */}
+            <div className="hidden sm:block absolute top-3 left-3 bg-slate-900/92 border border-slate-700/80 rounded-xl px-3.5 py-2.5 text-xs text-slate-200 shadow-xl backdrop-blur-sm max-w-md pointer-events-none space-y-1.5">
               <div className="font-bold text-sky-400 flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>
@@ -2668,7 +2875,7 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
           </div>
 
           {/* Right Control Panel */}
-          <aside className="w-84 bg-slate-900 border-l border-slate-800 p-3.5 flex flex-col gap-3 overflow-y-auto text-xs text-slate-200 shrink-0">
+          <aside className="w-full lg:w-84 bg-slate-900 border-t lg:border-t-0 lg:border-l border-slate-800 p-3 sm:p-3.5 flex flex-col gap-3 lg:overflow-y-auto text-xs text-slate-200 shrink-0">
             {/* 1. Semiconductor Physics, Channels, Carrier Flow & tox Capacitances */}
             <div className="space-y-2 bg-slate-950/75 p-3 rounded-xl border border-sky-500/30">
               <div className="font-bold text-sky-400 uppercase tracking-wider text-[10px] flex items-center gap-1.5">
@@ -3072,42 +3279,104 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
                 </span>
               </label>
 
-              <div className="pt-2 border-t border-slate-800 space-y-1 max-h-44 overflow-y-auto pr-1">
-                {getActiveLayersForTech(tech).map((lid) => {
-                  const l = tech.layers[lid];
-                  const isVis = visibleLayers[lid];
-                  return (
+              <div className="pt-2 border-t border-slate-800 space-y-1.5">
+                <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  <span>{lang === 'en' ? '3D Layers' : '3B Katmanlar'}</span>
+                  {hasHidden3DLayers && (
                     <button
-                      key={lid}
-                      onClick={() =>
-                        setVisibleLayers((prev) => ({
-                          ...prev,
-                          [lid]: !prev[lid],
-                        }))
-                      }
-                      className={`w-full flex items-center justify-between px-2 py-1 rounded text-left transition ${
-                        isVis
-                          ? 'bg-slate-800/80 text-slate-100'
-                          : 'bg-slate-900/40 text-slate-500'
-                      }`}
+                      type="button"
+                      onClick={handleShowAllLayers3D}
+                      className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/50 text-amber-200 normal-case font-bold transition"
                     >
-                      <span className="flex items-center gap-2 truncate">
-                        <span
-                          className="w-3 h-3 rounded-sm shrink-0 border border-white/30"
-                          style={{ backgroundColor: l.color }}
-                        />
-                        <span className="truncate">
-                          {getLayerDisplayName(l, lang)}
-                        </span>
-                      </span>
-                      {isVis ? (
-                        <Eye className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                      ) : (
-                        <EyeOff className="w-3.5 h-3.5 text-slate-600 shrink-0" />
-                      )}
+                      {lang === 'en' ? 'Show All' : 'Tümü'}
                     </button>
-                  );
-                })}
+                  )}
+                </div>
+                <div className="space-y-1 max-h-44 overflow-y-auto pr-1">
+                  {layerIds3D.map((lid) => {
+                    const l = tech.layers[lid];
+                    if (!l) return null;
+                    const isVis = visibleLayers[lid] !== false;
+                    const isSolo = soloLayer3D === lid;
+                    return (
+                      <div
+                        key={lid}
+                        className={`group flex items-center justify-between gap-1 px-2 py-1 rounded transition ${
+                          isVis
+                            ? 'bg-slate-800/80 text-slate-100'
+                            : 'bg-slate-900/40 text-slate-500'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            if (e.altKey) {
+                              handleSoloLayer3D(lid);
+                              return;
+                            }
+                            setSoloLayer3D(null);
+                            preSolo3DRef.current = null;
+                            setVisibleLayers((prev) => ({
+                              ...prev,
+                              [lid]: prev[lid] === false ? true : false,
+                            }));
+                          }}
+                          className="flex-1 flex items-center gap-2 truncate text-left"
+                        >
+                          <span
+                            className="w-3 h-3 rounded-sm shrink-0 border border-white/30"
+                            style={{ backgroundColor: l.color }}
+                          />
+                          <span className="truncate">
+                            {getLayerDisplayName(l, lang)}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSoloLayer3D(lid)}
+                          className={`w-[18px] h-[18px] items-center justify-center rounded text-[10px] font-extrabold font-mono transition shrink-0 ${
+                            isSolo
+                              ? 'inline-flex bg-amber-500 text-slate-950 shadow'
+                              : 'hidden group-hover:inline-flex bg-slate-900 hover:bg-amber-500/30 text-amber-300 border border-slate-700'
+                          }`}
+                          title={
+                            isSolo
+                              ? lang === 'en'
+                                ? 'Exit Solo — restore layers'
+                                : 'Tek katmandan çık'
+                              : lang === 'en'
+                              ? 'Solo: Show ONLY this layer in 3D'
+                              : 'Solo: 3B’de sadece bu katmanı göster'
+                          }
+                        >
+                          S
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            if (e.altKey) {
+                              handleSoloLayer3D(lid);
+                              return;
+                            }
+                            setSoloLayer3D(null);
+                            preSolo3DRef.current = null;
+                            setVisibleLayers((prev) => ({
+                              ...prev,
+                              [lid]: prev[lid] === false ? true : false,
+                            }));
+                          }}
+                          className="p-0.5 shrink-0"
+                        >
+                          {isVis ? (
+                            <Eye className="w-3.5 h-3.5 text-sky-400" />
+                          ) : (
+                            <EyeOff className="w-3.5 h-3.5 text-slate-600" />
+                          )}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             </div>
           </aside>

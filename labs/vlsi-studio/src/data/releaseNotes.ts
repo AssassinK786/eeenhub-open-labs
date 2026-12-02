@@ -28,9 +28,60 @@ export interface ReleaseEntry {
 
 export const RELEASE_NOTES: ReleaseEntry[] = [
   {
-    version: '1.6.7',
+    version: '1.7.0',
     dateEn: 'Latest Release',
     dateTr: 'Son Sürüm',
+    headlineEn:
+      'Unified Lab Modes (Zen · Shannon 1937 · Arcade FX), Mobile-First Overhaul, 3× HiDPI PNG/SVG Exports, 3D Triple-Well Stack & Foundry Special-Mask DRC',
+    headlineTr:
+      'Birleşik Stüdyo Modları (Zen · Shannon 1937 · Arcade FX), Tam Mobil Yenileme, 3× HiDPI PNG/SVG İndirme, 3B Üçlü-Kuyu & Özel Maske DRC',
+    highlights: [
+      {
+        tagEn: 'Lab Modes',
+        tagTr: 'Stüdyo Modları',
+        titleEn: 'Unified Modes Menu — Zen Canvas (Z), Shannon Switch View (1937) & 60 FPS Arcade Lab FX',
+        titleTr: 'Birleşik Modlar Menüsü — Zen Tuvali (Z), Shannon Anahtar Görünümü (1937) & 60 FPS Arcade Lab FX',
+        detailEn:
+          'All interactive studio views now live under one clean Modes menu: distraction-free Silicon Atelier Zen Mode, Shannon Switch View turning every MOSFET into a live mechanical relay switch (Shift+S), and an optional 60 FPS overlay Arcade Lab FX engine with closed-gate-obeying Charge Critters, drop-on-release dust puffs, local channel +PMOS/+NMOS callouts, short-circuit sparks, DRC/LVS confetti, and tactile WebAudio synth (6 independent switches).',
+        detailTr:
+          'Tüm etkileşimli görünümler tek bir temiz Modlar menüsünde birleşti: saf tuval Zen Modu, her MOSFET’i canlı 1937 mekanik anahtara dönüştüren Shannon Görünümü (Shift+S) ve kapalı kapıdan geçmeyen Yürüyen Karakterler, bırakma anı dumanı, tam transistör kanalında çıkan +PMOS/+NMOS bildirimleri, kısa devre kıvılcımı, konfeti ve dokunsal ses içeren 60 FPS Arcade Lab Efektleri (6 bağımsız anahtar).',
+      },
+      {
+        tagEn: 'Mobile-First',
+        tagTr: 'Mobil Deneyim',
+        titleEn: 'Responsive 100dvh Layout, Touch Wire Routing, Guaranteed Delete Bar & Mobile SPICE Sheet',
+        titleTr: '100dvh Mobil Kabuk, Dokunmatik Kablo Çizimi, Garantili Silme Çubuğu & Mobil SPICE Paneli',
+        detailEn:
+          'Redesigned for portrait & landscape phones with dynamic viewport safe areas, a dedicated Mobile Selection Action Bar with guaranteed Delete, 1-stroke touch drag-to-wire routing + compact Wire HUD, a 2-stage Mobile SPICE bottom/right sheet with touch waveform scrubbing, and a compact 2×3 Mobile Modes menu.',
+        detailTr:
+          'Dikey ve yatay telefonlar için dinamik 100dvh/safe-area düzeni, silme butonunu her zaman görünür tutan Mobil Seçim Çubuğu, tek parmak sürükle-çiz dokunmatik kablo yönlendirme, 2 kademeli Mobil SPICE alt/yan çekmecesi ve kaydırmasız 2×3 Mobil Modlar menüsü eklendi.',
+      },
+      {
+        tagEn: 'Schematic & Export',
+        tagTr: 'Şema & Çıktı',
+        titleEn: 'Stub-Free Orthogonal Wire Sliding, Luminous Monolithic Net Probe & 3× HiDPI PNG/SVG Exports',
+        titleTr: 'Çapaksız Dik Kablo Sürükleme, Parlak Tek Parça Net Probe & 3× HiDPI PNG/SVG Dışa Aktarım',
+        detailEn:
+          'Schematic Composer wire dragging now slides collinear T-junction trunks cleanly with zero dead stubs and Kirchhoff-exact solder dots; Layout Probe highlights entire nets in seamless electric gold (zero Hanan tile seams); and every Schematic & Layout SVG export now includes a crisp 3× HiDPI PNG download.',
+        detailTr:
+          'Şema Editöründe kablo sürükleme artık çapak ve hayalet nokta bırakmadan tüm T-bağlantıyı pürüzsüz kaydırır; Layout Probe ağı tek parça parlak altın konturla vurgular; tüm Şema ve Layout SVG indirme noktalarına baskıya hazır 3× HiDPI PNG seçeneği eklendi.',
+      },
+      {
+        tagEn: '3D & Foundry DRC',
+        tagTr: '3B & Özel Maske DRC',
+        titleEn: 'True 3D Triple-Well (Deep N-Well), Thick HV Oxide, MIM & SalBlock Voxels + Inter-Layer DRC',
+        titleTr: 'Gerçek 3B Derin N-Kuyu (DNW), Kalın HV Oksit, MIM & SalBlock Katmanları + Katmanlar Arası DRC',
+        detailEn:
+          'Detailed 3D Silicon view now physically carves buried Deep N-Well (DNW) + Isolated P-Well pockets, thickens gate oxide under HV-Ox masks, and renders Salicide-Block, MIM CAPM dielectric, RF Inductor, and Passivation Pad layers — backed by authentic inter-layer DRC checks (DNW N-Well bias ring, DNW enclosure, HV gate enclosure, no contact inside SalBlock, MIM plate sandwich & Passivation metal enclosure) plus dynamic Metal 3/4 SDL routing.',
+        detailTr:
+          'Detaylı 3B Silikon görünümü artık gömülü Derin N-Kuyu (DNW) + İzole P-Kuyu ceplerini, kalınlaştırılmış HV kapı oksidini, Salicide-Blok, MIM CAPM dielektrik, RF İndüktör ve Pasivasyon katmanlarını fiziksel olarak işler; DNW N-Well halkası, DNW kuşatması, HV kapı kuşatması, SalBlock içi kontak yasağı, MIM plaka ve Pasivasyon metal kuşatma DRC kuralları ile dinamik Metal 3/4 SDL yönlendirmesi eklendi.',
+      },
+    ],
+  },
+  {
+    version: '1.6.7',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
     headlineEn: 'Pro Open-PDK Multi-Tier Layer Architecture (400+ Layers, .lyp/.tlef/.layermap/.tf) & Flicker-Free Silicon Atelier Zen Mode',
     headlineTr: 'Pro Açık-PDK Çok Kademeli Katman Mimarisi (400+ Katman, .lyp/.tlef/.layermap/.tf) & Kırpışmasız Silikon Atölyesi Zen Modu',
     highlights: [

@@ -1459,26 +1459,26 @@ export const FullChipModal: React.FC<FullChipModalProps> = ({
   }, [chipPins]);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-3">
-      <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-7xl h-[93vh] flex flex-col shadow-2xl overflow-hidden">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-1.5 sm:p-3">
+      <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-7xl h-[94dvh] sm:h-[93dvh] flex flex-col shadow-2xl overflow-hidden vlsi-safe-bottom">
         {/* Top Header */}
-        <div className="px-4 py-2.5 bg-slate-950 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0 flex-wrap">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-amber-500 to-orange-600 flex items-center justify-center shadow">
+        <div className="px-3 sm:px-4 py-2 sm:py-2.5 bg-slate-950 border-b border-slate-800 flex items-center justify-between gap-2 sm:gap-3 shrink-0 flex-wrap">
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-gradient-to-br from-amber-500 to-orange-600 flex items-center justify-center shadow shrink-0">
               <Cpu className="w-4 h-4 text-white" />
             </div>
-            <div>
-              <h2 className="text-sm font-bold text-white flex items-center gap-2 flex-wrap">
-                <span>
+            <div className="min-w-0">
+              <h2 className="text-xs sm:text-sm font-bold text-white flex items-center gap-1.5 flex-wrap">
+                <span className="truncate">
                   {lang === 'en'
-                    ? 'Full-Chip Real JEDEC IC Package, Silicon Die & Wirebond Viewer'
-                    : 'Tam-Çip Gerçek JEDEC Entegre Paketi, Silisyum Zar & Altın Tel Görünümü'}
+                    ? 'Full-Chip JEDEC Package & PCB Viewer'
+                    : 'Tam-Çip JEDEC Paket & PCB Görünümü'}
                 </span>
-                <span className="text-[10px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 font-mono">
-                  {pkg.name} · {pkg.jedecCode}
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30 font-mono">
+                  {pkg.name}
                 </span>
               </h2>
-              <p className="text-[11px] text-slate-400">
+              <p className="hidden md:block text-[11px] text-slate-400">
                 {lang === 'en'
                   ? `Real millimeter proportions: ${pkg.bodyWmm}×${pkg.bodyHmm}mm package • ${pkg.defaultDieWmm}×${pkg.defaultDieHmm}mm silicon die • ${pkg.pitchMm}mm pin pitch • 25µm Au wirebonds`
                   : `Gerçek milimetre ölçek: ${pkg.bodyWmm}×${pkg.bodyHmm}mm paket • ${pkg.defaultDieWmm}×${pkg.defaultDieHmm}mm silisyum zar • ${pkg.pitchMm}mm bacak adımı`}
@@ -1645,10 +1645,10 @@ export const FullChipModal: React.FC<FullChipModalProps> = ({
           })()}
         </div>
 
-        {/* Main Workspace */}
-        <div className="flex-1 flex min-h-0 overflow-hidden">
+        {/* Main Workspace (stacked cleanly on mobile!) */}
+        <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-y-auto lg:overflow-hidden">
           {viewMode === '3d_package' ? (
-            <div className="flex-1 relative bg-slate-950 overflow-hidden select-none">
+            <div className="min-h-[300px] h-[52dvh] lg:h-auto lg:flex-1 relative bg-slate-950 overflow-hidden select-none shrink-0">
               <canvas
                 ref={canvasRef}
                 onMouseDown={handleMouseDown}
@@ -1657,11 +1657,11 @@ export const FullChipModal: React.FC<FullChipModalProps> = ({
                 onMouseLeave={handleMouseUp}
                 onWheel={handleWheel}
                 onContextMenu={(e) => e.preventDefault()}
-                className="w-full h-full block cursor-grab active:cursor-grabbing"
+                className="w-full h-full block cursor-grab active:cursor-grabbing touch-none"
               />
 
-              {/* Physical Dimensions Scorecard Overlay */}
-              <div className="absolute top-3 left-3 bg-slate-900/92 border border-slate-700/80 rounded-xl px-3.5 py-2.5 text-xs text-slate-200 shadow-xl backdrop-blur-sm max-w-md pointer-events-none space-y-1.5">
+              {/* Physical Dimensions Scorecard Overlay (desktop only so phone 3D view stays unobstructed) */}
+              <div className="hidden sm:block absolute top-3 left-3 bg-slate-900/92 border border-slate-700/80 rounded-xl px-3.5 py-2.5 text-xs text-slate-200 shadow-xl backdrop-blur-sm max-w-md pointer-events-none space-y-1.5">
                 <div className="font-bold text-amber-400 flex items-center justify-between gap-2">
                   <span>{pkg.name} — {pkg.jedecCode}</span>
                   <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-sky-300">
@@ -1859,7 +1859,7 @@ export const FullChipModal: React.FC<FullChipModalProps> = ({
           )}
 
           {/* Right Control Panel */}
-          <aside className="w-84 bg-slate-900 border-l border-slate-800 p-3.5 flex flex-col gap-3 overflow-y-auto text-xs text-slate-200 shrink-0">
+          <aside className="w-full lg:w-84 bg-slate-900 border-t lg:border-t-0 lg:border-l border-slate-800 p-3 sm:p-3.5 flex flex-col gap-3 lg:overflow-y-auto text-xs text-slate-200 shrink-0">
             {/* Camera Presets */}
             <div className="space-y-2 bg-slate-950/75 p-3 rounded-xl border border-amber-500/30">
               <div className="font-bold text-amber-400 uppercase tracking-wider text-[10px] flex items-center gap-1.5">

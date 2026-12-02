@@ -1136,7 +1136,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         <div className="space-y-1.5">
           <svg
             viewBox={`0 0 ${width} ${height}`}
-            className="w-full bg-slate-950 border border-slate-800 rounded-xl select-none cursor-crosshair shadow-inner"
+            className="w-full bg-slate-950 border border-slate-800 rounded-xl select-none cursor-crosshair shadow-inner touch-pan-y"
             onMouseMove={(e) => {
               const rect = e.currentTarget.getBoundingClientRect();
               const relX =
@@ -1147,6 +1147,22 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
               );
               const idx = Math.round(frac * (pts.length - 1));
               setHoverIndexTran(idx);
+            }}
+            onTouchStart={(e) => {
+              const t = e.touches[0];
+              if (!t) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const relX = ((t.clientX - rect.left) / Math.max(1, rect.width)) * width;
+              const frac = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, plotW)));
+              setHoverIndexTran(Math.round(frac * (pts.length - 1)));
+            }}
+            onTouchMove={(e) => {
+              const t = e.touches[0];
+              if (!t) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const relX = ((t.clientX - rect.left) / Math.max(1, rect.width)) * width;
+              const frac = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, plotW)));
+              setHoverIndexTran(Math.round(frac * (pts.length - 1)));
             }}
             onMouseLeave={() => setHoverIndexTran(null)}
           >
@@ -1466,7 +1482,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     return (
       <svg
         viewBox={`0 0 ${width} ${height}`}
-        className="w-full bg-slate-950 border border-slate-800 rounded-xl select-none cursor-crosshair shadow-inner"
+        className="w-full bg-slate-950 border border-slate-800 rounded-xl select-none cursor-crosshair shadow-inner touch-pan-y"
         onMouseMove={(e) => {
           const rect = e.currentTarget.getBoundingClientRect();
           const relX =
@@ -1477,6 +1493,22 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
           );
           const idx = Math.round(frac * (pts.length - 1));
           setHoverIndexTran(idx);
+        }}
+        onTouchStart={(e) => {
+          const t = e.touches[0];
+          if (!t) return;
+          const rect = e.currentTarget.getBoundingClientRect();
+          const relX = ((t.clientX - rect.left) / Math.max(1, rect.width)) * width;
+          const frac = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, plotW)));
+          setHoverIndexTran(Math.round(frac * (pts.length - 1)));
+        }}
+        onTouchMove={(e) => {
+          const t = e.touches[0];
+          if (!t) return;
+          const rect = e.currentTarget.getBoundingClientRect();
+          const relX = ((t.clientX - rect.left) / Math.max(1, rect.width)) * width;
+          const frac = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, plotW)));
+          setHoverIndexTran(Math.round(frac * (pts.length - 1)));
         }}
         onMouseLeave={() => setHoverIndexTran(null)}
       >
@@ -1684,7 +1716,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       <div className="space-y-1.5">
         <svg
           viewBox={`0 0 ${width} ${height}`}
-          className="w-full bg-slate-950 border border-slate-800 rounded-xl select-none cursor-crosshair shadow-inner"
+          className="w-full bg-slate-950 border border-slate-800 rounded-xl select-none cursor-crosshair shadow-inner touch-pan-y"
           onMouseMove={(e) => {
             const rect = e.currentTarget.getBoundingClientRect();
             const relX =
@@ -1693,6 +1725,22 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
               0,
               Math.min(1, (relX - padL) / Math.max(1, plotW))
             );
+            setHoverIndexDc(Math.round(frac * (pts.length - 1)));
+          }}
+          onTouchStart={(e) => {
+            const t = e.touches[0];
+            if (!t) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const relX = ((t.clientX - rect.left) / Math.max(1, rect.width)) * width;
+            const frac = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, plotW)));
+            setHoverIndexDc(Math.round(frac * (pts.length - 1)));
+          }}
+          onTouchMove={(e) => {
+            const t = e.touches[0];
+            if (!t) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            const relX = ((t.clientX - rect.left) / Math.max(1, rect.width)) * width;
+            const frac = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, plotW)));
             setHoverIndexDc(Math.round(frac * (pts.length - 1)));
           }}
           onMouseLeave={() => setHoverIndexDc(null)}
@@ -4168,26 +4216,26 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
       {/* ==================== FULL-SCREEN SPICE OSCILLOSCOPE & LAB MODAL ==================== */}
       {isFullModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-6xl h-[88vh] flex flex-col shadow-2xl overflow-hidden">
-            {/* Modal Header */}
-            <div className="px-4 py-3 bg-slate-950 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-sky-600 flex items-center justify-center shadow">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-1.5 sm:p-4">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-6xl h-[94dvh] sm:h-[88dvh] flex flex-col shadow-2xl overflow-hidden vlsi-safe-bottom">
+            {/* Responsive Modal Header */}
+            <div className="px-3 sm:px-4 py-2.5 sm:py-3 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0">
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-sky-600 flex items-center justify-center shadow shrink-0">
                   <Activity className="w-4 h-4 text-white" />
                 </div>
-                <div>
-                  <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                    <span>
+                <div className="min-w-0">
+                  <h2 className="text-xs sm:text-sm font-bold text-white flex items-center gap-1.5 flex-wrap">
+                    <span className="truncate">
                       {lang === 'en'
-                        ? `SPICE Circuit Simulator & Waveform Oscilloscope — ${simCellName}`
-                        : `SPICE Devre Simülatörü ve Osiloskop Laboratuvarı — ${simCellName}`}
+                        ? `SPICE Oscilloscope — ${simCellName}`
+                        : `SPICE Osiloskop — ${simCellName}`}
                     </span>
-                    <span className="text-[10px] px-2 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 font-mono">
-                      {simTech.name} • VDD={simVdd}V
+                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 font-mono whitespace-nowrap">
+                      VDD={simVdd}V
                     </span>
                   </h2>
-                  <p className="text-[11px] text-slate-400">
+                  <p className="hidden md:block text-[11px] text-slate-400">
                     {lang === 'en'
                       ? 'On-demand Level-1 Shichman-Hodges + Subthreshold CMOS Solver with extracted Gate Oxide (Cox), Overlap (Cov), Junction (Cj/Cjsw) & Interconnect (Cpar) capacitances'
                       : 'Özütlenen Gate Oksit (Cox), Örtüşme (Cov), Jonksiyon (Cj/Cjsw) ve Hat (Cpar) kapasitanslarıyla isteğe bağlı Shichman-Hodges CMOS SPICE çözücü'}
@@ -4195,27 +4243,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleRunSimulation}
-                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold shadow transition cursor-pointer ${
-                    isLayoutDirty
-                      ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
-                      : 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                  }`}
-                >
-                  {isSimulatingTran ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Play className="w-3.5 h-3.5 fill-current" />
-                  )}
-                  <span>{lang === 'en' ? 'Run Sim' : 'Simüle Et'}</span>
-                </button>
-                <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800">
+              <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap w-full sm:w-auto justify-between sm:justify-end">
+                <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 overflow-x-auto vlsi-no-scrollbar max-w-full">
                   <button
                     onClick={() => setAnalysisMode('tran')}
-                    className={`px-2.5 py-1 rounded text-xs font-bold ${
+                    className={`shrink-0 px-2 py-1 rounded text-[11px] sm:text-xs font-bold ${
                       analysisMode === 'tran'
                         ? 'bg-sky-600 text-white'
                         : 'text-slate-400 hover:text-white'
@@ -4225,7 +4257,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   </button>
                   <button
                     onClick={() => setAnalysisMode('dc')}
-                    className={`px-2.5 py-1 rounded text-xs font-bold ${
+                    className={`shrink-0 px-2 py-1 rounded text-[11px] sm:text-xs font-bold ${
                       analysisMode === 'dc'
                         ? 'bg-amber-500 text-slate-950'
                         : 'text-slate-400 hover:text-white'
@@ -4235,7 +4267,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   </button>
                   <button
                     onClick={() => setAnalysisMode('sparam')}
-                    className={`px-2.5 py-1 rounded text-xs font-bold ${
+                    className={`shrink-0 px-2 py-1 rounded text-[11px] sm:text-xs font-bold ${
                       analysisMode === 'sparam'
                         ? 'bg-cyan-600 text-white'
                         : 'text-slate-400 hover:text-white'
@@ -4245,7 +4277,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   </button>
                   <button
                     onClick={() => setAnalysisMode('zparam')}
-                    className={`px-2.5 py-1 rounded text-xs font-bold ${
+                    className={`shrink-0 px-2 py-1 rounded text-[11px] sm:text-xs font-bold ${
                       analysisMode === 'zparam'
                         ? 'bg-indigo-600 text-white'
                         : 'text-slate-400 hover:text-white'
@@ -4255,7 +4287,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   </button>
                   <button
                     onClick={() => setAnalysisMode('noise')}
-                    className={`px-2.5 py-1 rounded text-xs font-bold ${
+                    className={`shrink-0 px-2 py-1 rounded text-[11px] sm:text-xs font-bold ${
                       analysisMode === 'noise'
                         ? 'bg-teal-600 text-white'
                         : 'text-slate-400 hover:text-white'
@@ -4265,27 +4297,44 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   </button>
                 </div>
 
-                <button
-                  onClick={handleExportCsv}
-                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white flex items-center gap-1"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{lang === 'en' ? 'Export CSV' : 'CSV İndir'}</span>
-                </button>
-
-                <button
-                  onClick={() => setIsFullModalOpen(false)}
-                  className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-bold text-white flex items-center gap-1"
-                >
-                  <X className="w-3.5 h-3.5" />
-                  <span>{lang === 'en' ? 'Close' : 'Kapat'}</span>
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleRunSimulation}
+                    className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold shadow transition cursor-pointer ${
+                      isLayoutDirty
+                        ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                        : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                    }`}
+                  >
+                    {isSimulatingTran ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                    )}
+                    <span>{lang === 'en' ? 'Run' : 'Çalıştır'}</span>
+                  </button>
+                  <button
+                    onClick={handleExportCsv}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] sm:text-xs font-bold text-emerald-300 flex items-center gap-1"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">{lang === 'en' ? 'CSV' : 'CSV'}</span>
+                  </button>
+                  <button
+                    onClick={() => setIsFullModalOpen(false)}
+                    className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-[11px] sm:text-xs font-bold text-white flex items-center gap-1"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>{lang === 'en' ? 'Close' : 'Kapat'}</span>
+                  </button>
+                </div>
               </div>
             </div>
 
-            {/* Modal Body */}
-            <div className="flex-1 flex min-h-0 overflow-hidden">
-              <div className="flex-1 p-4 overflow-y-auto space-y-3 bg-slate-950/60">
+            {/* Modal Body: Stacks Vertically on Phone/Tablet (100% full-width waveforms!), Side-by-Side on Desktop! */}
+            <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-y-auto lg:overflow-hidden">
+              <div className="flex-none lg:flex-1 p-2.5 sm:p-4 lg:overflow-y-auto space-y-3 bg-slate-950/60">
                 {analysisMode === 'sparam' && rfNetworkResult ? (
                   <SParamView
                     lang={lang}
@@ -4344,8 +4393,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                 )}
               </div>
 
-              {/* Right Parameter & Measurement Sidebar inside Modal */}
-              <aside className="w-80 bg-slate-900 border-l border-slate-800 p-4 overflow-y-auto space-y-4 shrink-0">
+              {/* Right Parameter & Measurement Sidebar inside Modal (stacks cleanly below waveform on mobile!) */}
+              <aside className="w-full lg:w-80 bg-slate-900 border-t lg:border-t-0 lg:border-l border-slate-800 p-3 sm:p-4 lg:overflow-y-auto space-y-3 sm:space-y-4 shrink-0">
                 <div className="space-y-2 bg-slate-950/80 p-3 rounded-xl border border-slate-800">
                   <div className="font-bold text-sky-400 uppercase text-[10px] flex items-center gap-1.5">
                     <Sparkles className="w-3.5 h-3.5" />

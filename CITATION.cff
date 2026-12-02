@@ -7,8 +7,8 @@ authors:
     given-names: "Baykal"
     affiliation: "Department of Electrical & Electronics Engineering, Istanbul Bilgi University"
     email: "baykal.sarioglu@bilgi.edu.tr"
-version: "2026.4"
-date-released: "2026-11-30"
+version: "2026.5"
+date-released: "2026-12-02"
 license: Apache-2.0
 url: "https://eeenhub.com/"
 repository-code: "https://github.com/baykalsarioglu/eeenhub-open-labs"
@@ -16,17 +16,21 @@ abstract: >
   EEENHUB Open Web Labs is a collection of zero-install, 100% client-side
   educational engineering studios developed at the Department of Electrical &
   Electronics Engineering, Istanbul Bilgi University. The suite includes
-  VLSI Studio v1.6.7 (CMOS IC layout with 3-tier Pro Open-PDK 400+ layer
-  architecture, universal KLayout .lyp/.lyt, Tech LEF, Stream .layermap,
-  S-expr .tf, Magic .tech and BSIM3/BSIM4 SPICE importers, mask-driven
-  passive and HV extraction, flicker-free Silicon Atelier Zen Mode with mobile
-  auto-Zen and 12 layer-safe themes, hierarchical Edit-in-Place, bidirectional
-  Schematic Composer with MOS/R/C passive ECO and topology-aware multiplier
-  sync, unified LVS and Ratsnest flylines with physical split-net and
-  shorted-pin DRC/LVS/sign-off, passive-safe merge and overwrite guards,
-  2nd-order Trapezoidal SPICE with Miller Cgd/Cgs feedthrough and on-demand
-  simulation, 2-port S/Z-parameter, Smith Chart, adjoint .NOISE, lossless
-  GDSII, 3D silicon packaging, and an interactive VLSI 101 textbook), EM Studio
+  VLSI Studio v1.7.0 (CMOS IC layout with unified Lab Modes featuring
+  flicker-free Silicon Atelier Zen Mode, interactive 1937 Shannon Switch View,
+  and 60 FPS Arcade Lab FX with closed-gate-obeying Charge Critters and local
+  channel transistor birth callouts, mobile-first 100dvh touch layout and SPICE
+  overhaul, 3-tier Pro Open-PDK 400+ layer architecture with universal KLayout
+  .lyp/.lyt, Tech LEF, Stream .layermap, S-expr .tf, Magic .tech and
+  BSIM3/BSIM4 SPICE importers, true 3D triple-well Deep N-Well, thick HV gate
+  oxide, MIM and SalBlock voxels with inter-layer foundry DRC, compact Solo
+  Layer isolation, luminous monolithic Net Probe, stub-free orthogonal
+  Schematic Composer wire sliding with Kirchhoff-exact solder dots, 3x HiDPI
+  PNG and SVG exports, 12 layer-safe Dark and Light themes, bidirectional
+  MOS/R/C passive ECO, unified LVS and Ratsnest flylines, dynamic M3/M4 SDL
+  routing, 2nd-order Trapezoidal SPICE with Miller Cgd/Cgs feedthrough, 2-port
+  S/Z-parameter, Smith Chart, adjoint .NOISE, lossless GDSII, 3D silicon
+  packaging, and an interactive VLSI 101 textbook), EM Studio
   v1.3.0 (WebGL2 GPU 2D and Web-Worker 3D Maxwell FDTD
   wavefield simulator, scientific PCB Cross-Coupling / Crosstalk Workbench with
   KiCad/EasyEDA RS-274X Gerber import, Kirschning-Jansen coupled microstrip

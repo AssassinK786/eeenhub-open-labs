@@ -538,7 +538,7 @@ export const VlsiTextbookModal: React.FC<VlsiTextbookModalProps> = ({
       className={
         isDocked
           ? 'flex flex-col h-full min-h-0 overflow-hidden bg-slate-950 text-slate-100'
-          : 'w-full max-w-[1080px] h-[88vh] rounded-xl border border-slate-700 shadow-2xl flex flex-col overflow-hidden bg-slate-950 text-slate-100'
+          : 'w-full max-w-[1080px] h-[92dvh] sm:h-[88dvh] rounded-xl border border-slate-700 shadow-2xl flex flex-col overflow-hidden bg-slate-950 text-slate-100 vlsi-safe-bottom'
       }
     >
       {/* Top Header (EM Studio style with progress bar + Dock Left/Right/Expand switcher) */}

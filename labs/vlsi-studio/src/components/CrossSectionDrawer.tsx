@@ -256,9 +256,9 @@ export const CrossSectionDrawer: React.FC<CrossSectionDrawerProps> = ({
   void _sampleIntervals;
 
   return (
-    <div className="h-[245px] bg-slate-950 border-t-2 border-cyan-500/70 flex flex-col shrink-0 select-none z-20 shadow-2xl">
-      {/* Header Strip */}
-      <div className="px-3 py-1.5 bg-slate-900/95 border-b border-slate-800 flex items-center justify-between gap-2 text-xs shrink-0">
+    <div className="h-[220px] sm:h-[245px] bg-slate-950 border-t-2 border-cyan-500/70 flex flex-col shrink-0 select-none z-30 shadow-2xl vlsi-dock-in vlsi-safe-bottom">
+      {/* Header Strip (horizontally scrollable on phones so Close & Cut buttons stay reachable!) */}
+      <div className="px-2.5 sm:px-3 py-1.5 bg-slate-900/95 border-b border-slate-800 flex items-center justify-between gap-2 text-xs shrink-0 overflow-x-auto vlsi-no-scrollbar">
         <div className="flex items-center gap-2 min-w-0">
           <Scissors className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
           <span className="font-bold text-cyan-200 whitespace-nowrap">

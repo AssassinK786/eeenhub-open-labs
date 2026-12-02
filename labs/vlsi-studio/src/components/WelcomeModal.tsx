@@ -57,7 +57,7 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-md p-4">
-      <div className="w-full max-w-[740px] max-h-[92vh] overflow-y-auto bg-slate-900 border border-slate-700/90 rounded-2xl shadow-2xl text-slate-200">
+      <div className="w-full max-w-[740px] max-h-[92dvh] overflow-y-auto bg-slate-900 border border-slate-700/90 rounded-2xl shadow-2xl text-slate-200 vlsi-safe-bottom">
         {/* Unified EEENHUB Bold Branded Splash Header */}
         <div className="px-6 py-5 bg-slate-950 border-b border-slate-800 relative overflow-hidden">
           <div className="flex items-center justify-between gap-4 flex-wrap">

@@ -22,7 +22,7 @@ export const WhatsNewToast: React.FC<WhatsNewToastProps> = ({
   return (
     <div
       role="status"
-      className="fixed bottom-4 right-4 z-30 w-80 max-w-[calc(100vw-2rem)] bg-slate-900/95 border border-fuchsia-500/45 rounded-xl shadow-2xl shadow-black/60 backdrop-blur-md p-3.5 text-slate-100"
+      className="fixed bottom-4 right-4 z-30 w-80 max-w-[calc(100vw-2rem)] bg-slate-900/95 border border-fuchsia-500/45 rounded-xl shadow-2xl shadow-black/60 backdrop-blur-md p-3.5 text-slate-100 vlsi-dock-in"
     >
       <div className="flex items-start justify-between gap-2 mb-2">
         <div className="flex items-center gap-2 min-w-0">
@@ -96,7 +96,7 @@ export const WhatsNewModal: React.FC<WhatsNewModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="bg-slate-900 border border-slate-700/90 rounded-2xl shadow-2xl max-w-2xl w-full max-h-[82vh] flex flex-col overflow-hidden text-slate-100">
+      <div className="bg-slate-900 border border-slate-700/90 rounded-2xl shadow-2xl max-w-2xl w-full max-h-[86dvh] sm:max-h-[82dvh] flex flex-col overflow-hidden text-slate-100 vlsi-safe-bottom">
         {/* Header */}
         <div className="px-5 py-3.5 bg-slate-950/80 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5">

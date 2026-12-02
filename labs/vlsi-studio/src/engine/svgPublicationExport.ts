@@ -1,4 +1,6 @@
 import { SchematicComp, SchematicWire, getWorldPins } from './schematicAutoLayout';
+import { LayoutBox, LayoutLabel, TechFile } from '../types/vlsi';
+import { computeBoxesBounds, normalizeBoxCoords } from './layoutEditUtils';
 
 const DARK_BG_COLORS = new Set([
   '#020617',
@@ -304,4 +306,206 @@ export function buildSchematicTabPublicationSvg(liveSvg: SVGSVGElement): string 
   injectStandaloneSvgStyle(clone);
 
   return `<?xml version="1.0" encoding="UTF-8"?>\n${new XMLSerializer().serializeToString(clone)}`;
+}
+
+/**
+ * Builds a clean standalone publication-grade vector SVG of the flattened 2D CMOS mask layout
+ * with explicit pixel width/height (ready for direct .svg download OR 3× HiDPI .png rasterization!).
+ */
+export function buildStandaloneLayoutExportSvg(
+  boxes: LayoutBox[],
+  labels: LayoutLabel[],
+  tech: TechFile,
+  cellName: string,
+  background = '#090d16'
+): string {
+  const bbox = computeBoxesBounds(boxes) || { x1: 0, y1: 0, x2: 32, y2: 32 };
+  const w = Math.max(8, bbox.x2 - bbox.x1);
+  const h = Math.max(8, bbox.y2 - bbox.y1);
+  const pad = Math.max(3, Math.max(w, h) * 0.08);
+  const vbW = w + pad * 2;
+  const vbH = h + pad * 2;
+
+  // Target crisp publication viewport (~1200px longest side) while preserving exact aspect ratio
+  const pxScale = Math.max(8, Math.min(28, 1200 / Math.max(vbW, vbH)));
+  const outW = Math.max(400, Math.round(vbW * pxScale));
+  const outH = Math.max(300, Math.round(vbH * pxScale));
+
+  const isLight =
+    background.toLowerCase() === '#ffffff' ||
+    background.toLowerCase() === '#f8fafc' ||
+    background.toLowerCase() === '#fafaf9';
+  const labelTextColor = isLight ? '#0f172a' : '#f8fafc';
+  const labelDotColor = isLight ? '#0f172a' : '#ffffff';
+  const titleColor = isLight ? '#475569' : '#94a3b8';
+
+  const sorted = [...boxes].sort(
+    (a, b) => (tech.layers[a.layer]?.zOrder ?? 0) - (tech.layers[b.layer]?.zOrder ?? 0)
+  );
+
+  const rectsSvg = sorted
+    .map((b) => {
+      const nb = normalizeBoxCoords(b);
+      const lDef = tech.layers[b.layer];
+      const rx = nb.x1 - bbox.x1 + pad;
+      const ry = pad + (h - (nb.y2 - bbox.y1));
+      const rw = Math.max(0.4, nb.x2 - nb.x1);
+      const rh = Math.max(0.4, nb.y2 - nb.y1);
+      const op = b.layer === 'nwell' ? 0.25 : 0.8;
+      return `<rect x="${rx.toFixed(2)}" y="${ry.toFixed(2)}" width="${rw.toFixed(
+        2
+      )}" height="${rh.toFixed(2)}" fill="${lDef?.color || '#38bdf8'}" fill-opacity="${op}" stroke="${
+        lDef?.borderColor || '#94a3b8'
+      }" stroke-width="0.24"/>`;
+    })
+    .join('');
+
+  const fontSz = Math.max(1.4, Math.min(2.8, Math.max(vbW, vbH) * 0.026));
+  const labelsSvg = labels
+    .slice(0, 80)
+    .map((l) => {
+      const lx = l.x - bbox.x1 + pad;
+      const ly = pad + (h - (l.y - bbox.y1));
+      const safe = l.text.replace(/[<>&"]/g, '');
+      return `<circle cx="${lx.toFixed(2)}" cy="${ly.toFixed(2)}" r="${(fontSz * 0.24).toFixed(
+        2
+      )}" fill="${labelDotColor}"/><text x="${(lx + fontSz * 0.42).toFixed(2)}" y="${(
+        ly + fontSz * 0.22
+      ).toFixed(2)}" fill="${labelTextColor}" font-size="${fontSz.toFixed(
+        2
+      )}" font-family="ui-monospace, Menlo, Consolas, monospace" font-weight="bold">${safe}</text>`;
+    })
+    .join('');
+
+  const safeTitle = `${cellName} — ${tech.name} (1λ=${tech.lambdaUm}µm)`.replace(/[<>&"]/g, '');
+  const titleSz = Math.max(1.1, Math.min(2.1, vbW * 0.02));
+  const titleSvg = `<text x="${(pad * 0.35).toFixed(2)}" y="${(pad * 0.55).toFixed(
+    2
+  )}" fill="${titleColor}" font-size="${titleSz.toFixed(
+    2
+  )}" font-family="ui-sans-serif, system-ui, sans-serif" font-weight="bold">${safeTitle}</text>`;
+
+  return (
+    `<?xml version="1.0" encoding="UTF-8"?>\n` +
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${outW}" height="${outH}" viewBox="0 0 ${vbW.toFixed(
+      2
+    )} ${vbH.toFixed(2)}">` +
+    `<rect x="0" y="0" width="${vbW.toFixed(2)}" height="${vbH.toFixed(2)}" fill="${background}"/>` +
+    `${rectsSvg}${labelsSvg}${titleSvg}</svg>`
+  );
+}
+
+/**
+ * Triggers a clean browser download of a UTF-8 SVG string.
+ */
+export function downloadSvgFile(svgString: string, filename: string): void {
+  const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * Rasterizes any self-contained standalone SVG string into a razor-sharp HiDPI PNG (default 3× scale,
+ * clamped safely to <=4096px for desktop & mobile Safari compatibility) and triggers download.
+ */
+export function downloadSvgAsPng(
+  svgString: string,
+  filename: string,
+  options?: { scale?: number; background?: string }
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    // Extract intrinsic width/height from <svg width="..." height="..." viewBox="...">
+    const wMatch = svgString.match(/\bwidth="([\d.]+)(?:px)?"/i);
+    const hMatch = svgString.match(/\bheight="([\d.]+)(?:px)?"/i);
+    const vbMatch = svgString.match(/\bviewBox="([^"]+)"/i);
+
+    let baseW = wMatch ? Number(wMatch[1]) : 0;
+    let baseH = hMatch ? Number(hMatch[1]) : 0;
+    if ((!baseW || !baseH) && vbMatch) {
+      const parts = vbMatch[1].trim().split(/[\s,]+/).map(Number);
+      if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) {
+        baseW = parts[2];
+        baseH = parts[3];
+      }
+    }
+    if (!Number.isFinite(baseW) || baseW <= 0) baseW = 1000;
+    if (!Number.isFinite(baseH) || baseH <= 0) baseH = 750;
+
+    const requestedScale = options?.scale ?? 3;
+    const maxDim = 4096;
+    const safeScale = Math.min(
+      requestedScale,
+      maxDim / Math.max(baseW, baseH)
+    );
+    const outW = Math.max(1, Math.round(baseW * safeScale));
+    const outH = Math.max(1, Math.round(baseH * safeScale));
+    const bg = options?.background ?? '#ffffff';
+
+    const svgBlob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
+    const svgUrl = URL.createObjectURL(svgBlob);
+    const img = new Image();
+    img.decoding = 'sync';
+
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = outW;
+        canvas.height = outH;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(svgUrl);
+          reject(new Error('Canvas 2D context unavailable'));
+          return;
+        }
+        if (bg && bg !== 'transparent') {
+          ctx.fillStyle = bg;
+          ctx.fillRect(0, 0, outW, outH);
+        }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, 0, 0, outW, outH);
+        URL.revokeObjectURL(svgUrl);
+
+        const triggerLink = (href: string, revokeAfter: boolean) => {
+          const a = document.createElement('a');
+          a.href = href;
+          a.download = filename;
+          a.click();
+          if (revokeAfter) {
+            window.setTimeout(() => URL.revokeObjectURL(href), 1500);
+          }
+          resolve();
+        };
+
+        if (canvas.toBlob) {
+          canvas.toBlob(
+            (pngBlob) => {
+              if (pngBlob) {
+                triggerLink(URL.createObjectURL(pngBlob), true);
+              } else {
+                triggerLink(canvas.toDataURL('image/png'), false);
+              }
+            },
+            'image/png'
+          );
+        } else {
+          triggerLink(canvas.toDataURL('image/png'), false);
+        }
+      } catch (err) {
+        URL.revokeObjectURL(svgUrl);
+        reject(err);
+      }
+    };
+
+    img.onerror = (err) => {
+      URL.revokeObjectURL(svgUrl);
+      reject(err);
+    };
+
+    img.src = svgUrl;
+  });
 }

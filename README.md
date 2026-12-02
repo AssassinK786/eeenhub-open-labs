@@ -6,7 +6,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![EEENHUB Portal](https://img.shields.io/badge/EEENHUB_Portal-eeenhub.com-8b1e2d)](https://eeenhub.com/)
-[![VLSI Studio v1.6.7](https://img.shields.io/badge/VLSI_Studio-v1.6.7_Live-0284c7)](https://eeenhub.com/vlsi/)
+[![VLSI Studio v1.7.0](https://img.shields.io/badge/VLSI_Studio-v1.7.0_Live-0284c7)](https://eeenhub.com/vlsi/)
 [![EM Studio v1.3.0](https://img.shields.io/badge/EM_Studio-v1.3.0_Live-e11d48)](https://eeenhub.com/em/)
 [![FEM Studio v1.0.0](https://img.shields.io/badge/FEM_Studio-v1.0.0_Live-7c3aed)](https://eeenhub.com/fem/)
 [![100% Client-Side](https://img.shields.io/badge/Runtime-100%25_Client--Side_Browser-10b981)](SECURITY.md)
@@ -71,21 +71,26 @@ Created by **Assoc. Prof. Baykal Sarıoğlu** · **[eeenhub.com](https://eeenhub
 
 | Lab | Version | Live Browser Demo | Source Directory | Core Capabilities |
 | :--- | :---: | :---: | :--- | :--- |
-| **VLSI Studio** | `v1.6.7` | [**Launch ↗**](https://eeenhub.com/vlsi/) | [`labs/vlsi-studio/`](labs/vlsi-studio/) | CMOS IC Layout + **3-Tier Pro Open-PDK Architecture (400+ Layers; `.lyp`/`.lyt`/`.tlef`/`.layermap`/`.tf`/`.tech`/BSIM4)**, Mask-Driven Passive/HV Extraction, **Flicker-Free Silicon Atelier Zen Mode (`Z`) + Mobile Auto-Zen**, 12 Layer-Safe Studio & Atelier Themes, Hierarchical Edit-in-Place, Bidirectional Schematic ECO (MOSFET + R/C Passives & In-Place `m=N` Sync), Unified LVS ↔ Ratsnest Flylines, Split-Net & Multi-Label Short (`SHORT.LABEL` / `NET_SHORT` / `NET_OPEN`), Passive-Safe Merge & Overwrite Guards, DRC/Sign-Off, Pro Trapezoidal `.TRAN` + Miller $C_{gd}$ & Unit Step $u(t)$, `.DC`/`.AC`/PVT/MC, 2-Port S/Z-Param + Smith Chart + `.NOISE`, Lossless GDSII, 3D Silicon & Packaging, 8-Ch VLSI 101 Textbook (5,954 checks) |
+| **VLSI Studio** | `v1.7.0` | [**Launch ↗**](https://eeenhub.com/vlsi/) | [`labs/vlsi-studio/`](labs/vlsi-studio/) | CMOS IC Layout + **Unified Lab Modes (Zen Mode `Z`, Shannon Switch View 1937 `Shift+S`, 60 FPS Arcade Lab FX with Charge Critters)**, **Mobile-First 100dvh Touch Layout & SPICE**, **True 3D Triple-Well Deep N-Well / HV Oxide / MIM / SalBlock Voxels & Inter-Layer Foundry DRC**, **3× HiDPI PNG/SVG Exports**, Luminous Monolithic Net Probe, Stub-Free Orthogonal Schematic Wire Sliding, Compact Solo Layer (`S`), Dynamic M3/M4 SDL Routing, 3-Tier Pro Open-PDK Architecture (400+ Layers; `.lyp`/`.lyt`/`.tlef`/`.layermap`/`.tf`/`.tech`/BSIM4), 12 Layer-Safe Dark & Light Themes, Hierarchical Edit-in-Place, Bidirectional MOS/R/C ECO, Unified LVS ↔ Ratsnest Flylines, Pro Trapezoidal `.TRAN` + Miller $C_{gd}$, 2-Port S/Z-Param + Smith Chart + `.NOISE`, Lossless GDSII, 3D Packaging, 8-Ch VLSI 101 Textbook (6,492 checks) |
 | **EM Studio** | `v1.3.0` | [**Launch ↗**](https://eeenhub.com/em/) | [`labs/em-studio/`](labs/em-studio/) | Hardware WebGL2 GPU 2D TMz/TEz & Web-Worker 3D Maxwell FDTD (CPML), **PCB Cross-Coupling / Crosstalk Workbench** (KiCad/EasyEDA Gerber RS-274X, Kirschning–Jansen + 1D Telegrapher FDTD mV `NEXT`/`FEXT` Oscilloscope, 2D Cross-Section E-Field Lines, 4-Port S-Params, 2L vs 4L Compare), 4 Real-FDTD Design Labs, 24/24 Shape/Port/Probe Anatomy Guides, Draggable Ports/Probes, 50 Ω VNA ($S_{11}/S_{21}$ + Smith Chart + `.s1p`/`.s2p`), 8-Ch EM 101 Textbook (20/20 Vitest benchmarks) |
 | **FEM Studio** | `v1.0.0` | [**Launch ↗**](https://eeenhub.com/fem/) | [`labs/fem-studio/`](labs/fem-studio/) | Unstructured Bowyer–Watson Delaunay P1/P2 (6-node LST) 2D Multiphysics FEM (6 Modules: Electrostatics, Magnetostatics, Thermal, Coupled $\sigma(T)$ Joule Heating, Structural, Modal Eigenfrequency), Zienkiewicz–Zhu Adaptive Refinement, True 3D Volumetric `H8-IM` MEMS & `.STL`/`.OBJ` Lab (Micromirror, Cantilever, Heatsink), WebGL2 GPU, 16 Curated Labs, ParaView `.vtk` Export, 8-Ch FEM 101 Textbook (20/20 Vitest benchmarks) |
 
 ---
 
-## 1. VLSI Studio (`v1.6.7`)
+## 1. VLSI Studio (`v1.7.0`)
 
 > **Live Demo:** **[eeenhub.com/vlsi](https://eeenhub.com/vlsi/)** · **Source:** [`labs/vlsi-studio/`](labs/vlsi-studio/)
 
 A browser-based CMOS IC layout, schematic, verification, and RF/analog simulation studio built from first principles:
 
-- **3-Tier Pro Open-PDK Architecture & Universal Foundry File Importer (`v1.6.7`):** Supports Core CMOS layers (Tier 1), authentic Secondary Device & Analog Masks (`Deep N-Well`, `Thick Gate Oxide HV`, `SalBlock / High-R`, `XHigh-R Poly`, `MIM Dielectric CAPM` — Tier 2), Packaging/Sign-Off & Unlimited Custom Layers (`Passivation/Pad`, `PRBoundary`, `RF Inductor/Block` + user/PDK-imported masks — Tier 3), and preserved Auxiliary layers (`.pin`, `.label`, `.fill`, `.OPC`, `.obs` — Tier 4) with instant layer/GDS search across **400+ layers**. Built-in universal parser handles **KLayout `.lyp` & `.lyt`** (including nested `<group-members>` XML), **Technology LEF (`.tlef`/`.lef`)**, **Stream Layer Maps (`.layermap`/`.map`)**, **Standard S-Expression `.tf`**, **Magic `.tech`** (`units microns`, `scalefactor`, `cifoutput/calma`), and **BSIM3/BSIM4 SPICE models** (tested against real public open-PDK decks: **IHP SG13G2**, **Sky130A**, **GF180MCU**, **FreePDK45**, **ASAP7**, and **GT2N**) with lossless binary **GDSII (`.gds`)** round-trip and true mask-driven resistor/MIM/HV extraction.
-- **Flicker-Free Silicon Atelier Zen Mode (`Z`), Mobile Auto-Zen & Hierarchy (`v1.6.7`):** Choreographed distraction-free **Zen Mode (`Z`)** with mist-dissolve engineering panels, atomic `useLayoutEffect` repaint (zero canvas flicker, dead-center circuit lock), staggered watercolor paint-bead bloom along the left edge, fleeting `ZEN · Silicon Atelier` whisper, eye-level first-visit discovery callout, and automatic full-screen Zen launch on mobile viewports. Paired with **12 layer-safe color themes** (**Rosé Velvet**, **Sakura Blush**, **Lavender Atelier**, **Industrial Paper Light**, etc.), live hierarchical `SREF`/`AREF` instances, **Edit-in-Place**, wide-bus routing (`Shift+Scroll` / `[` `]` width control, `PgUp`/`PgDn` auto-vias), partial-edge stretch, passive-safe `Merge (M)`, zero-snap-back $D_4$ rotation/flip, overwrite guards, and smart Array signal-label auto-numbering (`IN_2`, `OUT_2…`).
-- **Bidirectional Layout ↔ Schematic Composer (ECO):** Full-screen schematic capture with orthogonal wire-segment sliding, live ERC, topology-aware **Auto-Tidy**, multi-finger folding (`m=N`) with topology-exact **in-place multiplier updates**, off-state lithography dummy filtering, and non-destructive incremental sync in **both directions** (MOSFETs, Poly Resistors, MIM & MOM Capacitors).
+- **Unified Lab Modes — Zen Mode (`Z`), Shannon Switch View (1937, `Shift+S`) & 60 FPS Arcade Lab FX (`v1.7.0`):** Consolidated all interactive studio experiences into one uncluttered **Modes** menu (with first-visit `v1.7.0` spotlight callout and automatic close on Zen toggle):
+  - **Silicon Atelier Zen Mode (`Z`):** Choreographed distraction-free full-canvas editing with mist-dissolve panels, atomic `useLayoutEffect` repaint (zero canvas flicker, dead-center circuit lock), staggered watercolor layer paint beads, and automatic full-screen Zen on mobile viewports.
+  - **Shannon Switch View (1937, `Shift+S`):** Renders every extracted PMOS/NMOS device as a live mechanical relay switch directly on the mask layout — click any on-canvas `IN` switch pill (or bottom switchboard / `Auto` cycle) to snap switch blades open/closed and watch logic voltage paths light up instantaneously.
+  - **Arcade Lab FX (60 FPS Overlay):** Optional toggleable physics-coupled visual & WebAudio engine (6 independent switches) featuring closed-gate-obeying helmeted **Charge Critters**, drop-on-release **dust puffs** (zero mid-drag spam), local channel **`+PMOS` / `+NMOS`** transistor birth callouts, short-circuit sparks, and DRC/LVS celebrations.
+- **Mobile-First Overhaul, Luminous Monolithic Probe, Compact Solo Layer (`S`) & 3× HiDPI PNG/SVG Exports (`v1.7.0`):** Full `100dvh` portrait & landscape mobile layout with guaranteed **Mobile Selection Action Bar** (instant Delete), 1-stroke touch drag-to-wire routing + compact Wire HUD, 2-stage Mobile SPICE drawer with touch waveform scrubbing, and `2×3` Mobile Modes popover; seamless electric-gold **Monolithic Net Probe** (zero Hanan tile seams, topmost visible conductor priority); zero-gap `18×18px` **Solo Layer (`S`)** isolation + `Alt+Click` eye across desktop, Zen beads, mobile drawer, and 3D modal; and **3× HiDPI PNG** export alongside every **SVG** export across Schematic Composer, Schematic Inspector, and Layout Image export.
+- **True 3D Triple-Well (Deep N-Well), Thick HV Oxide, MIM & SalBlock Voxels + Inter-Layer Foundry DRC (`v1.7.0`):** Detailed 3D Silicon viewer physically carves buried **Deep N-Well (`dnwell`)** + **Isolated P-Well** pockets, thickens gate oxide under **HV-Ox** masks, and renders **Salicide-Block (`res_high`/`res_xhigh`)**, **MIM CAPM dielectric**, **RF Inductor**, and **Passivation Pad** layers — backed by 6 inter-layer DRC checks (`DNW.NO_NWELL_RING`, `DNW.ENCLOSURE_NDIFF`, `HVOX.ENC_GATE`, `SALBLOCK.CONTACT`, `MIM.PLATES_MISSING`, `PASSIV.METAL_ENCLOSURE`) and dynamic **Metal 3/4** Schematic-Driven Layout (SDL) routing.
+- **3-Tier Pro Open-PDK Architecture & Universal Foundry File Importer (`v1.6.7`):** Supports Core CMOS layers (Tier 1), Secondary Device & Analog Masks (Tier 2), Packaging/Sign-Off & Unlimited Custom Layers (Tier 3), and preserved Auxiliary layers (Tier 4) with instant layer/GDS search across **400+ layers**. Built-in universal parser handles **KLayout `.lyp` & `.lyt`** (including nested `<group-members>` XML), **Technology LEF (`.tlef`/`.lef`)**, **Stream Layer Maps (`.layermap`/`.map`)**, **Standard S-Expression `.tf`**, **Magic `.tech`**, and **BSIM3/BSIM4 SPICE models** (tested against real public open-PDK decks: **IHP SG13G2**, **Sky130A**, **GF180MCU**, **FreePDK45**, **ASAP7**, and **GT2N**) with lossless binary **GDSII (`.gds`)** round-trip and true mask-driven resistor/MIM/HV extraction.
+- **Bidirectional Layout ↔ Schematic Composer (ECO) & Stub-Free Orthogonal Wire Sliding (`v1.7.0`):** Full-screen schematic capture with stub-free collinear T-junction orthogonal wire-segment sliding, Kirchhoff-exact solder dots, live ERC, topology-aware **Auto-Tidy**, multi-finger folding (`m=N`) with topology-exact **in-place multiplier updates**, off-state lithography dummy filtering, and non-destructive incremental sync in **both directions** (MOSFETs, Poly Resistors, MIM & MOM Capacitors).
 - **Real-Time Physical Extraction, Unified LVS/Ratsnest, Split-Net & Shorted-Pin DRC & Sign-Off (`v1.6.4`):** True physical Union-Find netlist extraction shared across LVS and Ratsnest flylines (zero label-name virtual-connects — physically disconnected duplicate labels disambiguate to `IN#2..IN#N`, trigger `SPLIT-NET` ERC warnings, fail LVS with `NET_OPEN`, and render automatic MST **Open-Net Ratsnest Flylines**; placing two distinct pin labels such as `VDD ↔ IN` or `IN ↔ OUT` anywhere on the same continuous conductor raises hard `SHORT.LABEL` / `SHORT.VDD_GND` DRC errors boxed on the conflicting pins and fails LVS with `NET_SHORT`), interactive DRC with 1-click Auto-Fix, graph-based LVS, Latch-Up tap-distance & CMP metal density heatmaps, and 2D Silicon Cross-Section slicer.
 - **Pro SPICE, RF 2-Port S/Z-Param & Adjoint `.NOISE` Engine (`v1.6.1`):**
   - 2nd-order **Trapezoidal `.TRAN` integration** (switchable vs Backward Euler) with explicit floating MOSFET **$C_{gd}$ / $C_{gs}$ Miller feedthrough** (revealing authentic overshoot/undershoot spikes), 1-click **`Unit Step u(t)` / `Fall Step` / `Pulse`** presets, explicit `T_stop`, `Δt (1–25 ps)`, `Edge tr/tf (5–200 ps)`, live `%` progress, and **On-Demand `Run Sim`** snapshotting so layout editing stays 60 FPS lag-free.
@@ -195,12 +200,12 @@ A browser-based unstructured-mesh 2D Multiphysics & 3D Volumetric MEMS Finite El
 
 Each lab inside `labs/` is a completely self-contained **React + TypeScript + Vite** static web app (requires Node.js 18+):
 
-### Run VLSI Studio (`v1.6.7`) locally
+### Run VLSI Studio (`v1.7.0`) locally
 ```bash
 cd labs/vlsi-studio
 npm install
 npm run dev
-npm run verify:all  # Run 5,954 workflow & chaotic user regression checks
+npm run verify:all  # Run 6,492 workflow & chaotic user regression checks
 ```
 
 ### Run EM Studio (`v1.3.0`) locally
@@ -238,7 +243,7 @@ eeenhub-open-labs/
 ├── SECURITY.md             # 100% client-side privacy & zero-telemetry statement
 ├── docs/screenshots/       # Santralİstanbul campus & VLSI / EM / FEM preview plates
 └── labs/
-    ├── vlsi-studio/        # VLSI Studio v1.6.7 (Pro 3-Tier Open-PDK 400+ Layers, Silicon Atelier Zen Mode, 12 Themes, MOS/R/C ECO, Unified LVS/Ratsnest, Pro SPICE, RF/Noise)
+    ├── vlsi-studio/        # VLSI Studio v1.7.0 (Unified Lab Modes: Zen / Shannon 1937 / Arcade FX, Mobile-First 100dvh, 3D Triple-Well & Foundry DRC, 3× PNG/SVG, 400+ Layer Open-PDK, 12 Themes, MOS/R/C ECO, Pro SPICE, RF/Noise)
     ├── em-studio/          # EM Studio v1.3.0 (WebGL2 2D & Worker 3D FDTD, PCB Crosstalk / Gerber SI, 4 Design Labs, VNA)
     └── fem-studio/         # FEM Studio v1.0.0 (2D P1/P2 Multiphysics FEM & 3D H8-IM MEMS / .STL/.OBJ Lab)
 ```
@@ -254,7 +259,7 @@ If you use **VLSI Studio**, **EM Studio**, or **FEM Studio** in your university 
   author       = {Sar{\i}o{\u{g}}lu, Baykal},
   title        = {{EEENHUB Open Web Labs: Browser-Based VLSI Studio, EM \& RF Studio, and FEM Multiphysics Studio}},
   year         = {2026},
-  version      = {2026.4},
+  version      = {2026.5},
   publisher    = {Department of Electrical \& Electronics Engineering, Istanbul Bilgi University},
   url          = {https://eeenhub.com/},
   license      = {Apache-2.0}

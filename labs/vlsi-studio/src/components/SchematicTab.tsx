@@ -24,7 +24,11 @@ import {
   GateLevelSchematic,
   GroupedTransistorSchematic,
 } from './HierarchicalSchematicView';
-import { buildSchematicTabPublicationSvg } from '../engine/svgPublicationExport';
+import {
+  buildSchematicTabPublicationSvg,
+  downloadSvgAsPng,
+  downloadSvgFile,
+} from '../engine/svgPublicationExport';
 
 interface SchematicTabProps {
   lang: Language;
@@ -396,13 +400,16 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
   const handleDownloadSvg = () => {
     if (!svgRef.current) return;
     const source = buildSchematicTabPublicationSvg(svgRef.current);
-    const blob = new Blob([source], { type: 'image/svg+xml;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${cellName.toLowerCase()}_schematic.svg`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadSvgFile(source, `${cellName.toLowerCase()}_schematic.svg`);
+  };
+
+  const handleDownloadPng = () => {
+    if (!svgRef.current) return;
+    const source = buildSchematicTabPublicationSvg(svgRef.current);
+    void downloadSvgAsPng(source, `${cellName.toLowerCase()}_schematic.png`, {
+      scale: 3,
+      background: '#ffffff',
+    });
   };
 
   const renderSchematicSvg = () => {
@@ -1247,6 +1254,18 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
               <span>SVG</span>
             </button>
             <button
+              onClick={handleDownloadPng}
+              className="px-2 py-1 rounded bg-slate-900 hover:bg-slate-700 text-indigo-300 border border-slate-700 flex items-center gap-1 font-semibold text-[11px]"
+              title={
+                lang === 'en'
+                  ? 'Export Schematic as high-res 3× PNG image'
+                  : 'Şemayı yüksek çözünürlüklü (3×) PNG görseli olarak indir'
+              }
+            >
+              <Download className="w-3 h-3" />
+              <span>PNG</span>
+            </button>
+            <button
               onClick={() => setIsExpandedModal(true)}
               className="p-1 rounded bg-sky-600/20 hover:bg-sky-600/40 text-sky-300 border border-sky-500/40"
               title={lang === 'en' ? 'Expand Schematic' : 'Tam Ekran Büyüt'}
@@ -1438,7 +1457,7 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
       {/* Full-Screen Expanded Schematic Modal */}
       {isExpandedModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-5xl h-[86vh] flex flex-col shadow-2xl overflow-hidden">
+          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-5xl h-[92dvh] sm:h-[86dvh] flex flex-col shadow-2xl overflow-hidden vlsi-safe-bottom">
             <div className="px-4 py-3 bg-slate-950 border-b border-slate-800 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-sky-400" />
@@ -1456,6 +1475,13 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>{lang === 'en' ? 'Download SVG' : 'SVG İndir'}</span>
+                </button>
+                <button
+                  onClick={handleDownloadPng}
+                  className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{lang === 'en' ? 'Download PNG' : 'PNG İndir'}</span>
                 </button>
                 <button
                   onClick={() => setIsExpandedModal(false)}

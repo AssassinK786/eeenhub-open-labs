@@ -45,6 +45,11 @@ import {
   getGdsLayerMapForTech,
 } from './engine/gdsExporter';
 import { simulateCmosDc } from './engine/quickSim';
+import { classifyCircuitNets } from './engine/spiceSimulator';
+import {
+  ArcadeFxSettings,
+  DEFAULT_ARCADE_FX_SETTINGS,
+} from './engine/arcadeFx';
 import { EditorTool, LayoutCanvas } from './components/LayoutCanvas';
 import { TechFileModal } from './components/TechFileModal';
 import { Layout3DModal } from './components/Layout3DModal';
@@ -87,6 +92,11 @@ import { WelcomeModal } from './components/WelcomeModal';
 import { RtlSynthResult } from './engine/rtlSynthesizer';
 import { autoFixDrcViolation, isDrcViolationAutoFixable } from './engine/drcAutoFix';
 import { decodeCircuitFromHash } from './engine/shareAndReport';
+import {
+  buildStandaloneLayoutExportSvg,
+  downloadSvgAsPng,
+  downloadSvgFile,
+} from './engine/svgPublicationExport';
 import {
   buildInstanceTransform,
   collectDimmedEditContext,
@@ -143,7 +153,9 @@ import {
   Globe,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   FolderOpen,
+  Menu,
   PanelRightClose,
   PanelRightOpen,
   Sparkles,
@@ -165,14 +177,18 @@ import {
   Minimize2,
   Moon,
   Palette,
+  Pause,
+  Play,
   Plus,
   Radio,
   Sun,
+  ToggleRight,
   X,
 } from 'lucide-react';
 
 const EM_STUDIO_PROMO_SEEN_KEY = 'vlsi-studio-seen-em-promo-v1';
-const ZEN_TIP_SEEN_KEY = 'vlsi-studio-zen-tip-seen-v2';
+const MODES_TIP_SEEN_KEY = `vlsi-studio-modes-tip-seen-v${APP_VERSION}`;
+const UI_ANIMATIONS_STORAGE_KEY = 'vlsi-studio-ui-animations-v1';
 const VLSI_SPLASH_SEEN_KEY = `vlsi-studio-splash-seen-v${APP_VERSION}`;
 const GITHUB_REPO_URL = 'https://github.com/baykalsarioglu/eeenhub-open-labs';
 
@@ -190,15 +206,24 @@ export function App() {
   // Unified industrial Clean workspace mode
   const uiMode: 'clean' | 'studio' = 'clean';
 
-  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth < 768 : false
-  );
+  const isCompactViewportNow = () =>
+    typeof window !== 'undefined' &&
+    (window.innerWidth < 768 || (window.innerHeight < 520 && window.innerWidth < 960));
+  const isLandscapePhoneNow = () =>
+    typeof window !== 'undefined' &&
+    window.innerHeight < 520 &&
+    window.innerWidth < 960 &&
+    window.innerWidth > window.innerHeight;
+
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(isCompactViewportNow);
+  const [isLandscapePhone, setIsLandscapePhone] = useState<boolean>(isLandscapePhoneNow);
   const [isRightPanelOpen, setIsRightPanelOpen] = useState<boolean>(true);
   const [isMobileInspectorOpen, setIsMobileInspectorOpen] = useState<boolean>(false);
-  // Auto-launch Mobile-First Artisan Zen Mode on phone/narrow screens so the silicon canvas stays 100% full-screen!
-  const [isZenMode, setIsZenMode] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth < 768 : false
-  );
+  const [mobileInspectorExpanded, setMobileInspectorExpanded] = useState<boolean>(false);
+  const [isMobileMenuOpen, setIsMobileMenuOpen] = useState<boolean>(false);
+  const [isMobileLayersOpen, setIsMobileLayersOpen] = useState<boolean>(false);
+  // Auto-launch Mobile-First Artisan Zen Mode on phone/compact screens (portrait OR landscape) so the canvas stays 100% full-screen!
+  const [isZenMode, setIsZenMode] = useState<boolean>(isCompactViewportNow);
   // Tracks intentional entries into Zen Mode (false -> true) for poetic Silicon Atelier reveal
   const [zenEntrySeq, setZenEntrySeq] = useState<number>(0);
   const prevZenModeRef = useRef<boolean>(isZenMode);
@@ -208,30 +233,45 @@ export function App() {
     }
     prevZenModeRef.current = isZenMode;
   }, [isZenMode]);
-  const [showZenTip, setShowZenTip] = useState<boolean>(false);
+  const [showModesTip, setShowModesTip] = useState<boolean>(false);
 
-  const dismissZenTip = useCallback(() => {
-    setShowZenTip(false);
+  const dismissModesTip = useCallback(() => {
+    setShowModesTip(false);
     try {
-      localStorage.setItem(ZEN_TIP_SEEN_KEY, '1');
+      localStorage.setItem(MODES_TIP_SEEN_KEY, '1');
     } catch {
       /* ignore storage errors */
     }
   }, []);
 
   const enterZenMode = useCallback(() => {
-    dismissZenTip();
+    dismissModesTip();
+    setIsModesMenuOpen(false);
     setIsMobileInspectorOpen(false);
+    setIsMobileMenuOpen(false);
+    setIsMobileLayersOpen(false);
     setIsZenMode(true);
-  }, [dismissZenTip]);
+  }, [dismissModesTip]);
 
   useEffect(() => {
     const onResize = () => {
-      const narrow = window.innerWidth < 768;
-      setIsMobileViewport(narrow);
+      const compact = isCompactViewportNow();
+      const land = isLandscapePhoneNow();
+      setIsMobileViewport(compact);
+      setIsLandscapePhone(land);
+      if (compact) {
+        setIsZenMode(true);
+      } else {
+        setIsMobileMenuOpen(false);
+        setIsMobileLayersOpen(false);
+      }
     };
     window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+    };
   }, []);
   const [isFileMenuOpen, setIsFileMenuOpen] = useState<boolean>(false);
   const [isBuildMenuOpen, setIsBuildMenuOpen] = useState<boolean>(false);
@@ -357,6 +397,28 @@ export function App() {
       return true;
     }
   });
+  const [uiAnimationsEnabled, setUiAnimationsEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(UI_ANIMATIONS_STORAGE_KEY);
+      if (saved === '0') return false;
+      if (saved === '1') return true;
+    } catch {
+      // ignore
+    }
+    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+      return false;
+    }
+    return true;
+  });
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-ui-motion', uiAnimationsEnabled ? 'on' : 'off');
+    try {
+      localStorage.setItem(UI_ANIMATIONS_STORAGE_KEY, uiAnimationsEnabled ? '1' : '0');
+    } catch {
+      // ignore
+    }
+  }, [uiAnimationsEnabled]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', themeId);
@@ -795,6 +857,48 @@ export function App() {
       for (const l of LAYER_ORDER) map[l] = true;
       return map;
     }
+  );
+  const [soloLayerId, setSoloLayerId] = useState<LayerId | null>(null);
+  const preSoloVisibleRef = useRef<Record<LayerId, boolean> | null>(null);
+
+  const handleSoloLayer = useCallback(
+    (lid: LayerId) => {
+      const allIds = Array.from(new Set([...LAYER_ORDER, ...getAllLayersForTech(tech)]));
+      if (soloLayerId === lid) {
+        const restored = preSoloVisibleRef.current;
+        const next = {} as Record<LayerId, boolean>;
+        for (const id of allIds) next[id] = restored ? restored[id] !== false : true;
+        setVisibleLayers(next);
+        setSoloLayerId(null);
+        preSoloVisibleRef.current = null;
+        return;
+      }
+      if (!soloLayerId) {
+        preSoloVisibleRef.current = { ...visibleLayers };
+      }
+      const next = {} as Record<LayerId, boolean>;
+      for (const id of allIds) next[id] = id === lid;
+      setVisibleLayers(next);
+      setActiveLayer(lid);
+      setSoloLayerId(lid);
+    },
+    [soloLayerId, visibleLayers, tech]
+  );
+
+  const handleShowAllLayers = useCallback(() => {
+    const allIds = Array.from(new Set([...LAYER_ORDER, ...getAllLayersForTech(tech)]));
+    const next = {} as Record<LayerId, boolean>;
+    for (const id of allIds) next[id] = true;
+    setVisibleLayers(next);
+    setSoloLayerId(null);
+    preSoloVisibleRef.current = null;
+  }, [tech]);
+
+  const hasHiddenLayers = useMemo(
+    () =>
+      Boolean(soloLayerId) ||
+      getAllLayersForTech(tech).some((lid) => visibleLayers[lid] === false),
+    [soloLayerId, tech, visibleLayers]
   );
   const [magicBox, setMagicBox] = useState<Rect | null>(null);
   const [cursorPos, setCursorPos] = useState<{ x: number; y: number }>({
@@ -1535,7 +1639,7 @@ export function App() {
     [extraction, tech, spiceOptions, cellName, lang]
   );
 
-  // Quick DC Logic Simulation state
+  // Quick DC Logic Simulation & Shannon Switch View (1937) state
   const [simInputMap, setSimInputMap] = useState<Record<string, boolean>>({
     IN: false,
     A: true,
@@ -1544,16 +1648,201 @@ export function App() {
     DRAIN: true,
     SOURCE: false,
   });
+  const [isShannonMode, setIsShannonMode] = useState(false);
+  const [shannonAutoPlay, setShannonAutoPlay] = useState(false);
+  /** Experimental removable fun toy mode (granular toggles in unified Modes menu) */
+  const [arcadeSettings, setArcadeSettings] = useState<ArcadeFxSettings>(
+    DEFAULT_ARCADE_FX_SETTINGS
+  );
+  const [isModesMenuOpen, setIsModesMenuOpen] = useState(false);
+  const [showArcadeFxDetails, setShowArcadeFxDetails] = useState(false);
+  const modesMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isModesMenuOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (
+        modesMenuRef.current &&
+        !modesMenuRef.current.contains(ev.target as Node)
+      ) {
+        setIsModesMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setIsModesMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isModesMenuOpen]);
+
+  const toggleArcadeOption = useCallback(
+    (
+      key:
+        | 'critters'
+        | 'dustPuffs'
+        | 'soundFx'
+        | 'mosfetBirth'
+        | 'shortSparks'
+        | 'celebrations'
+    ) => {
+      setArcadeSettings((prev) => {
+        const nextVal = !prev[key];
+        return {
+          ...prev,
+          [key]: nextVal,
+          enabled: nextVal ? true : prev.enabled,
+        };
+      });
+    },
+    []
+  );
+  const shannonStepRef = useRef(0);
+
+  const shannonNets = useMemo(() => {
+    const passivesList = extraction.passives ?? [];
+    const classified = classifyCircuitNets(extraction.mosfets, extraction.nets);
+    const supplySet = new Set(classified.supplyNets);
+    const groundSet = new Set(classified.groundNets);
+    const labeledNetNames = new Set(
+      extraction.nets.filter((n) => n.isLabeled).map((n) => n.name)
+    );
+
+    let inputNets = [...classified.inputNets];
+    if (inputNets.length === 0) {
+      const gateFallback = new Set<string>();
+      for (const m of extraction.mosfets) {
+        if (!supplySet.has(m.gateNet) && !groundSet.has(m.gateNet)) {
+          gateFallback.add(m.gateNet);
+        }
+      }
+      inputNets = Array.from(gateFallback);
+    }
+    if (inputNets.length === 0 && passivesList.length > 0) {
+      const passiveInputNames = new Set(['IN', 'VIN', 'V_IN', 'IN1', 'IN2', 'A', 'B', 'SIG']);
+      const pInputs = new Set<string>();
+      for (const p of passivesList) {
+        for (const n of [p.netA, p.netB]) {
+          if (
+            n &&
+            !supplySet.has(n) &&
+            !groundSet.has(n) &&
+            labeledNetNames.has(n) &&
+            passiveInputNames.has(n.trim().toUpperCase())
+          ) {
+            pInputs.add(n);
+          }
+        }
+      }
+      inputNets = Array.from(pInputs);
+    }
+
+    const inputSet = new Set(inputNets);
+    const outputSet = new Set(
+      classified.outputNets.filter(
+        (n) => !supplySet.has(n) && !groundSet.has(n) && !inputSet.has(n)
+      )
+    );
+    if (passivesList.length > 0) {
+      for (const p of passivesList) {
+        for (const n of [p.netA, p.netB]) {
+          if (
+            n &&
+            !supplySet.has(n) &&
+            !groundSet.has(n) &&
+            !inputSet.has(n) &&
+            labeledNetNames.has(n)
+          ) {
+            outputSet.add(n);
+          }
+        }
+      }
+    }
+
+    return {
+      inputNets,
+      outputNets: Array.from(outputSet),
+      supplyNets: classified.supplyNets,
+      groundNets: classified.groundNets,
+    };
+  }, [extraction.mosfets, extraction.nets, extraction.passives]);
+
+  const effectiveSimInputMap = useMemo(() => {
+    const next: Record<string, boolean> = { ...simInputMap };
+    for (const netName of shannonNets.inputNets) {
+      if (!(netName in next)) {
+        next[netName] = false;
+      }
+    }
+    return next;
+  }, [simInputMap, shannonNets.inputNets]);
+
   const simResult = useMemo(
     () =>
       simulateCmosDc(
         extraction.mosfets,
         extraction.nets,
-        simInputMap,
-        spiceOptions.vddVoltage
+        effectiveSimInputMap,
+        spiceOptions.vddVoltage,
+        extraction.passives ?? [],
+        {
+          vthN: tech.models.nmos.vto,
+          vthP: Math.abs(tech.models.pmos.vto),
+        }
       ),
-    [extraction.mosfets, extraction.nets, simInputMap, spiceOptions.vddVoltage]
+    [
+      extraction.mosfets,
+      extraction.nets,
+      extraction.passives,
+      effectiveSimInputMap,
+      spiceOptions.vddVoltage,
+      tech.models.nmos.vto,
+      tech.models.pmos.vto,
+    ]
   );
+
+  const handleToggleSimInput = useCallback((netName: string) => {
+    setSimInputMap((prev) => ({
+      ...prev,
+      [netName]: !Boolean(prev[netName]),
+    }));
+  }, []);
+
+  // Auto-pause Shannon truth-table sweep when leaving Shannon View or switching circuits
+  useEffect(() => {
+    if (!isShannonMode) {
+      setShannonAutoPlay(false);
+    }
+  }, [isShannonMode]);
+
+  useEffect(() => {
+    setShannonAutoPlay(false);
+    shannonStepRef.current = 0;
+  }, [currentExampleId]);
+
+  useEffect(() => {
+    if (!isShannonMode || !shannonAutoPlay || shannonNets.inputNets.length === 0) {
+      return;
+    }
+    const cycleInputs = shannonNets.inputNets.slice(0, 3);
+    const totalStates = 1 << cycleInputs.length;
+    const timer = window.setInterval(() => {
+      shannonStepRef.current = (shannonStepRef.current + 1) % totalStates;
+      const step = shannonStepRef.current;
+      setSimInputMap((prev) => {
+        const next = { ...prev };
+        for (let i = 0; i < cycleInputs.length; i++) {
+          const bitIdx = cycleInputs.length - 1 - i;
+          next[cycleInputs[i]] = Boolean((step >> bitIdx) & 1);
+        }
+        return next;
+      });
+    }, 1450);
+    return () => window.clearInterval(timer);
+  }, [isShannonMode, shannonAutoPlay, shannonNets.inputNets]);
 
   const handleAddBox = useCallback(
     (boxData: Omit<LayoutBox, 'id'>) => {
@@ -1671,15 +1960,22 @@ export function App() {
     const k = e.key.toLowerCase();
     if (k === 'z' && !e.shiftKey) {
       e.preventDefault();
-      dismissZenTip();
+      dismissModesTip();
+      setIsModesMenuOpen(false);
       setIsZenMode((v) => !v);
+      return;
+    }
+    if (k === 's' && e.shiftKey) {
+      e.preventDefault();
+      dismissModesTip();
+      setIsShannonMode((v) => !v);
       return;
     }
     if (k === 'd' || k === 'b') { setActiveTool('draw'); return; }
     if (k === 'w') { setActiveTool('wire'); return; }
     if (k === 'v' && !e.shiftKey) { setActiveTool('select'); return; }
     if (k === 'e') { setActiveTool('erase'); return; }
-    if (k === 's') { setActiveTool('probe'); return; }
+    if (k === 's' && !e.shiftKey) { setActiveTool('probe'); return; }
     if (k === 'l') { setActiveTool('label'); return; }
     if (k === 'k' && !e.shiftKey) { setActiveTool('ruler'); return; }
     if (k === 'c') { handleActivateCutTool(); return; }
@@ -2082,6 +2378,43 @@ export function App() {
     downloadTextFile(`${cellName.toLowerCase()}.vlsi.json`, JSON.stringify(proj, null, 2));
   };
 
+  const handleExportLayoutSvg = () => {
+    const bg = activeCanvasColors?.bg ?? '#090d16';
+    const svg = buildStandaloneLayoutExportSvg(
+      flattened.boxes,
+      flattened.labels,
+      tech,
+      cellName,
+      bg
+    );
+    downloadSvgFile(svg, `${cellName.toLowerCase()}_layout.svg`);
+    showStatusBanner(
+      lang === 'en'
+        ? `Exported ${cellName.toLowerCase()}_layout.svg (vector layout)`
+        : `${cellName.toLowerCase()}_layout.svg indirildi (vektör layout)`
+    );
+  };
+
+  const handleExportLayoutPng = () => {
+    const bg = activeCanvasColors?.bg ?? '#090d16';
+    const svg = buildStandaloneLayoutExportSvg(
+      flattened.boxes,
+      flattened.labels,
+      tech,
+      cellName,
+      bg
+    );
+    void downloadSvgAsPng(svg, `${cellName.toLowerCase()}_layout.png`, {
+      scale: 2.5,
+      background: bg,
+    });
+    showStatusBanner(
+      lang === 'en'
+        ? `Exported ${cellName.toLowerCase()}_layout.png (HiDPI layout image)`
+        : `${cellName.toLowerCase()}_layout.png indirildi (yüksek çözünürlüklü PNG)`
+    );
+  };
+
   const executeConfirmGdsImport = (imported: GdsImportResult) => {
     setPendingGdsImport(null);
     const hasHier = Boolean(imported.instances && imported.instances.length > 0);
@@ -2269,23 +2602,26 @@ export function App() {
     ? isMobileInspectorOpen
     : !isZenMode && (!isClean || isRightPanelOpen);
 
-  // One-time eye-level "Did you try Zen Mode?" callout anchored under the top-right Zen button
-  // (only waits for splash/modals — sits at top-right so it never collides with bottom-right toasts!)
+  // One-time eye-level "Modes menu is right here!" spotlight callout on BOTH Desktop & Mobile
+  // right after entering v1.7.0 (waits for splash/welcome/modals so it never clashes!)
   useEffect(() => {
-    if (isMobileViewport || isZenMode || isWelcomeOpen || isAnyModalOpen) {
+    if (isWelcomeOpen || isAnyModalOpen || isModesMenuOpen) {
+      return;
+    }
+    if (!isMobileViewport && isZenMode) {
       return;
     }
     try {
-      if (localStorage.getItem(ZEN_TIP_SEEN_KEY)) return;
+      if (localStorage.getItem(MODES_TIP_SEEN_KEY)) return;
     } catch {
       return;
     }
-    const timer = window.setTimeout(() => setShowZenTip(true), 700);
+    const timer = window.setTimeout(() => setShowModesTip(true), 550);
     return () => window.clearTimeout(timer);
-  }, [isMobileViewport, isZenMode, isWelcomeOpen, isAnyModalOpen]);
+  }, [isMobileViewport, isZenMode, isWelcomeOpen, isAnyModalOpen, isModesMenuOpen]);
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-slate-950 text-slate-100 overflow-hidden font-sans">
+    <div className="vlsi-app-shell flex flex-col bg-slate-950 text-slate-100 overflow-hidden font-sans">
       {/* Global Hidden File Input (shared by Clean UI File menu & Studio UI Open button) */}
       <input
         ref={fileInputRef}
@@ -2323,7 +2659,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={openWhatsNew}
-                  className="relative inline-flex items-center gap-1 text-[9px] px-1 py-0.5 rounded bg-fuchsia-500/20 hover:bg-fuchsia-500/35 text-fuchsia-300 border border-fuchsia-500/40 font-semibold font-mono transition cursor-pointer"
+                  className="relative hidden 2xl:inline-flex items-center gap-1 text-[9px] px-1 py-0.5 rounded bg-fuchsia-500/20 hover:bg-fuchsia-500/35 text-fuchsia-300 border border-fuchsia-500/40 font-semibold font-mono transition cursor-pointer"
                   title={
                     lang === 'en'
                       ? `What's New in v${APP_VERSION}`
@@ -2361,7 +2697,7 @@ export function App() {
             <select
               value={currentExampleId}
               onChange={(e) => handleLoadExample(e.target.value)}
-              className="bg-slate-800 border border-slate-700 hover:border-slate-600 rounded-lg px-1.5 py-1 text-[11px] text-slate-100 font-medium focus:outline-none focus:border-sky-500 max-w-[125px] xl:max-w-[138px] 2xl:max-w-[175px] truncate"
+              className="bg-slate-800 border border-slate-700 hover:border-slate-600 rounded-lg px-1.5 py-1 text-[11px] text-slate-100 font-medium focus:outline-none focus:border-sky-500 max-w-[105px] xl:max-w-[116px] 2xl:max-w-[175px] truncate"
             >
               {currentExampleId === 'custom' && (
                 <option value="custom" disabled>
@@ -2633,7 +2969,7 @@ export function App() {
               </button>
 
               {isBuildMenuOpen && (
-                <div className="absolute left-0 top-9 w-72 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl py-1.5 text-xs z-50">
+                <div className="absolute left-0 top-9 w-72 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl py-1.5 text-xs z-50 origin-top-left vlsi-popover-in">
                   <button
                     onClick={() => {
                       setIsBuildMenuOpen(false);
@@ -2826,7 +3162,7 @@ export function App() {
               </button>
 
               {isFileMenuOpen && (
-                <div className="absolute right-0 top-9 w-60 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl py-1.5 text-xs z-50">
+                <div className="absolute right-0 top-9 w-60 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl py-1.5 text-xs z-50 origin-top-right vlsi-popover-in">
                   <button
                     onClick={() => {
                       setIsFileMenuOpen(false);
@@ -2890,6 +3226,37 @@ export function App() {
                       {lang === 'en' ? 'Save Project (.vlsi.json)' : 'Proje Kaydet (.vlsi.json)'}
                     </span>
                   </button>
+
+                  <div className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-slate-200">
+                    <span className="flex items-center gap-2 min-w-0 truncate text-[11.5px]">
+                      <Download className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      <span className="truncate">
+                        {lang === 'en' ? 'Export Layout Image' : 'Layout Görseli İndir'}
+                      </span>
+                    </span>
+                    <span className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsFileMenuOpen(false);
+                          handleExportLayoutSvg();
+                        }}
+                        className="px-2 py-0.5 rounded-md bg-sky-500/20 hover:bg-sky-500/35 border border-sky-500/40 text-sky-200 text-[10px] font-bold transition"
+                      >
+                        SVG
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsFileMenuOpen(false);
+                          handleExportLayoutPng();
+                        }}
+                        className="px-2 py-0.5 rounded-md bg-indigo-500/25 hover:bg-indigo-500/40 border border-indigo-400/50 text-indigo-200 text-[10px] font-bold transition"
+                      >
+                        PNG
+                      </button>
+                    </span>
+                  </div>
 
                   <button
                     onClick={() => {
@@ -3131,60 +3498,118 @@ export function App() {
             </button>
           )}
 
-          {/* Zen Mode (Minimal Artisan Canvas — Shortcut: Z) + Anchored One-Time Discovery Callout */}
+          {/* Unified Lab Modes Menu (Zen · Shannon · Arcade) + One-Time Discovery Callout */}
           <div className="relative shrink-0">
-            <button
-              type="button"
-              onClick={enterZenMode}
-              className={`flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold shrink-0 transition ${
-                showZenTip && !isZenMode && !isMobileViewport && !isWelcomeOpen && !isAnyModalOpen
-                  ? 'bg-indigo-600/35 border-indigo-400 text-indigo-100 ring-2 ring-indigo-400/70 shadow-[0_0_16px_rgba(129,140,248,0.45)]'
-                  : 'bg-slate-800/90 hover:bg-indigo-600/30 border-slate-700 hover:border-indigo-400/60 text-slate-200 hover:text-indigo-200'
-              }`}
-              title={
-                lang === 'en'
-                  ? 'Zen Mode — distraction-free artisan silicon canvas (Shortcut: Z)'
-                  : 'Zen Modu — sadece sanatçı ruhlu çip tasarımcıları için saf tuval (Kısayol: Z)'
-              }
-            >
-              <Feather className="w-3.5 h-3.5 text-indigo-300" />
-              <span className="hidden xl:inline">Zen</span>
-            </button>
+            {(() => {
+              const hasActiveMode = isShannonMode || arcadeSettings.enabled;
+              const isTipHighlighted =
+                showModesTip &&
+                !isZenMode &&
+                !isMobileViewport &&
+                !isWelcomeOpen &&
+                !isAnyModalOpen &&
+                !isModesMenuOpen;
+              return (
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    dismissModesTip();
+                    setIsModesMenuOpen((v) => !v);
+                  }}
+                  className={`flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold shrink-0 transition ${
+                    isModesMenuOpen || hasActiveMode
+                      ? 'bg-gradient-to-r from-indigo-600/25 via-amber-500/20 to-fuchsia-600/25 border-fuchsia-400/75 text-white ring-1 ring-fuchsia-400/45 shadow-[0_0_16px_rgba(192,132,252,0.32)]'
+                      : isTipHighlighted
+                      ? 'bg-indigo-600/35 border-indigo-400 text-indigo-100 ring-2 ring-indigo-400/70 shadow-[0_0_16px_rgba(129,140,248,0.45)]'
+                      : 'bg-slate-800/90 hover:bg-slate-700/90 border-slate-700 hover:border-indigo-400/60 text-slate-200 hover:text-white'
+                  }`}
+                  title={
+                    lang === 'en'
+                      ? 'Lab Modes — Zen Canvas (Z), Shannon Switch View (Shift+S), and Arcade Lab FX'
+                      : 'Stüdyo Modları — Zen Tuvali (Z), Shannon Anahtar Görünümü (Shift+S) ve Arcade Lab Efektleri'
+                  }
+                >
+                  <Sparkles
+                    className={`w-3.5 h-3.5 ${
+                      arcadeSettings.enabled
+                        ? 'text-fuchsia-300'
+                        : isShannonMode
+                        ? 'text-amber-300'
+                        : 'text-indigo-300'
+                    }`}
+                  />
+                  <span className="hidden 2xl:inline">{lang === 'en' ? 'Modes' : 'Modlar'}</span>
+                  <span className="flex items-center gap-0.5" aria-hidden="true">
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full transition ${
+                        isZenMode
+                          ? 'bg-indigo-400 shadow-[0_0_6px_#818cf8]'
+                          : 'bg-indigo-400/40'
+                      }`}
+                    />
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full transition ${
+                        isShannonMode
+                          ? 'bg-amber-400 shadow-[0_0_6px_#fbbf24]'
+                          : 'bg-amber-400/40'
+                      }`}
+                    />
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full transition ${
+                        arcadeSettings.enabled
+                          ? 'bg-fuchsia-400 shadow-[0_0_6px_#e879f9]'
+                          : 'bg-fuchsia-400/40'
+                      }`}
+                    />
+                  </span>
+                  <ChevronDown
+                    className={`w-3 h-3 text-slate-400 transition-transform ${
+                      isModesMenuOpen ? 'rotate-180 text-white' : ''
+                    }`}
+                  />
+                </button>
+              );
+            })()}
 
-            {showZenTip &&
+            {showModesTip &&
               !isZenMode &&
               !isMobileViewport &&
               !isWelcomeOpen &&
-              !isAnyModalOpen && (
+              !isAnyModalOpen &&
+              !isModesMenuOpen && (
                 <div
                   role="status"
-                  className="absolute top-11 right-0 z-40 w-[308px] rounded-2xl bg-slate-900/96 border border-indigo-400/65 shadow-[0_16px_42px_rgba(0,0,0,0.55),0_0_0_1px_rgba(129,140,248,0.2)] backdrop-blur-xl text-left overflow-visible"
+                  className="absolute top-11 right-0 z-40 w-[328px] rounded-2xl bg-slate-900/96 border border-indigo-400/65 shadow-[0_16px_42px_rgba(0,0,0,0.58),0_0_0_1px_rgba(129,140,248,0.2)] backdrop-blur-xl text-left overflow-visible origin-top-right vlsi-popover-in"
                 >
-                  {/* Upward Pointer Caret aimed straight at the Zen button */}
+                  {/* Upward Pointer Caret aimed straight at the Modes button */}
                   <div
                     aria-hidden="true"
-                    className="absolute -top-1.5 right-4 w-3 h-3 rotate-45 bg-slate-900 border-l border-t border-indigo-400/65"
+                    className="absolute -top-1.5 right-6 w-3 h-3 rotate-45 bg-slate-900 border-l border-t border-indigo-400/65"
                   />
 
                   <div className="relative p-3.5 space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex items-center gap-2">
-                        <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-indigo-500 to-violet-600 flex items-center justify-center shadow-md shrink-0">
-                          <Feather className="w-3.5 h-3.5 text-white" />
+                        <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-indigo-500 via-amber-500 to-fuchsia-500 flex items-center justify-center shadow-md shrink-0">
+                          <Sparkles className="w-3.5 h-3.5 text-white" />
                         </div>
                         <div>
                           <div className="text-[12.5px] font-bold text-slate-100 leading-tight">
-                            {lang === 'en' ? 'Did you try Zen Mode?' : 'Zen Modu’nu denediniz mi?'}
+                            {lang === 'en'
+                              ? `New in v${APP_VERSION} — Modes are right here!`
+                              : `v${APP_VERSION} Yeniliği — Modlar tam burada!`}
                           </div>
                           <div className="text-[10px] font-semibold text-indigo-300">
-                            {lang === 'en' ? 'Artisan Silicon Canvas · Shortcut Z' : 'Saf Silikon Tuvali · Kısayol Z'}
+                            Zen · Shannon (1937) · Arcade FX
                           </div>
                         </div>
                       </div>
                       <button
                         type="button"
-                        onClick={dismissZenTip}
-                        aria-label={lang === 'en' ? 'Dismiss Zen tip' : 'İpucunu kapat'}
+                        onClick={dismissModesTip}
+                        aria-label={lang === 'en' ? 'Dismiss Modes tip' : 'İpucunu kapat'}
                         className="p-1 rounded-full text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer shrink-0"
                       >
                         <X className="w-3.5 h-3.5" />
@@ -3193,22 +3618,60 @@ export function App() {
 
                     <p className="text-[11px] leading-relaxed text-slate-300">
                       {lang === 'en'
-                        ? 'Clear every sidebar for a full-screen silicon canvas with tactile layer beads and clean floating tools.'
-                        : 'Tüm yan panelleri gizleyip dokunsal katman boncukları ve sade araçlarla tam ekran silikon çizin.'}
+                        ? 'Open this menu anytime to switch to Zen Canvas, turn MOSFETs into 1937 Shannon switches, or unleash playful Arcade charge critters.'
+                        : 'İstediğiniz an bu menüden saf Zen tuvaline geçin, transistörleri 1937 Shannon anahtarlarına dönüştürün veya Arcade karakterlerini canlandırın.'}
                     </p>
+
+                    {/* 1-Click Mode Preview Chips */}
+                    <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={enterZenMode}
+                        className="flex flex-col items-center justify-center gap-1 px-2 py-2 rounded-xl bg-indigo-500/18 hover:bg-indigo-500/32 border border-indigo-400/50 text-indigo-200 hover:text-white text-[11px] font-bold transition cursor-pointer"
+                      >
+                        <Feather className="w-3.5 h-3.5 text-indigo-300" />
+                        <span>Zen</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          dismissModesTip();
+                          setIsShannonMode(true);
+                        }}
+                        className="flex flex-col items-center justify-center gap-1 px-2 py-2 rounded-xl bg-amber-500/18 hover:bg-amber-500/32 border border-amber-400/50 text-amber-200 hover:text-white text-[11px] font-bold transition cursor-pointer"
+                      >
+                        <ToggleRight className="w-3.5 h-3.5 text-amber-300" />
+                        <span>Shannon</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          dismissModesTip();
+                          setArcadeSettings((prev) => ({ ...prev, enabled: true }));
+                          setShowArcadeFxDetails(true);
+                          setIsModesMenuOpen(true);
+                        }}
+                        className="flex flex-col items-center justify-center gap-1 px-2 py-2 rounded-xl bg-fuchsia-500/18 hover:bg-fuchsia-500/32 border border-fuchsia-400/50 text-fuchsia-200 hover:text-white text-[11px] font-bold transition cursor-pointer"
+                      >
+                        <Sparkles className="w-3.5 h-3.5 text-fuchsia-300" />
+                        <span>Arcade</span>
+                      </button>
+                    </div>
 
                     <div className="flex items-center justify-between gap-2 pt-0.5">
                       <button
                         type="button"
-                        onClick={enterZenMode}
-                        className="flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-violet-500 hover:from-indigo-400 hover:to-violet-400 text-white text-[11.5px] font-bold shadow-lg shadow-indigo-500/25 transition cursor-pointer"
+                        onClick={() => {
+                          dismissModesTip();
+                          setIsModesMenuOpen(true);
+                        }}
+                        className="flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-fuchsia-500 hover:from-indigo-400 hover:to-fuchsia-400 text-white text-[11px] font-bold shadow-lg shadow-indigo-500/20 transition cursor-pointer"
                       >
-                        <Feather className="w-3.5 h-3.5" />
-                        <span>{lang === 'en' ? 'Try Zen Mode (Z)' : 'Zen Modu’nu Dene (Z)'}</span>
+                        <span>{lang === 'en' ? 'Open Modes Menu' : 'Modlar Menüsünü Aç'}</span>
                       </button>
                       <button
                         type="button"
-                        onClick={dismissZenTip}
+                        onClick={dismissModesTip}
                         className="px-2.5 py-1.5 rounded-xl text-[11px] font-medium text-slate-400 hover:text-slate-100 hover:bg-slate-800/80 transition cursor-pointer"
                       >
                         {lang === 'en' ? 'Later' : 'Sonra'}
@@ -3354,18 +3817,33 @@ export function App() {
             </div>
           </div>
 
-          <div className="px-3 py-1.5 border-b border-slate-800 flex items-center justify-between shrink-0">
-            <div className="flex items-center gap-1.5">
-              <Layers className="w-3.5 h-3.5 text-sky-400" />
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
+          <div className="px-3 py-1.5 border-b border-slate-800 flex items-center justify-between gap-1.5 shrink-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Layers className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-300 truncate">
                 {lang === 'en' ? 'Layers' : 'Katmanlar'}
               </span>
             </div>
-            <span className="text-[10px] text-slate-500 font-mono">
-              {Object.keys(tech.layers).length > LAYER_ORDER.length
-                ? `${Object.keys(tech.layers).length} PDK`
-                : '0-9, Q-O'}
-            </span>
+            {hasHiddenLayers ? (
+              <button
+                type="button"
+                onClick={handleShowAllLayers}
+                className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/50 text-[10px] font-bold text-amber-200 transition shrink-0 cursor-pointer"
+                title={
+                  lang === 'en'
+                    ? 'Restore all hidden layers'
+                    : 'Tüm gizli katmanları tekrar göster'
+                }
+              >
+                {lang === 'en' ? 'Show All' : 'Tümü'}
+              </button>
+            ) : (
+              <span className="text-[10px] text-slate-500 font-mono shrink-0">
+                {Object.keys(tech.layers).length > LAYER_ORDER.length
+                  ? `${Object.keys(tech.layers).length} PDK`
+                  : '0-9, Q-O'}
+              </span>
+            )}
           </div>
 
           {/* Instant PDK Layer Search Bar (auto-appears when a large Pro PDK with custom layers is loaded) */}
@@ -3493,14 +3971,43 @@ export function App() {
                           {lang === 'en' ? 'Paint' : 'Boya'}
                         </button>
                       )}
-                      {l.shortcut ? (
-                        <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800/90 text-slate-400">
+                      {l.shortcut && soloLayerId !== lid ? (
+                        <span className="w-[18px] h-[18px] inline-flex items-center justify-center text-[10px] font-mono rounded bg-slate-800/90 text-slate-400 group-hover:hidden shrink-0">
                           {l.shortcut}
                         </span>
                       ) : null}
                       <button
+                        type="button"
                         onClick={(e) => {
                           e.stopPropagation();
+                          handleSoloLayer(lid);
+                        }}
+                        className={`w-[18px] h-[18px] items-center justify-center rounded text-[10px] font-extrabold font-mono transition cursor-pointer shrink-0 ${
+                          soloLayerId === lid
+                            ? 'inline-flex bg-amber-500 text-slate-950 shadow-[0_0_8px_rgba(245,158,11,0.5)]'
+                            : 'hidden group-hover:inline-flex bg-slate-800 hover:bg-amber-500/30 border border-slate-700 hover:border-amber-400/70 text-amber-300'
+                        }`}
+                        title={
+                          soloLayerId === lid
+                            ? lang === 'en'
+                              ? 'Solo Active — click to restore all layers'
+                              : 'Tek Katman Aktif — tüm katmanları geri getir'
+                            : lang === 'en'
+                            ? 'Solo: Show ONLY this layer (or Alt+Click eye)'
+                            : 'Solo: Sadece bu katmanı göster (veya Alt+Tık göz)'
+                        }
+                      >
+                        S
+                      </button>
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (e.altKey) {
+                            handleSoloLayer(lid);
+                            return;
+                          }
+                          setSoloLayerId(null);
+                          preSoloVisibleRef.current = null;
                           setVisibleLayers((prev) => ({
                             ...prev,
                             [lid]: prev[lid] === false ? true : false,
@@ -3510,11 +4017,11 @@ export function App() {
                         title={
                           isVis
                             ? lang === 'en'
-                              ? 'Hide Layer'
-                              : 'Katmanı Gizle'
+                              ? 'Hide Layer (Alt+Click: Show only this layer)'
+                              : 'Katmanı Gizle (Alt+Tık: Sadece bu katmanı göster)'
                             : lang === 'en'
-                            ? 'Show Layer'
-                            : 'Katmanı Göster'
+                            ? 'Show Layer (Alt+Click: Show only this layer)'
+                            : 'Katmanı Göster (Alt+Tık: Sadece bu katmanı göster)'
                         }
                       >
                         {isVis ? (
@@ -4015,7 +4522,7 @@ export function App() {
         <main className="flex-1 flex flex-col min-w-0 relative">
           {/* Live PDK Switch / GDS Import Comparison Banner */}
           {statusBanner && (
-            <div className="absolute top-[94px] left-1/2 -translate-x-1/2 z-30 bg-slate-900/95 border border-sky-400/70 text-sky-100 px-4 py-1.5 rounded-full text-xs font-semibold shadow-2xl backdrop-blur-md flex items-center gap-2 max-w-[92%] truncate pointer-events-none">
+            <div className="absolute top-[94px] left-1/2 -translate-x-1/2 z-30 bg-slate-900/95 border border-sky-400/70 text-sky-100 px-4 py-1.5 rounded-full text-xs font-semibold shadow-2xl backdrop-blur-md flex items-center gap-2 max-w-[92%] truncate pointer-events-none vlsi-toast-in">
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               <span className="truncate">{statusBanner}</span>
             </div>
@@ -4094,7 +4601,706 @@ export function App() {
             onCursorMove={setCursorPos}
             disableShortcuts={isAnyModalOpen}
             zenMode={isZenMode}
+            shannonMode={isShannonMode}
+            passives={extraction.passives ?? []}
+            simResult={simResult}
+            simInputMap={effectiveSimInputMap}
+            shannonInputNets={shannonNets.inputNets}
+            onToggleSimInput={handleToggleSimInput}
+            arcadeSettings={arcadeSettings}
+            lvsStatus={lvsReport.status}
+            isCompactMobile={isMobileViewport}
           />
+
+          {/* ==================== UNIFIED LAB MODES POPOVER (OPTION A: CLEAN WORKSPACE + COMPACT 2×3 OVERLAYS) ==================== */}
+          {isModesMenuOpen && (() => {
+            const hasAnyActiveMode =
+              (!isMobileViewport && isZenMode) || isShannonMode || arcadeSettings.enabled;
+            return (
+              <>
+                {isMobileViewport && (
+                  <div
+                    className="fixed inset-0 z-40 bg-black/45 backdrop-blur-[1px]"
+                    onClick={() => setIsModesMenuOpen(false)}
+                  />
+                )}
+                <div
+                  ref={modesMenuRef}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  className={`fixed z-50 w-[min(324px,calc(100vw-20px))] max-h-[78dvh] overflow-y-auto rounded-2xl bg-slate-900/96 border border-indigo-500/45 shadow-[0_20px_55px_rgba(0,0,0,0.68)] backdrop-blur-xl p-3 text-xs text-slate-100 space-y-2 vlsi-popover-in ${
+                    isMobileViewport
+                      ? 'vlsi-bottom-above-dock left-1/2 -translate-x-1/2'
+                      : isZenMode
+                      ? 'top-16 left-1/2 -translate-x-1/2'
+                      : 'top-13 right-4 sm:right-20'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-indigo-500 via-amber-500 to-fuchsia-500 flex items-center justify-center shrink-0 shadow">
+                        <Sparkles className="w-3.5 h-3.5 text-white" />
+                      </div>
+                      <div className="truncate">
+                        <div className="font-bold text-slate-100 leading-tight">
+                          {lang === 'en' ? 'Lab Modes' : 'Stüdyo Modları'}
+                        </div>
+                        <div className="text-[10px] text-slate-400 leading-tight">
+                          {isMobileViewport
+                            ? lang === 'en'
+                              ? 'Live interactive circuit overlays'
+                              : 'Canlı etkileşimli devre katmanları'
+                            : lang === 'en'
+                            ? 'Workspace & live circuit overlays'
+                            : 'Çalışma alanı ve canlı katmanlar'}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {hasAnyActiveMode && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!isMobileViewport) setIsZenMode(false);
+                            setIsShannonMode(false);
+                            setArcadeSettings((prev) => ({ ...prev, enabled: false }));
+                            setShowArcadeFxDetails(false);
+                            setIsModesMenuOpen(false);
+                          }}
+                          className="px-2 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-semibold text-slate-200 transition cursor-pointer"
+                          title={
+                            lang === 'en'
+                              ? 'Return to classic standard engineering view'
+                              : 'Standart mühendislik görünümüne dön'
+                          }
+                        >
+                          {lang === 'en' ? 'Reset' : 'Sıfırla'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setIsModesMenuOpen(false)}
+                        aria-label={lang === 'en' ? 'Close Modes menu' : 'Mod menüsünü kapat'}
+                        className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Desktop-only Workspace section (Mobile always runs full-screen Zen natively -> no dead row!) */}
+                  {!isMobileViewport && (
+                    <div className="space-y-1">
+                      <div className="text-[9.5px] font-bold uppercase tracking-wider text-slate-400 px-0.5">
+                        {lang === 'en' ? 'Workspace' : 'Çalışma Alanı'}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsModesMenuOpen(false);
+                          if (isZenMode) {
+                            setIsZenMode(false);
+                          } else {
+                            enterZenMode();
+                          }
+                        }}
+                        className={`w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border text-left transition cursor-pointer ${
+                          isZenMode
+                            ? 'bg-indigo-500/18 border-indigo-400/60'
+                            : 'bg-slate-950/70 border-slate-800 hover:border-indigo-400/45 hover:bg-slate-800/60'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div
+                            className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                              isZenMode
+                                ? 'bg-indigo-500 text-white shadow'
+                                : 'bg-indigo-500/15 text-indigo-300'
+                            }`}
+                          >
+                            <Feather className="w-3.5 h-3.5" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-slate-100 leading-tight">
+                              <span>{lang === 'en' ? 'Zen Mode' : 'Zen Modu'}</span>
+                              <span className="px-1 py-0.2 rounded bg-slate-800 text-[9px] font-mono text-indigo-300">
+                                Z
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-slate-400 truncate">
+                              {lang === 'en'
+                                ? 'Distraction-free artisan silicon canvas'
+                                : 'Panelsiz, saf silikon çizim tuvali'}
+                            </div>
+                          </div>
+                        </div>
+                        <span
+                          className={`w-8 h-4.5 rounded-full p-0.5 flex items-center transition shrink-0 ${
+                            isZenMode ? 'bg-indigo-500 justify-end' : 'bg-slate-700 justify-start'
+                          }`}
+                        >
+                          <span className="w-3.5 h-3.5 rounded-full bg-white shadow" />
+                        </span>
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Live Circuit Overlays (combinable on BOTH Desktop & Mobile!) */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between px-0.5">
+                      <span className="text-[9.5px] font-bold uppercase tracking-wider text-slate-400">
+                        {lang === 'en' ? 'Live Overlays' : 'Canlı Katmanlar'}
+                      </span>
+                      <span className="text-[9.5px] text-slate-500">
+                        {lang === 'en' ? 'Combine freely' : 'Birlikte açılabilir'}
+                      </span>
+                    </div>
+
+                    {/* Shannon Switch View (1937) */}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        dismissModesTip();
+                        setIsShannonMode((v) => !v);
+                      }}
+                      className={`w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border text-left transition cursor-pointer ${
+                        isShannonMode
+                          ? 'bg-amber-500/18 border-amber-400/65'
+                          : 'bg-slate-950/70 border-slate-800 hover:border-amber-400/45 hover:bg-slate-800/60'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div
+                          className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                            isShannonMode
+                              ? 'bg-amber-500 text-slate-950 shadow'
+                              : 'bg-amber-500/15 text-amber-300'
+                          }`}
+                        >
+                          <ToggleRight className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-slate-100 leading-tight">
+                            <span>{lang === 'en' ? 'Shannon Switch View' : 'Shannon Anahtar Modu'}</span>
+                            {!isMobileViewport && (
+                              <span className="px-1 py-0.2 rounded bg-slate-800 text-[9px] font-mono text-amber-300">
+                                ⇧S
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-slate-400 truncate">
+                            {lang === 'en'
+                              ? '1937 live relay switches on MOSFETs'
+                              : 'Her transistörde 1937 canlı anahtar'}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        className={`w-8 h-4.5 rounded-full p-0.5 flex items-center transition shrink-0 ${
+                          isShannonMode ? 'bg-amber-500 justify-end' : 'bg-slate-700 justify-start'
+                        }`}
+                      >
+                        <span className="w-3.5 h-3.5 rounded-full bg-white shadow" />
+                      </span>
+                    </button>
+
+                    {/* Arcade Lab FX + Compact 2×3 Pill Grid (zero scroll even on landscape phones!) */}
+                    <div
+                      className={`rounded-xl border transition ${
+                        arcadeSettings.enabled
+                          ? 'bg-fuchsia-500/12 border-fuchsia-400/60'
+                          : 'bg-slate-950/70 border-slate-800'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 p-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            dismissModesTip();
+                            setArcadeSettings((prev) => {
+                              const nextEnabled = !prev.enabled;
+                              if (nextEnabled) setShowArcadeFxDetails(true);
+                              return { ...prev, enabled: nextEnabled };
+                            });
+                          }}
+                          className="flex-1 flex items-center gap-2.5 min-w-0 text-left cursor-pointer"
+                        >
+                          <div
+                            className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                              arcadeSettings.enabled
+                                ? 'bg-fuchsia-500 text-white shadow'
+                                : 'bg-fuchsia-500/15 text-fuchsia-300'
+                            }`}
+                          >
+                            <Sparkles className="w-3.5 h-3.5" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-slate-100 leading-tight">
+                              <span>{lang === 'en' ? 'Arcade Lab FX' : 'Arcade Lab Efektleri'}</span>
+                            </div>
+                            <div className="text-[10px] text-slate-400 truncate">
+                              {lang === 'en'
+                                ? 'Charge critters, puffs, sparks & audio'
+                                : 'Karakterler, duman, kıvılcım ve ses'}
+                            </div>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            dismissModesTip();
+                            setArcadeSettings((prev) => {
+                              const nextEnabled = !prev.enabled;
+                              if (nextEnabled) setShowArcadeFxDetails(true);
+                              return { ...prev, enabled: nextEnabled };
+                            });
+                          }}
+                          className={`w-8 h-4.5 rounded-full p-0.5 flex items-center transition shrink-0 cursor-pointer ${
+                            arcadeSettings.enabled
+                              ? 'bg-fuchsia-500 justify-end'
+                              : 'bg-slate-700 justify-start'
+                          }`}
+                          aria-label={lang === 'en' ? 'Toggle Arcade Lab FX' : 'Arcade efektlerini aç/kapat'}
+                        >
+                          <span className="w-3.5 h-3.5 rounded-full bg-white shadow" />
+                        </button>
+                      </div>
+
+                      {/* Compact expand toggle when Arcade is OFF */}
+                      {!arcadeSettings.enabled && (
+                        <button
+                          type="button"
+                          onClick={() => setShowArcadeFxDetails((v) => !v)}
+                          className="w-full px-2.5 py-1 border-t border-slate-800/80 flex items-center justify-between text-[10px] font-semibold text-fuchsia-300/90 hover:text-fuchsia-200 hover:bg-slate-800/40 transition cursor-pointer"
+                        >
+                          <span>
+                            {lang === 'en' ? 'Customize 6 FX' : '6 Efekti Seç'}
+                          </span>
+                          <ChevronDown
+                            className={`w-3 h-3 transition-transform ${
+                              showArcadeFxDetails ? 'rotate-180' : ''
+                            }`}
+                          />
+                        </button>
+                      )}
+
+                      {(arcadeSettings.enabled || showArcadeFxDetails) && (
+                        <div className="px-2 pb-2 pt-1.5 space-y-1.5 border-t border-slate-800/70">
+                          <div className="grid grid-cols-2 gap-1.5">
+                            {(
+                              [
+                                {
+                                  key: 'critters',
+                                  icon: '👷',
+                                  en: 'Critters',
+                                  tr: 'Karakterler',
+                                },
+                                {
+                                  key: 'dustPuffs',
+                                  icon: '☁️',
+                                  en: 'Dust Puffs',
+                                  tr: 'Duman',
+                                },
+                                {
+                                  key: 'mosfetBirth',
+                                  icon: '⚡',
+                                  en: '+NMOS/PMOS',
+                                  tr: '+NMOS/PMOS',
+                                },
+                                {
+                                  key: 'shortSparks',
+                                  icon: '🔥',
+                                  en: 'Short Smoke',
+                                  tr: 'Kısa Devre',
+                                },
+                                {
+                                  key: 'celebrations',
+                                  icon: '🎊',
+                                  en: 'Confetti',
+                                  tr: 'Konfeti',
+                                },
+                                {
+                                  key: 'soundFx',
+                                  icon: '🔊',
+                                  en: 'Sound FX',
+                                  tr: 'Ses Efekti',
+                                },
+                              ] as const
+                            ).map((item) => {
+                              const isOn = arcadeSettings.enabled && arcadeSettings[item.key];
+                              return (
+                                <button
+                                  key={item.key}
+                                  type="button"
+                                  onClick={() => toggleArcadeOption(item.key)}
+                                  className={`flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg border text-left transition cursor-pointer ${
+                                    isOn
+                                      ? 'bg-fuchsia-500/22 border-fuchsia-400/60 text-fuchsia-100 font-semibold'
+                                      : 'bg-slate-900/80 border-slate-800 text-slate-400 hover:text-slate-200 hover:border-slate-700'
+                                  }`}
+                                >
+                                  <span className="flex items-center gap-1 min-w-0 truncate text-[10.5px]">
+                                    <span className="shrink-0">{item.icon}</span>
+                                    <span className="truncate">{lang === 'en' ? item.en : item.tr}</span>
+                                  </span>
+                                  <span
+                                    className={`w-2 h-2 rounded-full shrink-0 transition ${
+                                      isOn ? 'bg-fuchsia-400 shadow-[0_0_6px_#e879f9]' : 'bg-slate-700'
+                                    }`}
+                                  />
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div className="flex items-center justify-between gap-2 text-[10px]">
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setArcadeSettings({
+                                    enabled: true,
+                                    critters: true,
+                                    dustPuffs: true,
+                                    soundFx: true,
+                                    mosfetBirth: true,
+                                    shortSparks: true,
+                                    celebrations: true,
+                                  })
+                                }
+                                className="px-2 py-0.5 rounded-md bg-fuchsia-500/20 hover:bg-fuchsia-500/35 text-fuchsia-200 font-semibold transition cursor-pointer"
+                              >
+                                {lang === 'en' ? 'All On' : 'Hepsini Aç'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setArcadeSettings((prev) => ({ ...prev, enabled: false }))
+                                }
+                                className="px-2 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold transition cursor-pointer"
+                              >
+                                {lang === 'en' ? 'All Off' : 'Hepsini Kapat'}
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Footer */}
+                  <div className="pt-1.5 border-t border-slate-800 flex items-center justify-between gap-2 text-[10px]">
+                    <span className="text-slate-400 truncate">
+                      {isMobileViewport
+                        ? lang === 'en'
+                          ? 'Shannon + Arcade work great together'
+                          : 'Shannon + Arcade birlikte harika çalışır'
+                        : lang === 'en'
+                        ? 'Shortcuts: Z (Zen) · Shift+S (Shannon)'
+                        : 'Kısayol: Z (Zen) · Shift+S (Shannon)'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setIsModesMenuOpen(false)}
+                      className="text-slate-200 hover:text-white font-semibold cursor-pointer shrink-0"
+                    >
+                      {lang === 'en' ? 'Done' : 'Tamam'}
+                    </button>
+                  </div>
+                </div>
+              </>
+            );
+          })()}
+
+          {/* ==================== SHANNON SWITCH VIEW (1937) INTERACTIVE SWITCHBOARD HUD ==================== */}
+          {isShannonMode && (() => {
+            const vddRef = spiceOptions.vddVoltage ?? tech.defaultVdd ?? 1.8;
+            const supplyVals = simResult.supplyVoltages
+              ? Array.from(new Set(Object.values(simResult.supplyVoltages).map((v) => Number(v.toFixed(2))))).sort((a, b) => a - b)
+              : [];
+            const minSupplyRef = supplyVals.length > 0 ? Math.min(vddRef, ...supplyVals) : vddRef;
+            const highThresh = minSupplyRef * 0.68;
+            const lowThresh = minSupplyRef * 0.32;
+            const vddLabel =
+              supplyVals.length > 1
+                ? supplyVals.map((v) => `${v}V`).join('·')
+                : `${Number((supplyVals[0] ?? vddRef).toFixed(2))}V`;
+            const vthNDisp = Math.abs(tech.models.nmos.vto).toFixed(2);
+            const vthPDisp = Math.abs(tech.models.pmos.vto).toFixed(2);
+            const pmosList = extraction.mosfets.filter((m) => m.type === 'pmos');
+            const nmosList = extraction.mosfets.filter((m) => m.type === 'nmos');
+            const pmosOn = pmosList.filter((m) => simResult.mosfetStates[m.id] === 'ON').length;
+            const nmosOn = nmosList.filter((m) => simResult.mosfetStates[m.id] === 'ON').length;
+            const passivesList = extraction.passives ?? [];
+            const resCount = passivesList.filter((p) => p.kind === 'res').length;
+            const capCount = passivesList.filter((p) => p.kind === 'cap').length;
+            const hasDiodeConnectedMos = extraction.mosfets.some(
+              (m) => m.gateNet === m.drainNet || m.gateNet === m.sourceNet
+            );
+            const isAnalogTopology = resCount > 0 || capCount > 0 || hasDiodeConnectedMos;
+
+            let storyText = '';
+            if (extraction.mosfets.length === 0 && (resCount > 0 || capCount > 0)) {
+              storyText =
+                lang === 'en'
+                  ? `Solved ${resCount} resistor(s)${capCount > 0 ? ` & ${capCount} cap(s) (DC open)` : ''} — DC divider voltages shown live.`
+                  : `${resCount} direnç${capCount > 0 ? ` ve ${capCount} kapasitör (DC açık)` : ''} çözüldü — DC düğüm gerilimleri canlı gösteriliyor.`;
+            } else if (extraction.mosfets.length === 0) {
+              storyText =
+                lang === 'en'
+                  ? 'No transistors detected yet — load CMOS Inverter or NAND2, or cross Poly over Diffusion.'
+                  : 'Henüz transistör yok — CMOS Evirici / NAND2 seçin veya Poly + Difüzyon çizin.';
+            } else if (pmosOn > 0 && nmosOn === 0) {
+              storyText =
+                lang === 'en'
+                  ? `${pmosOn} PMOS switch closed (connected to VDD), NMOS open → Output pulled HIGH (1)!`
+                  : `Üstteki ${pmosOn} PMOS anahtar iletimde (VDD bağlı), NMOS kesimde → Çıkış VDD (1)!`;
+            } else if (nmosOn > 0 && pmosOn === 0) {
+              storyText =
+                lang === 'en'
+                  ? `${nmosOn} NMOS switch closed (connected to GND), PMOS open → Output pulled LOW (0)!`
+                  : `Alttaki ${nmosOn} NMOS anahtar iletimde (GND bağlı), PMOS kesimde → Çıkış GND (0)!`;
+            } else if (pmosOn > 0 && nmosOn > 0) {
+              storyText =
+                lang === 'en'
+                  ? `${pmosOn}/${pmosList.length} PMOS & ${nmosOn}/${nmosList.length} NMOS closed — trace the glowing series/parallel path!`
+                  : `${pmosOn}/${pmosList.length} PMOS ve ${nmosOn}/${nmosList.length} NMOS iletimde — seri/paralel anahtar yolunu takip edin!`;
+            } else {
+              storyText =
+                lang === 'en'
+                  ? 'All switches are open — flip any input 0↔1 below or directly on the layout!'
+                  : 'Tüm anahtarlar kesimde — aşağıdaki veya tuvaldeki girişleri 0↔1 değiştirin!';
+            }
+
+            return (
+              <div
+                className={`absolute ${
+                  isMobileViewport
+                    ? 'vlsi-bottom-above-dock'
+                    : isZenMode
+                    ? 'bottom-2.5'
+                    : 'bottom-2'
+                } left-1/2 -translate-x-1/2 z-20 w-max max-w-[calc(100%-16px)] rounded-xl bg-slate-950/92 border border-amber-400/45 shadow-[0_10px_32px_rgba(0,0,0,0.55),0_0_20px_rgba(251,191,36,0.16)] backdrop-blur-xl px-2 sm:px-2.5 py-1 sm:py-1.5 text-slate-100 vlsi-dock-in`}
+              >
+                <div className="flex items-center justify-between gap-2 flex-nowrap overflow-x-auto vlsi-no-scrollbar">
+                  {/* Left: Compact Brand Badge + Interactive Input Toggle Pills */}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="flex items-center gap-1.5 pr-2 border-r border-slate-700/80">
+                      <span className="w-5 h-5 rounded-md bg-gradient-to-br from-amber-400 to-emerald-500 text-slate-950 flex items-center justify-center shadow shrink-0">
+                        <ToggleRight className="w-3.5 h-3.5" />
+                      </span>
+                      <span className="text-[10.5px] font-extrabold tracking-wide text-amber-300 whitespace-nowrap">
+                        SHANNON
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setIsTechModalOpen(true)}
+                        className="px-1.5 py-0.5 rounded bg-slate-800/90 hover:bg-slate-700 border border-slate-600/70 text-[9.5px] font-mono font-bold text-emerald-300 whitespace-nowrap transition"
+                        title={`${tech.name} · VDD=${vddLabel} · Vthn=${vthNDisp}V · |Vthp|=${vthPDisp}V (${
+                          lang === 'en' ? 'Click to switch PDK / VDD' : 'PDK / VDD değiştirmek için tıklayın'
+                        })`}
+                      >
+                        {vddLabel}
+                      </button>
+                    </div>
+
+                    {shannonNets.inputNets.length > 0 ? (
+                      <div className="flex items-center gap-1">
+                        {shannonNets.inputNets.slice(0, 6).map((netName) => {
+                          const isHigh = Boolean(effectiveSimInputMap[netName]);
+                          return (
+                            <button
+                              key={netName}
+                              type="button"
+                              onClick={() => handleToggleSimInput(netName)}
+                              className={`flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10.5px] font-mono font-extrabold transition-all active:scale-95 whitespace-nowrap ${
+                                isHigh
+                                  ? 'bg-amber-400/20 border-amber-400 text-amber-200 shadow-[0_0_10px_rgba(251,191,36,0.28)] hover:bg-amber-400/30'
+                                  : 'bg-sky-500/15 border-sky-400/75 text-sky-200 shadow-[0_0_8px_rgba(56,189,248,0.2)] hover:bg-sky-500/25'
+                              }`}
+                              title={
+                                lang === 'en'
+                                  ? `Click to toggle ${netName} between 0 and 1`
+                                  : `${netName} girişini 0 ↔ 1 değiştirmek için tıklayın`
+                              }
+                            >
+                              <span>{netName}</span>
+                              <span
+                                className={`inline-flex items-center justify-center w-3.5 h-3.5 rounded-full text-[9.5px] font-black ${
+                                  isHigh
+                                    ? 'bg-amber-400 text-slate-950'
+                                    : 'bg-sky-400 text-slate-950'
+                                }`}
+                              >
+                                {isHigh ? '1' : '0'}
+                              </span>
+                            </button>
+                          );
+                        })}
+
+                        <button
+                          type="button"
+                          onClick={() => setShannonAutoPlay((v) => !v)}
+                          className={`flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10.5px] font-bold transition whitespace-nowrap ${
+                            shannonAutoPlay
+                              ? 'bg-emerald-500/25 border-emerald-400 text-emerald-200 shadow-[0_0_10px_rgba(52,211,153,0.3)]'
+                              : 'bg-slate-800/90 hover:bg-slate-700 border-slate-600/80 text-slate-200'
+                          }`}
+                          title={
+                            lang === 'en'
+                              ? 'Auto-cycle all input combinations (Truth Table Animation)'
+                              : 'Tüm giriş kombinasyonlarını otomatik sırayla oynat (Doğruluk Tablosu)'
+                          }
+                        >
+                          {shannonAutoPlay ? (
+                            <Pause className="w-3 h-3 text-emerald-300" />
+                          ) : (
+                            <Play className="w-3 h-3 text-emerald-300" />
+                          )}
+                          <span className="hidden sm:inline">
+                            {shannonAutoPlay
+                              ? lang === 'en'
+                                ? 'Pause'
+                                : 'Durdur'
+                              : lang === 'en'
+                              ? 'Auto'
+                              : 'Oto'}
+                          </span>
+                        </button>
+                      </div>
+                    ) : (
+                      <span className="text-[10.5px] text-slate-400 italic whitespace-nowrap">
+                        {isAnalogTopology
+                          ? lang === 'en'
+                            ? 'DC Bias / Passive Network'
+                            : 'DC Öngerilim / Pasif Ağ'
+                          : lang === 'en'
+                          ? 'No input ports'
+                          : 'Giriş portu yok'}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Right: Output Logic LEDs + Exit Button */}
+                  <div className="flex items-center gap-1 shrink-0">
+                    {shannonNets.outputNets.slice(0, 4).map((outNet) => {
+                      const v = simResult.nodeVoltages[outNet];
+                      const nodeKind = simResult.nodeKinds?.[outNet];
+                      const state =
+                        v === undefined
+                          ? 'FLOAT'
+                          : v >= highThresh
+                          ? 'HIGH'
+                          : v <= lowThresh
+                          ? 'LOW'
+                          : nodeKind === 'analog'
+                          ? 'ANALOG'
+                          : nodeKind === 'contend'
+                          ? 'CONTEND'
+                          : 'FLOAT';
+                      const badgeCls =
+                        state === 'HIGH'
+                          ? 'bg-amber-400/20 border-amber-400 text-amber-200 shadow-[0_0_10px_rgba(251,191,36,0.3)]'
+                          : state === 'LOW'
+                          ? 'bg-sky-500/15 border-sky-400 text-sky-200 shadow-[0_0_8px_rgba(56,189,248,0.22)]'
+                          : state === 'ANALOG'
+                          ? 'bg-purple-500/20 border-purple-400 text-purple-200 shadow-[0_0_8px_rgba(192,132,252,0.25)]'
+                          : state === 'CONTEND'
+                          ? 'bg-rose-500/25 border-rose-400 text-rose-200'
+                          : 'bg-slate-800 border-slate-600 text-slate-300';
+                      const dotCls =
+                        state === 'HIGH'
+                          ? 'bg-amber-400 shadow-[0_0_8px_#fbbf24]'
+                          : state === 'LOW'
+                          ? 'bg-sky-400 shadow-[0_0_8px_#38bdf8]'
+                          : state === 'ANALOG'
+                          ? 'bg-purple-400 shadow-[0_0_8px_#c084fc]'
+                          : state === 'CONTEND'
+                          ? 'bg-rose-400'
+                          : 'bg-slate-500';
+                      const valLabel =
+                        state === 'HIGH'
+                          ? simResult.isMultiVdd && v !== undefined
+                            ? `${Number(v.toFixed(2))}V`
+                            : '1'
+                          : state === 'LOW'
+                          ? '0'
+                          : state === 'ANALOG' && v !== undefined
+                          ? `${v.toFixed(2)}V`
+                          : state === 'CONTEND'
+                          ? '!'
+                          : 'Z';
+                      return (
+                        <div
+                          key={outNet}
+                          className={`flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10.5px] font-mono font-extrabold whitespace-nowrap ${badgeCls}`}
+                          title={`${outNet}: ${v !== undefined ? `${v.toFixed(2)}V` : 'Z'}`}
+                        >
+                          <span className={`w-1.5 h-1.5 rounded-full ${dotCls}`} />
+                          <span>
+                            {outNet}={valLabel}
+                          </span>
+                        </div>
+                      );
+                    })}
+
+                    <button
+                      type="button"
+                      onClick={() => setIsShannonMode(false)}
+                      className="ml-0.5 p-1 rounded-full text-slate-400 hover:text-white hover:bg-slate-800 transition"
+                      title={lang === 'en' ? 'Exit Shannon View (Shift+S)' : 'Shannon Görünümünden Çık (Shift+S)'}
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Bottom row: Slim 1-line live explanation + compact legend (hidden on tiny landscape phones to preserve canvas height) */}
+                {!isLandscapePhone && (
+                  <div className="mt-1 pt-1 border-t border-slate-800/90 flex items-center justify-between gap-2.5 text-[10px]">
+                    <span className="text-slate-200 font-medium truncate max-w-[260px] sm:max-w-[360px] xl:max-w-[480px]" title={storyText}>
+                      {storyText}
+                    </span>
+                    <div className="hidden md:flex items-center gap-2 text-[9.5px] font-mono text-slate-400 shrink-0">
+                      <span>
+                        <span className="text-amber-300 font-bold">○P</span>:0→ON
+                      </span>
+                      <span>
+                        <span className="text-emerald-300 font-bold">●N</span>:1→ON
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {/* Honest Educational Notice whenever analog/passive topologies (R, C, Current Mirror, Op-Amp) are present */}
+                {isAnalogTopology && (
+                  <div className="mt-1 pt-1 border-t border-purple-500/25 flex items-center justify-between gap-2 text-[10px] text-purple-200/95">
+                    <span className="flex items-center gap-1.5 truncate max-w-[430px] xl:max-w-[540px]">
+                      <AlertTriangle className="w-3 h-3 text-purple-300 shrink-0" />
+                      <span className="truncate">
+                        {lang === 'en'
+                          ? 'Analog / passive circuit — simplified DC switch view; use SPICE for bias, gain & AC.'
+                          : 'Analog / pasif devre — basitleştirilmiş DC görünüm; bias, kazanç ve AC için SPICE açın.'}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRightTab('sim');
+                        if (isMobileViewport) {
+                          setIsMobileInspectorOpen(true);
+                        } else {
+                          setIsZenMode(false);
+                          setIsRightPanelOpen(true);
+                        }
+                      }}
+                      className="px-2 py-0.5 rounded-md bg-purple-500/25 hover:bg-purple-500/40 border border-purple-400/50 text-purple-100 font-bold whitespace-nowrap transition shrink-0"
+                    >
+                      {lang === 'en' ? 'Open SPICE' : "SPICE'ı Aç"}
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* ==================== ARTISAN ZEN MODE FLOATING HUD (SILICON ATELIER REVEAL) ==================== */}
           {isZenMode && zenEntrySeq > 0 && (
@@ -4104,27 +5310,29 @@ export function App() {
                 aria-hidden="true"
                 className="zen-breath-overlay pointer-events-none absolute inset-0 z-10"
               />
-              {/* Gossamer ink-mist "Z E N · Silicon Atelier" whisper — evaporates cleanly, never blocks canvas */}
-              <div
-                aria-hidden="true"
-                className="zen-atelier-whisper pointer-events-none select-none absolute top-16 sm:top-auto sm:bottom-8 left-1/2 z-20 flex flex-col items-center gap-1"
-              >
-                <span className="text-[11px] font-light tracking-[0.44em] pl-[0.44em] uppercase text-slate-200/85 drop-shadow-[0_1px_10px_rgba(99,102,241,0.45)]">
-                  ZEN
-                </span>
-                <span className="zen-atelier-line block w-16 h-px bg-gradient-to-r from-transparent via-indigo-300/80 to-transparent" />
-                <span className="text-[9.5px] tracking-[0.22em] pl-[0.22em] uppercase text-slate-400/85">
-                  {lang === 'en' ? 'Silicon Atelier' : 'Silikon Atölyesi'}
-                </span>
-              </div>
+              {/* Gossamer ink-mist "Z E N · Silicon Atelier" whisper — evaporates cleanly, hidden when Shannon HUD owns bottom center */}
+              {!isShannonMode && (
+                <div
+                  aria-hidden="true"
+                  className="zen-atelier-whisper pointer-events-none select-none absolute top-16 sm:top-auto sm:bottom-8 left-1/2 z-20 flex flex-col items-center gap-1"
+                >
+                  <span className="text-[11px] font-light tracking-[0.44em] pl-[0.44em] uppercase text-slate-200/85 drop-shadow-[0_1px_10px_rgba(99,102,241,0.45)]">
+                    ZEN
+                  </span>
+                  <span className="zen-atelier-line block w-16 h-px bg-gradient-to-r from-transparent via-indigo-300/80 to-transparent" />
+                  <span className="text-[9.5px] tracking-[0.22em] pl-[0.22em] uppercase text-slate-400/85">
+                    {lang === 'en' ? 'Silicon Atelier' : 'Silikon Atölyesi'}
+                  </span>
+                </div>
+              )}
             </React.Fragment>
           )}
 
-          {/* Mobile-Only Top-Left Compact Studio Pill (Circuit Switcher + 3D + SPICE/LVS Drawer) */}
-          {!placingCell && (
+          {/* Mobile/Compact Top-Left Studio Pill (Circuit Switcher + Layers Sheet + SPICE/Sim Drawer — works in Portrait & Landscape!) */}
+          {isMobileViewport && !placingCell && (
           <div
             aria-hidden={!isZenMode}
-            className={`sm:hidden absolute top-2.5 left-2.5 z-20 flex items-center gap-1 px-1.5 py-1 rounded-full bg-slate-900/85 border border-slate-700/60 shadow-2xl backdrop-blur-md zen-hud-item ${
+            className={`absolute vlsi-top-safe left-2 z-20 flex items-center gap-1 px-1.5 py-1 rounded-full bg-slate-900/90 border border-slate-700/65 shadow-2xl backdrop-blur-md max-w-[calc(100vw-116px)] zen-hud-item ${
               isZenMode
                 ? 'zen-hud-enter-1 opacity-100 translate-y-0 translate-x-0 scale-100 pointer-events-auto'
                 : 'zen-hud-leave opacity-0 -translate-y-4 -translate-x-2 scale-95 pointer-events-none'
@@ -4134,7 +5342,7 @@ export function App() {
                   value={currentExampleId}
                   onChange={(e) => handleLoadExample(e.target.value)}
                   aria-label={lang === 'en' ? 'Select circuit preset' : 'Devre örneği seç'}
-                  className="bg-transparent text-[11px] font-semibold text-slate-100 pl-1.5 pr-1 py-0.5 max-w-[112px] truncate focus:outline-none"
+                  className="bg-transparent text-[11px] font-semibold text-slate-100 pl-1.5 pr-1 py-0.5 max-w-[102px] sm:max-w-[140px] truncate focus:outline-none"
                 >
                   {currentExampleId === 'custom' && (
                     <option value="custom" disabled className="bg-slate-900">
@@ -4147,27 +5355,42 @@ export function App() {
                     </option>
                   ))}
                 </select>
-                <div className="w-px h-3.5 bg-slate-700/80" />
+                <div className="w-px h-3.5 bg-slate-700/80 shrink-0" />
                 <button
                   type="button"
-                  onClick={() => setIs3DModalOpen(true)}
-                  title={lang === 'en' ? '3D Silicon Stack' : '3B Silisyum Görünüm'}
-                  className="p-1.5 rounded-full text-sky-300 hover:text-white hover:bg-slate-800/90 transition"
+                  onClick={() => {
+                    setIsMobileMenuOpen(false);
+                    setIsMobileInspectorOpen(false);
+                    setIsMobileLayersOpen((v) => !v);
+                  }}
+                  title={lang === 'en' ? 'Layers & Active PDK' : 'Katmanlar & Aktif PDK'}
+                  className={`p-1.5 rounded-full transition shrink-0 ${
+                    isMobileLayersOpen
+                      ? 'bg-sky-500 text-white'
+                      : 'text-sky-300 hover:text-white hover:bg-slate-800/90'
+                  }`}
                 >
-                  <Box className="w-3.5 h-3.5" />
+                  <Layers className="w-3.5 h-3.5" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => setIsMobileInspectorOpen((v) => !v)}
-                  title={lang === 'en' ? 'SPICE / LVS / DRC Inspector' : 'SPICE / LVS / DRC Paneli'}
-                  className={`flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] font-bold transition ${
+                  onClick={() => {
+                    setIsMobileMenuOpen(false);
+                    setIsMobileLayersOpen(false);
+                    if (!isMobileInspectorOpen) {
+                      setRightTab('sim');
+                    }
+                    setIsMobileInspectorOpen((v) => !v);
+                  }}
+                  title={lang === 'en' ? 'SPICE Simulator / LVS / DRC' : 'SPICE Simülatör / LVS / DRC'}
+                  className={`flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] font-bold transition shrink-0 ${
                     isMobileInspectorOpen
-                      ? 'bg-sky-500 text-white'
-                      : 'bg-slate-800/90 text-slate-200 hover:text-white'
+                      ? 'bg-emerald-500 text-slate-950'
+                      : 'bg-slate-800/90 text-slate-100 hover:text-white'
                   }`}
                 >
-                  <Activity className="w-3 h-3 text-emerald-400" />
-                  <span>{lang === 'en' ? 'Sim/LVS' : 'Sim'}</span>
+                  <Activity className={`w-3 h-3 ${isMobileInspectorOpen ? 'text-slate-950' : 'text-emerald-400'}`} />
+                  <span>SPICE</span>
                 </button>
               </div>
               )}
@@ -4175,7 +5398,9 @@ export function App() {
               {/* Left-Edge Tactile Artist Paint Swatch Beads (Core CMOS by default + subtle toggle for Secondary/Custom PDK masks!) */}
               <div
                 aria-hidden={!isZenMode}
-                className={`absolute left-2 sm:left-3.5 top-1/2 -translate-y-1/2 z-20 flex flex-col items-center gap-1.5 py-2 sm:py-2.5 px-1.5 rounded-full bg-slate-900/65 sm:bg-slate-900/55 hover:bg-slate-900/90 border border-slate-700/45 shadow-2xl backdrop-blur-md max-h-[58vh] sm:max-h-[82vh] overflow-y-auto zen-hud-item ${
+                className={`absolute left-1.5 sm:left-3.5 top-1/2 -translate-y-1/2 z-20 flex flex-col items-center gap-1.5 py-2 sm:py-2.5 px-1.5 rounded-full bg-slate-900/75 sm:bg-slate-900/55 hover:bg-slate-900/90 border border-slate-700/45 shadow-2xl backdrop-blur-md ${
+                  isLandscapePhone ? 'max-h-[48dvh]' : isMobileViewport ? 'max-h-[52dvh]' : 'max-h-[82dvh]'
+                } overflow-y-auto vlsi-no-scrollbar zen-hud-item ${
                   isZenMode
                     ? 'zen-hud-enter-1 opacity-90 sm:opacity-80 hover:opacity-100 translate-x-0 scale-100 pointer-events-auto'
                     : 'zen-hud-leave opacity-0 -translate-x-7 scale-95 pointer-events-none'
@@ -4208,24 +5433,35 @@ export function App() {
                   const renderBead = (lid: LayerId, idx: number) => {
                     const lDef = getLayerDefSafe(tech, lid);
                     const isAct = activeLayer === lid;
+                    const isSolo = soloLayerId === lid;
+                    const isVis = visibleLayers[lid] !== false;
                     const animateBloom = isZenMode && zenEntrySeq > 0;
                     return (
                       <button
                         key={animateBloom ? `${lid}-z${zenEntrySeq}` : lid}
                         type="button"
-                        onClick={() => {
+                        onClick={(e) => {
+                          if (e.altKey) {
+                            handleSoloLayer(lid);
+                            return;
+                          }
                           setActiveLayer(lid);
                           if (activeTool === 'select' || activeTool === 'erase') {
                             setActiveTool('draw');
                           }
                         }}
-                        title={`${getLayerDisplayName(lDef, lang)}${lDef.pdkLayerName ? ` (${lDef.pdkLayerName})` : ''}${lDef.shortcut ? ` [${lDef.shortcut.toUpperCase()}]` : ''}`}
+                        onDoubleClick={() => handleSoloLayer(lid)}
+                        title={`${getLayerDisplayName(lDef, lang)}${lDef.pdkLayerName ? ` (${lDef.pdkLayerName})` : ''}${lDef.shortcut ? ` [${lDef.shortcut.toUpperCase()}]` : ''} · ${lang === 'en' ? 'Double-click: Solo layer' : 'Çift tık: Sadece bu katman'}`}
                         className={`group relative w-5 h-5 sm:w-4 sm:h-4 shrink-0 rounded-full border border-slate-500/45 transition-all duration-150 ${
                           animateBloom ? 'zen-bead-bloom' : ''
                         } ${
-                          isAct
+                          isSolo
+                            ? 'scale-125 ring-2 ring-amber-400 border-transparent shadow-lg'
+                            : isAct
                             ? 'scale-125 ring-2 ring-slate-100 border-transparent shadow-lg'
-                            : 'opacity-85 hover:opacity-100 hover:scale-110'
+                            : isVis
+                            ? 'opacity-85 hover:opacity-100 hover:scale-110'
+                            : 'opacity-25 hover:opacity-75'
                         }`}
                         style={{
                           backgroundColor: lDef.color,
@@ -4266,10 +5502,14 @@ export function App() {
                 })()}
               </div>
 
-              {/* Minimalist Tool Dock: Bottom-Center thumb bar on Mobile (<640px), Top-Center whisper bar on Desktop (>=640px) */}
+              {/* Minimalist Tool Dock: Safe-area Bottom-Center thumb bar on Mobile/Compact, Top-Center whisper bar on Desktop */}
               <div
                 aria-hidden={!isZenMode}
-                className={`absolute bottom-3 sm:bottom-auto sm:top-3.5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1 px-2 py-1.5 rounded-full bg-slate-900/85 sm:bg-slate-900/60 hover:bg-slate-900/95 border border-slate-700/55 shadow-2xl backdrop-blur-md max-w-[94vw] zen-hud-item ${
+                className={`absolute ${
+                  isMobileViewport
+                    ? 'vlsi-bottom-dock max-w-[calc(100vw-14px)] overflow-x-auto vlsi-no-scrollbar'
+                    : 'top-3.5 max-w-[94vw]'
+                } left-1/2 -translate-x-1/2 z-20 flex items-center gap-0.5 sm:gap-1 px-1.5 sm:px-2 py-1.5 rounded-full bg-slate-900/90 sm:bg-slate-900/60 hover:bg-slate-900/95 border border-slate-700/60 shadow-2xl backdrop-blur-md zen-hud-item ${
                   isZenMode
                     ? 'zen-hud-enter-2 opacity-95 sm:opacity-75 hover:opacity-100 translate-y-0 scale-100 pointer-events-auto'
                     : 'zen-hud-leave opacity-0 translate-y-6 sm:-translate-y-6 scale-95 pointer-events-none'
@@ -4325,6 +5565,57 @@ export function App() {
                 </button>
                 <button
                   type="button"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    dismissModesTip();
+                    setIsModesMenuOpen((v) => !v);
+                  }}
+                  title={
+                    lang === 'en'
+                      ? 'Lab Modes — Zen, Shannon Switch View & Arcade Lab FX'
+                      : 'Stüdyo Modları — Zen, Shannon Anahtar ve Arcade Lab Efektleri'
+                  }
+                  className={`flex items-center gap-1 px-2 py-1.5 sm:px-2 sm:py-1 rounded-full transition ${
+                    isModesMenuOpen || isShannonMode || arcadeSettings.enabled
+                      ? 'bg-fuchsia-500/22 text-white ring-1 ring-fuchsia-400/65 shadow'
+                      : isMobileViewport && showModesTip && !isWelcomeOpen && !isAnyModalOpen
+                      ? 'bg-indigo-600/40 text-white ring-2 ring-indigo-400/80 shadow-[0_0_16px_rgba(129,140,248,0.55)] animate-pulse'
+                      : 'text-slate-300 hover:text-white hover:bg-slate-800/80'
+                  }`}
+                >
+                  <Sparkles
+                    className={`w-4 h-4 sm:w-3.5 sm:h-3.5 ${
+                      arcadeSettings.enabled
+                        ? 'text-fuchsia-300'
+                        : isShannonMode
+                        ? 'text-amber-300'
+                        : 'text-indigo-300'
+                    }`}
+                  />
+                  <span className="hidden sm:inline text-[10.5px] font-semibold">
+                    {lang === 'en' ? 'Modes' : 'Modlar'}
+                  </span>
+                  <span className="flex items-center gap-0.5" aria-hidden="true">
+                    {!isMobileViewport && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 shadow-[0_0_5px_#818cf8]" />
+                    )}
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        isShannonMode ? 'bg-amber-400 shadow-[0_0_5px_#fbbf24]' : 'bg-amber-400/35'
+                      }`}
+                    />
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        arcadeSettings.enabled
+                          ? 'bg-fuchsia-400 shadow-[0_0_5px_#e879f9]'
+                          : 'bg-fuchsia-400/35'
+                      }`}
+                    />
+                  </span>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setFitRequestKey((k) => k + 1)}
                   title={lang === 'en' ? 'Fit Canvas (F)' : 'Tuvale Sığdır (F)'}
                   className="p-2 sm:p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
@@ -4358,10 +5649,10 @@ export function App() {
                 </button>
               </div>
 
-              {/* Top-Right Quiet Whisper Status & Exit Pill (hidden on mobile while placing so Placing bar has full width) */}
+              {/* Top-Right Quiet Whisper Status & Menu/Exit Pill (hidden on mobile while placing so Placing bar has full width) */}
               <div
                 aria-hidden={!isZenMode}
-                className={`${placingCell ? 'hidden sm:flex' : 'flex'} absolute top-2.5 right-2.5 sm:top-3.5 sm:right-3.5 z-20 items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1.5 rounded-full bg-slate-900/85 sm:bg-slate-900/50 hover:bg-slate-900/90 border border-slate-700/55 sm:border-slate-700/45 shadow-xl backdrop-blur-md text-[11px] text-slate-300 zen-hud-item ${
+                className={`${placingCell && isMobileViewport ? 'hidden' : 'flex'} absolute vlsi-top-safe right-2 sm:top-3.5 sm:right-3.5 z-20 items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1.5 rounded-full bg-slate-900/90 sm:bg-slate-900/50 hover:bg-slate-900/90 border border-slate-700/60 sm:border-slate-700/45 shadow-xl backdrop-blur-md text-[11px] text-slate-300 zen-hud-item ${
                   isZenMode
                     ? 'zen-hud-enter-3 opacity-95 sm:opacity-60 hover:opacity-100 translate-y-0 translate-x-0 scale-100 pointer-events-auto'
                     : 'zen-hud-leave opacity-0 -translate-y-4 translate-x-3 scale-95 pointer-events-none'
@@ -4372,7 +5663,7 @@ export function App() {
                   style={{ backgroundColor: tech.layers[activeLayer]?.color }}
                   title={getLayerDisplayName(tech.layers[activeLayer], lang)}
                 />
-                <span className="font-medium text-slate-200 max-w-[110px] truncate hidden sm:inline">
+                <span className="font-medium text-slate-200 max-w-[110px] truncate hidden md:inline">
                   {getLayerDisplayName(tech.layers[activeLayer], lang)}
                 </span>
                 <span className="text-slate-600 hidden md:inline">·</span>
@@ -4384,6 +5675,8 @@ export function App() {
                   onClick={() => {
                     setRightTab(extraction.drcViolations.length > 0 ? 'drc' : 'lvs');
                     if (isMobileViewport) {
+                      setIsMobileMenuOpen(false);
+                      setIsMobileLayersOpen(false);
                       setIsMobileInspectorOpen(true);
                     } else {
                       setIsZenMode(false);
@@ -4408,17 +5701,515 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => {
-                    setIsMobileInspectorOpen(false);
-                    setIsZenMode(false);
+                    if (isMobileViewport) {
+                      setIsMobileInspectorOpen(false);
+                      setIsMobileLayersOpen(false);
+                      setIsModesMenuOpen(false);
+                      setIsMobileMenuOpen((v) => !v);
+                    } else {
+                      setIsMobileInspectorOpen(false);
+                      setIsZenMode(false);
+                    }
                   }}
-                  className="flex items-center gap-1 pl-1.5 ml-0.5 border-l border-slate-700/70 text-slate-200 hover:text-white font-semibold transition"
-                  title={lang === 'en' ? 'Exit Zen Mode (Z)' : 'Zen Modundan Çık (Z)'}
+                  className="flex items-center gap-1 pl-1.5 ml-0.5 border-l border-slate-700/70 text-slate-100 hover:text-white font-semibold transition"
+                  title={
+                    isMobileViewport
+                      ? lang === 'en'
+                        ? 'Open Compact Studio Menu'
+                        : 'Kompakt Stüdyo Menüsü'
+                      : lang === 'en'
+                      ? 'Exit Zen Mode (Z)'
+                      : 'Zen Modundan Çık (Z)'
+                  }
                 >
-                  <Minimize2 className="w-3 h-3 text-indigo-300" />
-                  <span className="hidden sm:inline">{lang === 'en' ? 'Exit' : 'Çık'}</span>
-                  <span className="sm:hidden">{lang === 'en' ? 'Menu' : 'Menü'}</span>
+                  {isMobileViewport ? (
+                    <>
+                      <Menu className="w-3.5 h-3.5 text-sky-300" />
+                      <span>{lang === 'en' ? 'Menu' : 'Menü'}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Minimize2 className="w-3 h-3 text-indigo-300" />
+                      <span>{lang === 'en' ? 'Exit' : 'Çık'}</span>
+                    </>
+                  )}
                 </button>
               </div>
+
+          {/* Compact Mobile-Only "Modes menu is right here!" Pointer Pill aimed at bottom dock Modes button */}
+          {isMobileViewport &&
+            showModesTip &&
+            !isWelcomeOpen &&
+            !isAnyModalOpen &&
+            !isModesMenuOpen &&
+            !isMobileMenuOpen &&
+            !isMobileLayersOpen &&
+            !isMobileInspectorOpen && (
+              <div
+                role="status"
+                className="fixed vlsi-bottom-above-dock left-1/2 -translate-x-1/2 z-30 max-w-[calc(100vw-20px)] rounded-2xl bg-slate-900/96 border border-indigo-400/70 shadow-[0_12px_34px_rgba(0,0,0,0.6)] backdrop-blur-xl px-3 py-2 text-[11px] text-slate-100 flex items-center gap-2 vlsi-popover-in"
+              >
+                <div
+                  aria-hidden="true"
+                  className="absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-3 h-3 rotate-45 bg-slate-900 border-r border-b border-indigo-400/70"
+                />
+                <Sparkles className="w-3.5 h-3.5 text-fuchsia-300 shrink-0" />
+                <span className="font-semibold leading-tight truncate">
+                  {lang === 'en'
+                    ? 'Modes are right here! (Shannon · Arcade)'
+                    : 'Modlar tam burada! (Shannon · Arcade)'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    dismissModesTip();
+                    setIsModesMenuOpen(true);
+                  }}
+                  className="px-2 py-0.5 rounded-lg bg-gradient-to-r from-indigo-500 to-fuchsia-500 text-white font-bold text-[10.5px] shrink-0"
+                >
+                  {lang === 'en' ? 'Open' : 'Aç'}
+                </button>
+                <button
+                  type="button"
+                  onClick={dismissModesTip}
+                  aria-label={lang === 'en' ? 'Dismiss' : 'Kapat'}
+                  className="p-0.5 rounded-full text-slate-400 hover:text-white shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+          {/* ==================== COMPACT MOBILE QUICK MENU SHEET (Never covers whole screen!) ==================== */}
+          {isMobileViewport && isMobileMenuOpen && (
+            <>
+              <div
+                className="fixed inset-0 z-40 bg-black/50 backdrop-blur-[2px]"
+                onClick={() => setIsMobileMenuOpen(false)}
+              />
+              <div className="fixed top-12 right-2 z-50 w-[min(308px,calc(100vw-16px))] max-h-[78dvh] overflow-y-auto rounded-2xl bg-slate-900/95 border border-slate-700/80 shadow-2xl backdrop-blur-xl p-3 space-y-3 text-xs text-slate-100 vlsi-popover-in">
+                <div className="flex items-center justify-between pb-2 border-b border-slate-800">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-sky-500 to-indigo-600 flex items-center justify-center shrink-0">
+                      <Cpu className="w-3.5 h-3.5 text-white" />
+                    </div>
+                    <div className="truncate">
+                      <div className="font-bold text-white leading-tight">
+                        VLSI Studio <span className="text-[10px] font-mono text-fuchsia-300">v{APP_VERSION}</span>
+                      </div>
+                      <div className="text-[10px] text-slate-400 truncate">
+                        {tech.name} · 1λ={Math.round(tech.lambdaUm * 1000)}nm
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIsMobileMenuOpen(false)}
+                    className="p-1.5 rounded-lg bg-slate-800 text-slate-300 hover:text-white"
+                    aria-label="Close Menu"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+
+                {/* Live Health Strip */}
+                <div className="grid grid-cols-3 gap-1.5 text-center font-mono text-[10.5px]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMobileMenuOpen(false);
+                      setRightTab('mosfets');
+                      setIsMobileInspectorOpen(true);
+                    }}
+                    className="py-1.5 px-1 rounded-lg bg-slate-950/90 border border-slate-800 text-emerald-300 font-bold"
+                  >
+                    {extraction.mosfets.length} MOS
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMobileMenuOpen(false);
+                      setRightTab('drc');
+                      setIsMobileInspectorOpen(true);
+                    }}
+                    className={`py-1.5 px-1 rounded-lg border font-bold ${
+                      extraction.drcViolations.length === 0
+                        ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300'
+                        : 'bg-rose-950/50 border-rose-500/50 text-rose-300'
+                    }`}
+                  >
+                    DRC: {extraction.drcViolations.length}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMobileMenuOpen(false);
+                      setRightTab('lvs');
+                      setIsMobileInspectorOpen(true);
+                    }}
+                    className={`py-1.5 px-1 rounded-lg border font-bold ${
+                      lvsReport.status === 'pass'
+                        ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300'
+                        : lvsReport.status === 'fail'
+                        ? 'bg-rose-950/50 border-rose-500/50 text-rose-300'
+                        : 'bg-slate-950/90 border-slate-800 text-slate-300'
+                    }`}
+                  >
+                    LVS: {lvsReport.status === 'pass' ? 'OK' : lvsReport.status === 'fail' ? 'ERR' : '—'}
+                  </button>
+                </div>
+
+                {/* Primary Labs & Simulation */}
+                <div className="space-y-1">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    {lang === 'en' ? 'Simulation & Views' : 'Simülasyon & Görünümler'}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setRightTab('sim');
+                        setMobileInspectorExpanded(true);
+                        setIsMobileInspectorOpen(true);
+                      }}
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-emerald-600/20 border border-emerald-500/40 text-emerald-200 font-bold text-left"
+                    >
+                      <Activity className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>SPICE Sim</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setRightTab('schematic');
+                        setIsMobileInspectorOpen(true);
+                      }}
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-200 font-bold text-left"
+                    >
+                      <Zap className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>{lang === 'en' ? 'Schematic' : 'Şema'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setIs3DModalOpen(true);
+                      }}
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-slate-800/90 border border-slate-700 text-sky-200 font-semibold text-left"
+                    >
+                      <Box className="w-4 h-4 text-sky-400 shrink-0" />
+                      <span>{lang === 'en' ? '3D Silicon' : '3B Silikon'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setIsFullChipModalOpen(true);
+                      }}
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-slate-800/90 border border-slate-700 text-amber-200 font-semibold text-left"
+                    >
+                      <Cpu className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>{lang === 'en' ? 'IC Package' : 'Çip Paketi'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setTextbookViewMode('modal');
+                        setIsTextbookOpen(true);
+                      }}
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-rose-950/60 border border-rose-500/40 text-rose-200 font-semibold text-left"
+                    >
+                      <BookOpen className="w-4 h-4 text-rose-400 shrink-0" />
+                      <span>{lang === 'en' ? 'VLSI 101' : 'Ders Kitabı'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setActiveTool('cut');
+                      }}
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-slate-800/90 border border-slate-700 text-cyan-200 font-semibold text-left"
+                    >
+                      <Scissors className="w-4 h-4 text-cyan-400 shrink-0" />
+                      <span>{lang === 'en' ? '2D Cut' : '2B Kesit'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Design & Generators */}
+                <div className="space-y-1">
+                  <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                    {lang === 'en' ? 'Design & Generators' : 'Tasarım & Üreticiler'}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setIsMobileLayersOpen(true);
+                      }}
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-slate-800/90 border border-slate-700 text-slate-100 font-semibold text-left"
+                    >
+                      <Layers className="w-4 h-4 text-sky-400 shrink-0" />
+                      <span>{lang === 'en' ? 'Layers & PDK' : 'Katman & PDK'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setIsPCellModalOpen(true);
+                      }}
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-slate-800/90 border border-slate-700 text-fuchsia-200 font-semibold text-left"
+                    >
+                      <Sparkles className="w-4 h-4 text-fuchsia-400 shrink-0" />
+                      <span>PCells</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setIsSubcircuitModalOpen(true);
+                      }}
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-slate-800/90 border border-slate-700 text-cyan-200 font-semibold text-left"
+                    >
+                      <Boxes className="w-4 h-4 text-cyan-400 shrink-0" />
+                      <span>{lang === 'en' ? 'Subcells' : 'Alt Hücreler'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setIsRtlSynthModalOpen(true);
+                      }}
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-slate-800/90 border border-slate-700 text-teal-200 font-semibold text-left"
+                    >
+                      <Wand2 className="w-4 h-4 text-teal-400 shrink-0" />
+                      <span>RTL→GDS</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setIsSchematicEditorOpen(true);
+                      }}
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-slate-800/90 border border-slate-700 text-amber-200 font-semibold text-left"
+                    >
+                      <FileCode2 className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>{lang === 'en' ? 'Sch Editor' : 'Şema Çiz'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setIsTechModalOpen(true);
+                      }}
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-slate-800/90 border border-slate-700 text-slate-200 font-semibold text-left"
+                    >
+                      <Sliders className="w-4 h-4 text-sky-400 shrink-0" />
+                      <span>{lang === 'en' ? 'Tech / DRC' : 'PDK / DRC'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* File, Export & Preferences */}
+                <div className="pt-2 border-t border-slate-800 grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMobileMenuOpen(false);
+                      fileInputRef.current?.click();
+                    }}
+                    className="flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-slate-200 font-semibold"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>{lang === 'en' ? 'Open File' : 'Dosya Aç'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMobileMenuOpen(false);
+                      handleExportGds();
+                    }}
+                    className="flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-emerald-300 font-semibold"
+                  >
+                    <Download className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>Export GDS</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMobileMenuOpen(false);
+                      setIsSettingsOpen(true);
+                    }}
+                    className="flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-slate-200 font-semibold"
+                  >
+                    <Settings className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <span>{lang === 'en' ? 'Settings' : 'Ayarlar'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLang((prev) => (prev === 'en' ? 'tr' : 'en'))}
+                    className="flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-sky-300 font-bold"
+                  >
+                    <Globe className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <span>{lang === 'en' ? 'Türkçe (TR)' : 'English (EN)'}</span>
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* ==================== COMPACT MOBILE LAYERS & ACTIVE PDK DRAWER ==================== */}
+          {isMobileViewport && isMobileLayersOpen && (
+            <>
+              <div
+                className="fixed inset-0 z-40 bg-black/50 backdrop-blur-[2px]"
+                onClick={() => setIsMobileLayersOpen(false)}
+              />
+              <div className="fixed inset-y-0 left-0 z-50 w-[min(290px,82vw)] bg-slate-900 border-r border-slate-700 flex flex-col shadow-2xl vlsi-safe-bottom">
+                <div className="px-3 py-2.5 border-b border-slate-800 bg-slate-950/90 flex items-center justify-between gap-2 shrink-0">
+                  <span className="text-xs font-bold text-sky-300 flex items-center gap-1.5 min-w-0 truncate">
+                    <Layers className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{lang === 'en' ? 'Layers & Active PDK' : 'Katmanlar & Aktif PDK'}</span>
+                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {hasHiddenLayers && (
+                      <button
+                        type="button"
+                        onClick={handleShowAllLayers}
+                        className="px-2 py-1 rounded-lg bg-amber-500/20 border border-amber-400/50 text-amber-200 text-[10.5px] font-bold"
+                      >
+                        {lang === 'en' ? 'Show All' : 'Tümü'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setIsMobileLayersOpen(false)}
+                      className="p-1.5 rounded-lg bg-slate-800 text-slate-200"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+                <div className="p-2.5 border-b border-slate-800 bg-slate-950/50 space-y-1.5 shrink-0">
+                  <select
+                    value={TECH_PRESETS.some((p) => p.id === tech.id) ? tech.id : 'custom'}
+                    onChange={(e) => {
+                      const found = TECH_PRESETS.find((p) => p.id === e.target.value);
+                      if (found) handleSelectTech(found);
+                    }}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-sky-200 font-semibold"
+                  >
+                    {TECH_PRESETS.map((p) => (
+                      <option key={p.id} value={p.id} className="bg-slate-900 text-slate-100">
+                        {p.name}
+                      </option>
+                    ))}
+                    {!TECH_PRESETS.some((p) => p.id === tech.id) && (
+                      <option value="custom" className="bg-slate-900 text-slate-100">
+                        {tech.name}
+                      </option>
+                    )}
+                  </select>
+                  <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
+                    <span>1λ={Math.round(tech.lambdaUm * 1000)}nm</span>
+                    <span className="text-emerald-400">VDD={spiceOptions.vddVoltage}V</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileLayersOpen(false);
+                        setIsTechModalOpen(true);
+                      }}
+                      className="text-sky-300 underline font-sans font-semibold"
+                    >
+                      {lang === 'en' ? 'Edit PDK' : 'PDK Düzenle'}
+                    </button>
+                  </div>
+                </div>
+                <div className="flex-1 overflow-y-auto p-2 space-y-1">
+                  {getActiveLayersForTech(tech).map((lid) => {
+                    const l = getLayerDefSafe(tech, lid);
+                    const isSel = activeLayer === lid;
+                    const isVis = visibleLayers[lid] !== false;
+                    return (
+                      <div
+                        key={lid}
+                        onClick={() => {
+                          setActiveLayer(lid);
+                          if (activeTool === 'select' || activeTool === 'erase') {
+                            setActiveTool('draw');
+                          }
+                          setIsMobileLayersOpen(false);
+                        }}
+                        className={`flex items-center justify-between px-2.5 py-2 rounded-xl border transition ${
+                          isSel
+                            ? 'bg-sky-500/20 border-sky-400/80 text-white'
+                            : 'bg-slate-950/60 border-slate-800/80 text-slate-200'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="w-4 h-4 rounded shrink-0 border"
+                            style={{ backgroundColor: l.color, borderColor: l.borderColor }}
+                          />
+                          <div className="truncate">
+                            <div className="text-xs font-semibold truncate">
+                              {getLayerDisplayName(l, lang)}
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-400">
+                              min:{l.minWidthLambda}λ · sp:{l.minSpacingLambda}λ
+                            </div>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleSoloLayer(lid);
+                            }}
+                            title={
+                              soloLayerId === lid
+                                ? lang === 'en'
+                                  ? 'Exit Solo — show all layers'
+                                  : 'Tek katmandan çık'
+                                : lang === 'en'
+                                ? 'Solo: Show ONLY this layer'
+                                : 'Solo: Sadece bu katmanı göster'
+                            }
+                            className={`w-7 h-7 inline-flex items-center justify-center rounded-lg text-[11px] font-extrabold font-mono border transition ${
+                              soloLayerId === lid
+                                ? 'bg-amber-500 border-amber-400 text-slate-950 shadow'
+                                : 'bg-slate-800/80 border-slate-700 text-amber-300/90'
+                            }`}
+                          >
+                            S
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSoloLayerId(null);
+                              preSoloVisibleRef.current = null;
+                              setVisibleLayers((prev) => ({
+                                ...prev,
+                                [lid]: prev[lid] === false ? true : false,
+                              }));
+                            }}
+                            className="p-1.5 rounded-lg bg-slate-800/80 text-slate-300 shrink-0"
+                          >
+                            {isVis ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5 text-slate-500" />}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
 
           {/* Interactive Live 2D Silicon Process Cross-Section Drawer (A ── B) */}
           {crossSectionCut && (
@@ -4449,12 +6240,12 @@ export function App() {
           />
         )}
 
-        {/* ---------- RIGHT SIDEBAR: SPICE NETLIST, MOSFETS, NETS, DRC, SIM (Smooth curtain glide on desktop, slide-over drawer on mobile!) ---------- */}
+        {/* ---------- RIGHT SIDEBAR: SPICE NETLIST, MOSFETS, NETS, DRC, SIM (Desktop curtain; 2-Stage Bottom Sheet on Portrait Phone; Right Sheet on Landscape Phone!) ---------- */}
         {(showRightSidebar || !isMobileViewport) && !(isTextbookOpen && textbookViewMode === 'dock-right') && (
           <>
           {isMobileViewport && showRightSidebar && (
             <div
-              className="fixed inset-0 z-30 bg-black/55 backdrop-blur-[2px]"
+              className="fixed inset-0 z-30 bg-black/45 backdrop-blur-[1px]"
               onClick={() => setIsMobileInspectorOpen(false)}
             />
           )}
@@ -4462,7 +6253,11 @@ export function App() {
             aria-hidden={!showRightSidebar}
             className={
               isMobileViewport
-                ? 'fixed inset-y-0 right-0 z-40 w-[92vw] max-w-[430px] bg-slate-900 border-l border-slate-700 flex flex-col shadow-2xl'
+                ? isLandscapePhone
+                  ? 'fixed inset-y-0 right-0 z-40 w-[64vw] max-w-[460px] bg-slate-900 border-l border-slate-700 flex flex-col shadow-2xl vlsi-drawer-right-in vlsi-safe-bottom'
+                  : `fixed inset-x-0 bottom-0 z-40 ${
+                      mobileInspectorExpanded ? 'h-[92dvh]' : 'h-[62dvh]'
+                    } bg-slate-900 border-t-2 border-sky-500/60 rounded-t-2xl flex flex-col shadow-[0_-18px_50px_rgba(0,0,0,0.75)] transition-[height] duration-200 ease-out vlsi-sheet-up-in vlsi-safe-bottom`
                 : `zen-chrome-side bg-slate-900 flex flex-col shrink-0 overflow-hidden ${
                     showRightSidebar
                       ? 'zen-exiting w-[435px] xl:w-[455px] border-l border-slate-800 opacity-100'
@@ -4480,42 +6275,113 @@ export function App() {
             }
           >
           {isMobileViewport && (
-            <div className="flex items-center justify-between px-3 py-2 border-b border-slate-800 bg-slate-950/90 shrink-0">
-              <span className="text-xs font-bold text-slate-100 flex items-center gap-1.5">
-                <Activity className="w-3.5 h-3.5 text-emerald-400" />
-                <span>{lang === 'en' ? 'SPICE · LVS · DRC Inspector' : 'SPICE · LVS · DRC Paneli'}</span>
+            <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-800 bg-slate-950/90 rounded-t-2xl shrink-0">
+              <span className="text-xs font-bold text-slate-100 flex items-center gap-1.5 truncate">
+                <Activity className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span className="truncate">
+                  {lang === 'en' ? 'SPICE · LVS · DRC' : 'SPICE · LVS · DRC'}
+                </span>
               </span>
-              <button
-                type="button"
-                onClick={() => setIsMobileInspectorOpen(false)}
-                className="flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800 text-slate-200 text-[11px] font-semibold"
-              >
-                <X className="w-3.5 h-3.5" />
-                <span>{lang === 'en' ? 'Back to Canvas' : 'Tuvale Dön'}</span>
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {!isLandscapePhone && (
+                  <button
+                    type="button"
+                    onClick={() => setMobileInspectorExpanded((v) => !v)}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-[11px] font-bold"
+                    title={mobileInspectorExpanded ? 'Split View' : 'Full Height'}
+                  >
+                    {mobileInspectorExpanded ? (
+                      <>
+                        <ChevronDown className="w-3.5 h-3.5" />
+                        <span>{lang === 'en' ? 'Split' : 'Böl'}</span>
+                      </>
+                    ) : (
+                      <>
+                        <ChevronUp className="w-3.5 h-3.5" />
+                        <span>{lang === 'en' ? 'Full' : 'Tam'}</span>
+                      </>
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setIsMobileInspectorOpen(false)}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>{lang === 'en' ? 'Close' : 'Kapat'}</span>
+                </button>
+              </div>
             </div>
           )}
-          {/* Right Panel Navigation Tabs */}
-          <div className="grid grid-cols-7 border-b border-slate-800 bg-slate-950/60 px-1 pt-1.5 gap-0.5 shrink-0">
+          {/* Right Panel Navigation Tabs (Horizontally scrollable readable pills on Mobile; 7-col grid on Desktop!) */}
+          <div
+            className={
+              isMobileViewport
+                ? 'flex items-center gap-1 overflow-x-auto vlsi-no-scrollbar border-b border-slate-800 bg-slate-950/75 px-2 py-1.5 shrink-0'
+                : 'grid grid-cols-7 border-b border-slate-800 bg-slate-950/60 px-1 pt-1.5 gap-0.5 shrink-0'
+            }
+          >
             <button
               onClick={() => setRightTab('spice')}
-              className={`flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
-                rightTab === 'spice'
-                  ? 'border-sky-400 text-sky-400 bg-slate-900'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
-              }`}
+              className={
+                isMobileViewport
+                  ? `shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition whitespace-nowrap ${
+                      rightTab === 'spice'
+                        ? 'bg-sky-500/20 border-sky-400 text-sky-300'
+                        : 'bg-slate-900 border-slate-800 text-slate-400'
+                    }`
+                  : `flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                      rightTab === 'spice'
+                        ? 'border-sky-400 text-sky-400 bg-slate-900'
+                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                    }`
+              }
             >
               <FileCode2 className="w-3 h-3 shrink-0 hidden xl:inline" />
-              <span>SPICE</span>
+              <span>{isMobileViewport ? (lang === 'en' ? 'Netlist' : 'Netlist') : 'SPICE'}</span>
+            </button>
+
+            <button
+              onClick={() => setRightTab('sim')}
+              className={
+                isMobileViewport
+                  ? `order-first shrink-0 flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition whitespace-nowrap ${
+                      rightTab === 'sim'
+                        ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
+                        : 'bg-slate-900 border-slate-800 text-slate-300'
+                    }`
+                  : `order-last flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                      rightTab === 'sim'
+                        ? 'border-emerald-400 text-emerald-400 bg-slate-900'
+                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                    }`
+              }
+              title={
+                lang === 'en'
+                  ? 'Run Built-in Analog SPICE Simulator (.TRAN, .DC, .AC Bode PEX, PVT Corners, .OP)'
+                  : 'Yerleşik Analog SPICE Simülatörü (.TRAN, .DC, .AC Bode PEX, PVT Köşeleri, .OP)'
+              }
+            >
+              <Activity className="w-3 h-3 shrink-0 hidden xl:inline" />
+              <span>{isMobileViewport ? 'SPICE Sim' : 'Sim'}</span>
             </button>
 
             <button
               onClick={() => setRightTab('schematic')}
-              className={`flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
-                rightTab === 'schematic'
-                  ? 'border-amber-400 text-amber-300 bg-slate-900'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
-              }`}
+              className={
+                isMobileViewport
+                  ? `shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition whitespace-nowrap ${
+                      rightTab === 'schematic'
+                        ? 'bg-amber-500/20 border-amber-400 text-amber-300'
+                        : 'bg-slate-900 border-slate-800 text-slate-400'
+                    }`
+                  : `flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                      rightTab === 'schematic'
+                        ? 'border-amber-400 text-amber-300 bg-slate-900'
+                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                    }`
+              }
               title={
                 lang === 'en'
                   ? 'Live Extracted IEEE CMOS Schematic with 2-way Cross-Probing'
@@ -4527,11 +6393,19 @@ export function App() {
 
             <button
               onClick={() => setRightTab('lvs')}
-              className={`flex items-center justify-center gap-1 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
-                rightTab === 'lvs'
-                  ? 'border-fuchsia-400 text-fuchsia-300 bg-slate-900'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
-              }`}
+              className={
+                isMobileViewport
+                  ? `shrink-0 flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition whitespace-nowrap ${
+                      rightTab === 'lvs'
+                        ? 'bg-fuchsia-500/20 border-fuchsia-400 text-fuchsia-300'
+                        : 'bg-slate-900 border-slate-800 text-slate-400'
+                    }`
+                  : `flex items-center justify-center gap-1 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                      rightTab === 'lvs'
+                        ? 'border-fuchsia-400 text-fuchsia-300 bg-slate-900'
+                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                    }`
+              }
               title={
                 lang === 'en'
                   ? 'Layout-vs-Schematic (LVS) Verifier: Compare layout against a Golden Reference SPICE netlist'
@@ -4552,22 +6426,38 @@ export function App() {
 
             <button
               onClick={() => setRightTab('mosfets')}
-              className={`flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
-                rightTab === 'mosfets'
-                  ? 'border-sky-400 text-sky-400 bg-slate-900'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
-              }`}
+              className={
+                isMobileViewport
+                  ? `shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition whitespace-nowrap ${
+                      rightTab === 'mosfets'
+                        ? 'bg-sky-500/20 border-sky-400 text-sky-300'
+                        : 'bg-slate-900 border-slate-800 text-slate-400'
+                    }`
+                  : `flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                      rightTab === 'mosfets'
+                        ? 'border-sky-400 text-sky-400 bg-slate-900'
+                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                    }`
+              }
             >
               <span>MOS({extraction.mosfets.length})</span>
             </button>
 
             <button
               onClick={() => setRightTab('nets')}
-              className={`flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
-                rightTab === 'nets'
-                  ? 'border-sky-400 text-sky-400 bg-slate-900'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
-              }`}
+              className={
+                isMobileViewport
+                  ? `shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition whitespace-nowrap ${
+                      rightTab === 'nets'
+                        ? 'bg-sky-500/20 border-sky-400 text-sky-300'
+                        : 'bg-slate-900 border-slate-800 text-slate-400'
+                    }`
+                  : `flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                      rightTab === 'nets'
+                        ? 'border-sky-400 text-sky-400 bg-slate-900'
+                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                    }`
+              }
             >
               <span>
                 {lang === 'en' ? 'Net' : 'Düğ'}({extraction.nets.length})
@@ -4576,30 +6466,21 @@ export function App() {
 
             <button
               onClick={() => setRightTab('drc')}
-              className={`flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
-                rightTab === 'drc'
-                  ? 'border-sky-400 text-sky-400 bg-slate-900'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
-              }`}
-            >
-              <span>DRC({extraction.drcViolations.length})</span>
-            </button>
-
-            <button
-              onClick={() => setRightTab('sim')}
-              className={`flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
-                rightTab === 'sim'
-                  ? 'border-emerald-400 text-emerald-400 bg-slate-900'
-                  : 'border-transparent text-slate-400 hover:text-slate-200'
-              }`}
-              title={
-                lang === 'en'
-                  ? 'Run Built-in Analog SPICE Simulator (.TRAN, .DC, .AC Bode PEX, PVT Corners, .OP)'
-                  : 'Yerleşik Analog SPICE Simülatörü (.TRAN, .DC, .AC Bode PEX, PVT Köşeleri, .OP)'
+              className={
+                isMobileViewport
+                  ? `shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition whitespace-nowrap ${
+                      rightTab === 'drc'
+                        ? 'bg-sky-500/20 border-sky-400 text-sky-300'
+                        : 'bg-slate-900 border-slate-800 text-slate-400'
+                    }`
+                  : `flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                      rightTab === 'drc'
+                        ? 'border-sky-400 text-sky-400 bg-slate-900'
+                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                    }`
               }
             >
-              <Activity className="w-3 h-3 shrink-0 hidden xl:inline" />
-              <span>Sim</span>
+              <span>DRC({extraction.drcViolations.length})</span>
             </button>
           </div>
 
@@ -5948,6 +7829,8 @@ export function App() {
           tech={tech}
           showWelcomeOnStartup={showWelcomeOnStartup}
           onToggleWelcomeOnStartup={handleToggleWelcomePref}
+          uiAnimationsEnabled={uiAnimationsEnabled}
+          onToggleUiAnimations={setUiAnimationsEnabled}
           onOpenWhatsNew={openWhatsNew}
           onClose={() => setIsSettingsOpen(false)}
         />

@@ -169,7 +169,7 @@ export const TechFileModal: React.FC<TechFileModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-      <div className="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden text-slate-100">
+      <div className="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-4xl max-h-[92dvh] sm:max-h-[90dvh] flex flex-col overflow-hidden text-slate-100 vlsi-safe-bottom">
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-3.5 bg-slate-800/80 border-b border-slate-700">
           <div className="flex items-center gap-2.5">

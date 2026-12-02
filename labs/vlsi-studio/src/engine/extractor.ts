@@ -16,6 +16,7 @@ import {
 } from '../types/vlsi';
 import { getLayerDefSafe, getLayerDisplayName, LAYER_ORDER } from '../data/defaultTech';
 import { getPdkPassiveCatalog } from '../data/pdkDeviceCatalog';
+import { isSupplyRailName } from './quickSim';
 
 const CORE_CONDUCTING_LAYER_SET = new Set<string>([
   'nwell',
@@ -987,13 +988,22 @@ export function normalizeBox(b: LayoutBox): LayoutBox {
 }
 
 function isGroundName(name: string): boolean {
-  const u = name.trim().toUpperCase();
-  return u === 'GND' || u === 'GND!' || u === 'VSS' || u === 'VSS!' || u === '0';
+  const u = name.trim().replace(/!+$/, '').toUpperCase();
+  return (
+    u === 'GND' ||
+    u === 'VSS' ||
+    u === 'AGND' ||
+    u === 'DGND' ||
+    u === 'AVSS' ||
+    u === 'DVSS' ||
+    u === 'VGND' ||
+    u === 'VSSIO' ||
+    u === '0'
+  );
 }
 
 function isSupplyName(name: string): boolean {
-  const u = name.trim().toUpperCase();
-  return u === 'VDD' || u === 'VDD!' || u === 'VCC' || u === 'VCC!';
+  return isSupplyRailName(name);
 }
 
 type CondLayer =
@@ -3190,6 +3200,194 @@ function runDrcChecks(
             bbox: { x1: xs[i], y1: ys[j], x2: xs[i + 1], y2: ys[j + 1] },
           });
         }
+      }
+    }
+  }
+
+  // 8. Special Foundry Mask Inter-Layer DRC Rules (Triple-Well DNW, Thick-Oxide HV, SalBlock, MIM CAPM & Passivation Pad)
+  const overlapStrict = (a: Rect, b: Rect) =>
+    Math.min(a.x2, b.x2) > Math.max(a.x1, b.x1) && Math.min(a.y2, b.y2) > Math.max(a.y1, b.y1);
+  // 8a. Deep N-Well (dnwell): Must be biased by an overlapping N-Well perimeter ring (no floating buried N-layer!)
+  //     and must enclose any isolated P-Well NMOS diffusion inside it by at least 2λ.
+  const dnwellBoxes = boxes.filter((b) => b.layer === 'dnwell');
+  for (const dnw of dnwellBoxes) {
+    const touchesNwell = nwellBoxes.some((nw) => overlapStrict(dnw, nw));
+    if (!touchesNwell) {
+      violations.push({
+        id: `DRC-${vCount++}`,
+        ruleCode: 'DNW.NO_NWELL_RING',
+        title:
+          lang === 'en'
+            ? 'Floating Deep N-Well (Missing N-Well Bias Ring)'
+            : 'Yüzen Derin N-Kuyu (N-Well Kuşatma Halkası Eksik)',
+        message:
+          lang === 'en'
+            ? 'Deep N-Well (DNW) must overlap an N-Well perimeter ring (tied via N-Tap) to prevent a floating buried N-layer and latch-up.'
+            : 'Derin N-Kuyu (DNW) gömülü N-tabakasının yüzer (floating) kalmaması ve latch-up önlenmesi için bir N-Well halkasıyla örtüşmelidir.',
+        severity: 'error',
+        bbox: dnw,
+      });
+    }
+    for (const nd of ndiffBoxes) {
+      if (!overlapStrict(dnw, nd)) continue;
+      const inNwell = nwellBoxes.some((nw) => overlapStrict(nd, nw));
+      if (inNwell) continue;
+      const encL = nd.x1 - dnw.x1;
+      const encR = dnw.x2 - nd.x2;
+      const encB = nd.y1 - dnw.y1;
+      const encT = dnw.y2 - nd.y2;
+      const minEnc = Math.min(encL, encR, encB, encT);
+      if (minEnc < 2) {
+        violations.push({
+          id: `DRC-${vCount++}`,
+          ruleCode: 'DNW.ENCLOSURE_NDIFF',
+          title:
+            lang === 'en'
+              ? 'Deep N-Well Enclosure of Isolated N+ Diffusion'
+              : 'Derin N-Kuyu İzole N+ Difüzyon Kuşatma İhlali',
+          message:
+            lang === 'en'
+              ? `Deep N-Well must enclose isolated N+ Diffusion by at least 2λ on all sides (Current min: ${Number(minEnc.toFixed(1))}λ).`
+              : `Derin N-Kuyu içindeki izole N+ Difüzyon her kenardan en az 2λ içeride olmalıdır (Mevcut: ${Number(minEnc.toFixed(1))}λ).`,
+          severity: 'error',
+          bbox: nd,
+        });
+      }
+    }
+  }
+
+  // 8b. Thick Gate Oxide (hv_ox): Must NEVER slice halfway across an active MOSFET gate channel (min 1λ enclosure!)
+  const hvOxBoxesDrc = boxes.filter((b) => b.layer === 'hv_ox');
+  if (hvOxBoxesDrc.length > 0 && hasLayer.hv_ox) {
+    let hvPartialFlagged = false;
+    for (let i = 0; i < nx && !hvPartialFlagged; i++) {
+      for (let j = 0; j < ny && !hvPartialFlagged; j++) {
+        if (!isNmosChan[i][j] && !isPmosChan[i][j]) continue;
+        if (!hasLayer.hv_ox[i][j]) continue;
+        // Walk contiguous channel & verify hv_ox covers the entire channel + >= 1λ margin on all sides
+        let lI = i;
+        while (lI > 0 && hasLayer.hv_ox[lI - 1][j]) lI--;
+        let rI = i;
+        while (rI + 1 < nx && hasLayer.hv_ox[rI + 1][j]) rI++;
+        let bJ = j;
+        while (bJ > 0 && hasLayer.hv_ox[i][bJ - 1]) bJ--;
+        let tJ = j;
+        while (tJ + 1 < ny && hasLayer.hv_ox[i][tJ + 1]) tJ++;
+        const minEnc = Math.min(
+          xs[i] - xs[lI],
+          xs[rI + 1] - xs[i + 1],
+          ys[j] - ys[bJ],
+          ys[tJ + 1] - ys[j + 1]
+        );
+        if (minEnc < 1) {
+          hvPartialFlagged = true;
+          violations.push({
+            id: `DRC-${vCount++}`,
+            ruleCode: 'HVOX.ENC_GATE',
+            title:
+              lang === 'en'
+                ? 'Thick Gate Oxide (HV) Gate Enclosure Violation'
+                : 'Kalın Kapı Oksidi (HV) Kanal Kuşatma İhlali',
+            message:
+              lang === 'en'
+                ? `Thick Gate Oxide (hv_ox) must enclose the entire MOSFET channel by at least 1λ on all sides — never split a gate channel (Current min: ${Number(minEnc.toFixed(1))}λ).`
+                : `Kalın Kapı Oksidi (hv_ox) tüm MOSFET kanalını her yönden en az 1λ kuşatmalıdır — kapı kanalını yarım bölemez (Mevcut: ${Number(minEnc.toFixed(1))}λ).`,
+            severity: 'error',
+            bbox: { x1: xs[i], y1: ys[j], x2: xs[i + 1], y2: ys[j + 1] },
+          });
+        }
+      }
+    }
+  }
+
+  // 8c. Salicide Block (res_high / res_xhigh): Contact cuts must NOT be placed inside unsalicided resistor body!
+  const resMaskBoxes = boxes.filter((b) => b.layer === 'res_high' || b.layer === 'res_xhigh');
+  if (resMaskBoxes.length > 0) {
+    const contactBoxesDrc = boxes.filter((b) => b.layer === 'contact');
+    for (const cBox of contactBoxesDrc) {
+      if (resMaskBoxes.some((rb) => overlapStrict(cBox, rb))) {
+        violations.push({
+          id: `DRC-${vCount++}`,
+          ruleCode: 'SALBLOCK.CONTACT',
+          title:
+            lang === 'en'
+              ? 'Contact Inside Salicide-Block (High-R) Mask'
+              : 'Salicide Blok (Yüksek-R) İçinde Kontak İhlali',
+          message:
+            lang === 'en'
+              ? 'Contact cuts cannot be placed inside SalBlock / High-R masks; place contacts on the salicided poly/diffusion heads outside the resistor body.'
+              : 'Salicide Blok (Yüksek-R) maskesi içine kontak konulamaz; kontakları direnç gövdesinin dışındaki başlıklara yerleştirin.',
+          severity: 'error',
+          bbox: cBox,
+        });
+      }
+    }
+  }
+
+  // 8d. MIM Dielectric (mim_cap / CAPM): Must be sandwiched inside bottom & top metal plates!
+  const mimCapBoxes = boxes.filter((b) => b.layer === 'mim_cap');
+  if (mimCapBoxes.length > 0) {
+    const metalLayersForMim: LayerId[] = ['metal2', 'metal3', 'metal4', 'metal5', 'metal6'];
+    const upperMetals = boxes.filter((b) => metalLayersForMim.includes(b.layer));
+    for (const mc of mimCapBoxes) {
+      const coveringLayers = new Set<LayerId>();
+      for (const mb of upperMetals) {
+        if (overlapStrict(mc, mb)) coveringLayers.add(mb.layer);
+      }
+      if (coveringLayers.size < 2) {
+        violations.push({
+          id: `DRC-${vCount++}`,
+          ruleCode: 'MIM.PLATES_MISSING',
+          title:
+            lang === 'en'
+              ? 'MIM Dielectric Missing Top/Bottom Metal Plates'
+              : 'MIM Dielektrik Alt/Üst Metal Plaka Eksik',
+          message:
+            lang === 'en'
+              ? 'MIM Dielectric (CAPM) must overlap both a bottom and top upper-metal plate (e.g. Metal 3 & Metal 4).'
+              : 'MIM Dielektrik (CAPM) katmanı hem alt hem üst metal plakalar (örn. Metal 3 ve Metal 4) arasına yerleştirilmelidir.',
+          severity: 'error',
+          bbox: mc,
+        });
+      }
+    }
+  }
+
+  // 8e. Passivation Pad Opening (passiv): Must be enclosed inside a Metal bondpad (min 1λ)!
+  const passivBoxes = boxes.filter((b) => b.layer === 'passiv');
+  if (passivBoxes.length > 0) {
+    const allMetalBoxes = boxes.filter(
+      (b) =>
+        b.layer === 'metal1' ||
+        b.layer === 'metal2' ||
+        b.layer === 'metal3' ||
+        b.layer === 'metal4' ||
+        b.layer === 'metal5' ||
+        b.layer === 'metal6'
+    );
+    for (const pb of passivBoxes) {
+      const enclosedByMetal = allMetalBoxes.some(
+        (mb) =>
+          mb.x1 <= pb.x1 - 1 &&
+          mb.x2 >= pb.x2 + 1 &&
+          mb.y1 <= pb.y1 - 1 &&
+          mb.y2 >= pb.y2 + 1
+      );
+      if (!enclosedByMetal) {
+        violations.push({
+          id: `DRC-${vCount++}`,
+          ruleCode: 'PASSIV.METAL_ENCLOSURE',
+          title:
+            lang === 'en'
+              ? 'Passivation Pad Opening Missing Metal Enclosure'
+              : 'Pasivasyon Pad Penceresi Metal Kuşatması Eksik',
+          message:
+            lang === 'en'
+              ? 'Passivation / Pad glass opening must be enclosed by a Metal pad by at least 1λ on all sides.'
+              : 'Pasivasyon / Pad cam penceresi her yönden en az 1λ metal pad ile kuşatılmalıdır.',
+          severity: 'error',
+          bbox: pb,
+        });
       }
     }
   }

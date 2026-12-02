@@ -62,7 +62,11 @@ import {
   parseSpiceReferencePassives,
   runLvsVerification,
 } from '../engine/lvsEngine';
-import { buildComposerPublicationSvg } from '../engine/svgPublicationExport';
+import {
+  buildComposerPublicationSvg,
+  downloadSvgAsPng,
+  downloadSvgFile,
+} from '../engine/svgPublicationExport';
 
 export type { CompKind, CompPinDef, SchematicComp, SchematicWire };
 
@@ -135,6 +139,257 @@ function simplifyOrthoPoints(
   return out;
 }
 
+interface AtomicSeg {
+  a: { x: number; y: number };
+  b: { x: number; y: number };
+}
+
+type CardinalDir = 'N' | 'S' | 'E' | 'W';
+
+function segCardinalDir(
+  from: { x: number; y: number },
+  to: { x: number; y: number }
+): CardinalDir | null {
+  if (from.x === to.x) {
+    if (to.y < from.y) return 'N';
+    if (to.y > from.y) return 'S';
+    return null;
+  }
+  if (from.y === to.y) {
+    if (to.x > from.x) return 'E';
+    if (to.x < from.x) return 'W';
+    return null;
+  }
+  return null;
+}
+
+function collectPinKeys(comps: SchematicComp[]): Set<string> {
+  const keys = new Set<string>();
+  for (const c of comps) {
+    for (const wp of getWorldPins(c)) {
+      keys.add(ptKey(wp.x, wp.y));
+    }
+  }
+  return keys;
+}
+
+/**
+ * Decomposes schematic wires into deduplicated atomic orthogonal segments, splitting ONLY at
+ * component pins and wire vertices lying on a segment (never at bare non-connecting X-crossings!).
+ */
+function extractAtomicWireSegments(
+  comps: SchematicComp[],
+  wires: SchematicWire[]
+): AtomicSeg[] {
+  const splitPts: Array<{ x: number; y: number }> = [];
+  const seenSplit = new Set<string>();
+  const addSplitPt = (x: number, y: number) => {
+    const k = ptKey(x, y);
+    if (!seenSplit.has(k)) {
+      seenSplit.add(k);
+      splitPts.push({ x, y });
+    }
+  };
+  for (const c of comps) {
+    for (const wp of getWorldPins(c)) addSplitPt(wp.x, wp.y);
+  }
+  for (const w of wires) {
+    for (const p of w.points) addSplitPt(p.x, p.y);
+  }
+
+  const edgeMap = new Map<string, AtomicSeg>();
+  const pushEdge = (p1: { x: number; y: number }, p2: { x: number; y: number }) => {
+    if (p1.x === p2.x && p1.y === p2.y) return;
+    const k1 = ptKey(p1.x, p1.y);
+    const k2 = ptKey(p2.x, p2.y);
+    const edgeKey = k1 < k2 ? `${k1}|${k2}` : `${k2}|${k1}`;
+    if (!edgeMap.has(edgeKey)) {
+      edgeMap.set(edgeKey, {
+        a: k1 < k2 ? { x: p1.x, y: p1.y } : { x: p2.x, y: p2.y },
+        b: k1 < k2 ? { x: p2.x, y: p2.y } : { x: p1.x, y: p1.y },
+      });
+    }
+  };
+
+  for (const w of wires) {
+    for (let i = 0; i < w.points.length - 1; i++) {
+      const a = w.points[i];
+      const b = w.points[i + 1];
+      if (a.x === b.x && a.y === b.y) continue;
+      if (a.x === b.x) {
+        const yMin = Math.min(a.y, b.y);
+        const yMax = Math.max(a.y, b.y);
+        const ys = new Set<number>([yMin, yMax]);
+        for (const sp of splitPts) {
+          if (sp.x === a.x && sp.y > yMin && sp.y < yMax) ys.add(sp.y);
+        }
+        const sortedY = Array.from(ys).sort((u, v) => u - v);
+        for (let j = 0; j < sortedY.length - 1; j++) {
+          pushEdge({ x: a.x, y: sortedY[j] }, { x: a.x, y: sortedY[j + 1] });
+        }
+      } else if (a.y === b.y) {
+        const xMin = Math.min(a.x, b.x);
+        const xMax = Math.max(a.x, b.x);
+        const xs = new Set<number>([xMin, xMax]);
+        for (const sp of splitPts) {
+          if (sp.y === a.y && sp.x > xMin && sp.x < xMax) xs.add(sp.x);
+        }
+        const sortedX = Array.from(xs).sort((u, v) => u - v);
+        for (let j = 0; j < sortedX.length - 1; j++) {
+          pushEdge({ x: sortedX[j], y: a.y }, { x: sortedX[j + 1], y: a.y });
+        }
+      } else {
+        // Non-orthogonal fallback: keep as-is
+        pushEdge(a, b);
+      }
+    }
+  }
+
+  return Array.from(edgeMap.values());
+}
+
+/** Finds non-pin wire endpoints that currently have only 1 incident wire branch (intentional open stubs). */
+function findDanglingWireEndpoints(
+  comps: SchematicComp[],
+  wires: SchematicWire[]
+): Set<string> {
+  const pinKeys = collectPinKeys(comps);
+  const segs = extractAtomicWireSegments(comps, wires);
+  const deg = new Map<string, number>();
+  for (const s of segs) {
+    const ka = ptKey(s.a.x, s.a.y);
+    const kb = ptKey(s.b.x, s.b.y);
+    deg.set(ka, (deg.get(ka) ?? 0) + 1);
+    deg.set(kb, (deg.get(kb) ?? 0) + 1);
+  }
+  const dangling = new Set<string>();
+  for (const [k, d] of deg.entries()) {
+    if (d === 1 && !pinKeys.has(k)) dangling.add(k);
+  }
+  return dangling;
+}
+
+/**
+ * Canonical Topology-Preserving Schematic Wire Normalizer:
+ * 1. Splits at pins & wire vertices (never shorts bare X-crossings).
+ * 2. Deduplicates overlapping & 180°-folded hairpin segments.
+ * 3. Prunes newly-created dead-end spurs ("çapak") while preserving intentional pre-existing stubs.
+ * 4. Merges collinear straight chains back into minimal clean orthogonal polylines.
+ */
+export function normalizeSchematicWires(
+  comps: SchematicComp[],
+  wires: SchematicWire[],
+  options?: { preserveDanglingKeys?: Set<string> }
+): SchematicWire[] {
+  const pinKeys = collectPinKeys(comps);
+  let segs = extractAtomicWireSegments(comps, wires);
+  if (segs.length === 0) return [];
+
+  // Optional dead-spur pruning: removes any degree-1 non-pin stub that was NOT already dangling pre-drag!
+  if (options?.preserveDanglingKeys) {
+    const keepDangling = options.preserveDanglingKeys;
+    let changed = true;
+    while (changed) {
+      changed = false;
+      const deg = new Map<string, number>();
+      for (const s of segs) {
+        const ka = ptKey(s.a.x, s.a.y);
+        const kb = ptKey(s.b.x, s.b.y);
+        deg.set(ka, (deg.get(ka) ?? 0) + 1);
+        deg.set(kb, (deg.get(kb) ?? 0) + 1);
+      }
+      const nextSegs = segs.filter((s) => {
+        const ka = ptKey(s.a.x, s.a.y);
+        const kb = ptKey(s.b.x, s.b.y);
+        const deadA = (deg.get(ka) ?? 0) === 1 && !pinKeys.has(ka) && !keepDangling.has(ka);
+        const deadB = (deg.get(kb) ?? 0) === 1 && !pinKeys.has(kb) && !keepDangling.has(kb);
+        if (deadA || deadB) {
+          changed = true;
+          return false;
+        }
+        return true;
+      });
+      segs = nextSegs;
+    }
+  }
+
+  if (segs.length === 0) return [];
+
+  // Build adjacency graph for clean polyline reconstruction
+  const ptByKey = new Map<string, { x: number; y: number }>();
+  const adj = new Map<string, Array<{ toKey: string; edgeIdx: number }>>();
+  const pushAdj = (from: string, to: string, edgeIdx: number) => {
+    let arr = adj.get(from);
+    if (!arr) {
+      arr = [];
+      adj.set(from, arr);
+    }
+    arr.push({ toKey: to, edgeIdx });
+  };
+
+  segs.forEach((s, idx) => {
+    const ka = ptKey(s.a.x, s.a.y);
+    const kb = ptKey(s.b.x, s.b.y);
+    ptByKey.set(ka, s.a);
+    ptByKey.set(kb, s.b);
+    pushAdj(ka, kb, idx);
+    pushAdj(kb, ka, idx);
+  });
+
+  // A node breaks a polyline chain if it's a junction (deg !== 2) or a component pin
+  const isBreakNode = (k: string): boolean => {
+    const deg = adj.get(k)?.length ?? 0;
+    return deg !== 2 || pinKeys.has(k);
+  };
+
+  const usedEdge = new Uint8Array(segs.length);
+  const outWires: SchematicWire[] = [];
+  let wCounter = 1;
+
+  const traceChain = (startKey: string, firstEdge: { toKey: string; edgeIdx: number }) => {
+    usedEdge[firstEdge.edgeIdx] = 1;
+    const pts: Array<{ x: number; y: number }> = [ptByKey.get(startKey)!];
+    let curKey = firstEdge.toKey;
+    pts.push(ptByKey.get(curKey)!);
+
+    while (!isBreakNode(curKey)) {
+      const neighbors = adj.get(curKey) ?? [];
+      const next = neighbors.find((n) => !usedEdge[n.edgeIdx]);
+      if (!next) break;
+      usedEdge[next.edgeIdx] = 1;
+      curKey = next.toKey;
+      pts.push(ptByKey.get(curKey)!);
+      if (curKey === startKey) break;
+    }
+
+    const simplified = simplifyOrthoPoints(pts, pinKeys);
+    if (simplified.length >= 2) {
+      outWires.push({ id: `w_n${wCounter++}`, points: simplified });
+    }
+  };
+
+  // Pass 1: Trace all chains starting from endpoints, T-junctions, and pins
+  for (const k of adj.keys()) {
+    if (!isBreakNode(k)) continue;
+    for (const edge of adj.get(k) ?? []) {
+      if (!usedEdge[edge.edgeIdx]) {
+        traceChain(k, edge);
+      }
+    }
+  }
+
+  // Pass 2: Trace any pure closed loops (all degree-2 cycles with no pins)
+  for (const k of adj.keys()) {
+    for (const edge of adj.get(k) ?? []) {
+      if (!usedEdge[edge.edgeIdx]) {
+        traceChain(k, edge);
+      }
+    }
+  }
+
+  return outWires;
+}
+
 /**
  * Industrial EDA-style Orthogonal Rubber-Band Wire Stretching!
  * When the user drags one or more schematic components (ports, MOSFETs, passives, supplies),
@@ -148,6 +403,7 @@ export function stretchSchematicWiresForDrag(
   dy: number
 ): SchematicWire[] {
   if (dx === 0 && dy === 0) return initialWires;
+  const preExistingDangling = findDanglingWireEndpoints(initialComps, initialWires);
 
   const movedPinCoords: Array<{ x: number; y: number; key: string; comp: SchematicComp }> = [];
   const movedPinKeys = new Set<string>();
@@ -372,7 +628,12 @@ export function stretchSchematicWiresForDrag(
     }
   }
 
-  return stretchedWires;
+  const movedComps = initialComps.map((c) =>
+    movingIds.has(c.id) ? { ...c, x: c.x + dx, y: c.y + dy } : c
+  );
+  return normalizeSchematicWires(movedComps, stretchedWires, {
+    preserveDanglingKeys: preExistingDangling,
+  });
 }
 
 interface ErcWarning {
@@ -382,8 +643,9 @@ interface ErcWarning {
 
 /**
  * Direct Orthogonal Wire Segment Sliding (interactive orthogonal schematic routing):
- * Drag a vertical wire segment left/right or a horizontal segment up/down while keeping
- * every component pin & T-junction 100% electrically connected via clean orthogonal jogs.
+ * Slides the ENTIRE connected collinear wire trunk left/right (vertical) or up/down (horizontal)
+ * while stretching/shrinking every touching perpendicular T-junction cleanly and pruning any
+ * hairpin overlaps or dead-end stubs ("çapaklar") automatically!
  */
 export function slideSchematicWireSegment(
   comps: SchematicComp[],
@@ -404,126 +666,213 @@ export function slideSchematicWireSegment(
   if (isVertical && dx === 0) return initialWires;
   if (isHorizontal && dy === 0) return initialWires;
 
-  // Build set of component pin locations and other-wire vertex keys
-  const pinKeys = new Set<string>();
-  for (const c of comps) {
-    for (const wp of getWorldPins(c)) {
-      pinKeys.add(ptKey(wp.x, wp.y));
-    }
-  }
-  const otherWireKeys = new Set<string>();
-  for (const w of initialWires) {
-    if (w.id === wireId) continue;
-    for (const p of w.points) otherWireKeys.add(ptKey(p.x, p.y));
-  }
-  const isPointPinned = (p: { x: number; y: number }): boolean => {
-    const k = ptKey(p.x, p.y);
-    if (pinKeys.has(k) || otherWireKeys.has(k)) return true;
-    for (const w of initialWires) {
-      if (w.id === wireId) continue;
-      for (let i = 0; i < w.points.length - 1; i++) {
-        if (pointOnOrthoSeg(p.x, p.y, w.points[i].x, w.points[i].y, w.points[i + 1].x, w.points[i + 1].y, 0.5)) {
-          return true;
-        }
-      }
-    }
-    return false;
-  };
+  const pinKeys = collectPinKeys(comps);
+  const preExistingDangling = findDanglingWireEndpoints(comps, initialWires);
+  const atomicSegs = extractAtomicWireSegments(comps, initialWires);
 
-  const aPinned = isPointPinned(A);
-  const bPinned = isPointPinned(B);
-  const minY = Math.min(A.y, B.y);
-  const maxY = Math.max(A.y, B.y);
-  const minX = Math.min(A.x, B.x);
-  const maxX = Math.max(A.x, B.x);
+  if (isVertical) {
+    const x0 = A.x;
+    const newX = x0 + dx;
+    let trunkMinY = Math.min(A.y, B.y);
+    let trunkMaxY = Math.max(A.y, B.y);
 
-  return initialWires.map((w) => {
-    if (w.id === wireId) {
-      const pts = w.points.map((p) => ({ ...p }));
-      if (isVertical) {
-        const newX = A.x + dx;
-        const canSlideA = !aPinned && segIdx > 0 && pts[segIdx - 1].y === A.y;
-        const canSlideB = !bPinned && segIdx + 1 < pts.length - 1 && pts[segIdx + 2].y === B.y;
-        const nextPts: Array<{ x: number; y: number }> = [];
-        for (let i = 0; i < pts.length; i++) {
-          if (i === segIdx) {
-            if (canSlideA) {
-              nextPts.push({ x: newX, y: A.y });
-            } else {
-              nextPts.push({ x: A.x, y: A.y });
-              nextPts.push({ x: newX, y: A.y });
-            }
-          } else if (i === segIdx + 1) {
-            if (canSlideB) {
-              nextPts.push({ x: newX, y: B.y });
-            } else {
-              nextPts.push({ x: newX, y: B.y });
-              nextPts.push({ x: B.x, y: B.y });
-            }
-          } else {
-            nextPts.push(pts[i]);
+    // Expand across ALL connected collinear vertical segments on x === x0 (without crossing component pins!)
+    // so dragging either half of a T-junction trunk slides the entire vertical bus cleanly together!
+    let expanded = true;
+    while (expanded) {
+      expanded = false;
+      for (const s of atomicSegs) {
+        if (s.a.x !== x0 || s.b.x !== x0) continue;
+        const sMin = Math.min(s.a.y, s.b.y);
+        const sMax = Math.max(s.a.y, s.b.y);
+        if (sMax === trunkMinY && !pinKeys.has(ptKey(x0, trunkMinY))) {
+          trunkMinY = sMin;
+          expanded = true;
+        } else if (sMin === trunkMaxY && !pinKeys.has(ptKey(x0, trunkMaxY))) {
+          trunkMaxY = sMax;
+          expanded = true;
+        } else if (sMin < trunkMaxY && sMax > trunkMinY) {
+          if (sMin < trunkMinY) {
+            trunkMinY = sMin;
+            expanded = true;
+          }
+          if (sMax > trunkMaxY) {
+            trunkMaxY = sMax;
+            expanded = true;
           }
         }
-        return { id: w.id, points: simplifyOrthoPoints(nextPts, pinKeys) };
-      } else {
-        const newY = A.y + dy;
-        const canSlideA = !aPinned && segIdx > 0 && pts[segIdx - 1].x === A.x;
-        const canSlideB = !bPinned && segIdx + 1 < pts.length - 1 && pts[segIdx + 2].x === B.x;
-        const nextPts: Array<{ x: number; y: number }> = [];
-        for (let i = 0; i < pts.length; i++) {
-          if (i === segIdx) {
-            if (canSlideA) {
-              nextPts.push({ x: A.x, y: newY });
-            } else {
-              nextPts.push({ x: A.x, y: A.y });
-              nextPts.push({ x: A.x, y: newY });
-            }
-          } else if (i === segIdx + 1) {
-            if (canSlideB) {
-              nextPts.push({ x: B.x, y: newY });
-            } else {
-              nextPts.push({ x: B.x, y: newY });
-              nextPts.push({ x: B.x, y: B.y });
-            }
-          } else {
-            nextPts.push(pts[i]);
-          }
-        }
-        return { id: w.id, points: simplifyOrthoPoints(nextPts, pinKeys) };
       }
     }
 
-    // Keep any T-junction wire landing strictly on the moved segment glued cleanly!
-    const pts = w.points.map((p) => ({ ...p }));
-    if (pts.length >= 2) {
-      if (isVertical) {
-        const newX = A.x + dx;
-        const pStart = pts[0];
-        const pEnd = pts[pts.length - 1];
-        if (pStart.x === A.x && pStart.y > minY && pStart.y < maxY) {
-          if (pts[1].y === pStart.y) pts[0] = { x: newX, y: pStart.y };
-          else pts.unshift({ x: newX, y: pStart.y });
+    const nextWires: SchematicWire[] = [];
+    let idx = 0;
+    const pushSeg = (p1: { x: number; y: number }, p2: { x: number; y: number }) => {
+      if (p1.x === p2.x && p1.y === p2.y) return;
+      nextWires.push({ id: `w_s${idx++}`, points: [p1, p2] });
+    };
+
+    // Detect if vertical collinear segments continue outside the trunk at trunkMinY / trunkMaxY
+    const hasOuterCollinear = (y: number) =>
+      atomicSegs.some((s) => {
+        if (s.a.x !== x0 || s.b.x !== x0) return false;
+        const sMin = Math.min(s.a.y, s.b.y);
+        const sMax = Math.max(s.a.y, s.b.y);
+        return (sMax === y && sMin < trunkMinY) || (sMin === y && sMax > trunkMaxY);
+      });
+
+    for (const s of atomicSegs) {
+      // Case 1: Segment belongs to the sliding vertical trunk
+      if (s.a.x === x0 && s.b.x === x0) {
+        const sMin = Math.min(s.a.y, s.b.y);
+        const sMax = Math.max(s.a.y, s.b.y);
+        if (sMin >= trunkMinY && sMax <= trunkMaxY) {
+          pushSeg({ x: newX, y: s.a.y }, { x: newX, y: s.b.y });
+          // Bridge back to any pin sitting directly on this trunk!
+          if (pinKeys.has(ptKey(x0, s.a.y))) pushSeg({ x: x0, y: s.a.y }, { x: newX, y: s.a.y });
+          if (pinKeys.has(ptKey(x0, s.b.y))) pushSeg({ x: x0, y: s.b.y }, { x: newX, y: s.b.y });
+          continue;
         }
-        if (pEnd.x === A.x && pEnd.y > minY && pEnd.y < maxY) {
-          if (pts[pts.length - 2].y === pEnd.y) pts[pts.length - 1] = { x: newX, y: pEnd.y };
-          else pts.push({ x: newX, y: pEnd.y });
+      }
+
+      // Case 2: Horizontal segment touching the sliding trunk at a non-pin point -> stretch/shrink cleanly!
+      if (s.a.y === s.b.y && s.a.y >= trunkMinY && s.a.y <= trunkMaxY) {
+        const y = s.a.y;
+        const aOnTrunk = s.a.x === x0 && !pinKeys.has(ptKey(x0, y));
+        const bOnTrunk = s.b.x === x0 && !pinKeys.has(ptKey(x0, y));
+        if (aOnTrunk && !bOnTrunk) {
+          pushSeg({ x: newX, y }, s.b);
+          continue;
         }
-      } else {
-        const newY = A.y + dy;
-        const pStart = pts[0];
-        const pEnd = pts[pts.length - 1];
-        if (pStart.y === A.y && pStart.x > minX && pStart.x < maxX) {
-          if (pts[1].x === pStart.x) pts[0] = { x: pStart.x, y: newY };
-          else pts.unshift({ x: pStart.x, y: newY });
+        if (bOnTrunk && !aOnTrunk) {
+          pushSeg(s.a, { x: newX, y });
+          continue;
         }
-        if (pEnd.y === A.y && pEnd.x > minX && pEnd.x < maxX) {
-          if (pts[pts.length - 2].x === pEnd.x) pts[pts.length - 1] = { x: pEnd.x, y: newY };
-          else pts.push({ x: pEnd.x, y: newY });
+      }
+
+      // Case 3: Unrelated segment stays untouched
+      pushSeg(s.a, s.b);
+    }
+
+    // Bridge back if collinear vertical segments continue beyond a pin-stopped trunk boundary
+    if (hasOuterCollinear(trunkMinY)) {
+      pushSeg({ x: x0, y: trunkMinY }, { x: newX, y: trunkMinY });
+    }
+    if (hasOuterCollinear(trunkMaxY)) {
+      pushSeg({ x: x0, y: trunkMaxY }, { x: newX, y: trunkMaxY });
+    }
+
+    // Preserve intentional pre-existing open wire tips that rode along the sliding vertical trunk
+    const shiftedDangling = new Set<string>(preExistingDangling);
+    for (const k of preExistingDangling) {
+      const [kx, ky] = k.split(',').map(Number);
+      if (kx === x0 && ky >= trunkMinY && ky <= trunkMaxY) {
+        shiftedDangling.add(ptKey(newX, ky));
+      }
+    }
+
+    return normalizeSchematicWires(comps, nextWires, {
+      preserveDanglingKeys: shiftedDangling,
+    });
+  } else {
+    const y0 = A.y;
+    const newY = y0 + dy;
+    let trunkMinX = Math.min(A.x, B.x);
+    let trunkMaxX = Math.max(A.x, B.x);
+
+    // Expand across ALL connected collinear horizontal segments on y === y0 (without crossing component pins!)
+    let expanded = true;
+    while (expanded) {
+      expanded = false;
+      for (const s of atomicSegs) {
+        if (s.a.y !== y0 || s.b.y !== y0) continue;
+        const sMin = Math.min(s.a.x, s.b.x);
+        const sMax = Math.max(s.a.x, s.b.x);
+        if (sMax === trunkMinX && !pinKeys.has(ptKey(trunkMinX, y0))) {
+          trunkMinX = sMin;
+          expanded = true;
+        } else if (sMin === trunkMaxX && !pinKeys.has(ptKey(trunkMaxX, y0))) {
+          trunkMaxX = sMax;
+          expanded = true;
+        } else if (sMin < trunkMaxX && sMax > trunkMinX) {
+          if (sMin < trunkMinX) {
+            trunkMinX = sMin;
+            expanded = true;
+          }
+          if (sMax > trunkMaxX) {
+            trunkMaxX = sMax;
+            expanded = true;
+          }
         }
       }
     }
-    return { id: w.id, points: simplifyOrthoPoints(pts, pinKeys) };
-  });
+
+    const nextWires: SchematicWire[] = [];
+    let idx = 0;
+    const pushSeg = (p1: { x: number; y: number }, p2: { x: number; y: number }) => {
+      if (p1.x === p2.x && p1.y === p2.y) return;
+      nextWires.push({ id: `w_s${idx++}`, points: [p1, p2] });
+    };
+
+    const hasOuterCollinear = (x: number) =>
+      atomicSegs.some((s) => {
+        if (s.a.y !== y0 || s.b.y !== y0) return false;
+        const sMin = Math.min(s.a.x, s.b.x);
+        const sMax = Math.max(s.a.x, s.b.x);
+        return (sMax === x && sMin < trunkMinX) || (sMin === x && sMax > trunkMaxX);
+      });
+
+    for (const s of atomicSegs) {
+      // Case 1: Segment belongs to the sliding horizontal trunk
+      if (s.a.y === y0 && s.b.y === y0) {
+        const sMin = Math.min(s.a.x, s.b.x);
+        const sMax = Math.max(s.a.x, s.b.x);
+        if (sMin >= trunkMinX && sMax <= trunkMaxX) {
+          pushSeg({ x: s.a.x, y: newY }, { x: s.b.x, y: newY });
+          if (pinKeys.has(ptKey(s.a.x, y0))) pushSeg({ x: s.a.x, y: y0 }, { x: s.a.x, y: newY });
+          if (pinKeys.has(ptKey(s.b.x, y0))) pushSeg({ x: s.b.x, y: y0 }, { x: s.b.x, y: newY });
+          continue;
+        }
+      }
+
+      // Case 2: Vertical segment touching the sliding trunk at a non-pin point -> stretch/shrink cleanly!
+      if (s.a.x === s.b.x && s.a.x >= trunkMinX && s.a.x <= trunkMaxX) {
+        const x = s.a.x;
+        const aOnTrunk = s.a.y === y0 && !pinKeys.has(ptKey(x, y0));
+        const bOnTrunk = s.b.y === y0 && !pinKeys.has(ptKey(x, y0));
+        if (aOnTrunk && !bOnTrunk) {
+          pushSeg({ x, y: newY }, s.b);
+          continue;
+        }
+        if (bOnTrunk && !aOnTrunk) {
+          pushSeg(s.a, { x, y: newY });
+          continue;
+        }
+      }
+
+      // Case 3: Unrelated segment stays untouched
+      pushSeg(s.a, s.b);
+    }
+
+    if (hasOuterCollinear(trunkMinX)) {
+      pushSeg({ x: trunkMinX, y: y0 }, { x: trunkMinX, y: newY });
+    }
+    if (hasOuterCollinear(trunkMaxX)) {
+      pushSeg({ x: trunkMaxX, y: y0 }, { x: trunkMaxX, y: newY });
+    }
+
+    // Preserve intentional pre-existing open wire tips that rode along the sliding horizontal trunk
+    const shiftedDangling = new Set<string>(preExistingDangling);
+    for (const k of preExistingDangling) {
+      const [kx, ky] = k.split(',').map(Number);
+      if (ky === y0 && kx >= trunkMinX && kx <= trunkMaxX) {
+        shiftedDangling.add(ptKey(kx, newY));
+      }
+    }
+
+    return normalizeSchematicWires(comps, nextWires, {
+      preserveDanglingKeys: shiftedDangling,
+    });
+  }
 }
 
 /**
@@ -593,30 +942,49 @@ export function analyzeSchematic(
     }
   }
 
-  // T-junction detection: unite any pin or wire vertex lying directly on any wire segment!
-  const degreeAtPt = new Map<string, number>();
-  const bumpDeg = (k: string, inc = 1) => degreeAtPt.set(k, (degreeAtPt.get(k) ?? 0) + inc);
+  // T-junction detection + true cardinal exit-direction counting (ZERO ghost dots on straight wires or overlaps!)
+  const pinCountAtPt = new Map<string, number>();
+  for (const p of allPinPts) {
+    pinCountAtPt.set(p.key, (pinCountAtPt.get(p.key) ?? 0) + 1);
+  }
+  const dirsAtPt = new Map<string, Set<CardinalDir>>();
+  const addDir = (k: string, d: CardinalDir | null) => {
+    if (!d) return;
+    let set = dirsAtPt.get(k);
+    if (!set) {
+      set = new Set();
+      dirsAtPt.set(k, set);
+    }
+    set.add(d);
+  };
+
   for (const w of wires) {
     for (let i = 0; i < w.points.length - 1; i++) {
       const a = w.points[i];
       const b = w.points[i + 1];
-      bumpDeg(ptKey(a.x, a.y), 1);
-      bumpDeg(ptKey(b.x, b.y), 1);
+      if (a.x === b.x && a.y === b.y) continue;
+      addDir(ptKey(a.x, a.y), segCardinalDir(a, b));
+      addDir(ptKey(b.x, b.y), segCardinalDir(b, a));
     }
   }
 
-  const tJunctionKeys = new Set<string>();
   for (const w of wires) {
     for (let i = 0; i < w.points.length - 1; i++) {
       const a = w.points[i];
       const b = w.points[i + 1];
+      if (a.x === b.x && a.y === b.y) continue;
       const segKey = ptKey(a.x, a.y);
+      const ka = ptKey(a.x, a.y);
+      const kb = ptKey(b.x, b.y);
+      const dirAB = segCardinalDir(a, b);
+      const dirBA = segCardinalDir(b, a);
 
       for (const p of allPinPts) {
         if (pointOnOrthoSeg(p.x, p.y, a.x, a.y, b.x, b.y)) {
           unite(p.key, segKey);
-          if (p.key !== ptKey(a.x, a.y) && p.key !== ptKey(b.x, b.y)) {
-            tJunctionKeys.add(p.key);
+          if (p.key !== ka && p.key !== kb) {
+            addDir(p.key, dirAB);
+            addDir(p.key, dirBA);
           }
         }
       }
@@ -624,8 +992,9 @@ export function analyzeSchematic(
         if (we.wireId === w.id) continue;
         if (pointOnOrthoSeg(we.x, we.y, a.x, a.y, b.x, b.y)) {
           unite(we.key, segKey);
-          if (we.key !== ptKey(a.x, a.y) && we.key !== ptKey(b.x, b.y)) {
-            tJunctionKeys.add(we.key);
+          if (we.key !== ka && we.key !== kb) {
+            addDir(we.key, dirAB);
+            addDir(we.key, dirBA);
           }
         }
       }
@@ -719,21 +1088,12 @@ export function analyzeSchematic(
     }
   }
 
-  // Compute solder junction dots (where >= 3 segments meet OR a T-junction lands mid-segment)
+  // Compute true physical solder junction dots via Kirchhoff branch degree:
+  // A solder dot renders IFF total incident branches (distinct orthogonal wire directions + component pins) >= 3!
   const junctionDots: Array<{ x: number; y: number; net: string }> = [];
-  const addedDots = new Set<string>();
-  for (const [k, deg] of degreeAtPt.entries()) {
-    if (deg >= 3 || tJunctionKeys.has(k)) {
-      if (!addedDots.has(k)) {
-        addedDots.add(k);
-        const [sx, sy] = k.split(',').map(Number);
-        junctionDots.push({ x: sx, y: sy, net: nodeNetMap.get(k) || '' });
-      }
-    }
-  }
-  for (const k of tJunctionKeys) {
-    if (!addedDots.has(k)) {
-      addedDots.add(k);
+  for (const [k, dirs] of dirsAtPt.entries()) {
+    const totalBranches = dirs.size + (pinCountAtPt.get(k) ?? 0);
+    if (dirs.size >= 1 && totalBranches >= 3) {
       const [sx, sy] = k.split(',').map(Number);
       junctionDots.push({ x: sx, y: sy, net: nodeNetMap.get(k) || '' });
     }
@@ -1363,6 +1723,10 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   const [wireDragState, setWireDragState] = useState<{
     wireId: string;
     segIdx: number;
+    axis: 'v' | 'h';
+    origCoord: number;
+    curCoord: number;
+    netName: string;
     startWorld: { x: number; y: number };
     initialComps: SchematicComp[];
     initialWires: SchematicWire[];
@@ -2058,10 +2422,13 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
       if (prev.x === pt.x && prev.y === pt.y) {
         // Double click / same point ends wire if >= 2 pts
         if (wireDraftPts.length >= 2) {
-          commitChange(comps, [
-            ...wires,
-            { id: `w_${Date.now().toString(36)}`, points: wireDraftPts },
-          ]);
+          commitChange(
+            comps,
+            normalizeSchematicWires(comps, [
+              ...wires,
+              { id: `w_${Date.now().toString(36)}`, points: wireDraftPts },
+            ])
+          );
         }
         setWireDraftPts([]);
         return;
@@ -2069,10 +2436,13 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
       const seg = makeManhattanPoints(prev, pt, wireBend);
       const nextPts = [...wireDraftPts, ...seg.slice(1)];
       if (isConnectionTarget(pt)) {
-        commitChange(comps, [
-          ...wires,
-          { id: `w_${Date.now().toString(36)}`, points: nextPts },
-        ]);
+        commitChange(
+          comps,
+          normalizeSchematicWires(comps, [
+            ...wires,
+            { id: `w_${Date.now().toString(36)}`, points: nextPts },
+          ])
+        );
         setWireDraftPts([]);
       } else {
         setWireDraftPts(nextPts);
@@ -2124,6 +2494,11 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     } else if (wireDragState) {
       const dx = pt.x - wireDragState.startWorld.x;
       const dy = pt.y - wireDragState.startWorld.y;
+      const nextCoord =
+        wireDragState.axis === 'v' ? wireDragState.origCoord + dx : wireDragState.origCoord + dy;
+      if (nextCoord !== wireDragState.curCoord) {
+        setWireDragState((prev) => (prev ? { ...prev, curCoord: nextCoord } : null));
+      }
       setWires(
         slideSchematicWireSegment(
           wireDragState.initialComps,
@@ -2153,7 +2528,10 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
           },
         ]);
         setFuture([]);
+        // Clear stale pre-normalized wire ID if merged; highlightedNet keeps visual focus cleanly
+        setSelectedWireId((cur) => (cur && wires.some((w) => w.id === cur) ? cur : null));
       }
+      setHoveredWireSeg(null);
       setWireDragState(null);
       return;
     }
@@ -2289,13 +2667,17 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     const svg = svgRef.current;
     if (!svg) return;
     const svgString = buildComposerPublicationSvg(svg, comps, wires, cellName);
-    const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${cellName.toLowerCase()}_schematic.svg`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadSvgFile(svgString, `${cellName.toLowerCase()}_schematic.svg`);
+  };
+
+  const handleExportPng = () => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const svgString = buildComposerPublicationSvg(svg, comps, wires, cellName);
+    void downloadSvgAsPng(svgString, `${cellName.toLowerCase()}_schematic.png`, {
+      scale: 3,
+      background: '#ffffff',
+    });
   };
 
   const handleExportCir = () => {
@@ -2908,6 +3290,18 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             <span className="hidden xl:inline">SVG</span>
           </button>
           <button
+            onClick={handleExportPng}
+            className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-indigo-300 font-semibold flex items-center gap-1 shrink-0"
+            title={
+              lang === 'en'
+                ? 'Export print-ready 3× HiDPI Black-on-White PNG image (auto-cropped)'
+                : 'Baskıya hazır yüksek çözünürlüklü (3× HiDPI) PNG görseli indir'
+            }
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span className="hidden xl:inline">PNG</span>
+          </button>
+          <button
             onClick={handleExportCir}
             className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-emerald-300 font-semibold flex items-center gap-1 shrink-0"
             title={lang === 'en' ? 'Download SPICE .cir netlist' : 'SPICE .cir netlist indir'}
@@ -3187,10 +3581,17 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                       const pb = w.points[sIdx + 1];
                       const isVert = pa.x === pb.x && pa.y !== pb.y;
                       const isHoriz = pa.y === pb.y && pa.x !== pb.x;
+                      const isSegDragged =
+                        wireDragState !== null &&
+                        wireDragState.netName === netNm &&
+                        ((wireDragState.axis === 'v' && isVert && pa.x === wireDragState.curCoord) ||
+                          (wireDragState.axis === 'h' && isHoriz && pa.y === wireDragState.curCoord));
                       const isSegHovered =
                         tool === 'select' &&
-                        ((hoveredWireSeg?.wireId === w.id && hoveredWireSeg?.segIdx === sIdx) ||
-                          (wireDragState?.wireId === w.id && wireDragState?.segIdx === sIdx));
+                        ((!wireDragState &&
+                          hoveredWireSeg?.wireId === w.id &&
+                          hoveredWireSeg?.segIdx === sIdx) ||
+                          isSegDragged);
                       const segCursor =
                         tool !== 'select'
                           ? ''
@@ -3241,6 +3642,10 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                                 setWireDragState({
                                   wireId: w.id,
                                   segIdx: sIdx,
+                                  axis: isVert ? 'v' : 'h',
+                                  origCoord: isVert ? pa.x : pa.y,
+                                  curCoord: isVert ? pa.x : pa.y,
+                                  netName: netNm,
                                   startWorld: pt,
                                   initialComps: JSON.parse(JSON.stringify(comps)),
                                   initialWires: JSON.parse(JSON.stringify(wires)),

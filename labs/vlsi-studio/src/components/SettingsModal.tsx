@@ -29,6 +29,8 @@ interface SettingsModalProps {
   tech: TechFile;
   showWelcomeOnStartup: boolean;
   onToggleWelcomeOnStartup: (val: boolean) => void;
+  uiAnimationsEnabled: boolean;
+  onToggleUiAnimations: (val: boolean) => void;
   onOpenWhatsNew: () => void;
   onClose: () => void;
 }
@@ -55,6 +57,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   tech,
   showWelcomeOnStartup,
   onToggleWelcomeOnStartup,
+  uiAnimationsEnabled,
+  onToggleUiAnimations,
   onOpenWhatsNew,
   onClose,
 }) => {
@@ -67,7 +71,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl max-w-3xl w-full max-h-[88vh] flex flex-col overflow-hidden text-xs text-slate-200">
+      <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl max-w-3xl w-full max-h-[90dvh] sm:max-h-[88dvh] flex flex-col overflow-hidden text-xs text-slate-200 vlsi-safe-bottom">
         {/* Header */}
         <div className="px-5 py-3.5 bg-slate-950 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5">
@@ -339,6 +343,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 }`}
               >
                 {showWelcomeOnStartup
+                  ? lang === 'en'
+                    ? 'ON'
+                    : 'AÇIK'
+                  : lang === 'en'
+                  ? 'OFF'
+                  : 'KAPALI'}
+              </button>
+            </div>
+
+            <div className="sm:col-span-2 bg-slate-950/75 border border-slate-800 rounded-xl p-3.5 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+                <div className="min-w-0">
+                  <div className="font-bold text-white">
+                    {lang === 'en'
+                      ? 'Smooth UI Animations & Transitions'
+                      : 'Akıcı Arayüz Animasyonları ve Geçişler'}
+                  </div>
+                  <div className="text-[10px] text-slate-400 leading-snug">
+                    {lang === 'en'
+                      ? 'Modal & popup motion, Zen choreography and Shannon switch transitions — turn OFF for instant zero-animation performance.'
+                      : 'Popup, modal, Zen geçişleri ve Shannon anahtar animasyonları — maksimum performans ve anlık açılış için kapatabilirsiniz.'}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onToggleUiAnimations(!uiAnimationsEnabled)}
+                className={`px-3 py-1 rounded-lg font-bold border transition shrink-0 ${
+                  uiAnimationsEnabled
+                    ? 'bg-amber-500/20 border-amber-400/60 text-amber-300'
+                    : 'bg-slate-900 border-slate-700 text-slate-400'
+                }`}
+              >
+                {uiAnimationsEnabled
                   ? lang === 'en'
                     ? 'ON'
                     : 'AÇIK'

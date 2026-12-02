@@ -1,4 +1,14 @@
 import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from 'react';
+import {
+  ArcadeFxSettings,
+  createArcadeFxState,
+  DEFAULT_ARCADE_FX_SETTINGS,
+  isArcadeFxActive,
+  renderArcadeFx,
+  stepArcadeFx,
+  syncArcadeEvents,
+  triggerArcadeDropPuff,
+} from '../engine/arcadeFx';
 import type { CanvasSurfaceColors } from '../data/themes';
 import {
   AlignCenterHorizontal,
@@ -40,6 +50,7 @@ import {
   EditContextFrame,
   ExtractedMosfet,
   ExtractedNet,
+  ExtractedPassive,
   HierarchyDisplayMode,
   Language,
   LayerId,
@@ -53,6 +64,7 @@ import {
   TechFile,
 } from '../types/vlsi';
 import { RatsnestFlyline } from '../engine/lvsEngine';
+import { parseSupplyRailVoltage, type SimResult } from '../engine/quickSim';
 import { SignoffReport } from '../engine/signoffEngine';
 import {
   applyWorldOrthoAction,
@@ -673,6 +685,17 @@ interface LayoutCanvasProps {
   onCursorMove: (pos: { x: number; y: number }) => void;
   disableShortcuts?: boolean;
   zenMode?: boolean;
+  shannonMode?: boolean;
+  passives?: ExtractedPassive[];
+  simResult?: SimResult;
+  simInputMap?: Record<string, boolean>;
+  shannonInputNets?: string[];
+  onToggleSimInput?: (netName: string) => void;
+  /** Experimental removable fun mode settings: dust puffs, critters/pulses, foley, sparkles & confetti */
+  arcadeSettings?: ArcadeFxSettings;
+  lvsStatus?: string;
+  /** True on portrait phones (<768px) and compact landscape phones (<520px height) */
+  isCompactMobile?: boolean;
 }
 
 export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
@@ -745,11 +768,108 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   onCursorMove,
   disableShortcuts = false,
   zenMode = false,
+  shannonMode = false,
+  passives = [],
+  simResult,
+  simInputMap,
+  shannonInputNets = [],
+  onToggleSimInput,
+  arcadeSettings = DEFAULT_ARCADE_FX_SETTINGS,
+  lvsStatus,
+  isCompactMobile = false,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const arcadeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [showMobileGeoEdit, setShowMobileGeoEdit] = useState<boolean>(false);
 
   const [zoom, setZoom] = useState<number>(18);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 140, y: 580 });
+
+  // Shannon Switch View transition & blade animation state — runs ONLY for ~200ms on enter/toggle, then stops (0% idle CPU!)
+  const shannonAnimRef = useRef<{ progress: Map<string, number>; reveal: number; wasActive: boolean }>({
+    progress: new Map(),
+    reveal: 0,
+    wasActive: false,
+  });
+  const [shannonTick, setShannonTick] = useState<number>(0);
+  const [shannonHoverTarget, setShannonHoverTarget] = useState<{
+    kind: 'port' | 'mosfet';
+    id: string;
+    netName: string;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!shannonMode) {
+      shannonAnimRef.current.wasActive = false;
+      shannonAnimRef.current.reveal = 0;
+      setShannonHoverTarget(null);
+      return;
+    }
+    const anim = shannonAnimRef.current;
+    const prog = anim.progress;
+    const motionDisabled =
+      document.documentElement.getAttribute('data-ui-motion') === 'off' ||
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (motionDisabled) {
+      anim.wasActive = true;
+      anim.reveal = 1;
+      for (const m of mosfets) {
+        prog.set(m.id, simResult?.mosfetStates[m.id] === 'ON' ? 1 : 0);
+      }
+      setShannonTick((t) => (t + 1) & 0xffff);
+      return;
+    }
+    let needsAnim = false;
+    if (!anim.wasActive) {
+      anim.wasActive = true;
+      anim.reveal = 0;
+      needsAnim = true;
+    }
+    for (const m of mosfets) {
+      const target = simResult?.mosfetStates[m.id] === 'ON' ? 1 : 0;
+      if (!prog.has(m.id)) {
+        prog.set(m.id, target);
+      } else if (Math.abs(target - prog.get(m.id)!) >= 0.01) {
+        needsAnim = true;
+      }
+    }
+    if (!needsAnim) return;
+
+    let rafId = 0;
+    let lastTime = performance.now();
+    const step = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0.004, (now - lastTime) / 1000));
+      lastTime = now;
+      const rate = Math.min(1, dt * 16);
+      let anyMoving = false;
+      if (anim.reveal < 1) {
+        const diff = 1 - anim.reveal;
+        if (diff < 0.015) {
+          anim.reveal = 1;
+        } else {
+          anim.reveal += diff * rate;
+          anyMoving = true;
+        }
+      }
+      for (const m of mosfets) {
+        const target = simResult?.mosfetStates[m.id] === 'ON' ? 1 : 0;
+        const cur = prog.has(m.id) ? prog.get(m.id)! : target;
+        const diff = target - cur;
+        if (Math.abs(diff) < 0.015) {
+          prog.set(m.id, target);
+        } else {
+          prog.set(m.id, cur + diff * rate);
+          anyMoving = true;
+        }
+      }
+      setShannonTick((t) => (t + 1) & 0xffff);
+      if (anyMoving) {
+        rafId = requestAnimationFrame(step);
+      }
+    };
+    rafId = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(rafId);
+  }, [shannonMode, mosfets, simResult]);
 
   const [isPanning, setIsPanning] = useState(false);
   const [panStart, setPanStart] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -1492,6 +1612,233 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     [activeEditWorldTransform]
   );
 
+  // Shared fast rectilinear union builder: merges overlapping/adjacent tiles into minimal
+  // non-overlapping fill rectangles + exposed outer perimeter edges ONLY (ZERO internal grid seams!).
+  const buildMonolithicUnion = useCallback(
+    (
+      rects: Array<{ x1: number; y1: number; x2: number; y2: number }>,
+      maxGridCells = 60000
+    ): {
+      fillRects: Array<{ x1: number; y1: number; x2: number; y2: number }>;
+      outlineSegments: Array<{ x1: number; y1: number; x2: number; y2: number }>;
+    } => {
+      if (rects.length === 0) return { fillRects: [], outlineSegments: [] };
+
+      const dedupSorted = (vals: number[]) => {
+        vals.sort((a, b) => a - b);
+        const out: number[] = [];
+        for (let i = 0; i < vals.length; i++) {
+          if (out.length === 0 || vals[i] - out[out.length - 1] > 1e-4) {
+            out.push(vals[i]);
+          }
+        }
+        return out;
+      };
+
+      const findIdx = (arr: number[], v: number) => {
+        let lo = 0;
+        let hi = arr.length - 1;
+        while (lo <= hi) {
+          const mid = (lo + hi) >> 1;
+          if (Math.abs(arr[mid] - v) <= 1e-4) return mid;
+          if (arr[mid] < v) lo = mid + 1;
+          else hi = mid - 1;
+        }
+        return Math.max(0, Math.min(arr.length - 1, lo));
+      };
+
+      const rawX: number[] = [];
+      const rawY: number[] = [];
+      for (const r of rects) {
+        rawX.push(r.x1, r.x2);
+        rawY.push(r.y1, r.y2);
+      }
+
+      const xs = dedupSorted(rawX);
+      const ys = dedupSorted(rawY);
+      const nx = xs.length - 1;
+      const ny = ys.length - 1;
+
+      if (nx <= 0 || ny <= 0 || nx * ny > maxGridCells) {
+        return { fillRects: rects, outlineSegments: [] };
+      }
+
+      const occ = new Uint8Array(nx * ny);
+      for (const r of rects) {
+        const ix1 = findIdx(xs, r.x1);
+        const ix2 = findIdx(xs, r.x2);
+        const iy1 = findIdx(ys, r.y1);
+        const iy2 = findIdx(ys, r.y2);
+        for (let iy = iy1; iy < iy2; iy++) {
+          const rowOff = iy * nx;
+          for (let ix = ix1; ix < ix2; ix++) {
+            occ[rowOff + ix] = 1;
+          }
+        }
+      }
+
+      const isOcc = (ix: number, iy: number) =>
+        ix >= 0 && ix < nx && iy >= 0 && iy < ny && occ[iy * nx + ix] === 1;
+
+      // 1. Merge occupied cells horizontally then vertically into minimal monolithic fill rectangles
+      const rowStrips: Array<Array<{ x1: number; x2: number; y1: number; y2: number }>> = [];
+      for (let iy = 0; iy < ny; iy++) {
+        const strips: Array<{ x1: number; x2: number; y1: number; y2: number }> = [];
+        let ix = 0;
+        while (ix < nx) {
+          if (!isOcc(ix, iy)) {
+            ix++;
+            continue;
+          }
+          const start = ix;
+          while (ix < nx && isOcc(ix, iy)) ix++;
+          strips.push({ x1: xs[start], x2: xs[ix], y1: ys[iy], y2: ys[iy + 1] });
+        }
+        rowStrips.push(strips);
+      }
+
+      const fillRects: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+      let activePrev = new Map<string, { x1: number; y1: number; x2: number; y2: number }>();
+      for (let iy = 0; iy < ny; iy++) {
+        const nextActive = new Map<string, { x1: number; y1: number; x2: number; y2: number }>();
+        for (const s of rowStrips[iy]) {
+          const key = `${s.x1.toFixed(3)}|${s.x2.toFixed(3)}`;
+          const prev = activePrev.get(key);
+          if (prev && Math.abs(prev.y2 - s.y1) <= 1e-4) {
+            prev.y2 = s.y2;
+            nextActive.set(key, prev);
+          } else {
+            const box = { x1: s.x1, y1: s.y1, x2: s.x2, y2: s.y2 };
+            fillRects.push(box);
+            nextActive.set(key, box);
+          }
+        }
+        activePrev = nextActive;
+      }
+
+      // 2. Collect ONLY outer exposed boundary edges (merged collinear segments -> zero interior grid lines!)
+      const outlineSegments: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+
+      for (let iy = 0; iy < ny; iy++) {
+        let ix = 0;
+        while (ix < nx) {
+          if (isOcc(ix, iy) && !isOcc(ix, iy - 1)) {
+            const start = ix;
+            while (ix < nx && isOcc(ix, iy) && !isOcc(ix, iy - 1)) ix++;
+            outlineSegments.push({ x1: xs[start], y1: ys[iy], x2: xs[ix], y2: ys[iy] });
+          } else {
+            ix++;
+          }
+        }
+        ix = 0;
+        while (ix < nx) {
+          if (isOcc(ix, iy) && !isOcc(ix, iy + 1)) {
+            const start = ix;
+            while (ix < nx && isOcc(ix, iy) && !isOcc(ix, iy + 1)) ix++;
+            outlineSegments.push({ x1: xs[start], y1: ys[iy + 1], x2: xs[ix], y2: ys[iy + 1] });
+          } else {
+            ix++;
+          }
+        }
+      }
+
+      for (let ix = 0; ix < nx; ix++) {
+        let iy = 0;
+        while (iy < ny) {
+          if (isOcc(ix, iy) && !isOcc(ix - 1, iy)) {
+            const start = iy;
+            while (iy < ny && isOcc(ix, iy) && !isOcc(ix - 1, iy)) iy++;
+            outlineSegments.push({ x1: xs[ix], y1: ys[start], x2: xs[ix], y2: ys[iy] });
+          } else {
+            iy++;
+          }
+        }
+        iy = 0;
+        while (iy < ny) {
+          if (isOcc(ix, iy) && !isOcc(ix + 1, iy)) {
+            const start = iy;
+            while (iy < ny && isOcc(ix, iy) && !isOcc(ix + 1, iy)) iy++;
+            outlineSegments.push({ x1: xs[ix + 1], y1: ys[start], x2: xs[ix + 1], y2: ys[iy] });
+          } else {
+            iy++;
+          }
+        }
+      }
+
+      return { fillRects, outlineSegments };
+    },
+    []
+  );
+
+  // Seamless monolithic highlight geometry for the actively probed/selected net (ZERO Hanan checkerboard seams!)
+  const highlightedNetUnion = useMemo(() => {
+    if (!highlightedNetId) return null;
+    const net = nets.find((n) => n.id === highlightedNetId || n.name === highlightedNetId);
+    if (!net) return null;
+
+    const conductorRects: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+    const wellRects: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+
+    for (const t of net.tiles) {
+      const rt = worldRectToLocal(t);
+      const x1 = Math.min(rt.x1, rt.x2);
+      const x2 = Math.max(rt.x1, rt.x2);
+      const y1 = Math.min(rt.y1, rt.y2);
+      const y2 = Math.max(rt.y1, rt.y2);
+      if (x2 - x1 <= 1e-4 || y2 - y1 <= 1e-4) continue;
+      if (t.layer === 'nwell') {
+        wellRects.push({ x1, y1, x2, y2 });
+      } else {
+        conductorRects.push({ x1, y1, x2, y2 });
+      }
+    }
+
+    return {
+      conductor: buildMonolithicUnion(conductorRects, 120000),
+      well: buildMonolithicUnion(wellRects, 60000),
+    };
+  }, [highlightedNetId, nets, worldRectToLocal, buildMonolithicUnion]);
+
+  // Precompute seamless single-piece unified fills + outer-only perimeter contours per net for Shannon View!
+  // Separates Polysilicon gates from Metal/Diffusion so students never confuse Gate Poly with Metal busbars,
+  // while keeping each layer monolithic and cached strictly on layout geometry changes.
+  const shannonNetGeometries = useMemo(() => {
+    type UnionGeom = {
+      fillRects: Array<{ x1: number; y1: number; x2: number; y2: number }>;
+      outlineSegments: Array<{ x1: number; y1: number; x2: number; y2: number }>;
+    };
+    const map = new Map<string, { body: UnionGeom; poly: UnionGeom }>();
+    if (!shannonMode) return map;
+
+    for (const net of nets) {
+      const bodyRects: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+      const polyRects: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+
+      for (const t of net.tiles) {
+        if (t.layer === 'nwell' || t.layer === 'ntap' || t.layer === 'ptap') continue;
+        const rt = worldRectToLocal(t);
+        const x1 = Math.min(rt.x1, rt.x2);
+        const x2 = Math.max(rt.x1, rt.x2);
+        const y1 = Math.min(rt.y1, rt.y2);
+        const y2 = Math.max(rt.y1, rt.y2);
+        if (x2 - x1 <= 1e-4 || y2 - y1 <= 1e-4) continue;
+        if (t.layer === 'poly') {
+          polyRects.push({ x1, y1, x2, y2 });
+        } else {
+          bodyRects.push({ x1, y1, x2, y2 });
+        }
+      }
+
+      if (bodyRects.length === 0 && polyRects.length === 0) continue;
+      map.set(net.id, {
+        body: buildMonolithicUnion(bodyRects),
+        poly: buildMonolithicUnion(polyRects),
+      });
+    }
+
+    return map;
+  }, [shannonMode, nets, worldRectToLocal, buildMonolithicUnion]);
+
   // Smooth Zoom-to-Violation when user clicks a DRC or Sign-Off issue
   const lastFocusKeyRef = useRef<number>(0);
   useEffect(() => {
@@ -1677,6 +2024,180 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       fitViewToLayout();
     }
   }, [fitRequestKey, canvasSize.w, canvasSize.h, fitViewToLayout]);
+
+  // Experimental Removable Granular Arcade FX Engine on dedicated transparent overlay <canvas>:
+  // Zero React re-renders & zero main-canvas redraws -> 60 FPS even on huge 5,000+ shape SoCs!
+  const arcadeFxRef = useRef(createArcadeFxState());
+  const [arcadeWakeSeq, setArcadeWakeSeq] = useState<number>(0);
+  const arcadeCameraRef = useRef({
+    panX: pan.x,
+    panY: pan.y,
+    zoom,
+    w: canvasSize.w,
+    h: canvasSize.h,
+    settings: arcadeSettings,
+  });
+  arcadeCameraRef.current.panX = pan.x;
+  arcadeCameraRef.current.panY = pan.y;
+  arcadeCameraRef.current.zoom = zoom;
+  arcadeCameraRef.current.w = canvasSize.w;
+  arcadeCameraRef.current.h = canvasSize.h;
+  arcadeCameraRef.current.settings = arcadeSettings;
+
+  const drawArcadeOverlayFrame = useCallback(() => {
+    const overlay = arcadeCanvasRef.current;
+    if (!overlay) return;
+    const cam = arcadeCameraRef.current;
+    const targetW = cam.w || overlay.parentElement?.clientWidth || overlay.width;
+    const targetH = cam.h || overlay.parentElement?.clientHeight || overlay.height;
+    if (targetW <= 0 || targetH <= 0) return;
+    if (overlay.width !== targetW || overlay.height !== targetH) {
+      overlay.width = targetW;
+      overlay.height = targetH;
+    }
+    const ctx = overlay.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, targetW, targetH);
+    if (!cam.settings.enabled) return;
+    renderArcadeFx(
+      ctx,
+      arcadeFxRef.current,
+      cam.settings,
+      cam.panX,
+      cam.panY,
+      cam.zoom,
+      targetW,
+      targetH
+    );
+  }, []);
+
+  // Single crisp landing puff + thump ONLY when a dragged/resized/stretched selection is released on mouseUp!
+  const emitArcadeDropPuff = useCallback(
+    (rects: Rect[]) => {
+      if (!arcadeSettings.enabled || rects.length === 0) return;
+      triggerArcadeDropPuff(arcadeFxRef.current, arcadeSettings, rects);
+      drawArcadeOverlayFrame();
+      if (isArcadeFxActive(arcadeFxRef.current, arcadeSettings)) {
+        setArcadeWakeSeq((n) => (n + 1) & 0xffff);
+      }
+    },
+    [arcadeSettings, drawArcadeOverlayFrame]
+  );
+
+  const isArcadeInteracting = Boolean(
+    moveStartLambda || activeResizeHandle || activeStretchEdge || draggingLabelId
+  );
+
+  // Refresh cached critter routes & diff box/MOSFET/DRC/LVS events ONLY when design/sim changes
+  // (and defer birth/celebration checks until mouseUp release so dragging Poly over Diff stays calm!)
+  useEffect(() => {
+    if (!arcadeSettings.enabled) {
+      arcadeFxRef.current = createArcadeFxState();
+      drawArcadeOverlayFrame();
+      return;
+    }
+    syncArcadeEvents(
+      arcadeFxRef.current,
+      arcadeSettings,
+      boxes,
+      mosfets,
+      nets,
+      simResult,
+      drcViolations,
+      lvsStatus,
+      vddVoltage ?? tech.defaultVdd ?? 1.8,
+      isArcadeInteracting,
+      worldRectToLocal
+    );
+    drawArcadeOverlayFrame();
+    if (isArcadeFxActive(arcadeFxRef.current, arcadeSettings)) {
+      setArcadeWakeSeq((n) => (n + 1) & 0xffff);
+    }
+  }, [
+    arcadeSettings,
+    boxes,
+    mosfets,
+    nets,
+    simResult,
+    drcViolations,
+    lvsStatus,
+    vddVoltage,
+    tech.defaultVdd,
+    isArcadeInteracting,
+    worldRectToLocal,
+    drawArcadeOverlayFrame,
+  ]);
+
+  // Keep overlay locked to pan/zoom/resize in the same paint frame (zero camera lag!)
+  useLayoutEffect(() => {
+    if (!arcadeSettings.enabled) return;
+    if (!isArcadeFxActive(arcadeFxRef.current, arcadeSettings)) return;
+    drawArcadeOverlayFrame();
+  }, [pan, zoom, canvasSize, arcadeSettings, drawArcadeOverlayFrame]);
+
+  // Dedicated overlay rAF loop: ZERO React state updates, pauses on tab hidden, auto-sleeps at 0% CPU
+  useEffect(() => {
+    if (!arcadeSettings.enabled) return;
+    if (!isArcadeFxActive(arcadeFxRef.current, arcadeSettings)) return;
+
+    let rafId = 0;
+    let lastTime = performance.now();
+    let disposed = false;
+
+    const scheduleNext = () => {
+      if (disposed || document.hidden) return;
+      rafId = requestAnimationFrame(tick);
+    };
+
+    const tick = (now: number) => {
+      rafId = 0;
+      if (disposed || document.hidden) return;
+      const dt = Math.min(0.05, Math.max(0.005, (now - lastTime) / 1000));
+      lastTime = now;
+      const cam = arcadeCameraRef.current;
+      const w = cam.w || arcadeCanvasRef.current?.parentElement?.clientWidth || 1200;
+      const h = cam.h || arcadeCanvasRef.current?.parentElement?.clientHeight || 800;
+      const z = Math.max(0.25, cam.zoom);
+      const padLambda = 4;
+      const viewBounds = {
+        minX: -cam.panX / z - padLambda,
+        maxX: (w - cam.panX) / z + padLambda,
+        minY: (cam.panY - h) / z - padLambda,
+        maxY: cam.panY / z + padLambda,
+      };
+
+      stepArcadeFx(arcadeFxRef.current, cam.settings, dt, viewBounds, z);
+      drawArcadeOverlayFrame();
+
+      if (isArcadeFxActive(arcadeFxRef.current, cam.settings)) {
+        scheduleNext();
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (disposed) return;
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else {
+        lastTime = performance.now();
+        if (isArcadeFxActive(arcadeFxRef.current, arcadeCameraRef.current.settings) && !rafId) {
+          scheduleNext();
+        }
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    scheduleNext();
+
+    return () => {
+      disposed = true;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [arcadeSettings, arcadeWakeSeq, drawArcadeOverlayFrame]);
 
   const handleSelectIntersectingSameLayer = useCallback(() => {
     if (selectedBoxIds.length === 0) return;
@@ -2930,10 +3451,10 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           const sh = p2.sy - p1.sy;
           if (p2.sx < 0 || p1.sx > width || p2.sy < 0 || p1.sy > height) continue;
           ctx.save();
-          ctx.globalAlpha = lDef.opacity;
+          ctx.globalAlpha = shannonMode ? lDef.opacity * 0.28 : lDef.opacity;
           ctx.fillStyle = fillStyle;
           ctx.fillRect(p1.sx, p1.sy, sw, sh);
-          ctx.globalAlpha = Math.min(1, lDef.opacity + 0.25);
+          ctx.globalAlpha = shannonMode ? 0.2 : Math.min(1, lDef.opacity + 0.25);
           ctx.strokeStyle = lDef.borderColor;
           ctx.lineWidth = 1;
           ctx.strokeRect(p1.sx, p1.sy, sw, sh);
@@ -2942,9 +3463,25 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       }
     }
 
+    ctx.save();
+    const isMotionOff =
+      document.documentElement.getAttribute('data-ui-motion') === 'off';
+    const shannonReveal = shannonMode
+      ? isMotionOff
+        ? 1
+        : Math.max(0.04, shannonAnimRef.current.reveal)
+      : 0;
+    if (shannonMode) {
+      const targetDim = isLightPaper ? 0.18 : 0.14;
+      ctx.globalAlpha = 1 - (1 - targetDim) * shannonReveal;
+    }
     for (const lid of sortedLayers) {
       if (visibleLayers[lid] === false) continue;
       const lDef = getLayerDefSafe(tech, lid);
+      // In Shannon View, hide contact/via X-cut squares so conductive busbars look cleanly unified
+      if (shannonMode && (lDef.pattern === 'contact-cut' || lDef.pattern === 'via-cut')) {
+        continue;
+      }
       const layerBoxes = boxes.filter((b) => b.layer === lid);
       if (layerBoxes.length === 0) continue;
 
@@ -3050,6 +3587,543 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         ctx.stroke();
         ctx.setLineDash([]);
       }
+    }
+    ctx.restore();
+
+    // ==================== SHANNON SWITCH VIEW (1937): SEAMLESS LOGIC BUSBARS + MECHANICAL RELAY SWITCHES ====================
+    if (shannonMode && simResult) {
+      ctx.save();
+      ctx.globalAlpha = shannonReveal;
+      const vddRef = vddVoltage ?? tech.defaultVdd ?? 1.8;
+      const supplyVals = simResult.supplyVoltages ? Object.values(simResult.supplyVoltages) : [];
+      const minSupplyRef = supplyVals.length > 0 ? Math.min(vddRef, ...supplyVals) : vddRef;
+      const highThresh = minSupplyRef * 0.68;
+      const lowThresh = minSupplyRef * 0.32;
+
+      const activeSwitchNets = new Set<string>();
+      for (const m of mosfets) {
+        if (simResult.mosfetStates[m.id] === 'ON') {
+          activeSwitchNets.add(m.sourceNet);
+          activeSwitchNets.add(m.drainNet);
+        }
+      }
+
+      type ShannonNetState = 'HIGH' | 'LOW' | 'ANALOG' | 'CONTEND' | 'FLOAT';
+
+      const classifyNetLogic = (netName: string): ShannonNetState => {
+        const v = simResult.nodeVoltages[netName];
+        if (v === undefined) return 'FLOAT';
+        if (v >= highThresh) return 'HIGH';
+        if (v <= lowThresh) return 'LOW';
+        const kind = simResult.nodeKinds?.[netName];
+        if (kind === 'analog') return 'ANALOG';
+        if (kind === 'contend' || activeSwitchNets.has(netName)) return 'CONTEND';
+        return 'FLOAT';
+      };
+
+      const logicPalette = (state: ShannonNetState) => {
+        if (state === 'HIGH') {
+          return isLightPaper
+            ? { fill: 'rgba(245, 158, 11, 0.34)', stroke: '#d97706', glow: '#f59e0b' }
+            : { fill: 'rgba(251, 191, 36, 0.30)', stroke: '#fbbf24', glow: '#fde047' };
+        }
+        if (state === 'LOW') {
+          return isLightPaper
+            ? { fill: 'rgba(2, 132, 199, 0.26)', stroke: '#0284c7', glow: '#38bdf8' }
+            : { fill: 'rgba(56, 189, 248, 0.25)', stroke: '#38bdf8', glow: '#7dd3fc' };
+        }
+        if (state === 'ANALOG') {
+          return isLightPaper
+            ? { fill: 'rgba(147, 51, 234, 0.24)', stroke: '#9333ea', glow: '#a855f7' }
+            : { fill: 'rgba(192, 132, 252, 0.27)', stroke: '#c084fc', glow: '#d8b4fe' };
+        }
+        if (state === 'CONTEND') {
+          return { fill: 'rgba(244, 63, 94, 0.36)', stroke: '#f43f5e', glow: '#fb7185' };
+        }
+        return { fill: 'rgba(148, 163, 184, 0.14)', stroke: '#94a3b8', glow: '#94a3b8' };
+      };
+
+      const polyPalette = (state: ShannonNetState) => {
+        // Subtle crimson-warmth shift for Polysilicon gates (still clearly warm=1 / cool=0, distinct from Metal!)
+        if (state === 'HIGH') {
+          return isLightPaper
+            ? { fill: 'rgba(234, 88, 12, 0.29)', stroke: '#ea580c', glow: '#f97316' }
+            : { fill: 'rgba(251, 146, 60, 0.31)', stroke: '#fb923c', glow: '#fdba74' };
+        }
+        if (state === 'LOW') {
+          return isLightPaper
+            ? { fill: 'rgba(99, 102, 241, 0.24)', stroke: '#6366f1', glow: '#818cf8' }
+            : { fill: 'rgba(129, 140, 248, 0.27)', stroke: '#818cf8', glow: '#a5b4fc' };
+        }
+        if (state === 'ANALOG') {
+          return isLightPaper
+            ? { fill: 'rgba(168, 85, 247, 0.26)', stroke: '#a855f7', glow: '#c084fc' }
+            : { fill: 'rgba(216, 180, 254, 0.28)', stroke: '#d8b4fe', glow: '#e9d5ff' };
+        }
+        if (state === 'CONTEND') {
+          return { fill: 'rgba(244, 63, 94, 0.36)', stroke: '#f43f5e', glow: '#fb7185' };
+        }
+        return { fill: 'rgba(168, 162, 185, 0.16)', stroke: '#a1a1aa', glow: '#a1a1aa' };
+      };
+
+      const paintMonolithicUnion = (
+        union: {
+          fillRects: Array<{ x1: number; y1: number; x2: number; y2: number }>;
+          outlineSegments: Array<{ x1: number; y1: number; x2: number; y2: number }>;
+        },
+        st: ShannonNetState,
+        pal: { fill: string; stroke: string; glow: string }
+      ) => {
+        if (union.fillRects.length === 0) return;
+        ctx.fillStyle = pal.fill;
+        ctx.beginPath();
+        for (const r of union.fillRects) {
+          const p1 = lambdaToScreen(r.x1, r.y2);
+          const p2 = lambdaToScreen(r.x2, r.y1);
+          if (p2.sx < -20 || p1.sx > width + 20 || p2.sy < -20 || p1.sy > height + 20) continue;
+          ctx.rect(
+            Math.floor(p1.sx),
+            Math.floor(p1.sy),
+            Math.ceil(p2.sx) - Math.floor(p1.sx),
+            Math.ceil(p2.sy) - Math.floor(p1.sy)
+          );
+        }
+        ctx.fill();
+
+        if (union.outlineSegments.length > 0) {
+          ctx.strokeStyle = pal.stroke;
+          ctx.lineWidth = st === 'HIGH' || st === 'LOW' ? 2.2 : 1.3;
+          if (st === 'FLOAT') ctx.setLineDash([5, 4]);
+          else ctx.setLineDash([]);
+          ctx.beginPath();
+          for (const seg of union.outlineSegments) {
+            const p1 = lambdaToScreen(seg.x1, seg.y1);
+            const p2 = lambdaToScreen(seg.x2, seg.y2);
+            if (
+              Math.max(p1.sx, p2.sx) < -20 ||
+              Math.min(p1.sx, p2.sx) > width + 20 ||
+              Math.max(p1.sy, p2.sy) < -20 ||
+              Math.min(p1.sy, p2.sy) > height + 20
+            ) {
+              continue;
+            }
+            ctx.moveTo(p1.sx, p1.sy);
+            ctx.lineTo(p2.sx, p2.sy);
+          }
+          ctx.stroke();
+        }
+      };
+
+      // 1. Paint Polysilicon gates first (subtle coral-amber / periwinkle-indigo tint), then Metal/Diff busbars cleanly above!
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      for (const net of nets) {
+        const geom = shannonNetGeometries.get(net.id);
+        if (!geom || geom.poly.fillRects.length === 0) continue;
+        const st = classifyNetLogic(net.name);
+        paintMonolithicUnion(geom.poly, st, polyPalette(st));
+      }
+      for (const net of nets) {
+        const geom = shannonNetGeometries.get(net.id);
+        if (!geom || geom.body.fillRects.length === 0) continue;
+        const st = classifyNetLogic(net.name);
+        paintMonolithicUnion(geom.body, st, logicPalette(st));
+      }
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      // 2. Transform EVERY MOSFET right on top of its silicon channel into an animated Mechanical Relay Switch!
+      const mosScreenMeta = mosfets.map((m) => {
+        const ch = worldRectToLocal(m.channelBbox);
+        const p1 = lambdaToScreen(ch.x1, ch.y2);
+        const p2 = lambdaToScreen(ch.x2, ch.y1);
+        return {
+          m,
+          ch,
+          cx: (p1.sx + p2.sx) / 2,
+          cy: (p1.sy + p2.sy) / 2,
+          chW: p2.sx - p1.sx,
+          chH: p2.sy - p1.sy,
+        };
+      });
+
+      for (let mi = 0; mi < mosScreenMeta.length; mi++) {
+        const { m, ch, cx, cy, chW, chH } = mosScreenMeta[mi];
+        if (cx < -120 || cx > width + 120 || cy < -120 || cy > height + 120) continue;
+
+        // Compute nearest same-row neighbor distance so multi-transistor layouts (NAND2/NOR2/ALU) never collide!
+        let minSameRowDx = 9999;
+        for (let mj = 0; mj < mosScreenMeta.length; mj++) {
+          if (mi === mj) continue;
+          const other = mosScreenMeta[mj];
+          if (Math.abs(other.cy - cy) < 46) {
+            const dx = Math.abs(other.cx - cx);
+            if (dx > 2 && dx < minSameRowDx) minSameRowDx = dx;
+          }
+        }
+
+        // Physically detect whether S/D diffusion extends Left/Right or Top/Bottom of the channel!
+        const diffLayer: LayerId = m.type === 'nmos' ? 'ndiff' : 'pdiff';
+        let horizDiffHit = 0;
+        let vertDiffHit = 0;
+        for (const b of boxes) {
+          if (b.layer !== diffLayer) continue;
+          const bx1 = Math.min(b.x1, b.x2);
+          const bx2 = Math.max(b.x1, b.x2);
+          const by1 = Math.min(b.y1, b.y2);
+          const by2 = Math.max(b.y1, b.y2);
+          if (bx2 < ch.x1 - 0.5 || bx1 > ch.x2 + 0.5 || by2 < ch.y1 - 0.5 || by1 > ch.y2 + 0.5) continue;
+          if (bx1 < ch.x1 - 0.5 || bx2 > ch.x2 + 0.5) horizDiffHit++;
+          if (by1 < ch.y1 - 0.5 || by2 > ch.y2 + 0.5) vertDiffHit++;
+        }
+        const isHorizSwitch =
+          horizDiffHit !== vertDiffHit
+            ? horizDiffHit > vertDiffHit
+            : chW <= chH;
+
+        const isOn = simResult.mosfetStates[m.id] === 'ON';
+        const animT = shannonAnimRef.current.progress.get(m.id) ?? (isOn ? 1 : 0);
+        const isPmos = m.type === 'pmos';
+
+        const gateSt = classifyNetLogic(m.gateNet);
+        const gateBit = gateSt === 'HIGH' ? '1' : gateSt === 'LOW' ? '0' : '?';
+        const srcPal = logicPalette(classifyNetLogic(m.sourceNet));
+        const drnPal = logicPalette(classifyNetLogic(m.drainNet));
+        const gatePal = logicPalette(gateSt);
+
+        const rawSpan = Math.max(32, Math.min(64, isHorizSwitch ? Math.max(chW * 1.8, chH * 0.75) : Math.max(chH * 1.8, chW * 0.75)));
+        const rawBoxW = isHorizSwitch ? rawSpan + 24 : Math.max(44, rawSpan * 0.76);
+        const rawBoxH = isHorizSwitch ? Math.max(44, rawSpan * 0.76) : rawSpan + 24;
+        const maxCardW = minSameRowDx < 9000 ? Math.max(40, minSameRowDx - 8) : rawBoxW;
+        const boxW = Math.min(rawBoxW, maxCardW);
+        const boxH = isHorizSwitch ? Math.min(rawBoxH, Math.max(38, boxW * 0.66)) : rawBoxH;
+        const span = isHorizSwitch ? Math.max(22, Math.min(rawSpan, boxW - 20)) : Math.max(22, Math.min(rawSpan, boxH - 20));
+        const half = span / 2;
+
+        ctx.save();
+        ctx.translate(cx, cy);
+
+        const isSwitchHovered =
+          shannonHoverTarget !== null &&
+          ((shannonHoverTarget.kind === 'mosfet' && shannonHoverTarget.id === m.id) ||
+            (shannonHoverTarget.kind === 'port' && shannonHoverTarget.netName === m.gateNet));
+
+        // Switch Relay Housing Card (glows warmly when conducting, crisp neutral when open, highlights on hover)
+        ctx.shadowColor = isSwitchHovered
+          ? 'rgba(255, 255, 255, 0.55)'
+          : isOn
+          ? isPmos
+            ? 'rgba(251, 191, 36, 0.55)'
+            : 'rgba(52, 211, 153, 0.55)'
+          : 'rgba(15, 23, 42, 0.35)';
+        ctx.shadowBlur = isSwitchHovered ? 18 : isOn ? 16 : 6;
+        ctx.fillStyle = isLightPaper
+          ? isOn
+            ? 'rgba(255, 255, 255, 0.96)'
+            : 'rgba(248, 250, 252, 0.90)'
+          : isOn
+          ? 'rgba(8, 22, 26, 0.95)'
+          : 'rgba(15, 23, 42, 0.90)';
+        ctx.strokeStyle = isSwitchHovered
+          ? '#ffffff'
+          : isOn
+          ? isPmos
+            ? '#fbbf24'
+            : '#34d399'
+          : isLightPaper
+          ? '#94a3b8'
+          : '#475569';
+        ctx.lineWidth = isSwitchHovered ? 2.8 : isOn ? 2.4 : 1.5;
+        if (!isOn && !isSwitchHovered) ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.roundRect(-boxW / 2, -boxH / 2, boxW, boxH, 10);
+        ctx.fill();
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.shadowBlur = 0;
+
+        // Rotate local drawing frame by 90° if switch conducts vertically (Top <-> Bottom)
+        ctx.save();
+        if (!isHorizSwitch) {
+          ctx.rotate(Math.PI / 2);
+        }
+
+        // Stub leads connecting housing edges to Terminal Posts A (left) and B (right)
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = srcPal.stroke;
+        ctx.beginPath();
+        ctx.moveTo(-boxW / 2 - 4, 4);
+        ctx.lineTo(-half, 4);
+        ctx.stroke();
+
+        ctx.strokeStyle = drnPal.stroke;
+        ctx.beginPath();
+        ctx.moveTo(half, 4);
+        ctx.lineTo(boxW / 2 + 4, 4);
+        ctx.stroke();
+
+        // Gate Control Actuator Linkage (vertical dashed magnetic stem from top to switch arm)
+        const gateYTop = -boxH / 2 - 4;
+        const gateBubbleY = -boxH / 2 + 7;
+        ctx.strokeStyle = gatePal.stroke;
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash([3, 2]);
+        ctx.beginPath();
+        ctx.moveTo(0, gateYTop);
+        ctx.lineTo(0, 4 - (1 - animT) * 9);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        if (isPmos) {
+          // PMOS Inversion Bubble ○ (teaches: 0 closes PMOS!)
+          ctx.fillStyle = isLightPaper ? '#ffffff' : '#0f172a';
+          ctx.strokeStyle = '#fbbf24';
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ctx.arc(0, gateBubbleY, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        } else {
+          // NMOS Active-High Indicator ● (teaches: 1 closes NMOS!)
+          ctx.fillStyle = '#34d399';
+          ctx.beginPath();
+          ctx.arc(0, gateBubbleY, 3.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Animated Pivoting Mechanical Knife-Switch Blade (hinged at Post A = (-half, 4))
+        const openAngleRad = -0.66; // ~38 deg lifted upward when OPEN
+        const angle = (1 - animT) * openAngleRad;
+        const bladeLen = half * 2;
+        const tipX = -half + Math.cos(angle) * bladeLen;
+        const tipY = 4 + Math.sin(angle) * bladeLen;
+
+        // Glow under closed blade
+        if (animT > 0.7) {
+          ctx.strokeStyle = isPmos ? 'rgba(251, 191, 36, 0.45)' : 'rgba(52, 211, 153, 0.45)';
+          ctx.lineWidth = 9;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(-half, 4);
+          ctx.lineTo(tipX, tipY);
+          ctx.stroke();
+        }
+
+        // Metallic Knife-Switch Arm
+        ctx.strokeStyle =
+          animT > 0.7
+            ? isPmos
+              ? '#fde047'
+              : '#4ade80'
+            : isLightPaper
+            ? '#475569'
+            : '#e2e8f0';
+        ctx.lineWidth = 3.8;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(-half, 4);
+        ctx.lineTo(tipX, tipY);
+        ctx.stroke();
+
+        // Terminal Contact Post A (hinge) & Post B (landing contact)
+        for (const [px, postPal] of [
+          [-half, srcPal],
+          [half, drnPal],
+        ] as const) {
+          ctx.fillStyle = isLightPaper ? '#ffffff' : '#0f172a';
+          ctx.strokeStyle = postPal.stroke;
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.arc(px, 4, 5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = postPal.glow;
+          ctx.beginPath();
+          ctx.arc(px, 4, 2.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+
+        // Crisp adaptive nameplate pill straddling the bottom rim of the switch housing (collision-free on dense gates!)
+        if (zoom >= 5) {
+          const role = isPmos ? 'PMOS ○' : 'NMOS ●';
+          const candidates =
+            lang === 'tr'
+              ? [
+                  `${role} · ${isOn ? 'İLETİMDE' : 'KESİMDE'} · G=${gateBit}`,
+                  `${role} · ${isOn ? 'İLETİM' : 'KESİM'}`,
+                  `${isPmos ? 'P○' : 'N●'} ${isOn ? 'ON' : 'OFF'}`,
+                  `${isPmos ? 'P' : 'N'}:${isOn ? '1' : '0'}`,
+                ]
+              : [
+                  `${role} · ${isOn ? 'CLOSED' : 'OPEN'} · G=${gateBit}`,
+                  `${role} · ${isOn ? 'ON' : 'OFF'}`,
+                  `${isPmos ? 'P○' : 'N●'} ${isOn ? 'ON' : 'OFF'}`,
+                  `${isPmos ? 'P' : 'N'}:${isOn ? '1' : '0'}`,
+                ];
+          const maxPillW = minSameRowDx < 9000 ? Math.max(36, minSameRowDx - 6) : 220;
+          ctx.font = 'bold 9.5px monospace';
+          let tagText = candidates[candidates.length - 1];
+          for (const cand of candidates) {
+            if (ctx.measureText(cand).width + 12 <= maxPillW) {
+              tagText = cand;
+              break;
+            }
+          }
+          const tw = ctx.measureText(tagText).width;
+          const tagY = boxH / 2 - 5;
+          ctx.fillStyle = isOn
+            ? isPmos
+              ? 'rgba(120, 53, 15, 0.96)'
+              : 'rgba(6, 78, 59, 0.96)'
+            : 'rgba(15, 23, 42, 0.94)';
+          ctx.strokeStyle = isOn ? (isPmos ? '#fbbf24' : '#34d399') : '#64748b';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.roundRect(-tw / 2 - 5, tagY, tw + 10, 15, 5);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = isOn ? (isPmos ? '#fef08a' : '#a7f3d0') : '#cbd5e1';
+          ctx.fillText(tagText, -tw / 2, tagY + 10.5);
+        }
+
+        ctx.restore();
+      }
+
+      // 3. Render Passive Devices (Resistors as ─/\/\/─ DC conductors, Capacitors as ─┤ ├─ DC open circuits!)
+      for (const p of passives) {
+        const pb = worldRectToLocal(p.bbox);
+        const p1 = lambdaToScreen(pb.x1, pb.y2);
+        const p2 = lambdaToScreen(pb.x2, pb.y1);
+        const cx = (p1.sx + p2.sx) / 2;
+        const cy = (p1.sy + p2.sy) / 2;
+        if (cx < -140 || cx > width + 140 || cy < -140 || cy > height + 140) continue;
+
+        const bw = p2.sx - p1.sx;
+        const bh = p2.sy - p1.sy;
+        let isHoriz = bw >= bh;
+        if (p.pinA && p.pinB) {
+          const la = worldPtToLocal(p.pinA.x, p.pinA.y);
+          const lb = worldPtToLocal(p.pinB.x, p.pinB.y);
+          isHoriz = Math.abs(lb.x - la.x) >= Math.abs(lb.y - la.y);
+        }
+
+        const palA = logicPalette(classifyNetLogic(p.netA));
+        const palB = logicPalette(classifyNetLogic(p.netB));
+        const isRes = p.kind === 'res';
+
+        const cardW = isHoriz ? Math.max(58, Math.min(86, bw * 0.85)) : Math.max(44, Math.min(56, bw * 0.85));
+        const cardH = isHoriz ? Math.max(38, Math.min(48, bh * 0.85)) : Math.max(58, Math.min(86, bh * 0.85));
+        const halfSpan = (isHoriz ? cardW : cardH) / 2 - 10;
+
+        ctx.save();
+        ctx.translate(cx, cy);
+
+        // Passive Device Housing Card
+        ctx.shadowColor = isRes ? 'rgba(192, 132, 252, 0.38)' : 'rgba(56, 189, 248, 0.30)';
+        ctx.shadowBlur = 10;
+        ctx.fillStyle = isLightPaper ? 'rgba(255, 255, 255, 0.94)' : 'rgba(15, 20, 38, 0.93)';
+        ctx.strokeStyle = isRes ? '#c084fc' : '#38bdf8';
+        ctx.lineWidth = 1.8;
+        if (!isRes) ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.roundRect(-cardW / 2, -cardH / 2, cardW, cardH, 9);
+        ctx.fill();
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.shadowBlur = 0;
+
+        ctx.save();
+        if (!isHoriz) ctx.rotate(Math.PI / 2);
+
+        if (isRes) {
+          // IEEE Zigzag Resistor Symbol (─/\/\/─)
+          const zigHalf = Math.max(12, halfSpan - 6);
+          const peaks = 6;
+          const stepX = (zigHalf * 2) / peaks;
+          ctx.strokeStyle = '#e9d5ff';
+          ctx.lineWidth = 2.4;
+          ctx.lineJoin = 'round';
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(-halfSpan, 0);
+          ctx.lineTo(-zigHalf, 0);
+          for (let k = 0; k < peaks; k++) {
+            const xMid = -zigHalf + (k + 0.5) * stepX;
+            const yPeak = k % 2 === 0 ? -7 : 7;
+            ctx.lineTo(xMid, yPeak);
+          }
+          ctx.lineTo(zigHalf, 0);
+          ctx.lineTo(halfSpan, 0);
+          ctx.stroke();
+        } else {
+          // Parallel-Plate Capacitor Symbol (─┤ ├─) — visibly open in steady-state DC!
+          const gap = 4.5;
+          const plateH = 11;
+          ctx.strokeStyle = '#7dd3fc';
+          ctx.lineWidth = 2.4;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(-halfSpan, 0);
+          ctx.lineTo(-gap, 0);
+          ctx.moveTo(-gap, -plateH);
+          ctx.lineTo(-gap, plateH);
+          ctx.moveTo(gap, -plateH);
+          ctx.lineTo(gap, plateH);
+          ctx.moveTo(gap, 0);
+          ctx.lineTo(halfSpan, 0);
+          ctx.stroke();
+        }
+
+        // Terminal contact dots colored by netA & netB DC potentials
+        for (const [tx, tPal] of [
+          [-halfSpan, palA],
+          [halfSpan, palB],
+        ] as const) {
+          ctx.fillStyle = isLightPaper ? '#ffffff' : '#0f172a';
+          ctx.strokeStyle = tPal.stroke;
+          ctx.lineWidth = 2.1;
+          ctx.beginPath();
+          ctx.arc(tx, 0, 4, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        // Compact Nameplate Pill straddling bottom rim
+        if (zoom >= 3) {
+          const valRaw = p.valueText || '';
+          const valStr = isRes
+            ? valRaw.endsWith('Ω')
+              ? valRaw
+              : `${valRaw}Ω`
+            : valRaw.endsWith('F')
+            ? valRaw
+            : `${valRaw}F`;
+          const tagText = isRes
+            ? `R · ${valStr}`
+            : zoom >= 7
+            ? `C · ${valStr} (${lang === 'tr' ? 'DC açık' : 'DC open'})`
+            : `C · ${valStr}`;
+          ctx.font = 'bold 9.5px monospace';
+          const tw = ctx.measureText(tagText).width;
+          const tagY = cardH / 2 - 5;
+          ctx.fillStyle = isRes ? 'rgba(59, 7, 100, 0.96)' : 'rgba(12, 74, 110, 0.96)';
+          ctx.strokeStyle = isRes ? '#c084fc' : '#38bdf8';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.roundRect(-tw / 2 - 5, tagY, tw + 10, 15, 5);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = isRes ? '#f3e8ff' : '#e0f2fe';
+          ctx.fillText(tagText, -tw / 2, tagY + 10.5);
+        }
+
+        ctx.restore();
+      }
+      ctx.restore();
     }
 
     // Draw Subcircuit / Group Boundaries (dashed cyan/amber frames encompassing BOTH boxes & grouped cell instances!)
@@ -3243,25 +4317,100 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       }
     }
 
-    if (highlightedNetId) {
-      const net = nets.find((n) => n.id === highlightedNetId || n.name === highlightedNetId);
-      if (net) {
-        ctx.save();
-        ctx.fillStyle = 'rgba(56, 189, 248, 0.35)';
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 2.5;
-        for (const t of net.tiles) {
-          const rt = worldRectToLocal(t);
-          const p1 = lambdaToScreen(rt.x1, rt.y2);
-          const p2 = lambdaToScreen(rt.x2, rt.y1);
+    if (highlightedNetUnion) {
+      ctx.save();
+      const { conductor, well } = highlightedNetUnion;
+      const hasConductors = conductor.fillRects.length > 0;
+
+      // High-contrast Electric Gold net-probe palette (distinct from blue Metal 1, red Poly & green Diff!)
+      const wellFill = hasConductors
+        ? isLightPaper
+          ? 'rgba(245, 158, 11, 0.10)'
+          : 'rgba(250, 204, 21, 0.10)'
+        : isLightPaper
+        ? 'rgba(245, 158, 11, 0.28)'
+        : 'rgba(250, 204, 21, 0.30)';
+      const wellStroke = hasConductors
+        ? isLightPaper
+          ? 'rgba(217, 119, 6, 0.72)'
+          : 'rgba(253, 224, 71, 0.72)'
+        : isLightPaper
+        ? '#d97706'
+        : '#fde047';
+
+      // 1. Bulk Well tub (N-Well): subtle seamless golden tint + crisp dashed perimeter so MOSFETs stay sharp!
+      if (well.fillRects.length > 0) {
+        ctx.fillStyle = wellFill;
+        for (const r of well.fillRects) {
+          const p1 = lambdaToScreen(r.x1, r.y2);
+          const p2 = lambdaToScreen(r.x2, r.y1);
           ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
-          ctx.strokeRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
         }
-        ctx.restore();
+        if (well.outlineSegments.length > 0) {
+          ctx.strokeStyle = wellStroke;
+          ctx.lineWidth = hasConductors ? 1.9 : 2.8;
+          if (hasConductors) ctx.setLineDash([6, 4]);
+          ctx.beginPath();
+          for (const seg of well.outlineSegments) {
+            const p1 = lambdaToScreen(seg.x1, seg.y1);
+            const p2 = lambdaToScreen(seg.x2, seg.y2);
+            ctx.moveTo(p1.sx, p1.sy);
+            ctx.lineTo(p2.sx, p2.sy);
+          }
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
       }
+
+      // 2. Primary Conductors (Metal / Poly / Diffusion / Via): radiant monolithic electric-gold glow + 3-pass laser rim!
+      if (hasConductors) {
+        ctx.fillStyle = isLightPaper
+          ? 'rgba(245, 158, 11, 0.30)'
+          : 'rgba(250, 204, 21, 0.34)';
+        for (const r of conductor.fillRects) {
+          const p1 = lambdaToScreen(r.x1, r.y2);
+          const p2 = lambdaToScreen(r.x2, r.y1);
+          ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+        }
+        if (conductor.outlineSegments.length > 0) {
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          const buildOutlinePath = () => {
+            ctx.beginPath();
+            for (const seg of conductor.outlineSegments) {
+              const p1 = lambdaToScreen(seg.x1, seg.y1);
+              const p2 = lambdaToScreen(seg.x2, seg.y2);
+              ctx.moveTo(p1.sx, p1.sy);
+              ctx.lineTo(p2.sx, p2.sy);
+            }
+          };
+          // Pass A: Soft wide neon halo (zero shadowBlur lag -> 60 FPS!)
+          buildOutlinePath();
+          ctx.strokeStyle = isLightPaper
+            ? 'rgba(245, 158, 11, 0.36)'
+            : 'rgba(250, 204, 21, 0.38)';
+          ctx.lineWidth = 8.5;
+          ctx.stroke();
+
+          // Pass B: Vivid gold/amber core contour
+          buildOutlinePath();
+          ctx.strokeStyle = isLightPaper ? '#d97706' : '#fde047';
+          ctx.lineWidth = 3.0;
+          ctx.stroke();
+
+          // Pass C: Crisp incandescent white-gold filament
+          buildOutlinePath();
+          ctx.strokeStyle = isLightPaper
+            ? 'rgba(254, 240, 138, 0.92)'
+            : 'rgba(255, 255, 255, 0.88)';
+          ctx.lineWidth = 1.1;
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
     }
 
-    if (showTransistorOverlay) {
+    if (showTransistorOverlay && !shannonMode) {
       // When inside Edit-in-Place, gently dim MOSFET channel overlays that belong to the surrounding
       // dimmed parent context so the active cell's transistors stand out cleanly.
       let activeLocalBounds: Rect | null = null;
@@ -3449,6 +4598,135 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       const pt = lambdaToScreen(lbl.x, lbl.y);
       const lDef = getLayerDefSafe(tech, lbl.layer);
       const isLblSelected = selectedLabelIds.includes(lbl.id);
+
+      // In Shannon Switch View: render clickable tactile 0/1 Toggle Switches on Input Ports & Live Logic LEDs on Outputs!
+      if (shannonMode && simResult) {
+        const vddRef = vddVoltage ?? tech.defaultVdd ?? 1.8;
+        const supplyVals = simResult.supplyVoltages ? Object.values(simResult.supplyVoltages) : [];
+        const minSupplyRef = supplyVals.length > 0 ? Math.min(vddRef, ...supplyVals) : vddRef;
+        const isInputPin = shannonInputNets.includes(lbl.text);
+        const upperLbl = lbl.text.trim().replace(/!+$/, '').toUpperCase();
+        const isGroundLbl =
+          upperLbl === 'GND' ||
+          upperLbl === 'VSS' ||
+          upperLbl === 'AGND' ||
+          upperLbl === 'DGND' ||
+          upperLbl === 'AVSS' ||
+          upperLbl === 'DVSS' ||
+          upperLbl === 'VGND' ||
+          upperLbl === 'VSSIO' ||
+          upperLbl === '0';
+        const supplyInfo = parseSupplyRailVoltage(lbl.text, vddRef);
+        const v =
+          simResult.nodeVoltages[lbl.text] ??
+          (isGroundLbl
+            ? simResult.nodeVoltages['0'] ?? 0
+            : supplyInfo.isSupply
+            ? simResult.supplyVoltages?.[lbl.text] ?? supplyInfo.voltage
+            : undefined);
+        const isHigh = isInputPin
+          ? Boolean(simInputMap?.[lbl.text])
+          : v !== undefined && v >= minSupplyRef * 0.68;
+        const isLow = isInputPin
+          ? !simInputMap?.[lbl.text]
+          : v !== undefined && v <= minSupplyRef * 0.32;
+        const bitStr = isHigh ? '1' : isLow ? '0' : '?';
+
+        ctx.save();
+        if (isInputPin) {
+          const isPillHovered =
+            shannonHoverTarget?.kind === 'port' && shannonHoverTarget.id === lbl.id;
+          const pillText = `${lbl.text} = ${bitStr}`;
+          ctx.font = 'bold 12px monospace';
+          const tw = ctx.measureText(pillText).width;
+          const pw = tw + 34;
+          const ph = 24;
+          ctx.shadowColor = isPillHovered
+            ? 'rgba(255, 255, 255, 0.65)'
+            : isHigh
+            ? 'rgba(251, 191, 36, 0.55)'
+            : 'rgba(56, 189, 248, 0.45)';
+          ctx.shadowBlur = isPillHovered ? 16 : 10;
+          ctx.fillStyle = isHigh ? 'rgba(180, 83, 9, 0.96)' : 'rgba(12, 74, 110, 0.96)';
+          ctx.strokeStyle = isPillHovered ? '#ffffff' : isHigh ? '#fde047' : '#7dd3fc';
+          ctx.lineWidth = isPillHovered ? 2.6 : 2;
+          ctx.beginPath();
+          ctx.roundRect(pt.sx + 6, pt.sy - ph / 2, pw, ph, 12);
+          ctx.fill();
+          ctx.stroke();
+          ctx.shadowBlur = 0;
+
+          // Mini tactile toggle track + knob inside input pill
+          const trackX = pt.sx + 13;
+          const trackY = pt.sy - 5;
+          ctx.fillStyle = isHigh ? '#fbbf24' : '#38bdf8';
+          ctx.beginPath();
+          ctx.roundRect(trackX, trackY, 16, 10, 5);
+          ctx.fill();
+          ctx.fillStyle = '#0f172a';
+          ctx.beginPath();
+          ctx.arc(isHigh ? trackX + 11 : trackX + 5, pt.sy, 3.5, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText(pillText, pt.sx + 34, pt.sy + 4);
+        } else {
+          const nodeKind = simResult.nodeKinds?.[lbl.text];
+          const isAnalogVal = !isHigh && !isLow && v !== undefined && nodeKind === 'analog';
+          const isContendVal = !isHigh && !isLow && v !== undefined && nodeKind === 'contend';
+          const showExactDomainV =
+            v !== undefined &&
+            isHigh &&
+            (Boolean(simResult.isMultiVdd) || supplyInfo.isExplicitVoltage);
+          const pillText = isAnalogVal
+            ? `${lbl.text} = ${v.toFixed(2)}V`
+            : isContendVal
+            ? `${lbl.text} = ${v.toFixed(2)}V!`
+            : showExactDomainV
+            ? `${lbl.text} = ${Number(v.toFixed(2))}V`
+            : v !== undefined
+            ? `${lbl.text} = ${bitStr}`
+            : lbl.text;
+          ctx.font = 'bold 11.5px monospace';
+          const tw = ctx.measureText(pillText).width;
+          ctx.fillStyle = isHigh
+            ? 'rgba(120, 53, 15, 0.94)'
+            : isLow
+            ? 'rgba(12, 74, 110, 0.92)'
+            : isAnalogVal
+            ? 'rgba(59, 7, 100, 0.95)'
+            : isContendVal
+            ? 'rgba(136, 19, 55, 0.95)'
+            : 'rgba(15, 23, 42, 0.9)';
+          ctx.strokeStyle = isHigh
+            ? '#fbbf24'
+            : isLow
+            ? '#38bdf8'
+            : isAnalogVal
+            ? '#c084fc'
+            : isContendVal
+            ? '#fb7185'
+            : '#94a3b8';
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.roundRect(pt.sx + 6, pt.sy - 11, tw + 14, 22, 6);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = isHigh
+            ? '#fef08a'
+            : isLow
+            ? '#e0f2fe'
+            : isAnalogVal
+            ? '#f3e8ff'
+            : isContendVal
+            ? '#ffe4e6'
+            : '#f8fafc';
+          ctx.fillText(pillText, pt.sx + 13, pt.sy + 4);
+        }
+        ctx.restore();
+        continue;
+      }
 
       ctx.save();
       ctx.strokeStyle = isLblSelected ? '#facc15' : '#ffffff';
@@ -4471,12 +5749,21 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     visibleLayers,
     activeTool,
     mosfets,
+    passives,
     nets,
     drcViolations,
     highlightedNetId,
+    highlightedNetUnion,
     highlightedMosfetId,
     highlightedDrcId,
     showTransistorOverlay,
+    shannonMode,
+    simResult,
+    simInputMap,
+    shannonInputNets,
+    shannonNetGeometries,
+    shannonTick,
+    shannonHoverTarget,
     showDrcOverlay,
     showGridNumbers,
     canvasColors,
@@ -4531,6 +5818,54 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     getResizeHandlesForBox,
     createHatchPattern,
   ]);
+
+  const findShannonTargetAtClient = (
+    clientX: number,
+    clientY: number
+  ): { kind: 'port' | 'mosfet'; id: string; netName: string } | null => {
+    if (!shannonMode || !onToggleSimInput || shannonInputNets.length === 0 || placingCell) {
+      return null;
+    }
+    const canvas = canvasRef.current;
+    if (!canvas) return null;
+    const rect = canvas.getBoundingClientRect();
+    const mx = clientX - rect.left;
+    const my = clientY - rect.top;
+
+    // 1) Check Input Port Toggle Pills first (drawn on top of switches)
+    for (let i = labels.length - 1; i >= 0; i--) {
+      const lbl = labels[i];
+      if (!shannonInputNets.includes(lbl.text)) continue;
+      const lp = lambdaToScreen(lbl.x, lbl.y);
+      const estW = Math.max(64, (lbl.text.length + 4) * 7.6 + 34);
+      if (mx >= lp.sx + 2 && mx <= lp.sx + 10 + estW && my >= lp.sy - 14 && my <= lp.sy + 14) {
+        return { kind: 'port', id: lbl.id, netName: lbl.text };
+      }
+    }
+
+    // 2) Check MOSFET Relay Switches whose gate is a toggleable input (pick closest if adjacent)
+    let bestMos: { kind: 'mosfet'; id: string; netName: string; dist: number } | null = null;
+    for (const m of mosfets) {
+      if (!shannonInputNets.includes(m.gateNet)) continue;
+      const ch = worldRectToLocal(m.channelBbox);
+      const p1 = lambdaToScreen(ch.x1, ch.y2);
+      const p2 = lambdaToScreen(ch.x2, ch.y1);
+      const cx = (p1.sx + p2.sx) / 2;
+      const cy = (p1.sy + p2.sy) / 2;
+      const dx = Math.abs(mx - cx);
+      const dy = Math.abs(my - cy);
+      if (dx <= 44 && dy <= 34) {
+        const dist = dx * dx + dy * dy;
+        if (!bestMos || dist < bestMos.dist) {
+          bestMos = { kind: 'mosfet', id: m.id, netName: m.gateNet, dist };
+        }
+      }
+    }
+    if (bestMos) {
+      return { kind: bestMos.kind, id: bestMos.id, netName: bestMos.netName };
+    }
+    return null;
+  };
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     // Middle click or Alt+Left click -> Pan camera
@@ -4644,6 +5979,15 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       return;
     }
 
+    // 0A. Shannon Switch View Direct Click-to-Toggle: click ANY input pill OR MOSFET switch to flip its 0/1 input!
+    if (shannonMode && onToggleSimInput && shannonInputNets.length > 0 && !placingCell) {
+      const hitTarget = findShannonTargetAtClient(e.clientX, e.clientY);
+      if (hitTarget) {
+        onToggleSimInput(hitTarget.netName);
+        return;
+      }
+    }
+
     // 0B. Interactive Cross-Section Cut Line Handle Drag (grab A or B endpoint in Select or Cut mode!)
     if (crossSectionCut && (activeTool === 'select' || activeTool === 'cut')) {
       const canvas = canvasRef.current;
@@ -4729,6 +6073,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         }
         setWireAnchor(pt);
         setWireStartFlush(wireWidthLambda > 8);
+        setMouseDownPoint(pt);
         setHoverPoint(pt);
         return;
       }
@@ -4786,16 +6131,43 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
 
     if (activeTool === 'probe') {
       const probePt = localPtToWorld(rawPt.x, rawPt.y);
-      const hitNet = nets.find((n) =>
-        n.tiles.some(
-          (t) =>
+      const probeLayerPriority = (layer: string): number => {
+        if (layer === 'nwell') return 1;
+        if (layer === 'ntap' || layer === 'ptap') return 2;
+        if (layer === 'ndiff' || layer === 'pdiff') return 3;
+        if (layer === 'poly') return 4;
+        if (layer === 'contact') return 5;
+        if (layer === 'metal1') return 6;
+        if (layer === 'via1') return 7;
+        if (layer === 'metal2') return 8;
+        if (layer === 'via2') return 9;
+        if (layer === 'metal3') return 10;
+        if (layer === 'via3') return 11;
+        if (layer === 'metal4') return 12;
+        if (layer === 'via4') return 13;
+        if (layer === 'metal5') return 14;
+        return 5;
+      };
+      let bestNetId: string | null = null;
+      let bestPrio = -1;
+      for (const n of nets) {
+        for (const t of n.tiles) {
+          if (visibleLayers[t.layer as LayerId] === false) continue;
+          if (
             probePt.x >= t.x1 &&
             probePt.x <= t.x2 &&
             probePt.y >= t.y1 &&
             probePt.y <= t.y2
-        )
-      );
-      onSelectNet(hitNet ? hitNet.id : null);
+          ) {
+            const prio = probeLayerPriority(t.layer);
+            if (prio > bestPrio) {
+              bestPrio = prio;
+              bestNetId = n.id;
+            }
+          }
+        }
+      }
+      onSelectNet(bestNetId);
       return;
     }
 
@@ -5083,6 +6455,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     if (isPanning) {
       setPan({ x: e.clientX - panStart.x, y: e.clientY - panStart.y });
       return;
+    }
+
+    if (shannonMode) {
+      const nextTarget = findShannonTargetAtClient(e.clientX, e.clientY);
+      setShannonHoverTarget((prev) =>
+        prev?.kind === nextTarget?.kind && prev?.id === nextTarget?.id ? prev : nextTarget
+      );
     }
 
     if (placingCell) {
@@ -5385,6 +6764,17 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         });
       if (changed) {
         onCommitBoxesMove(moveInitialBoxes, boxes);
+        const changedRects = boxes.filter((curB, idx) => {
+          const initB = moveInitialBoxes[idx];
+          return (
+            initB &&
+            (initB.x1 !== curB.x1 ||
+              initB.y1 !== curB.y1 ||
+              initB.x2 !== curB.x2 ||
+              initB.y2 !== curB.y2)
+          );
+        });
+        emitArcadeDropPuff(changedRects);
       }
       setActiveResizeHandle(null);
       setMoveStartLambda(null);
@@ -5418,6 +6808,19 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           moveInitialLabels,
           labels
         );
+        if (boxChanged) {
+          const stretchedRects = boxes.filter((curB, idx) => {
+            const initB = moveInitialBoxes[idx];
+            return (
+              initB &&
+              (initB.x1 !== curB.x1 ||
+                initB.y1 !== curB.y1 ||
+                initB.x2 !== curB.x2 ||
+                initB.y2 !== curB.y2)
+            );
+          });
+          emitArcadeDropPuff(stretchedRects);
+        }
         showToast(
           lang === 'en'
             ? `Stretched ${selectedBoxIds.length} shapes (Edge Stretch)`
@@ -5479,6 +6882,17 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           moveInstSet.size > 0 ? beforeInstances : undefined,
           moveInstSet.size > 0 ? finalInsts : undefined
         );
+        const landedRects: Rect[] = [];
+        for (const b of finalBoxes) {
+          if (moveBoxSet.has(b.id)) landedRects.push(b);
+        }
+        for (const inst of finalInsts) {
+          if (moveInstSet.has(inst.id)) {
+            const ib = computeInstanceBounds(inst, cellLibrary);
+            if (ib) landedRects.push(ib);
+          }
+        }
+        emitArcadeDropPuff(landedRects);
         setDragPreviewDelta(null);
       } else {
         setDragPreviewDelta(null);
@@ -5519,6 +6933,38 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             instChanged ? beforeInstances : undefined,
             instChanged ? instances : undefined
           );
+          const landedRects: Rect[] = [];
+          if (boxChanged) {
+            boxes.forEach((curB, idx) => {
+              const initB = beforeBoxes[idx];
+              if (
+                initB &&
+                (initB.x1 !== curB.x1 ||
+                  initB.y1 !== curB.y1 ||
+                  initB.x2 !== curB.x2 ||
+                  initB.y2 !== curB.y2)
+              ) {
+                landedRects.push(curB);
+              }
+            });
+          }
+          if (instChanged) {
+            instances.forEach((curI, idx) => {
+              const initI = beforeInstances[idx];
+              if (
+                initI &&
+                (initI.x !== curI.x ||
+                  initI.y !== curI.y ||
+                  initI.rot90 !== curI.rot90 ||
+                  initI.flipX !== curI.flipX ||
+                  initI.flipY !== curI.flipY)
+              ) {
+                const ib = computeInstanceBounds(curI, cellLibrary);
+                if (ib) landedRects.push(ib);
+              }
+            });
+          }
+          emitArcadeDropPuff(landedRects);
         } else if (cycleOnMouseUpId) {
           setSelectedBoxIds([cycleOnMouseUpId]);
         }
@@ -5559,6 +7005,16 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           return;
         }
       }
+    }
+
+    // In Wire mode, if user held & dragged from start point (stylus/mouse/touch drag-to-wire), commit on release!
+    if (e.button === 0 && activeTool === 'wire' && wireAnchor && mouseDownPoint) {
+      const pt = screenToLambda(e.clientX, e.clientY, true);
+      if (Math.abs(pt.x - mouseDownPoint.x) >= 1 || Math.abs(pt.y - mouseDownPoint.y) >= 1) {
+        commitTouchWireEnd(e.clientX, e.clientY);
+      }
+      setMouseDownPoint(null);
+      return;
     }
 
     // If the user DID hold Left-Click and dragged to a distant corner, complete on release;
@@ -5686,6 +7142,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     singleButton: number;
     lastX: number;
     lastY: number;
+    startX: number;
+    startY: number;
+    moved: boolean;
+    startMs: number;
+    wireDragging: boolean;
+    wireHadAnchorAtDown: boolean;
+    wireStartedNearAnchor: boolean;
   }>({
     pinching: false,
     suppressUntilZero: false,
@@ -5697,9 +7160,67 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     singleButton: 0,
     lastX: 0,
     lastY: 0,
+    startX: 0,
+    startY: 0,
+    moved: false,
+    startMs: 0,
+    wireDragging: false,
+    wireHadAnchorAtDown: false,
+    wireStartedNearAnchor: false,
   });
-  const touchCameraRef = useRef({ zoom, pan, activeTool, boxes, labels, instances, placingCell });
-  touchCameraRef.current = { zoom, pan, activeTool, boxes, labels, instances, placingCell };
+
+  const commitTouchWireEnd = (clientX: number, clientY: number) => {
+    if (activeTool !== 'wire' || !wireAnchor) return;
+    const pt = screenToLambda(clientX, clientY, true);
+    const { snappedPt } = snapWireTargetPoint(pt);
+    if (snappedPt.x === wireAnchor.x && snappedPt.y === wireAnchor.y) {
+      return;
+    }
+    const segBoxes = buildManhattanWireBoxes(
+      wireAnchor,
+      snappedPt,
+      wireLayer,
+      wireWidthLambda,
+      wireBendMode,
+      `wire-${Date.now().toString(36)}`,
+      wireStartFlush
+    );
+    if (segBoxes.length > 0) {
+      onCommitBoxesMove(boxes, [...boxes, ...segBoxes]);
+    }
+    setWireAnchor(snappedPt);
+    setHoverPoint(snappedPt);
+    setWireStartFlush(false);
+  };
+  const commitTouchWireEndRef = useRef(commitTouchWireEnd);
+  commitTouchWireEndRef.current = commitTouchWireEnd;
+
+  const touchCameraRef = useRef({
+    zoom,
+    pan,
+    activeTool,
+    boxes,
+    labels,
+    instances,
+    cellLibrary,
+    placingCell,
+    wireAnchor,
+    shannonMode,
+    mosfets,
+  });
+  touchCameraRef.current = {
+    zoom,
+    pan,
+    activeTool,
+    boxes,
+    labels,
+    instances,
+    cellLibrary,
+    placingCell,
+    wireAnchor,
+    shannonMode,
+    mosfets,
+  };
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -5726,12 +7247,24 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       const cam = touchCameraRef.current;
 
       if (e.touches.length >= 2) {
-        // Cancel any accidental 1-finger draft when 2nd finger lands for pinch/pan
+        // Cancel any accidental 1-finger draft when 2nd finger lands for pinch/pan!
         if (ts.singleActive) {
           ts.singleActive = false;
           setAnchorPoint(null);
           setMouseDownPoint(null);
           setIsPanning(false);
+          setMoveStartLambda(null);
+          setDragPreviewDelta(null);
+          // If finger 1 just placed a brand-new wireAnchor < 260ms before finger 2 landed, cancel it cleanly
+          if (
+            ts.wireDragging &&
+            !ts.wireHadAnchorAtDown &&
+            performance.now() - ts.startMs < 260
+          ) {
+            setWireAnchor(null);
+            setWireStartFlush(false);
+          }
+          ts.wireDragging = false;
         }
         const t0 = e.touches[0];
         const t1 = e.touches[1];
@@ -5748,27 +7281,68 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
 
       if (e.touches.length === 1 && !ts.suppressUntilZero) {
         const t = e.touches[0];
+        ts.startX = t.clientX;
+        ts.startY = t.clientY;
         ts.lastX = t.clientX;
         ts.lastY = t.clientY;
+        ts.moved = false;
+        ts.startMs = performance.now();
         ts.singleActive = true;
+        ts.wireDragging = false;
+        ts.wireHadAnchorAtDown = Boolean(cam.wireAnchor);
+        ts.wireStartedNearAnchor = false;
 
-        // In Select mode on touch (when not placing a device/subcell), dragging empty background pans smoothly!
+        // Touch-Native Wire Routing: supports BOTH 1-finger drag-to-wire AND tap-to-tap chains!
+        if (cam.activeTool === 'wire' && !cam.placingCell) {
+          ts.singleButton = 0;
+          ts.wireDragging = true;
+          if (cam.wireAnchor) {
+            const anchorSx = rect.left + cam.pan.x + cam.wireAnchor.x * cam.zoom;
+            const anchorSy = rect.top + cam.pan.y - cam.wireAnchor.y * cam.zoom;
+            const distToAnchor = Math.hypot(t.clientX - anchorSx, t.clientY - anchorSy);
+            if (distToAnchor <= 30) {
+              // User touched near existing wire endpoint to drag the NEXT chained segment!
+              ts.wireStartedNearAnchor = true;
+              handleMouseMoveRef.current(mkMouseEvt(t.clientX, t.clientY, 0));
+              return;
+            }
+          }
+          handleMouseDownRef.current(mkMouseEvt(t.clientX, t.clientY, 0));
+          return;
+        }
+
+        // In Select mode on touch (when not placing a subcell), dragging empty background pans smoothly!
         let btn = 0;
         if (cam.activeTool === 'select' && !cam.placingCell) {
           const sx = t.clientX - rect.left;
           const sy = t.clientY - rect.top;
           const lx = (sx - cam.pan.x) / cam.zoom;
           const ly = (cam.pan.y - sy) / cam.zoom;
-          const tol = Math.max(1.2, 14 / cam.zoom);
+          const tol = Math.max(1.4, 18 / cam.zoom);
           const hitBox = cam.boxes.some(
             (b) => lx >= b.x1 - tol && lx <= b.x2 + tol && ly >= b.y1 - tol && ly <= b.y2 + tol
           );
           const hitLbl = cam.labels.some(
-            (l) => Math.abs(lx - l.x) <= tol * 1.4 && Math.abs(ly - l.y) <= tol * 1.4
+            (l) => Math.abs(lx - l.x) <= tol * 1.6 && Math.abs(ly - l.y) <= tol * 1.6
           );
-          const hitInst = cam.instances.length > 0;
-          if (!hitBox && !hitLbl && !hitInst) {
-            btn = 1; // middle-click pan path -> instant 1-finger pan!
+          const hitInst = cam.instances.some((inst) => {
+            const ib = computeInstanceBounds(inst, cam.cellLibrary);
+            return (
+              ib !== null &&
+              lx >= ib.x1 - tol &&
+              lx <= ib.x2 + tol &&
+              ly >= ib.y1 - tol &&
+              ly <= ib.y2 + tol
+            );
+          });
+          const hitShannonMos =
+            cam.shannonMode &&
+            cam.mosfets.some((m) => {
+              const ch = m.channelBbox;
+              return lx >= ch.x1 - tol * 1.4 && lx <= ch.x2 + tol * 1.4 && ly >= ch.y1 - tol * 1.4 && ly <= ch.y2 + tol * 1.4;
+            });
+          if (!hitBox && !hitLbl && !hitInst && !hitShannonMos) {
+            btn = 1; // middle-click pan path -> instant 1-finger pan even on hierarchical chips!
           }
         }
         ts.singleButton = btn;
@@ -5804,6 +7378,9 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         const t = e.touches[0];
         ts.lastX = t.clientX;
         ts.lastY = t.clientY;
+        if (!ts.moved && Math.hypot(t.clientX - ts.startX, t.clientY - ts.startY) >= 10) {
+          ts.moved = true;
+        }
         handleMouseMoveRef.current(mkMouseEvt(t.clientX, t.clientY, ts.singleButton));
       }
     };
@@ -5821,7 +7398,19 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       }
       if (ts.singleActive && e.touches.length === 0) {
         ts.singleActive = false;
-        handleMouseUpRef.current(mkMouseEvt(ts.lastX, ts.lastY, ts.singleButton));
+        if (ts.wireDragging) {
+          ts.wireDragging = false;
+          if (ts.moved) {
+            // Drag-to-Wire release: commit the live Manhattan wire segment & advance anchor!
+            commitTouchWireEndRef.current(ts.lastX, ts.lastY);
+          } else if (ts.wireStartedNearAnchor) {
+            // Single tap right on existing wire anchor finishes the chain cleanly!
+            setWireAnchor(null);
+            setWireStartFlush(false);
+          }
+        } else {
+          handleMouseUpRef.current(mkMouseEvt(ts.lastX, ts.lastY, ts.singleButton));
+        }
       }
       if (e.touches.length === 0) {
         ts.suppressUntilZero = false;
@@ -5921,6 +7510,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
+        onMouseLeave={() => setShannonHoverTarget(null)}
         onDoubleClick={(e) => {
           if (activeTool === 'wire' && wireAnchor) {
             setWireAnchor(null);
@@ -5944,6 +7534,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         className={`w-full h-full block touch-none ${
           isPanning
             ? 'cursor-grabbing'
+            : shannonMode && shannonHoverTarget
+            ? 'cursor-pointer'
             : resizeCursorClass
             ? resizeCursorClass
             : activeTool === 'draw' || activeTool === 'wire' || activeTool === 'ruler' || activeTool === 'cut'
@@ -5952,6 +7544,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             ? 'cursor-pointer'
             : 'cursor-default'
         }`}
+      />
+
+      {/* Dedicated transparent overlay <canvas> for Arcade Lab FX (zero main-canvas redraws!) */}
+      <canvas
+        ref={arcadeCanvasRef}
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 w-full h-full block z-[5]"
       />
 
       {/* Top-Left Placement Bar, Active PDK Physical Scale HUD, or Studio Instruction Pill */}
@@ -6006,7 +7605,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           </div>
         </div>
       ) : (
-        <div className="absolute top-3 left-3 right-3 flex flex-col items-start gap-1.5 z-10 pointer-events-none">
+        <div
+          className={`absolute ${
+            isCompactMobile ? 'top-13 left-11 sm:left-14 right-2' : 'top-3 left-3 right-3'
+          } flex flex-col items-start gap-1.5 z-20 pointer-events-none`}
+        >
           {/* Hierarchical Edit-in-Place Breadcrumb Banner! */}
           {editStack.length > 0 && (
             <div className="pointer-events-auto max-w-[calc(100%-300px)] flex items-center gap-2 bg-cyan-950/95 border-2 border-cyan-400 rounded-xl px-2.5 py-1.5 shadow-2xl text-xs text-cyan-100 backdrop-blur-md">
@@ -6082,45 +7685,55 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             )}
           </button>
 
-          {/* Live Interactive Wire Routing & Auto-Via HUD Bar */}
+          {/* Live Interactive Wire Routing & Auto-Via HUD Bar (Touch-ready ultra-compact strip on Mobile — fits cleanly inside 320px!) */}
           {activeTool === 'wire' && (
-            <div className="pointer-events-auto flex items-center gap-1.5 bg-indigo-950/95 border border-indigo-400/70 rounded-xl px-2.5 py-1.5 shadow-2xl text-[11px] text-indigo-100 backdrop-blur-md flex-wrap">
+            <div
+              className={`pointer-events-auto flex items-center bg-indigo-950/95 border border-indigo-400/75 rounded-xl shadow-2xl text-[11px] text-indigo-100 backdrop-blur-md ${
+                isCompactMobile
+                  ? 'gap-1 px-2 py-1 max-w-full overflow-x-auto vlsi-no-scrollbar flex-nowrap'
+                  : 'gap-1.5 px-2.5 py-1.5 flex-wrap'
+              }`}
+            >
               <span
-                className="w-3 h-3 rounded-sm border border-white/50 shrink-0"
+                className="w-2.5 h-2.5 sm:w-3 sm:h-3 rounded-sm border border-white/50 shrink-0"
                 style={{ backgroundColor: tech.layers[wireLayer]?.color }}
               />
-              <span className="font-bold text-white">
-                {lang === 'en' ? 'Wire:' : 'Yol:'} {wireLayer.toUpperCase()}
+              <span className="font-bold text-white whitespace-nowrap shrink-0 text-[10.5px] sm:text-[11px]">
+                {isCompactMobile
+                  ? wireLayer.replace('metal', 'M').toUpperCase()
+                  : `${lang === 'en' ? 'Wire:' : 'Yol:'} ${wireLayer.toUpperCase()}`}
               </span>
-              <span className="text-indigo-400">|</span>
-              <span className="text-indigo-200 font-mono">W:</span>
+              {!isCompactMobile && <span className="text-indigo-400 shrink-0">|</span>}
+              {!isCompactMobile && <span className="text-indigo-200 font-mono">W:</span>}
               <button
                 onClick={() => {
                   const minW = Math.max(2, tech.layers[wireLayer]?.minWidthLambda || 3);
                   const step = wireWidthStepFor(Math.max(minW, wireWidthLambda - 1));
                   setWireWidthOverride(Math.max(minW, wireWidthLambda - step));
                 }}
-                className="px-1.5 py-0.5 rounded bg-indigo-900 hover:bg-indigo-800 font-bold"
+                className="px-1.5 py-0.5 rounded bg-indigo-900 hover:bg-indigo-800 font-bold shrink-0"
                 title={lang === 'en' ? 'Narrow wire ([ or Shift+Scroll)' : 'Hattı daralt ([ veya Shift+Tekerlek)'}
               >
-                -
+                −
               </button>
               <span
-                className="font-mono text-amber-300 font-bold whitespace-nowrap"
+                className="font-mono text-amber-300 font-bold whitespace-nowrap shrink-0 text-[10.5px] sm:text-[11px]"
                 title={
                   lang === 'en'
                     ? `Current width: ${wireWidthLambda}λ = ${(wireWidthLambda * tech.lambdaUm).toFixed(2)} µm (EM Imax ≈ ${(wireWidthLambda * tech.lambdaUm * 1.1).toFixed(1)} mA) — Shift+Scroll or [ / ] to resize`
                     : `Genişlik: ${wireWidthLambda}λ = ${(wireWidthLambda * tech.lambdaUm).toFixed(2)} µm (EM Imax ≈ ${(wireWidthLambda * tech.lambdaUm * 1.1).toFixed(1)} mA) — Shift+Tekerlek veya [ / ]`
                 }
               >
-                {wireWidthLambda}λ ({(wireWidthLambda * tech.lambdaUm).toFixed(2)}µm)
+                {isCompactMobile
+                  ? `${wireWidthLambda}λ`
+                  : `${wireWidthLambda}λ (${(wireWidthLambda * tech.lambdaUm).toFixed(2)}µm)`}
               </span>
               <button
                 onClick={() => {
                   const step = wireWidthStepFor(wireWidthLambda);
                   setWireWidthOverride(Math.min(MAX_WIRE_WIDTH_LAMBDA, wireWidthLambda + step));
                 }}
-                className="px-1.5 py-0.5 rounded bg-indigo-900 hover:bg-indigo-800 font-bold"
+                className="px-1.5 py-0.5 rounded bg-indigo-900 hover:bg-indigo-800 font-bold shrink-0"
                 title={lang === 'en' ? 'Widen wire (] or Shift+Scroll)' : 'Hattı genişlet (] veya Shift+Tekerlek)'}
               >
                 +
@@ -6156,11 +7769,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
               <span className="hidden 2xl:inline px-1.5 py-0.5 rounded bg-indigo-950/90 border border-indigo-700/70 text-[9.5px] font-mono text-indigo-300">
                 Shift+Scroll
               </span>
-              <span className="text-indigo-400">|</span>
+              {!isCompactMobile && <span className="text-indigo-400 shrink-0">|</span>}
               <button
                 onClick={() => handleWireStepDelta(-1)}
                 disabled={availableRoutableLayers.indexOf(wireLayer) <= 0}
-                className="flex items-center gap-0.5 px-2 py-0.5 rounded bg-slate-900 hover:bg-indigo-800 disabled:opacity-35 border border-indigo-500/50 font-semibold"
+                className="flex items-center gap-0.5 px-1.5 sm:px-2 py-0.5 rounded bg-slate-900 hover:bg-indigo-800 disabled:opacity-35 border border-indigo-500/50 font-semibold whitespace-nowrap shrink-0"
                 title={
                   lang === 'en'
                     ? 'Drop Auto-Via and step DOWN one routing layer (PageDown)'
@@ -6168,10 +7781,12 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                 }
               >
                 <ArrowDown className="w-3 h-3 text-sky-300" />
-                <span>{lang === 'en' ? 'Via Down' : 'Via İn'}</span>
-                <kbd className="ml-0.5 px-1 py-0 rounded bg-indigo-950/90 border border-indigo-600/50 text-[9px] font-mono text-sky-300">
-                  PgDn
-                </kbd>
+                <span>{isCompactMobile ? 'V' : lang === 'en' ? 'Via Down' : 'Via İn'}</span>
+                {!isCompactMobile && (
+                  <kbd className="ml-0.5 px-1 py-0 rounded bg-indigo-950/90 border border-indigo-600/50 text-[9px] font-mono text-sky-300">
+                    PgDn
+                  </kbd>
+                )}
               </button>
               <button
                 onClick={() => handleWireStepDelta(1)}
@@ -6181,7 +7796,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                   availableRoutableLayers.indexOf(wireLayer) >=
                     availableRoutableLayers.length - 1
                 }
-                className="flex items-center gap-0.5 px-2 py-0.5 rounded bg-slate-900 hover:bg-indigo-800 disabled:opacity-35 border border-indigo-500/50 font-semibold"
+                className="flex items-center gap-0.5 px-1.5 sm:px-2 py-0.5 rounded bg-slate-900 hover:bg-indigo-800 disabled:opacity-35 border border-indigo-500/50 font-semibold whitespace-nowrap shrink-0"
                 title={
                   lang === 'en'
                     ? 'Drop Auto-Via and step UP one routing layer (PageUp)'
@@ -6191,52 +7806,61 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                 <ArrowUp className="w-3 h-3 text-emerald-300" />
                 <span>
                   {wireLayer === 'ndiff' || wireLayer === 'pdiff'
-                    ? 'Contact → M1'
+                    ? 'M1'
+                    : isCompactMobile
+                    ? 'V'
                     : lang === 'en'
                     ? 'Via Up'
                     : 'Via Çık'}
                 </span>
-                <kbd className="ml-0.5 px-1 py-0 rounded bg-indigo-950/90 border border-indigo-600/50 text-[9px] font-mono text-emerald-300">
-                  PgUp
-                </kbd>
+                {!isCompactMobile && (
+                  <kbd className="ml-0.5 px-1 py-0 rounded bg-indigo-950/90 border border-indigo-600/50 text-[9px] font-mono text-emerald-300">
+                    PgUp
+                  </kbd>
+                )}
               </button>
               <button
                 onClick={() => setWireBendMode((m) => (m === 'hv' ? 'vh' : 'hv'))}
-                className="px-2 py-0.5 rounded bg-slate-900 hover:bg-indigo-800 border border-indigo-500/40 font-mono"
+                className="px-1.5 sm:px-2 py-0.5 rounded bg-slate-900 hover:bg-indigo-800 border border-indigo-500/40 font-mono whitespace-nowrap shrink-0 text-[10.5px]"
                 title={lang === 'en' ? 'Flip Manhattan corner (Space)' : 'Köşe yönünü çevir (Space)'}
               >
                 {wireBendMode === 'hv' ? 'H→V' : 'V→H'}
               </button>
-              <button
-                onClick={() => setWireAutoPick((v) => !v)}
-                className={`px-2 py-0.5 rounded border font-semibold transition ${
-                  wireAutoPick
-                    ? 'bg-emerald-500/20 border-emerald-400/70 text-emerald-200'
-                    : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
-                }`}
-                title={
-                  lang === 'en'
-                    ? 'Smart Wire Continue Mode: click any existing metal/poly/diff shape (or press W while selected) to auto-adopt its layer, width & centerline'
-                    : 'Akıllı Yol Devam Modu: mevcut bir metal/poly/difüzyona tıklayınca (veya seçiliyken W tuşuna basınca) katman, genişlik ve merkez eksenini otomatik alıp devam eder'
-                }
-              >
-                {lang === 'en'
-                  ? `Continue: ${wireAutoPick ? 'ON' : 'OFF'}`
-                  : `Devam: ${wireAutoPick ? 'AÇIK' : 'KAPALI'}`}
-              </button>
+              {!isCompactMobile && (
+                <button
+                  onClick={() => setWireAutoPick((v) => !v)}
+                  className={`px-2 py-0.5 rounded border font-semibold transition ${
+                    wireAutoPick
+                      ? 'bg-emerald-500/20 border-emerald-400/70 text-emerald-200'
+                      : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
+                  }`}
+                  title={
+                    lang === 'en'
+                      ? 'Smart Wire Continue Mode: click any existing metal/poly/diff shape (or press W while selected) to auto-adopt its layer, width & centerline'
+                      : 'Akıllı Yol Devam Modu: mevcut bir metal/poly/difüzyona tıklayınca (veya seçiliyken W tuşuna basınca) katman, genişlik ve merkez eksenini otomatik alıp devam eder'
+                  }
+                >
+                  {lang === 'en'
+                    ? `Continue: ${wireAutoPick ? 'ON' : 'OFF'}`
+                    : `Devam: ${wireAutoPick ? 'AÇIK' : 'KAPALI'}`}
+                </button>
+              )}
               {wireAnchor && (
                 <button
-                  onClick={() => setWireAnchor(null)}
-                  className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold"
+                  onClick={() => {
+                    setWireAnchor(null);
+                    setWireStartFlush(false);
+                  }}
+                  className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold whitespace-nowrap shrink-0"
                 >
-                  {lang === 'en' ? 'Finish' : 'Bitir'}
+                  {isCompactMobile ? '✓' : lang === 'en' ? 'Done' : 'Bitir'}
                 </button>
               )}
             </div>
           )}
 
-          {/* Live Selected Wire Width Bar (Widen / Narrow already-drawn lines with -, +, [, ], Shift+Scroll!) */}
-          {activeTool === 'select' && selectedBoxIds.length > 0 && (() => {
+          {/* Live Selected Wire Width Bar (Desktop only — mobile uses compact bottom selection action bar!) */}
+          {!isCompactMobile && activeTool === 'select' && selectedBoxIds.length > 0 && (() => {
             const firstBox = boxes.find((b) => b.id === selectedBoxIds[0]);
             if (!firstBox) return null;
             const bw = Math.abs(firstBox.x2 - firstBox.x1);
@@ -6473,10 +8097,205 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         </button>
       </div>
 
-      {/* Bottom Selected Rectangle / Multi-Unit Inspector, Alignment, Copy/Paste, Transform & Group Controls */}
+      {/* Bottom Selected Rectangle / Multi-Unit Inspector — Dedicated Guaranteed-Visible Compact Bar on Mobile (ABOVE bottom dock & browser bar!) */}
       {(selectedBoxIds.length > 0 ||
         selectedInstanceIds.length > 1 ||
-        (selectedInstanceIds.length === 1 && selectedGroupIds.length > 0)) && (
+        (selectedInstanceIds.length === 1 && selectedGroupIds.length > 0)) && isCompactMobile && (
+        <div className="absolute vlsi-bottom-above-dock left-2 right-2 z-30 flex flex-col gap-1.5 pointer-events-none">
+          {/* Expandable Mini W/H/Layer Editor on Mobile */}
+          {showMobileGeoEdit && selectedBox && (() => {
+            const bw = Math.max(1, Math.abs(selectedBox.x2 - selectedBox.x1));
+            const bh = Math.max(1, Math.abs(selectedBox.y2 - selectedBox.y1));
+            return (
+              <div className="pointer-events-auto mx-auto w-full max-w-md bg-slate-900/95 border border-sky-500/60 rounded-xl px-2.5 py-2 shadow-2xl text-[11px] text-slate-100 backdrop-blur-md flex items-center justify-between gap-2 flex-wrap">
+                <select
+                  value={selectedBox.layer}
+                  onChange={(e) =>
+                    updateSelectedBoxGeometry((b) => ({
+                      ...b,
+                      layer: e.target.value as LayerId,
+                    }))
+                  }
+                  className="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-[11px] text-slate-100 max-w-[130px]"
+                >
+                  {getActiveLayersForTech(tech).map((lid) => (
+                    <option key={lid} value={lid}>
+                      {getLayerDisplayName(tech.layers[lid], lang)}
+                    </option>
+                  ))}
+                </select>
+                <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-0.5">
+                  <span className="text-slate-400 font-mono">W</span>
+                  <button
+                    onClick={() => updateSelectedBoxGeometry((b) => ({ ...b, x2: Math.max(b.x1 + 1, b.x2 - 1) }))}
+                    className="px-1.5 py-0.5 rounded bg-slate-800 font-bold"
+                  >
+                    −
+                  </button>
+                  <span className="font-mono text-amber-300 font-bold min-w-[24px] text-center">{bw}λ</span>
+                  <button
+                    onClick={() => updateSelectedBoxGeometry((b) => ({ ...b, x2: b.x2 + 1 }))}
+                    className="px-1.5 py-0.5 rounded bg-slate-800 font-bold"
+                  >
+                    +
+                  </button>
+                </div>
+                <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-0.5">
+                  <span className="text-slate-400 font-mono">H</span>
+                  <button
+                    onClick={() => updateSelectedBoxGeometry((b) => ({ ...b, y2: Math.max(b.y1 + 1, b.y2 - 1) }))}
+                    className="px-1.5 py-0.5 rounded bg-slate-800 font-bold"
+                  >
+                    −
+                  </button>
+                  <span className="font-mono text-amber-300 font-bold min-w-[24px] text-center">{bh}λ</span>
+                  <button
+                    onClick={() => updateSelectedBoxGeometry((b) => ({ ...b, y2: b.y2 + 1 }))}
+                    className="px-1.5 py-0.5 rounded bg-slate-800 font-bold"
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Overlapping Layers Quick Switcher on Mobile */}
+          {selectedBox && validOverlappingBoxes.length > 1 && (
+            <div className="pointer-events-auto mx-auto max-w-full flex items-center gap-1 overflow-x-auto vlsi-no-scrollbar bg-slate-950/90 border border-slate-700/70 rounded-full px-2 py-1 text-[10.5px] backdrop-blur-md">
+              {validOverlappingBoxes.map((ob) => {
+                const lDef = getLayerDefSafe(tech, ob.layer);
+                const isCur = ob.id === selectedBox.id;
+                return (
+                  <button
+                    key={ob.id}
+                    onClick={() => setSelectedBoxIds([ob.id])}
+                    className={`shrink-0 flex items-center gap-1 px-2 py-0.5 rounded-full border transition ${
+                      isCur
+                        ? 'bg-amber-500/25 border-amber-400 text-amber-200 font-bold'
+                        : 'bg-slate-800/90 border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    <span className="w-2 h-2 rounded-sm" style={{ backgroundColor: lDef.color }} />
+                    <span>{getLayerDisplayName(lDef, lang)}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Primary Single-Row Mobile Selection Action Pill — DELETE ALWAYS FIRST & UNCLIPPED! */}
+          <div className="pointer-events-auto mx-auto max-w-full flex items-center gap-1.5 overflow-x-auto vlsi-no-scrollbar bg-slate-900/95 border border-amber-400/80 rounded-2xl px-2 py-1.5 shadow-2xl text-xs text-slate-100 backdrop-blur-md">
+            <button
+              type="button"
+              onClick={() => {
+                if (onDeleteSelection) {
+                  onDeleteSelection(selectedBoxIds, selectedLabelIds, selectedInstanceIds);
+                } else {
+                  if (selectedBoxIds.length > 0) onDeleteBoxIds(selectedBoxIds);
+                  if (selectedInstanceIds.length > 0 && onUpdateInstances) {
+                    const delSet = new Set(selectedInstanceIds);
+                    onUpdateInstances(instances.filter((i) => !delSet.has(i.id)));
+                  }
+                  for (const lid of selectedLabelIds) onDeleteLabel(lid);
+                }
+                setSelectedBoxIds([]);
+                syncSelectedInstances([]);
+                setSelectedLabelIds([]);
+                setOverlappingBoxIds([]);
+                setShowMobileGeoEdit(false);
+              }}
+              className="shrink-0 flex items-center gap-1 px-3 py-1.5 rounded-xl bg-rose-600 active:bg-rose-500 text-white font-bold shadow-md"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>
+                {lang === 'en' ? 'Delete' : 'Sil'}
+                {selectedBoxIds.length + selectedInstanceIds.length > 1
+                  ? ` (${selectedBoxIds.length + selectedInstanceIds.length})`
+                  : ''}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleDuplicateSelection}
+              className="shrink-0 p-1.5 rounded-xl bg-slate-800 border border-slate-700 text-amber-300"
+              title={lang === 'en' ? 'Duplicate' : 'Çoğalt'}
+            >
+              <CopyPlus className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => handleTransform('rotate90')}
+              className="shrink-0 p-1.5 rounded-xl bg-slate-800 border border-slate-700 text-amber-300"
+              title={lang === 'en' ? 'Rotate 90°' : '90° Döndür'}
+            >
+              <RotateCw className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => handleTransform('flipX')}
+              className="shrink-0 p-1.5 rounded-xl bg-slate-800 border border-slate-700 text-sky-300"
+              title={lang === 'en' ? 'Flip H' : 'Aynala'}
+            >
+              <FlipHorizontal2 className="w-4 h-4" />
+            </button>
+            {selectedBox && CONTINUABLE_LAYERS.includes(selectedBox.layer) && (
+              <button
+                type="button"
+                onClick={() => {
+                  const info = computeContinueFromBox(selectedBox, hoverPoint, tech);
+                  onActiveLayerChange?.(info.layer);
+                  setWireWidthOverride(info.width);
+                  setWireBendMode(info.bendMode);
+                  setWireAnchor(info.anchor);
+                  setSelectedBoxIds([]);
+                  setSelectedLabelIds([]);
+                  setOverlappingBoxIds([]);
+                  setShowMobileGeoEdit(false);
+                  onActiveToolChange?.('wire');
+                }}
+                className="shrink-0 flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-600 text-white font-bold"
+              >
+                <Route className="w-3.5 h-3.5" />
+                <span>{lang === 'en' ? 'Wire' : 'Yol'}</span>
+              </button>
+            )}
+            {selectedBox && (
+              <button
+                type="button"
+                onClick={() => setShowMobileGeoEdit((v) => !v)}
+                className={`shrink-0 px-2 py-1.5 rounded-xl border font-mono text-[11px] font-bold ${
+                  showMobileGeoEdit
+                    ? 'bg-sky-600 border-sky-400 text-white'
+                    : 'bg-slate-800 border-slate-700 text-sky-300'
+                }`}
+              >
+                {Math.max(1, Math.abs(selectedBox.x2 - selectedBox.x1))}×{Math.max(1, Math.abs(selectedBox.y2 - selectedBox.y1))}λ
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedBoxIds([]);
+                syncSelectedInstances([]);
+                setSelectedLabelIds([]);
+                setOverlappingBoxIds([]);
+                setShowMobileGeoEdit(false);
+              }}
+              className="shrink-0 px-2.5 py-1.5 rounded-xl bg-slate-800 text-slate-300 font-bold"
+              aria-label="Deselect"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Desktop Bottom Selected Rectangle / Multi-Unit Inspector, Alignment, Copy/Paste, Transform & Group Controls */}
+      {(selectedBoxIds.length > 0 ||
+        selectedInstanceIds.length > 1 ||
+        (selectedInstanceIds.length === 1 && selectedGroupIds.length > 0)) && !isCompactMobile && (
         <div className="absolute bottom-3 left-3 right-3 max-w-5xl mx-auto bg-slate-900/95 border border-amber-400/70 rounded-xl px-3.5 py-2.5 shadow-2xl text-xs text-slate-100 backdrop-blur-md flex flex-col gap-2 z-10">
           {/* Row 0: Copy / Paste / Duplicate / Array • Transform • Align & Distribute • Group / Flatten / Save Cell */}
           <div className="flex items-center justify-between gap-1.5 flex-wrap border-b border-slate-800 pb-2">
@@ -7193,7 +9012,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         if (selLabels.length === 1) {
           const selLbl = selLabels[0];
           return (
-            <div className="absolute bottom-3 left-1/2 -translate-x-1/2 bg-slate-900/95 border border-amber-400/80 rounded-xl px-3.5 py-2 shadow-2xl text-xs text-slate-100 backdrop-blur-md flex items-center gap-2.5 flex-wrap z-20">
+            <div
+              className={`absolute ${
+                isCompactMobile ? 'vlsi-bottom-above-dock max-w-[calc(100vw-16px)] z-30' : 'bottom-3 z-20'
+              } left-1/2 -translate-x-1/2 bg-slate-900/95 border border-amber-400/80 rounded-xl px-3 py-2 shadow-2xl text-xs text-slate-100 backdrop-blur-md flex items-center gap-2 flex-wrap justify-center`}
+            >
               <span className="font-bold text-amber-300 flex items-center gap-1.5">
                 <Tag className="w-3.5 h-3.5" />
                 <span>{lang === 'en' ? 'Selected Port:' : 'Seçili Port:'}</span>
@@ -7262,7 +9085,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
 
         // Multiple ports selected via Marquee Selection Box or Shift+Click!
         return (
-          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 bg-slate-900/95 border border-amber-400/80 rounded-xl px-3.5 py-2 shadow-2xl text-xs text-slate-100 backdrop-blur-md flex items-center gap-2.5 flex-wrap z-20">
+          <div
+            className={`absolute ${
+              isCompactMobile ? 'vlsi-bottom-above-dock max-w-[calc(100vw-16px)] z-30' : 'bottom-3 z-20'
+            } left-1/2 -translate-x-1/2 bg-slate-900/95 border border-amber-400/80 rounded-xl px-3 py-2 shadow-2xl text-xs text-slate-100 backdrop-blur-md flex items-center gap-2 flex-wrap justify-center`}
+          >
             <span className="font-bold text-amber-300 flex items-center gap-1.5">
               <Tag className="w-3.5 h-3.5" />
               <span>
@@ -7331,7 +9158,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           );
         };
         return (
-          <div className="absolute bottom-3 left-1/2 -translate-x-1/2 bg-slate-900/95 border-2 border-cyan-400/80 rounded-xl px-3.5 py-2 shadow-2xl text-xs text-slate-100 backdrop-blur-md flex items-center gap-2 flex-wrap max-w-[96%] z-10">
+          <div
+            className={`absolute ${
+              isCompactMobile
+                ? 'vlsi-bottom-above-dock left-2 right-2 z-30 overflow-x-auto vlsi-no-scrollbar flex-nowrap'
+                : 'bottom-3 left-1/2 -translate-x-1/2 max-w-[96%] flex-wrap z-10'
+            } bg-slate-900/95 border-2 border-cyan-400/80 rounded-xl px-3 py-2 shadow-2xl text-xs text-slate-100 backdrop-blur-md flex items-center gap-2`}
+          >
             <span className="font-bold text-cyan-300 flex items-center gap-1.5">
               <Boxes className="w-3.5 h-3.5 text-cyan-400" />
               <span>{master.name}</span>
@@ -7518,16 +9351,17 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                   onUpdateInstances(instances.filter((i) => i.id !== selInst.id));
                   syncSelectedInstances([]);
                 }}
-                className="p-1.5 rounded bg-rose-600/85 hover:bg-rose-500 text-white"
+                className="shrink-0 flex items-center gap-1 px-2.5 py-1.5 rounded bg-rose-600/90 hover:bg-rose-500 text-white font-bold"
                 title={lang === 'en' ? 'Delete Instance (Del)' : 'Örneği Sil (Del)'}
               >
                 <Trash2 className="w-3.5 h-3.5" />
+                {isCompactMobile && <span>{lang === 'en' ? 'Delete' : 'Sil'}</span>}
               </button>
             )}
 
             <button
               onClick={() => syncSelectedInstances([])}
-              className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
+              className="shrink-0 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300"
             >
               ✕
             </button>
@@ -7539,7 +9373,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         selectedBoxIds.length === 0 &&
         selectedLabelIds.length === 0 &&
         selectedInstanceIds.length === 0 && (
-        <div className="absolute bottom-3 left-3 bg-slate-900/95 border border-sky-500/80 rounded-lg px-3.5 py-2 shadow-xl text-xs text-slate-100 flex items-center gap-3">
+        <div
+          className={`absolute ${
+            isCompactMobile
+              ? 'vlsi-bottom-above-dock left-2 right-2 z-20 flex-wrap justify-between'
+              : 'bottom-3 left-3'
+          } bg-slate-900/95 border border-sky-500/80 rounded-lg px-3 py-2 shadow-xl text-xs text-slate-100 flex items-center gap-2`}
+        >
           {(() => {
             const net = nets.find(
               (n) => n.id === highlightedNetId || n.name === highlightedNetId

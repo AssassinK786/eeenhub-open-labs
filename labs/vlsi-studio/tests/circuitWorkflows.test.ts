@@ -37,13 +37,17 @@ import {
   autoTidySchematic,
   buildCleanSchematicFromMosfets,
   diffLayoutAgainstSchematic,
+  getWorldPins,
   removeDeletedDevicesFromSchematic,
   SchematicComp,
   SchematicWire,
 } from '../src/engine/schematicAutoLayout';
 import {
   analyzeSchematic,
+  normalizeSchematicWires,
   SCHEMATIC_TEMPLATES,
+  slideSchematicWireSegment,
+  stretchSchematicWiresForDrag,
 } from '../src/components/SchematicEditorModal';
 import { CellDefinition, CellInstance, LayoutBox, LayoutLabel } from '../src/types/vlsi';
 
@@ -482,6 +486,184 @@ for (const c of complexCircuits) {
   ];
   const msgs = analyzeSchematic(badComps, badWires, 'ERC_TEST', sky130).ercWarnings.map((w) => w.message).join(' | ');
   check('ERC:AllChecksFired', /floating/i.test(msgs) && /shorted/i.test(msgs) && /duplicate/i.test(msgs) && /conflict|shorted/i.test(msgs));
+}
+
+// 8. SCHEMATIC WIRE SLIDING, RUBBER-BAND DRAG & SOLDER JUNCTION HYGIENE
+{
+  const countDangling = (comps: SchematicComp[], wires: SchematicWire[]): number => {
+    const pinSet = new Set<string>();
+    const spPts: Array<{ x: number; y: number }> = [];
+    const seen = new Set<string>();
+    const addSp = (x: number, y: number) => {
+      const k = `${x},${y}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        spPts.push({ x, y });
+      }
+    };
+    for (const c of comps) {
+      for (const p of getWorldPins(c)) {
+        pinSet.add(`${p.x},${p.y}`);
+        addSp(p.x, p.y);
+      }
+    }
+    for (const w of wires) for (const p of w.points) addSp(p.x, p.y);
+    const edges = new Set<string>();
+    const deg = new Map<string, number>();
+    const addE = (x1: number, y1: number, x2: number, y2: number) => {
+      if (x1 === x2 && y1 === y2) return;
+      const k1 = `${x1},${y1}`;
+      const k2 = `${x2},${y2}`;
+      const ek = k1 < k2 ? `${k1}|${k2}` : `${k2}|${k1}`;
+      if (edges.has(ek)) return;
+      edges.add(ek);
+      deg.set(k1, (deg.get(k1) ?? 0) + 1);
+      deg.set(k2, (deg.get(k2) ?? 0) + 1);
+    };
+    for (const w of wires) {
+      for (let i = 0; i < w.points.length - 1; i++) {
+        const a = w.points[i];
+        const b = w.points[i + 1];
+        if (a.x === b.x) {
+          const y0 = Math.min(a.y, b.y);
+          const y1 = Math.max(a.y, b.y);
+          const ys = Array.from(new Set([y0, y1, ...spPts.filter((p) => p.x === a.x && p.y > y0 && p.y < y1).map((p) => p.y)])).sort((u, v) => u - v);
+          for (let j = 0; j < ys.length - 1; j++) addE(a.x, ys[j], a.x, ys[j + 1]);
+        } else if (a.y === b.y) {
+          const x0 = Math.min(a.x, b.x);
+          const x1 = Math.max(a.x, b.x);
+          const xs = Array.from(new Set([x0, x1, ...spPts.filter((p) => p.y === a.y && p.x > x0 && p.x < x1).map((p) => p.x)])).sort((u, v) => u - v);
+          for (let j = 0; j < xs.length - 1; j++) addE(xs[j], a.y, xs[j + 1], a.y);
+        }
+      }
+    }
+    let cnt = 0;
+    for (const [k, d] of deg.entries()) if (d === 1 && !pinSet.has(k)) cnt++;
+    return cnt;
+  };
+
+  // Inverter IN vertical trunk drag left/right + OUT horizontal drag up/down (0 stubs, exactly 2 dots, clean ERC)
+  const inv = SCHEMATIC_TEMPLATES[0];
+  const baseSpice = analyzeSchematic(inv.comps, inv.wires, inv.cellName, sky130).spiceText;
+  let invOk = true;
+  for (const dx of [-20, -40, -80, 20, 40]) {
+    const nw = slideSchematicWireSegment(inv.comps, inv.wires, 'w4', 1, dx, 0);
+    const an = analyzeSchematic(inv.comps, nw, inv.cellName, sky130);
+    if (countDangling(inv.comps, nw) !== 0 || an.junctionDots.length !== 2 || an.ercWarnings.length !== 0 || an.spiceText !== baseSpice) {
+      invOk = false;
+    }
+  }
+  for (const dy of [-40, -20, 20, 40]) {
+    const nw = slideSchematicWireSegment(inv.comps, inv.wires, 'w6', 0, 0, dy);
+    const an = analyzeSchematic(inv.comps, nw, inv.cellName, sky130);
+    if (countDangling(inv.comps, nw) !== 0 || an.junctionDots.length !== 2 || an.ercWarnings.length !== 0) {
+      invOk = false;
+    }
+  }
+  check('SCH_WIRE_SLIDE:Inverter_ZeroStubs_ExactDots', invOk);
+
+  // All templates: wire segment slide & component rubber-band drag leave 0 dangling stubs
+  let allTemplatesClean = true;
+  for (const tpl of SCHEMATIC_TEMPLATES) {
+    for (const w of tpl.wires) {
+      for (let i = 0; i < w.points.length - 1; i++) {
+        const a = w.points[i];
+        const b = w.points[i + 1];
+        const isV = a.x === b.x && a.y !== b.y;
+        const isH = a.y === b.y && a.x !== b.x;
+        if (!isV && !isH) continue;
+        for (const d of [-20, 20]) {
+          const nw = slideSchematicWireSegment(tpl.comps, tpl.wires, w.id, i, isV ? d : 0, isH ? d : 0);
+          if (countDangling(tpl.comps, nw) !== 0) allTemplatesClean = false;
+        }
+      }
+    }
+    for (const c of tpl.comps) {
+      const moved = tpl.comps.map((x) => (x.id === c.id ? { ...x, x: x.x - 20, y: x.y - 20 } : x));
+      const nw = stretchSchematicWiresForDrag(tpl.comps, tpl.wires, new Set([c.id]), -20, -20);
+      if (countDangling(moved, nw) !== 0) allTemplatesClean = false;
+    }
+  }
+  check('SCH_WIRE_SLIDE:AllTemplates_ZeroStubs', allTemplatesClean);
+
+  // Bare X-crossing never shorted by wire normalizer
+  const xComps: SchematicComp[] = [
+    { id: 'p1', kind: 'port_in', name: 'A', x: 100, y: 200, rot90: 0, flipX: false },
+    { id: 'p2', kind: 'port_out', name: 'A_OUT', x: 300, y: 200, rot90: 0, flipX: false },
+    { id: 'p3', kind: 'port_in', name: 'B', x: 200, y: 100, rot90: 0, flipX: false },
+    { id: 'p4', kind: 'port_out', name: 'B_OUT', x: 200, y: 300, rot90: 0, flipX: false },
+  ];
+  const xNorm = normalizeSchematicWires(xComps, [
+    { id: 'wa', points: [{ x: 140, y: 200 }, { x: 260, y: 200 }] },
+    { id: 'wb', points: [{ x: 240, y: 100 }, { x: 200, y: 100 }, { x: 200, y: 300 }, { x: 160, y: 300 }] },
+  ]);
+  const xAn = analyzeSchematic(xComps, xNorm, 'XCROSS', sky130);
+  check('SCH_WIRE_NORM:BareXCrossing_Isolated_ZeroDots', xAn.junctionDots.length === 0 && xAn.nodeNetMap.get('140,200') !== xAn.nodeNetMap.get('240,100'));
+}
+
+// 9. SPECIAL FOUNDRY MASK INTER-LAYER DRC (TRIPLE-WELL DNW, HV-OX, SALBLOCK, MIM CAPM, PASSIVATION PAD)
+{
+  // 9a. Floating Deep N-Well (no N-Well ring) -> DNW.NO_NWELL_RING, valid Triple-Well with N-Well ring -> CLEAN!
+  const floatingDnw: LayoutBox[] = [
+    { id: 'dnw1', layer: 'dnwell', x1: 0, y1: 0, x2: 24, y2: 24 },
+    { id: 'nd1', layer: 'ndiff', x1: 1, y1: 1, x2: 10, y2: 8 }, // also violates DNW.ENCLOSURE_NDIFF (<2λ)
+  ];
+  const dnwErrs = extractLayout(floatingDnw, [], sky130, 'en').drcViolations.map((v) => v.ruleCode);
+  check(
+    'DRC_SPECIAL:FloatingDNW_And_Enclosure',
+    dnwErrs.includes('DNW.NO_NWELL_RING') && dnwErrs.includes('DNW.ENCLOSURE_NDIFF'),
+    `got: ${dnwErrs.join(',')}`
+  );
+
+  const validTripleWell: LayoutBox[] = [
+    { id: 'dnw1', layer: 'dnwell', x1: 4, y1: 4, x2: 32, y2: 32 },
+    // Surrounding N-Well bias ring overlapping DNW perimeter
+    { id: 'nwL', layer: 'nwell', x1: 0, y1: 0, x2: 12, y2: 36 },
+    { id: 'nwR', layer: 'nwell', x1: 24, y1: 0, x2: 36, y2: 36 },
+    // Isolated NMOS N+ diff cleanly centered inside isolated P-Well (>= 2λ inside DNW)
+    { id: 'nd1', layer: 'ndiff', x1: 14, y1: 14, x2: 22, y2: 20 },
+  ];
+  const cleanDnwErrs = extractLayout(validTripleWell, [], sky130, 'en').drcViolations.filter((v) =>
+    v.ruleCode.startsWith('DNW.')
+  );
+  check('DRC_SPECIAL:ValidTripleWell_Clean', cleanDnwErrs.length === 0, `got: ${cleanDnwErrs.map((v) => v.ruleCode).join(',')}`);
+
+  // 9b. Thick Gate Oxide (hv_ox) slicing halfway across gate -> HVOX.ENC_GATE; enclosing gate by >=1λ -> CLEAN!
+  const splitHv: LayoutBox[] = [
+    { id: 'nd', layer: 'ndiff', x1: 4, y1: 6, x2: 16, y2: 12 },
+    { id: 'po', layer: 'poly', x1: 9, y1: 4, x2: 11, y2: 14 },
+    { id: 'hv', layer: 'hv_ox', x1: 10, y1: 4, x2: 18, y2: 14 }, // splits gate right down x=10!
+  ];
+  const hvErrs = extractLayout(splitHv, [], sky130, 'en').drcViolations.map((v) => v.ruleCode);
+  check('DRC_SPECIAL:HV_SplitGate_Flagged', hvErrs.includes('HVOX.ENC_GATE'), `got: ${hvErrs.join(',')}`);
+
+  const cleanHv: LayoutBox[] = [
+    { id: 'nd', layer: 'ndiff', x1: 4, y1: 6, x2: 16, y2: 12 },
+    { id: 'po', layer: 'poly', x1: 9, y1: 4, x2: 11, y2: 14 },
+    { id: 'hv', layer: 'hv_ox', x1: 4, y1: 4, x2: 16, y2: 14 }, // encloses channel (9..11, 6..12) by >=2λ!
+  ];
+  const cleanHvErrs = extractLayout(cleanHv, [], sky130, 'en').drcViolations.filter((v) =>
+    v.ruleCode.startsWith('HVOX.')
+  );
+  check('DRC_SPECIAL:HV_EnclosedGate_Clean', cleanHvErrs.length === 0);
+
+  // 9c. SalBlock contact inside mask, floating MIM dielectric, Passivation pad missing metal enclosure
+  const badSpecials: LayoutBox[] = [
+    { id: 'po', layer: 'poly', x1: 0, y1: 0, x2: 12, y2: 4 },
+    { id: 'sb', layer: 'res_high', x1: 3, y1: 0, x2: 9, y2: 4 },
+    { id: 'co', layer: 'contact', x1: 5, y1: 1, x2: 7, y2: 3 },
+    { id: 'm1', layer: 'metal1', x1: 4, y1: 0, x2: 8, y2: 4 },
+    { id: 'mc', layer: 'mim_cap', x1: 20, y1: 0, x2: 28, y2: 8 }, // missing metal plates!
+    { id: 'pv', layer: 'passiv', x1: 40, y1: 0, x2: 52, y2: 12 }, // missing metal pad!
+  ];
+  const spErrs = extractLayout(badSpecials, [], sky130, 'en').drcViolations.map((v) => v.ruleCode);
+  check(
+    'DRC_SPECIAL:SalBlock_MIM_Passiv_Flagged',
+    spErrs.includes('SALBLOCK.CONTACT') &&
+      spErrs.includes('MIM.PLATES_MISSING') &&
+      spErrs.includes('PASSIV.METAL_ENCLOSURE'),
+    `got: ${spErrs.join(',')}`
+  );
 }
 
 console.log(`VLSI Studio Workflow Verification: ${totalPass} PASSED, ${totalFail} FAILED`);
