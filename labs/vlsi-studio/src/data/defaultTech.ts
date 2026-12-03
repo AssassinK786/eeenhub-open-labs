@@ -625,6 +625,20 @@ export const FB5_PRM_CONTENT = `* ==============================================
 +PRDSW   = 14.8598424     PK2     = 3.73981E-3     WKETA   = 1.814211E-3
 +LKETA   = -9.548374E-4    )`;
 
+// ============================================================================
+// 10. ETRI050 0.5um CMOS MPW design kit (GoodKook/ETRI-0.5um-CMOS-MPW-Std-Cell-DK)
+// The ETRI kit is GPL-3.0, so its model cards are NOT embedded in this Apache-2.0
+// project. The netlist gets an .include pointer to a local clone of the kit instead.
+// ============================================================================
+export const ETRI050_MODEL_POINTER = `* ====================================================================
+* ETRI050 0.5 um CMOS (ETRI NSPL MPW) models: NOT embedded (kit is GPL-3.0).
+* Clone https://github.com/GoodKook/ETRI-0.5um-CMOS-MPW-Std-Cell-DK next to
+* this netlist (or edit the path). tech/05cmos_model_240201.lib defines the
+* typical nfet / pfet (BSIM3v3.2, LEVEL 49). For corners use
+*   .lib ".../tech/05cmos_mosfet_corner.lib" TT|FF|SS|FS|SF (models nmos4 / pmos4).
+* ====================================================================
+.include "ETRI-0.5um-CMOS-MPW-Std-Cell-DK/tech/05cmos_model_240201.lib"`;
+
 const BASE_LAYERS: Record<LayerId, TechLayerDef> = {
   nwell: {
     id: 'nwell',
@@ -1903,6 +1917,86 @@ export const TECH_PRESETS: TechFile[] = [
         cjsw: '1E-14',
         cgso: '3.59E-10',
         cgdo: '3.59E-10',
+      },
+    },
+  },
+  // ETRI050 0.5um (3M) — ETRI CMOS MPW design kit (λ=0.30µm, 5.0V)
+  {
+    id: 'etri050',
+    name: 'ETRI050 0.5um (3M) — ETRI CMOS MPW DK (λ=0.30µm, 5.0V)',
+    processNode: 'ETRI 0.5 µm CMOS MPW (SCN3ME_SUBM-style lambda rules, 3 Metals; models referenced, not embedded)',
+    lambdaUm: 0.3,
+    maxMetalLayers: 3,
+    defaultVdd: 5.0,
+    prmFileName: 'ETRI-0.5um-CMOS-MPW-Std-Cell-DK/tech/05cmos_model_240201.lib',
+    rawSpiceModels: ETRI050_MODEL_POINTER,
+    enDescription:
+      'ETRI 0.5um CMOS MPW process as packaged by the open-source design kit github.com/GoodKook/ETRI-0.5um-CMOS-MPW-Std-Cell-DK (GPL-3.0). Rule values from its Magic SCN3ME_SUBM.30.ETRI deck (1λ=0.30µm, Lmin=2λ=0.6µm, VDD=5V) and GDS numbers from its ETRI CIF style. Model cards are not embedded: exported netlists .include tech/05cmos_model_240201.lib (nfet/pfet) from a local clone of the kit.',
+    description:
+      'Açık kaynak tasarım kiti github.com/GoodKook/ETRI-0.5um-CMOS-MPW-Std-Cell-DK (GPL-3.0) ile ETRI 0.5µm CMOS MPW süreci. Kural değerleri Magic SCN3ME_SUBM.30.ETRI destesinden (1λ=0.30µm, Lmin=0.6µm, VDD=5V). Model kartları gömülü değildir: netlist, kitin yerel kopyasındaki tech/05cmos_model_240201.lib dosyasını .include ile kullanır.',
+    layers: buildCustomLayers({
+      nwell: { pdkLayerName: 'NWELL', gdsLayer: 2, gdsDatatype: 0, minWidthLambda: 9, minSpacingLambda: 5 },
+      ndiff: { pdkLayerName: 'ACT+NSD', gdsLayer: 11, gdsDatatype: 0, minWidthLambda: 3, minSpacingLambda: 3 },
+      pdiff: { pdkLayerName: 'ACT+PSD', gdsLayer: 11, gdsDatatype: 0, minWidthLambda: 3, minSpacingLambda: 3 },
+      ntap: { pdkLayerName: 'ACT+NSD (tap)', gdsLayer: 11, gdsDatatype: 0 },
+      ptap: { pdkLayerName: 'ACT+PSD (tap)', gdsLayer: 11, gdsDatatype: 0 },
+      poly: { pdkLayerName: 'POLY1', gdsLayer: 12, gdsDatatype: 0, minWidthLambda: 2, minSpacingLambda: 2 },
+      contact: { pdkLayerName: 'CONT', gdsLayer: 31, gdsDatatype: 0, minWidthLambda: 2, minSpacingLambda: 3 },
+      metal1: { pdkLayerName: 'MET1', gdsLayer: 32, gdsDatatype: 0, minWidthLambda: 3, minSpacingLambda: 3 },
+      // Via cuts kept at the SCMOS 2λ size used by VLSI Studio's generators (ETRI Magic draws 3λ, ETRI KLayout requires 0.8 µm).
+      via1: { pdkLayerName: 'VIA1', gdsLayer: 33, gdsDatatype: 0, minWidthLambda: 2, minSpacingLambda: 3 },
+      metal2: { pdkLayerName: 'MET2', gdsLayer: 34, gdsDatatype: 0, minWidthLambda: 3, minSpacingLambda: 3 },
+      via2: { pdkLayerName: 'VIA2', gdsLayer: 35, gdsDatatype: 0, minWidthLambda: 2, minSpacingLambda: 3 },
+      metal3: { pdkLayerName: 'MET3', gdsLayer: 36, gdsDatatype: 0, minWidthLambda: 4, minSpacingLambda: 3 },
+      // POLY2 PIP cap (GDS 13) is not mapped to mim_cap: the foundry MIM.PLATES_MISSING rule expects metal plates.
+      passiv: { pdkLayerName: 'PAD opening', gdsLayer: 37, gdsDatatype: 0 },
+    }),
+    drcRules: {
+      polyOverhangDiffLambda: 2,
+      diffOverhangPolyLambda: 3,
+      nwellEnclosurePdiffLambda: 6,
+      nwellSpacingNdiffLambda: 6,
+      contactMinSizeLambda: 2,
+      contactMaxSizeLambda: 2,
+      contactEnclosureDiffLambda: 1,
+      contactEnclosurePolyLambda: 1,
+      contactEnclosureMetal1Lambda: 1,
+      via1SizeLambda: 2,
+      via1EnclosureMetal1Lambda: 1,
+      via1EnclosureMetal2Lambda: 1,
+      ndiffToPdiffSpacingLambda: 12,
+      polyToDiffSpacingLambda: 1,
+    },
+    models: {
+      nmos: {
+        modelName: 'nfet',
+        type: 'NMOS',
+        level: 49,
+        vto: 0.685,
+        kp: '165u',
+        gamma: 0.716,
+        phi: 0.84,
+        lambda: 0.03,
+        tox: '1.05E-8',
+        cj: '6.83E-4',
+        cjsw: '3.29E-10',
+        cgso: '3.37E-10',
+        cgdo: '3.37E-10',
+      },
+      pmos: {
+        modelName: 'pfet',
+        type: 'PMOS',
+        level: 49,
+        vto: -0.956,
+        kp: '88u',
+        gamma: 0.507,
+        phi: 0.84,
+        lambda: 0.04,
+        tox: '1.05E-8',
+        cj: '7.88E-4',
+        cjsw: '2.42E-10',
+        cgso: '2.25E-10',
+        cgdo: '2.25E-10',
       },
     },
   },

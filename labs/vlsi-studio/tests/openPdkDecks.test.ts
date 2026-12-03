@@ -1,4 +1,4 @@
-// Open research PDK decks (FP5A, FB5): inverter DRC / LVS / transient smoke test.
+// Open PDK decks (FP5A, FB5, ETRI050): inverter DRC / LVS / transient smoke test.
 import { TECH_PRESETS } from '../src/data/defaultTech';
 import { extractLayout } from '../src/engine/extractor';
 import { LVS_TEMPLATES, parseSpiceReferenceNetlist, parseSpiceReferencePassives, generateSdlLayoutFromNetlist, runLvsVerification } from '../src/engine/lvsEngine';
@@ -16,7 +16,7 @@ const check = (name: string, ok: boolean, info = '') => {
 };
 
 const inv = LVS_TEMPLATES.find((t) => t.id === 'inv')!;
-for (const id of ['fp5a_pdk', 'fb5_pdk']) {
+for (const id of ['fp5a_pdk', 'fb5_pdk', 'etri050']) {
   const tech = TECH_PRESETS.find((t) => t.id === id);
   check(`${id}:present`, !!tech);
   if (!tech) continue;
@@ -34,7 +34,12 @@ for (const id of ['fp5a_pdk', 'fb5_pdk']) {
   const swing = tr.metrics.voutP2pMv / 1000;
   check(`${id}:inv:tran_swing`, swing > 0.9 * vdd, `swing=${swing}`);
   const net = generateSpiceNetlist(ext, tech, { cellName: 'INV', asSubckt: false, includeAreaPerim: true, includeParasiticCaps: true, minParasiticCapFf: 0.01, includeModelCards: true, useIncludeDirective: false, includeTestbench: true, vddVoltage: vdd, useScaleOption: false } as any);
-  check(`${id}:netlist_has_model_cards`, net.includes(`.MODEL ${tech.models.nmos.modelName} NMOS`) && net.includes(`.MODEL ${tech.models.pmos.modelName} PMOS`));
+  if (id === 'etri050') {
+    // GPL-3.0 kit: models must be referenced by .include, never embedded
+    check(`${id}:netlist_includes_models`, net.includes('.include "ETRI-0.5um-CMOS-MPW-Std-Cell-DK/tech/05cmos_model_240201.lib"') && !/\.MODEL\s/i.test(net));
+  } else {
+    check(`${id}:netlist_has_model_cards`, net.includes(`.MODEL ${tech.models.nmos.modelName} NMOS`) && net.includes(`.MODEL ${tech.models.pmos.modelName} PMOS`));
+  }
   if (process.env.OPEN_PDK_NETLIST_DIR) (await import('node:fs')).writeFileSync(`${process.env.OPEN_PDK_NETLIST_DIR}/${id}_inv.spice`, net);
   console.log(`  ${id}: ${ext.mosfets.length} MOS, DRC ${ext.drcViolations.length}, LVS ${lvs.status}, out=${out} swing=${swing.toFixed(3)} V (VDD ${vdd}), tpHL=${tr.metrics.tpHLPs} ps tpLH=${tr.metrics.tpLHPs} ps (50 fF)`);
 }
