@@ -5,6 +5,9 @@ import pkg from './package.json';
 
 export default defineConfig({
   base: './',
+  worker: {
+    format: 'es',
+  },
   plugins: [
     react(),
     tailwindcss(),

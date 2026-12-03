@@ -1,7 +1,7 @@
 {
   "name": "vlsi-studio",
   "private": true,
-  "version": "1.7.0",
+  "version": "1.7.2",
   "author": "Assoc. Prof. Baykal Sarıoğlu <baykal.sarioglu@bilgi.edu.tr>",
   "description": "VLSI Studio — Web-based CMOS IC Layout, DRC & SPICE Extraction Environment",
   "type": "module",
@@ -12,9 +12,12 @@
     "test": "vitest run",
     "verify:workflows": "esbuild tests/circuitWorkflows.test.ts --bundle --platform=node --format=esm --jsx=automatic --outfile=node_modules/.cache/circuitWorkflows.test.mjs && node node_modules/.cache/circuitWorkflows.test.mjs",
     "verify:chaos": "esbuild tests/chaoticUserFuzzer.test.ts --bundle --platform=node --format=esm --jsx=automatic --outfile=node_modules/.cache/chaoticUserFuzzer.test.mjs && node node_modules/.cache/chaoticUserFuzzer.test.mjs",
-    "verify:all": "npm run verify:workflows && npm run verify:chaos"
+    "verify:ngspice": "esbuild tests/ngspiceBsim4.test.ts --bundle --platform=node --format=esm --packages=external --outfile=node_modules/.cache/ngspiceBsim4.test.mjs && node node_modules/.cache/ngspiceBsim4.test.mjs",
+    "verify:spice-torture": "esbuild tests/spiceTortureAudit.test.ts --bundle --platform=node --format=esm --packages=external --outfile=node_modules/.cache/spiceTortureAudit.test.mjs && node node_modules/.cache/spiceTortureAudit.test.mjs",
+    "verify:all": "npm run verify:workflows && npm run verify:chaos && npm run verify:ngspice && npm run verify:spice-torture"
   },
   "dependencies": {
+    "@o.z/ngspice-wasm": "^0.0.0",
     "lucide-react": "^0.460.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"

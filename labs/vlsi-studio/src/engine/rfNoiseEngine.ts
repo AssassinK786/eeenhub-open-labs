@@ -632,7 +632,7 @@ function assembleTwoPortYMatrix(
 // 1. EXACT 2-PORT S-PARAMETER & Z-PARAMETER ENGINE
 // ============================================================================
 
-function computeRfMetrics(
+export function computeRfMetrics(
   points: RfNetworkPoint[],
   z0Ohm: number,
   biasVinV: number,
@@ -747,6 +747,91 @@ function computeRfMetrics(
     z22Ref: refPt.z22,
     z21Ref: refPt.z21,
     z12Ref: refPt.z12,
+  };
+}
+
+/**
+ * Converts exact 2-port complex S-parameters into a full RfNetworkPoint
+ * (exact Z = Z0*(I+S)*(I-S)^-1, Rollett K, |Delta|, Edwards-Sinsky mu, MSG/MAG, H21).
+ */
+export function buildRfNetworkPointFromS(
+  freqHz: number,
+  s11C: ComplexVal,
+  s21C: ComplexVal,
+  s12C: ComplexVal,
+  s22C: ComplexVal,
+  z0Ohm: number
+): RfNetworkPoint {
+  const oneMinusS11: ComplexVal = { re: 1 - s11C.re, im: -s11C.im };
+  const onePlusS11: ComplexVal = { re: 1 + s11C.re, im: s11C.im };
+  const oneMinusS22: ComplexVal = { re: 1 - s22C.re, im: -s22C.im };
+  const onePlusS22: ComplexVal = { re: 1 + s22C.re, im: s22C.im };
+  const s12s21 = cMul(s12C, s21C);
+  const det = cSub(cMul(oneMinusS11, oneMinusS22), s12s21);
+  const detSafe: ComplexVal =
+    cAbs(det) > 1e-18 ? det : { re: 1e-18, im: 0 };
+
+  const scaleZ = (c: ComplexVal): ComplexVal => ({ re: c.re * z0Ohm, im: c.im * z0Ohm });
+  const z11C = scaleZ(cDiv(cAdd(cMul(onePlusS11, oneMinusS22), s12s21), detSafe));
+  const z22C = scaleZ(cDiv(cAdd(cMul(oneMinusS11, onePlusS22), s12s21), detSafe));
+  const z21C = scaleZ(cDiv({ re: 2 * s21C.re, im: 2 * s21C.im }, detSafe));
+  const z12C = scaleZ(cDiv({ re: 2 * s12C.re, im: 2 * s12C.im }, detSafe));
+
+  const s11Mag = cAbs(s11C);
+  const s22Mag = cAbs(s22C);
+  const s21Mag = cAbs(s21C);
+  const s12Mag = cAbs(s12C);
+
+  const deltaC = cSub(cMul(s11C, s22C), s12s21);
+  const deltaMag = cAbs(deltaC);
+  const prod1221 = s12Mag * s21Mag;
+
+  const kNum = 1 - s11Mag * s11Mag - s22Mag * s22Mag + deltaMag * deltaMag;
+  const rollettK = prod1221 > 1e-12 ? kNum / (2 * prod1221) : 100.0;
+
+  const muDen = cAbs(cSub(s22C, cMul(deltaC, cConj(s11C)))) + prod1221;
+  const muStability = muDen > 1e-12 ? (1 - s11Mag * s11Mag) / muDen : 100.0;
+
+  let msgMagDb = -60;
+  let isMag = false;
+  if (s12Mag > 1e-10 && s21Mag > 1e-10) {
+    const ratio = s21Mag / s12Mag;
+    if (rollettK >= 1.0) {
+      isMag = true;
+      const magFactor =
+        ratio * Math.max(1e-12, rollettK - Math.sqrt(Math.max(0, rollettK * rollettK - 1)));
+      msgMagDb = 10 * Math.log10(Math.max(1e-8, magFactor));
+    } else {
+      isMag = false;
+      msgMagDb = 10 * Math.log10(Math.max(1e-8, ratio));
+    }
+  } else if (s21Mag > 1e-10) {
+    isMag = true;
+    const denom = Math.max(1e-4, (1 - s11Mag * s11Mag) * (1 - s22Mag * s22Mag));
+    msgMagDb = 10 * Math.log10(Math.max(1e-8, (s21Mag * s21Mag) / denom));
+  }
+
+  const h21Den = cAdd(cMul(oneMinusS11, onePlusS22), s12s21);
+  const h21C = cDiv({ re: -2 * s21C.re, im: -2 * s21C.im }, h21Den);
+  const h21Db = 20 * Math.log10(Math.max(1e-6, cAbs(h21C)));
+
+  return {
+    freqHz,
+    freqMHz: freqHz / 1e6,
+    s11: toRfEntry(s11C),
+    s21: toRfEntry(s21C),
+    s12: toRfEntry(s12C),
+    s22: toRfEntry(s22C),
+    z11: toRfEntry(z11C, 1e-4),
+    z21: toRfEntry(z21C, 1e-4),
+    z12: toRfEntry(z12C, 1e-4),
+    z22: toRfEntry(z22C, 1e-4),
+    deltaMag: Number(deltaMag.toFixed(4)),
+    rollettK: Number(Math.max(-50, Math.min(100, rollettK)).toFixed(3)),
+    muStability: Number(Math.max(-50, Math.min(100, muStability)).toFixed(3)),
+    msgMagDb: Number(Math.max(-60, Math.min(80, msgMagDb)).toFixed(2)),
+    isMag,
+    h21Db: Number(Math.max(-60, Math.min(80, h21Db)).toFixed(2)),
   };
 }
 

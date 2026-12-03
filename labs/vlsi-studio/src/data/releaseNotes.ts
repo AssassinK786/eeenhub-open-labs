@@ -28,9 +28,50 @@ export interface ReleaseEntry {
 
 export const RELEASE_NOTES: ReleaseEntry[] = [
   {
-    version: '1.7.0',
+    version: '1.7.2',
     dateEn: 'Latest Release',
     dateTr: 'Son Sürüm',
+    headlineEn:
+      'True BSIM4.8.2 (ngspice-46 + KLU) Pro SPICE Default, Standalone gm/Id PDK Lab, Redesigned 2-Row Engineer SPICE Workspace & Fullscreen Pro Oscilloscope',
+    headlineTr:
+      'Varsayılan Gerçek BSIM4.8.2 (ngspice-46 + KLU) Pro SPICE Motoru, Bağımsız gm/Id PDK Laboratuvarı, Sakin 2-Satırlı SPICE Paneli & Tam Ekran Pro Osiloskop',
+    highlights: [
+      {
+        tagEn: 'Pro SPICE',
+        tagTr: 'Pro SPICE',
+        titleEn: 'Built-In BSIM4.8.2 (ngspice-46 + KLU) Web-Worker Engine + Native Open-PDK Deck Runner',
+        titleTr: 'Yerleşik BSIM4.8.2 (ngspice-46 + KLU) Web-Worker Motoru + Açık-PDK Model Kartı Desteği',
+        detailEn:
+          'Upgraded the default SPICE solver to real ngspice-46 + KLU running BSIM4.8.2 compact models in a non-blocking, lazy-loaded Web Worker (0 KB on initial layout load; cached ~2.47 MB gzipped on first Sim click) across all 9 circuit modes (.TRAN, .DC, .AC, .OP, S-Param, Z-Param, .NOISE, PVT, .MC), with 1-click Quick Preview fallback and direct support for uploaded open-PDK SPICE decks.',
+        detailTr:
+          'Varsayılan SPICE motoru, arayüzü dondurmayan ve yalnızca Sim sekmesine tıklandığında yüklenip tarayıcıda önbelleklenen gerçek ngspice-46 + KLU · BSIM4.8.2 Web Worker çözücüsüne yükseltildi (9 devre modunun tamamında + yüklenen açık-PDK SPICE dosyalarıyla uyumlu; istenirse tek tıkla Hızlı Önizleme motoruna geçilebilir).',
+      },
+      {
+        tagEn: 'Scope & UX',
+        tagTr: 'Osiloskop & UX',
+        titleEn: 'Calm 2-Row SPICE Header, Direct CSV/.cir Export, Fullscreen Pro Scope & .AC Dual Cursors',
+        titleTr: 'Sade 2-Satırlı SPICE Başlığı, Doğrudan CSV/.cir İndirme, Tam Ekran Pro Osiloskop & .AC İmleçleri',
+        detailEn:
+          'Rebuilt the SPICE inspector around a plot-first 2-row engineer workflow with Engine/Corner/Temp popover, direct Row-2 CSV and .cir buttons, full-bleed Desktop & Mobile Pro Oscilloscope modal with live solving progress banner, interactive .AC Bode hover crosshair + dual C1/C2 delta/slope cursors (dB/dec), and selectable Input/Output/Differential ports + custom pin drivers across every mode.',
+        detailTr:
+          'SPICE paneli grafiği en üste alan 2 satırlı sade bir mühendis düzenine kavuştu: Motor/Köşe/Sıcaklık menüsü, 2. satırda doğrudan CSV ve .cir indirme butonları, canlı çözüm göstergeli tam ekran Masaüstü/Mobil Pro Osiloskop penceresi, .AC Bode canlı imleç + çift C1/C2 eğim (dB/dec) ölçümü ve tüm modlarda seçilebilir Giriş/Çıkış/Diferansiyel portlar + özel pin sürücüleri eklendi.',
+      },
+      {
+        tagEn: 'PDK Device Lab',
+        tagTr: 'PDK Cihaz Labı',
+        titleEn: 'Standalone gm/Id & IV Analog Sizing Lab + Signed-Vgs Deep-Triode .OP & Floating-Junk Immunity',
+        titleTr: 'Bağımsız gm/Id & IV Boyutlandırma Labı + İşaretli-Vgs .OP Bölge Motoru & Yüzen-Katman Bağışıklığı',
+        detailEn:
+          'Added a dedicated PDK Device Lab (gm/Id, gm·ro, fT, Id/W sizing across Sky130A, GF180MCU, IHP SG13G2 & FreePDK45), automatic pruning of unconnected floating layout islands (zero spurious startup transients), exact signed-Vgs deep-triode (LINEAR) vs. reverse-biased CUT-OFF classification for series stacks & transmission gates, PSRR/VDD-sweep safety, and a permanent 8-suite Adversarial SPICE Physics Audit (6,997 automated tests).',
+        detailTr:
+          'Sky130A, GF180MCU, IHP SG13G2 ve FreePDK45 üzerinde çalışan bağımsız gm/Id & IV boyutlandırma laboratuvarı, bağlantısız yüzen layout adalarının simülasyonu bozmasını önleyen akıllı budama, seri transistörler ve iletim kapıları için kesin işaretli-Vgs / derin-triyot .OP sınıflandırması, PSRR/VDD süpürme güvenliği ve 6.997 testlik Adversarial SPICE Fizik Denetim Paketi eklendi.',
+      },
+    ],
+  },
+  {
+    version: '1.7.0',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
     headlineEn:
       'Unified Lab Modes (Zen · Shannon 1937 · Arcade FX), Mobile-First Overhaul, 3× HiDPI PNG/SVG Exports, 3D Triple-Well Stack & Foundry Special-Mask DRC',
     headlineTr:

@@ -306,6 +306,8 @@ export interface TechFile {
   maxMetalLayers?: number;
   defaultVdd?: number;
   prmFileName?: string;
+  /** True when a user explicitly uploaded/imported a custom SPICE PDK deck (.lib/.prm/.spice) */
+  isCustom?: boolean;
   /** Optional verbatim SPICE .MODEL cards from a .prm / .mod / .lib file (e.g. sky130.prm BSIM3v3) */
   rawSpiceModels?: string;
   enDescription: string;

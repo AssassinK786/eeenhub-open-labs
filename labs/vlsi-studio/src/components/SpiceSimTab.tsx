@@ -1,23 +1,36 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Activity,
+  ChevronDown,
+  ChevronRight,
   Cpu,
+  Crosshair,
   Download,
+  Eye,
+  FileCode2,
   Gauge,
   Loader2,
   Maximize2,
+  PanelRightClose,
+  PanelRightOpen,
   Play,
   Plus,
+  RotateCcw,
   Search,
   Sliders,
   Sparkles,
   Table,
   TrendingUp,
   X,
+  Zap,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   ExtractedMosfet,
   ExtractedNet,
+  ExtractedPassive,
   Language,
   TechFile,
 } from '../types/vlsi';
@@ -47,6 +60,18 @@ import {
   runSpiceRfNetworkAnalysis,
 } from '../engine/rfNoiseEngine';
 import { NoiseSimView, SParamView, ZParamView } from './RfNoiseSimViews';
+import { GmIdLabView } from './GmIdLabView';
+import { Bsim4Corner } from '../engine/bsim4Models';
+import {
+  NgspiceAcBodeResult,
+  NgspiceDcSweepResult,
+  NgspiceMonteCarloResult,
+  NgspiceNoiseResult,
+  NgspicePvtResult,
+  NgspiceRfNetworkResult,
+  NgspiceTranResult,
+} from '../engine/ngspiceCore';
+import { ngspiceClient, NgspiceStatusEvent } from '../engine/ngspiceClient';
 
 export type SpiceAnalysisMode =
   | 'tran'
@@ -57,13 +82,17 @@ export type SpiceAnalysisMode =
   | 'noise'
   | 'pvt'
   | 'mc'
-  | 'op';
+  | 'op'
+  | 'gmid';
+
+export type SpiceEngineMode = 'fast' | 'ngspice';
 
 interface SpiceSimTabProps {
   lang: Language;
   cellName: string;
   mosfets: ExtractedMosfet[];
   nets: ExtractedNet[];
+  passives?: ExtractedPassive[];
   tech: TechFile;
   vddVoltage: number;
   simInputMap: Record<string, boolean>;
@@ -73,6 +102,10 @@ interface SpiceSimTabProps {
   onSelectNet: (netId: string | null) => void;
   onSelectMosfet: (mosfetId: string | null) => void;
   requestedModeSignal?: { mode: SpiceAnalysisMode; nonce: number } | null;
+  /** Live DC OP Back-Annotation overlay toggle on Layout Canvas */
+  annotateOpOnLayout?: boolean;
+  onToggleAnnotateOpOnLayout?: () => void;
+  onLatestOpResult?: (op: DcOpResult | null) => void;
 }
 
 const TRACE_COLORS = [
@@ -89,6 +122,7 @@ const TRACE_COLORS = [
 interface SimCircuitSnapshot {
   mosfets: ExtractedMosfet[];
   nets: ExtractedNet[];
+  passives: ExtractedPassive[];
   tech: TechFile;
   vddVoltage: number;
   simInputMap: Record<string, boolean>;
@@ -100,13 +134,18 @@ interface SimCircuitSnapshot {
 function computeCircuitFingerprint(
   mosfets: ExtractedMosfet[],
   nets: ExtractedNet[],
+  passives: ExtractedPassive[],
   tech: TechFile,
   vddVoltage: number
 ): string {
-  let s = `${tech.id}|${vddVoltage}|M${mosfets.length}|N${nets.length}|`;
+  let s = `${tech.id}|${tech.prmFileName || ''}|${tech.rawSpiceModels?.length ?? 0}|${vddVoltage}|M${mosfets.length}|P${passives.length}|N${nets.length}|`;
   for (let i = 0; i < mosfets.length; i++) {
     const m = mosfets[i];
     s += `${m.id}:${m.type}:${m.gateNet}:${m.drainNet}:${m.sourceNet}:${m.bulkNet}:${m.wUm}:${m.lUm}:${m.adUm2.toFixed(3)}:${m.asUm2.toFixed(3)};`;
+  }
+  for (let i = 0; i < passives.length; i++) {
+    const p = passives[i];
+    s += `${p.id}:${p.kind}:${p.netA}:${p.netB}:${p.valueSi};`;
   }
   for (let i = 0; i < nets.length; i++) {
     const n = nets[i];
@@ -163,6 +202,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   cellName,
   mosfets,
   nets,
+  passives = [],
   tech,
   vddVoltage,
   simInputMap,
@@ -172,8 +212,89 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   onSelectNet,
   onSelectMosfet,
   requestedModeSignal,
+  annotateOpOnLayout = false,
+  onToggleAnnotateOpOnLayout,
+  onLatestOpResult,
 }) => {
   const [analysisMode, setAnalysisMode] = useState<SpiceAnalysisMode>('tran');
+  const [simEngine, setSimEngine] = useState<SpiceEngineMode>('ngspice');
+  const [ngCorner, setNgCorner] = useState<Bsim4Corner>('TT');
+  const [ngTempC, setNgTempC] = useState<number>(27);
+  const [ngWorkerStatus, setNgWorkerStatus] = useState<NgspiceStatusEvent>(() =>
+    ngspiceClient.getStatus()
+  );
+  const [ngRunning, setNgRunning] = useState<boolean>(false);
+  const [ngError, setNgError] = useState<string | null>(null);
+  const [showNgConsole, setShowNgConsole] = useState<boolean>(false);
+  const [showMoreModesMenu, setShowMoreModesMenu] = useState<boolean>(false);
+  const [showEnginePopover, setShowEnginePopover] = useState<boolean>(false);
+  const [openSourcesDrawer, setOpenSourcesDrawer] = useState<boolean>(false);
+  const [openSetupDrawer, setOpenSetupDrawer] = useState<boolean>(false);
+  const [openAcBiasDrawer, setOpenAcBiasDrawer] = useState<boolean>(false);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const enginePopoverRef = useRef<HTMLDivElement | null>(null);
+  const [ngOpResult, setNgOpResult] = useState<DcOpResult | null>(null);
+  const [ngDcResult, setNgDcResult] = useState<NgspiceDcSweepResult | null>(null);
+  const [ngAcResult, setNgAcResult] = useState<NgspiceAcBodeResult | null>(null);
+  const [ngTranResult, setNgTranResult] = useState<NgspiceTranResult | null>(null);
+  const [ngNoiseResult, setNgNoiseResult] = useState<NgspiceNoiseResult | null>(null);
+  const [ngPvtResult, setNgPvtResult] = useState<NgspicePvtResult | null>(null);
+  const [ngMcResult, setNgMcResult] = useState<NgspiceMonteCarloResult | null>(null);
+  const [ngRfResult, setNgRfResult] = useState<NgspiceRfNetworkResult | null>(null);
+
+  // Pro Full-Screen Waveform Oscilloscope state (PC + Mobile)
+  const [scopeZoom, setScopeZoom] = useState<number>(1);
+  const [scopePanFrac, setScopePanFrac] = useState<number>(0);
+  const [showScopeInspector, setShowScopeInspector] = useState<boolean>(true);
+  const [mobileScopeTab, setMobileScopeTab] = useState<'measures' | 'controls' | 'probes'>('measures');
+
+  useEffect(() => ngspiceClient.subscribeStatus(setNgWorkerStatus), []);
+
+  // Warm up ngspice-46 WASM worker as soon as SPICE tab mounts in default BSIM4 mode
+  useEffect(() => {
+    if (simEngine === 'ngspice' && ngWorkerStatus.state === 'idle') {
+      void ngspiceClient.warmup().catch((err: unknown) => {
+        setNgError(err instanceof Error ? err.message : String(err));
+      });
+    }
+  }, [simEngine]);
+
+  // Close compact header popovers on outside click or Escape
+  useEffect(() => {
+    if (!showMoreModesMenu && !showEnginePopover) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (showMoreModesMenu && moreMenuRef.current && !moreMenuRef.current.contains(target)) {
+        setShowMoreModesMenu(false);
+      }
+      if (showEnginePopover && enginePopoverRef.current && !enginePopoverRef.current.contains(target)) {
+        setShowEnginePopover(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowMoreModesMenu(false);
+        setShowEnginePopover(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [showMoreModesMenu, showEnginePopover]);
+
+  const handleSelectEngine = useCallback((next: SpiceEngineMode) => {
+    setSimEngine(next);
+    setNgError(null);
+    if (next === 'ngspice') {
+      void ngspiceClient.warmup().catch((err: unknown) => {
+        setNgError(err instanceof Error ? err.message : String(err));
+      });
+    }
+  }, []);
+
   const [isFullModalOpen, setIsFullModalOpen] = useState<boolean>(false);
   const [pvtTempC, setPvtTempC] = useState<number>(27);
   const [pvtVoltMarginPct, setPvtVoltMarginPct] = useState<number>(10);
@@ -181,6 +302,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   const [showTranCursors, setShowTranCursors] = useState<boolean>(false);
   const [cursor1Frac, setCursor1Frac] = useState<number>(0.25);
   const [cursor2Frac, setCursor2Frac] = useState<number>(0.55);
+  const [showAcCursors, setShowAcCursors] = useState<boolean>(false);
+  const [acCursor1Frac, setAcCursor1Frac] = useState<number>(0.22);
+  const [acCursor2Frac, setAcCursor2Frac] = useState<number>(0.65);
+  const [hoverIndexAc, setHoverIndexAc] = useState<number | null>(null);
   const [mcRuns, setMcRuns] = useState<number>(100);
 
   // RF 2-Port S/Z-Parameter & Adjoint-MNA .NOISE Controls
@@ -223,22 +348,27 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   const [probeSearch, setProbeSearch] = useState<string>('');
   const [hoverIndexTran, setHoverIndexTran] = useState<number | null>(null);
 
-  // DC Sweep (.DC) & AC Bode (.AC) Input/Output selectors
+  // Universal Input/Output/Reference port selectors & custom user-driven pins (zero hardcoded lock-in!)
   const [selectedSweepInput, setSelectedSweepInput] = useState<string>('');
   const [selectedDcOutput, setSelectedDcOutput] = useState<string>('');
   const [selectedAcInput, setSelectedAcInput] = useState<string>('');
+  const [selectedAcRefInput, setSelectedAcRefInput] = useState<string>('single');
   const [selectedAcOutput, setSelectedAcOutput] = useState<string>('');
+  const [selectedTranInput, setSelectedTranInput] = useState<string>('');
+  const [selectedTranOutput, setSelectedTranOutput] = useState<string>('');
+  const [customDrivenNets, setCustomDrivenNets] = useState<string[]>([]);
   const [hoverIndexDc, setHoverIndexDc] = useState<number | null>(null);
 
   // ---- ON-DEMAND SIMULATION SNAPSHOT (Zero auto-re-sim lag during layout edits!) ----
   const liveFingerprint = useMemo(
-    () => computeCircuitFingerprint(mosfets, nets, tech, vddVoltage),
-    [mosfets, nets, tech, vddVoltage]
+    () => computeCircuitFingerprint(mosfets, nets, passives, tech, vddVoltage),
+    [mosfets, nets, passives, tech, vddVoltage]
   );
 
   const [simSnapshot, setSimSnapshot] = useState<SimCircuitSnapshot>(() => ({
     mosfets,
     nets,
+    passives,
     tech,
     vddVoltage,
     simInputMap,
@@ -251,6 +381,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   const latestLiveRef = useRef({
     mosfets,
     nets,
+    passives,
     tech,
     vddVoltage,
     simInputMap,
@@ -260,6 +391,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   latestLiveRef.current = {
     mosfets,
     nets,
+    passives,
     tech,
     vddVoltage,
     simInputMap,
@@ -276,6 +408,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     setSimSnapshot((prev) => ({
       mosfets: cur.mosfets,
       nets: cur.nets,
+      passives: cur.passives,
       tech: cur.tech,
       vddVoltage: cur.vddVoltage,
       simInputMap: cur.simInputMap,
@@ -299,6 +432,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       setSimSnapshot((prev) => ({
         mosfets: cur.mosfets,
         nets: cur.nets,
+        passives: cur.passives,
         tech: cur.tech,
         vddVoltage: cur.vddVoltage,
         simInputMap: cur.simInputMap,
@@ -328,11 +462,14 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   // Shorthand aliases for the frozen simulation snapshot used by ALL SPICE solvers below
   const simMosfets = simSnapshot.mosfets;
   const simNets = simSnapshot.nets;
+  const simPassives = simSnapshot.passives;
   const simTech = simSnapshot.tech;
   const simVdd = simSnapshot.vddVoltage;
   const simInputs = simSnapshot.simInputMap;
   const simCellName = simSnapshot.cellName;
   const simRev = simSnapshot.rev;
+  const hasSimDevices = simMosfets.length > 0 || simPassives.length > 0;
+  const hasLiveDevices = mosfets.length > 0 || passives.length > 0;
 
   const classified = useMemo(
     () => classifyCircuitNets(simMosfets, simNets),
@@ -362,8 +499,13 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     setAutoScaleY(analogPreset.kind !== 'digital');
     setSelectedSweepInput(analogPreset.primaryIn);
     setSelectedDcOutput(analogPreset.primaryOut);
-    setSelectedAcInput(analogPreset.primaryIn);
+    setSelectedAcInput(analogPreset.nonInvInput || analogPreset.primaryIn);
+    setSelectedAcRefInput(analogPreset.invFeedbackInput || 'single');
     setSelectedAcOutput(analogPreset.primaryOut);
+    setSelectedTranInput(analogPreset.primaryIn);
+    setSelectedTranOutput(analogPreset.primaryOut);
+    setCustomDrivenNets([]);
+    setHoverIndexAc(null);
     setShowProbePicker(false);
     setProbeSearch('');
     if (analogPreset.kind === 'miller_opamp' || analogPreset.kind === 'ota_5t') {
@@ -376,6 +518,12 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   // Build active Full-MNA analog options (Miller RZ/CC, Current Mirror load, Unity-Gain Feedback, IDC sources)
   const activeMnaOpts = useMemo<AnalogMnaOptions>(() => {
     const passives: AnalogPassive[] = [];
+    const overridePairs = new Set<string>();
+    const pKey = (kind: string, a: string, b: string) => {
+      const na = a.toUpperCase();
+      const nb = b.toUpperCase();
+      return `${kind}:${na < nb ? `${na}|${nb}` : `${nb}|${na}`}`;
+    };
     if (analogPreset.kind === 'miller_opamp') {
       const v1 = simNets.find((n) => n.name.toUpperCase() === 'V1')?.name;
       const vmid = simNets.find((n) => n.name.toUpperCase() === 'VMID')?.name;
@@ -384,9 +532,25 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         if (vmid && millerRzOhm > 0) {
           passives.push({ id: 'RZ', kind: 'res', nodeA: v1, nodeB: vmid, value: millerRzOhm });
           passives.push({ id: 'CC', kind: 'cap', nodeA: vmid, nodeB: vout, value: millerCcFf * 1e-15 });
+          overridePairs.add(pKey('res', v1, vmid));
+          overridePairs.add(pKey('cap', vmid, vout));
         } else {
           passives.push({ id: 'CC', kind: 'cap', nodeA: v1, nodeB: vout, value: millerCcFf * 1e-15 });
+          overridePairs.add(pKey('cap', v1, vout));
         }
+      }
+    }
+    // Always merge non-overridden physical drawn passives (Poly Resistors, MIM/MOM Caps) into Fast TS too!
+    if (simPassives.length > 0) {
+      for (const p of simPassives) {
+        if (overridePairs.has(pKey(p.kind, p.netA, p.netB))) continue;
+        passives.push({
+          id: p.id,
+          kind: p.kind,
+          nodeA: p.netA,
+          nodeB: p.netB,
+          value: p.valueSi,
+        });
       }
     }
     const externalVddLoads =
@@ -403,6 +567,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     return { passives, externalVddLoads, currentSources, feedbackPair };
   }, [
     analogPreset,
+    simMosfets.length,
+    simPassives,
     simNets,
     millerCcFf,
     millerRzOhm,
@@ -435,34 +601,80 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     [isAnalogCircuit, pinStimuli]
   );
 
-  // Active sweep / AC input & output ports
+  // All active stimulus-driven pins (auto-classified inputs + any custom user-added non-rail pin!)
+  const activeDrivenNets = useMemo(() => {
+    const validNonRail = new Set(
+      simNets
+        .filter((n) => !n.isGround && !n.isSupply && n.name !== '0')
+        .map((n) => n.name)
+    );
+    return Array.from(new Set([...classified.inputNets, ...customDrivenNets])).filter((nm) =>
+      validNonRail.has(nm)
+    );
+  }, [classified.inputNets, customDrivenNets, simNets]);
+
+  const firstSignalNet = useMemo(
+    () =>
+      simNets.find((n) => !n.isGround && !n.isSupply && n.name !== '0')?.name ||
+      simNets[0]?.name ||
+      'IN',
+    [simNets]
+  );
+
+  // Active .TRAN / .DC / .AC / PVT / .MC input, reference & output ports (100% user-selectable!)
   const activeSweepInput = useMemo(() => {
     if (selectedSweepInput && simNets.some((n) => n.name === selectedSweepInput)) {
       return selectedSweepInput;
     }
-    return classified.inputNets[0] || simNets[0]?.name || 'IN';
-  }, [selectedSweepInput, classified.inputNets, simNets]);
+    return activeDrivenNets[0] || firstSignalNet;
+  }, [selectedSweepInput, activeDrivenNets, firstSignalNet, simNets]);
 
   const activeDcOutput = useMemo(() => {
     if (selectedDcOutput && simNets.some((n) => n.name === selectedDcOutput)) {
       return selectedDcOutput;
     }
-    return classified.outputNets[0] || simNets[0]?.name || 'OUT';
-  }, [selectedDcOutput, classified.outputNets, simNets]);
+    return classified.outputNets[0] || firstSignalNet;
+  }, [selectedDcOutput, classified.outputNets, firstSignalNet, simNets]);
 
   const activeAcInput = useMemo(() => {
     if (selectedAcInput && simNets.some((n) => n.name === selectedAcInput)) {
       return selectedAcInput;
     }
-    return analogPreset.primaryIn || classified.inputNets[0] || 'IN';
-  }, [selectedAcInput, analogPreset.primaryIn, classified.inputNets, simNets]);
+    return analogPreset.nonInvInput || analogPreset.primaryIn || activeDrivenNets[0] || firstSignalNet;
+  }, [selectedAcInput, analogPreset.nonInvInput, analogPreset.primaryIn, activeDrivenNets, firstSignalNet, simNets]);
+
+  const activeAcRefInput = useMemo(() => {
+    if (selectedAcRefInput === 'single') return 'single';
+    if (
+      selectedAcRefInput &&
+      selectedAcRefInput !== activeAcInput &&
+      simNets.some((n) => n.name === selectedAcRefInput && !n.isGround && !n.isSupply)
+    ) {
+      return selectedAcRefInput;
+    }
+    return 'single';
+  }, [selectedAcRefInput, activeAcInput, simNets]);
 
   const activeAcOutput = useMemo(() => {
     if (selectedAcOutput && simNets.some((n) => n.name === selectedAcOutput)) {
       return selectedAcOutput;
     }
-    return analogPreset.primaryOut || classified.outputNets[0] || 'OUT';
-  }, [selectedAcOutput, analogPreset.primaryOut, classified.outputNets, simNets]);
+    return analogPreset.primaryOut || classified.outputNets[0] || firstSignalNet;
+  }, [selectedAcOutput, analogPreset.primaryOut, classified.outputNets, firstSignalNet, simNets]);
+
+  const activeTranInput = useMemo(() => {
+    if (selectedTranInput && simNets.some((n) => n.name === selectedTranInput)) {
+      return selectedTranInput;
+    }
+    return analogPreset.primaryIn || activeDrivenNets[0] || firstSignalNet;
+  }, [selectedTranInput, analogPreset.primaryIn, activeDrivenNets, firstSignalNet, simNets]);
+
+  const activeTranOutput = useMemo(() => {
+    if (selectedTranOutput && simNets.some((n) => n.name === selectedTranOutput)) {
+      return selectedTranOutput;
+    }
+    return analogPreset.primaryOut || classified.outputNets[0] || firstSignalNet;
+  }, [selectedTranOutput, analogPreset.primaryOut, classified.outputNets, firstSignalNet, simNets]);
 
   // Compute total duration (analog sine duration vs digital step/clock stop time)
   const durationNs = useMemo(() => {
@@ -513,8 +725,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         externalVddLoads: activeMnaOpts.externalVddLoads,
         feedbackPair: activeMnaOpts.feedbackPair,
       },
-      primaryInputOverride: analogPreset.primaryIn,
-      primaryOutputOverride: activeDcOutput || analogPreset.primaryOut,
+      primaryInputOverride: activeTranInput,
+      primaryOutputOverride: activeTranOutput,
     }),
     [
       durationNs,
@@ -526,19 +738,19 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       integrationMethod,
       pinStimuli,
       activeMnaOpts,
-      analogPreset.primaryIn,
-      analogPreset.primaryOut,
-      activeDcOutput,
+      activeTranInput,
+      activeTranOutput,
     ]
   );
 
   // 1. Run Full-MNA Transient (.TRAN) Simulation strictly when .TRAN (or Scope Lab) is active — chunked async with live % progress!
-  const [tranResult, setTranResult] = useState<TranSimResult>(EMPTY_TRAN_RESULT);
+  const [fastTranResult, setFastTranResult] = useState<TranSimResult>(EMPTY_TRAN_RESULT);
 
   useEffect(() => {
+    if (simEngine === 'ngspice') return;
     if (analysisMode !== 'tran' && !isFullModalOpen) return;
-    if (simMosfets.length === 0) {
-      setTranResult(EMPTY_TRAN_RESULT);
+    if (!hasSimDevices) {
+      setFastTranResult(EMPTY_TRAN_RESULT);
       setIsSimulatingTran(false);
       setTranProgress(null);
       return;
@@ -564,28 +776,73 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       signal
     ).then((res) => {
       if (signal.cancelled) return;
-      setTranResult(res);
+      setFastTranResult(res);
       setIsSimulatingTran(false);
     });
 
     return () => {
       signal.cancelled = true;
     };
-  }, [analysisMode, isFullModalOpen, simMosfets, simNets, simTech, tranConfigObj, tranRunNonce, simRev]);
+  }, [simEngine, analysisMode, isFullModalOpen, simMosfets, simNets, simTech, tranConfigObj, tranRunNonce, simRev]);
+
+  // 1B. NGSPICE-46 + KLU + BSIM4.8.2 Transient Worker Runner
+  useEffect(() => {
+    if (simEngine !== 'ngspice') return;
+    if (analysisMode !== 'tran' && !isFullModalOpen) return;
+    if (!hasSimDevices) {
+      setNgTranResult(null);
+      return;
+    }
+    let cancelled = false;
+    setNgRunning(true);
+    setIsSimulatingTran(true);
+    setNgError(null);
+    ngspiceClient
+      .runTransient({
+        mosfets: simMosfets,
+        nets: simNets,
+        passives: simPassives,
+        tech: simTech,
+        config: tranConfigObj,
+        corner: ngCorner,
+        tempC: ngTempC,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setNgTranResult(res);
+        setNgRunning(false);
+        setIsSimulatingTran(false);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setNgError(err instanceof Error ? err.message : String(err));
+        setNgRunning(false);
+        setIsSimulatingTran(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [simEngine, analysisMode, isFullModalOpen, simMosfets, simNets, simPassives, simTech, tranConfigObj, ngCorner, ngTempC, tranRunNonce, simRev]);
+
+  const tranResult: TranSimResult =
+    simEngine === 'ngspice' && ngTranResult ? ngTranResult : fastTranResult;
 
   // Quick 1-click Digital Stimulus Mode helper (Pulse Clock / Unit Step u(t) / Fall Step)
   const applyDigitalStimPreset = (mode: 'clock' | 'unit_step' | 'fall_step') => {
     // Also snapshot any pending layout edits when the user explicitly clicks a stimulus preset!
     const cur = latestLiveRef.current;
     const curClassified = classifyCircuitNets(cur.mosfets, cur.nets);
+    const drivenPool = Array.from(new Set([...curClassified.inputNets, ...customDrivenNets]));
     const primaryIn =
+      (activeTranInput && cur.nets.some((n) => n.name === activeTranInput) ? activeTranInput : '') ||
       (cur.fingerprint === simSnapshot.fingerprint ? analogPreset.primaryIn : '') ||
-      curClassified.inputNets[0] ||
-      classified.inputNets[0];
+      drivenPool[0] ||
+      activeDrivenNets[0];
     if (!primaryIn) return;
     setPinStimuli((prev) => {
       const next = { ...prev };
-      curClassified.inputNets.forEach((inNet, idx) => {
+      const pins = drivenPool.includes(primaryIn) ? drivenPool : [primaryIn, ...drivenPool];
+      pins.forEach((inNet) => {
         if (inNet === primaryIn) {
           next[inNet] = {
             kind: mode,
@@ -593,7 +850,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
           };
         } else if (mode === 'unit_step' || mode === 'fall_step') {
           // Hold secondary inputs at active enable level so NAND/NOR/XOR gates respond cleanly to step!
-          next[inNet] = { kind: idx % 2 === 0 ? 'high' : 'high' };
+          next[inNet] = { kind: 'high' };
         } else {
           next[inNet] = { kind: 'clock' };
         }
@@ -614,15 +871,16 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   };
 
   const activeDigitalPresetKind: 'clock' | 'unit_step' | 'fall_step' | 'custom' = useMemo(() => {
-    const pIn = analogPreset.primaryIn || classified.inputNets[0];
+    const pIn = activeTranInput || activeDrivenNets[0];
     const k = pIn ? pinStimuli[pIn]?.kind ?? 'clock' : 'clock';
     if (k === 'unit_step' || k === 'fall_step' || k === 'clock') return k;
     return 'custom';
-  }, [analogPreset.primaryIn, classified.inputNets, pinStimuli]);
+  }, [activeTranInput, activeDrivenNets, pinStimuli]);
 
   // 2. Run Full-MNA DC Sweep (.DC) Simulation strictly when .DC or Scope Lab is active
-  const dcSweepResult = useMemo(() => {
-    if ((analysisMode !== 'dc' && !isFullModalOpen) || simMosfets.length === 0) {
+  const fastDcSweepResult = useMemo(() => {
+    if (simEngine === 'ngspice') return EMPTY_DC_SWEEP;
+    if ((analysisMode !== 'dc' && !isFullModalOpen) || !hasSimDevices) {
       return EMPTY_DC_SWEEP;
     }
     return runSpiceDcSweep(
@@ -638,6 +896,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       activeMnaOpts
     );
   }, [
+    simEngine,
     analysisMode,
     isFullModalOpen,
     simMosfets,
@@ -653,8 +912,81 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     simRev,
   ]);
 
-  // 2B. Run Pelgrom Monte Carlo Mismatch + Coupled Lateral/Inter-Layer PEX (.MC)
-  const monteCarloResult = useMemo(() => {
+  useEffect(() => {
+    if (simEngine !== 'ngspice') return;
+    if ((analysisMode !== 'dc' && !isFullModalOpen) || !hasSimDevices) return;
+    let cancelled = false;
+    setNgRunning(true);
+    setNgError(null);
+    const fixed: Record<string, number> = {};
+    for (const inNet of activeDrivenNets) {
+      if (inNet === activeSweepInput || pinStimuli[inNet]?.kind === 'idc') continue;
+      fixed[inNet] =
+        hasAnyAnalogStim && inNet in analogFixedBias
+          ? analogFixedBias[inNet]
+          : simInputs[inNet]
+          ? simVdd
+          : 0;
+    }
+    ngspiceClient
+      .runDcSweep({
+        mosfets: simMosfets,
+        nets: simNets,
+        passives: simPassives,
+        tech: simTech,
+        sweepInput: activeSweepInput,
+        primaryOutput: activeDcOutput,
+        fixedInputs: fixed,
+        vddVoltage: simVdd,
+        steps: 80,
+        mnaOpts: activeMnaOpts,
+        corner: ngCorner,
+        tempC: ngTempC,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setNgDcResult(res);
+        setNgRunning(false);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setNgError(err instanceof Error ? err.message : String(err));
+        setNgRunning(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    simEngine,
+    analysisMode,
+    isFullModalOpen,
+    simMosfets,
+    simNets,
+    simPassives,
+    simTech,
+    activeSweepInput,
+    activeDcOutput,
+    activeDrivenNets,
+    pinStimuli,
+    hasAnyAnalogStim,
+    analogFixedBias,
+    simInputs,
+    simVdd,
+    activeMnaOpts,
+    ngCorner,
+    ngTempC,
+    simRev,
+  ]);
+
+  const dcSweepResult: DcSweepResult =
+    simEngine === 'ngspice' && ngDcResult ? ngDcResult : fastDcSweepResult;
+
+  // 2B. Run Pelgrom Monte Carlo Mismatch + Coupled Lateral/Inter-Layer PEX (.MC) — Fast TS or Native ngspice-46 BSIM4!
+  const isMcDiffMode =
+    activeAcRefInput !== 'single' && activeAcRefInput !== activeSweepInput;
+
+  const fastMonteCarloResult = useMemo(() => {
+    if (simEngine === 'ngspice') return null;
     if (analysisMode !== 'mc' || simMosfets.length === 0) return null;
     return runMonteCarloMismatch(
       simMosfets,
@@ -663,25 +995,122 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       activeSweepInput,
       simInputs,
       simVdd,
-      mcRuns
+      mcRuns,
+      activeDcOutput,
+      isMcDiffMode
+        ? { posNet: activeSweepInput, negNet: activeAcRefInput }
+        : 'single',
+      hasAnyAnalogStim ? analogFixedBias : undefined,
+      activeMnaOpts
     );
-  }, [analysisMode, simMosfets, simNets, simTech, activeSweepInput, simInputs, simVdd, mcRuns, simRev]);
+  }, [
+    simEngine,
+    analysisMode,
+    simMosfets,
+    simNets,
+    simTech,
+    activeSweepInput,
+    activeDcOutput,
+    activeAcRefInput,
+    isMcDiffMode,
+    simInputs,
+    simVdd,
+    mcRuns,
+    hasAnyAnalogStim,
+    analogFixedBias,
+    activeMnaOpts,
+    simRev,
+  ]);
+
+  useEffect(() => {
+    if (simEngine !== 'ngspice') return;
+    if (analysisMode !== 'mc' || simMosfets.length === 0) return;
+    let cancelled = false;
+    setNgRunning(true);
+    setNgError(null);
+    const fixed: Record<string, number> = {};
+    for (const inNet of activeDrivenNets) {
+      if (pinStimuli[inNet]?.kind === 'idc') continue;
+      fixed[inNet] =
+        hasAnyAnalogStim && inNet in analogFixedBias
+          ? analogFixedBias[inNet]
+          : simInputs[inNet]
+          ? simVdd
+          : 0;
+    }
+    ngspiceClient
+      .runMonteCarlo({
+        mosfets: simMosfets,
+        nets: simNets,
+        passives: simPassives,
+        tech: simTech,
+        sweepInput: activeSweepInput,
+        primaryOutput: activeDcOutput,
+        fixedInputs: fixed,
+        vddVoltage: simVdd,
+        numRuns: mcRuns,
+        nonInvInput: isMcDiffMode ? activeSweepInput : undefined,
+        invFeedbackInput: isMcDiffMode ? activeAcRefInput : undefined,
+        forceSingleEnded: !isMcDiffMode,
+        mnaOpts: activeMnaOpts,
+        corner: ngCorner,
+        tempC: ngTempC,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setNgMcResult(res);
+        setNgRunning(false);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setNgError(err instanceof Error ? err.message : String(err));
+        setNgRunning(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    simEngine,
+    analysisMode,
+    simMosfets,
+    simNets,
+    simPassives,
+    simTech,
+    activeSweepInput,
+    activeDcOutput,
+    activeAcRefInput,
+    isMcDiffMode,
+    activeDrivenNets,
+    pinStimuli,
+    hasAnyAnalogStim,
+    analogFixedBias,
+    simInputs,
+    simVdd,
+    mcRuns,
+    activeMnaOpts,
+    ngCorner,
+    ngTempC,
+    simRev,
+  ]);
+
+  const monteCarloResult =
+    simEngine === 'ngspice' ? ngMcResult : fastMonteCarloResult;
 
   const coupledPex = useMemo(() => {
     if (analysisMode !== 'mc' || simNets.length === 0) return null;
     return extractCoupledPexReport(simNets, simTech);
   }, [analysisMode, simNets, simTech, simRev]);
 
-  // 3. Run Full-MNA Analog Operating Point (.OP) & Truth Table strictly when needed
+  // 3. Run Full-MNA Analog Operating Point (.OP) & Truth Table strictly when needed (or when Layout OP Back-Annotation is ON!)
   const needsOpResult =
     analysisMode === 'op' ||
+    annotateOpOnLayout ||
     showProbePicker ||
     (analysisMode === 'tran' && analogPreset.kind === 'current_mirror');
 
-  const opResult = useMemo(() => {
-    if (!needsOpResult || simMosfets.length === 0) return EMPTY_DC_OP;
+  const resolvedOpFixedInputs = useMemo(() => {
     const fixed: Record<string, number> = {};
-    for (const inNet of classified.inputNets) {
+    for (const inNet of activeDrivenNets) {
       if (pinStimuli[inNet]?.kind === 'idc') continue;
       if (hasAnyAnalogStim && inNet in analogFixedBias) {
         fixed[inNet] = analogFixedBias[inNet];
@@ -689,31 +1118,87 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         fixed[inNet] = simInputs[inNet] ? simVdd : 0;
       }
     }
+    return fixed;
+  }, [activeDrivenNets, pinStimuli, hasAnyAnalogStim, analogFixedBias, simInputs, simVdd]);
+
+  const fastOpResult = useMemo(() => {
+    if (simEngine === 'ngspice') return EMPTY_DC_OP;
+    if (!needsOpResult || !hasSimDevices) return EMPTY_DC_OP;
     return solveAnalogDcOp(
       simMosfets,
       simNets,
       simTech,
-      fixed,
+      resolvedOpFixedInputs,
       simVdd,
       loadCapFf,
       undefined,
       activeMnaOpts
     );
   }, [
+    simEngine,
     needsOpResult,
     simMosfets,
     simNets,
     simTech,
-    classified.inputNets,
-    pinStimuli,
-    hasAnyAnalogStim,
-    analogFixedBias,
-    simInputs,
+    resolvedOpFixedInputs,
     simVdd,
     loadCapFf,
     activeMnaOpts,
     simRev,
   ]);
+
+  useEffect(() => {
+    if (simEngine !== 'ngspice') return;
+    if (!needsOpResult || !hasSimDevices) return;
+    let cancelled = false;
+    setNgRunning(true);
+    setNgError(null);
+    ngspiceClient
+      .runOp({
+        mosfets: simMosfets,
+        nets: simNets,
+        passives: simPassives,
+        tech: simTech,
+        fixedInputs: resolvedOpFixedInputs,
+        vddVoltage: simVdd,
+        loadCapFf,
+        primaryOutNet: activeTranOutput,
+        mnaOpts: activeMnaOpts,
+        corner: ngCorner,
+        tempC: ngTempC,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setNgOpResult(res);
+        setNgRunning(false);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setNgError(err instanceof Error ? err.message : String(err));
+        setNgRunning(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    simEngine,
+    needsOpResult,
+    simMosfets,
+    simNets,
+    simPassives,
+    simTech,
+    resolvedOpFixedInputs,
+    simVdd,
+    loadCapFf,
+    activeTranOutput,
+    activeMnaOpts,
+    ngCorner,
+    ngTempC,
+    simRev,
+  ]);
+
+  const opResult: DcOpResult =
+    simEngine === 'ngspice' && ngOpResult ? ngOpResult : fastOpResult;
 
   const truthTable = useMemo(() => {
     if (analysisMode !== 'op' || isAnalogCircuit || simMosfets.length === 0) {
@@ -722,10 +1207,13 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     return generateSpiceTruthTable(simMosfets, simNets, simTech, simVdd);
   }, [analysisMode, isAnalogCircuit, simMosfets, simNets, simTech, simVdd, simRev]);
 
-  // 4. Run Full-MNA Small-Signal .AC Bode Analysis (with Miller RZ/CC & Analog Bias!) on demand
-  const acBodeResult = useMemo(() => {
-    if (analysisMode !== 'ac' || simMosfets.length === 0) return null;
-    // In .AC Bode we always analyze the Open-Loop transfer function (unless user explicitly checks closed-loop feedback)
+  // 4. Run Full-MNA Small-Signal .AC Bode Analysis (User-selected Single-Ended OR Differential In+ / In- → Out!)
+  const isAcDiffMode =
+    activeAcRefInput !== 'single' && activeAcRefInput !== activeAcInput;
+
+  const fastAcBodeResult = useMemo(() => {
+    if (simEngine === 'ngspice') return null;
+    if (analysisMode !== 'ac' || !hasSimDevices) return null;
     return runSpiceAcBodeAnalysis(
       simMosfets,
       simNets,
@@ -734,17 +1222,21 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       simInputs,
       simVdd,
       loadCapFf,
-      76,
+      84,
       hasAnyAnalogStim ? analogFixedBias : undefined,
       activeAcOutput,
-      activeMnaOpts
+      activeMnaOpts,
+      isAcDiffMode ? activeAcRefInput : undefined
     );
   }, [
+    simEngine,
     analysisMode,
     simMosfets,
     simNets,
     simTech,
     activeAcInput,
+    activeAcRefInput,
+    isAcDiffMode,
     activeAcOutput,
     simInputs,
     simVdd,
@@ -755,8 +1247,99 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     simRev,
   ]);
 
-  // 5. Run 5-Corner PVT Sign-Off Sweep (TT / FF / SS / SF / FS) on demand
-  const pvtResults = useMemo(() => {
+  useEffect(() => {
+    if (simEngine !== 'ngspice') return;
+    if (analysisMode !== 'ac' || !hasSimDevices) return;
+    let cancelled = false;
+    setNgRunning(true);
+    setNgError(null);
+    const acFixed: Record<string, number> = {};
+    for (const inNet of activeDrivenNets) {
+      if (pinStimuli[inNet]?.kind === 'idc') continue;
+      if (hasAnyAnalogStim && inNet in analogFixedBias) {
+        acFixed[inNet] = analogFixedBias[inNet];
+      } else if (inNet !== activeAcInput && (!isAcDiffMode || inNet !== activeAcRefInput)) {
+        acFixed[inNet] = simInputs[inNet] ? simVdd : 0;
+      }
+    }
+    if (hasAnyAnalogStim) {
+      for (const [k, v] of Object.entries(analogFixedBias)) {
+        acFixed[k] = v;
+      }
+    }
+    ngspiceClient
+      .runAcBode({
+        mosfets: simMosfets,
+        nets: simNets,
+        passives: simPassives,
+        tech: simTech,
+        acInput: activeAcInput,
+        acOutput: activeAcOutput,
+        invInputNet: isAcDiffMode ? activeAcRefInput : undefined,
+        isDifferential: isAcDiffMode,
+        fixedInputs: acFixed,
+        vddVoltage: simVdd,
+        loadCapFf,
+        mnaOpts: activeMnaOpts,
+        corner: ngCorner,
+        tempC: ngTempC,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setNgAcResult(res);
+        setNgOpResult(res.opResult);
+        setNgRunning(false);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setNgError(err instanceof Error ? err.message : String(err));
+        setNgRunning(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    simEngine,
+    analysisMode,
+    simMosfets,
+    simNets,
+    simPassives,
+    simTech,
+    activeDrivenNets,
+    pinStimuli,
+    simInputs,
+    activeAcInput,
+    activeAcRefInput,
+    isAcDiffMode,
+    activeAcOutput,
+    hasAnyAnalogStim,
+    analogFixedBias,
+    simVdd,
+    loadCapFf,
+    activeMnaOpts,
+    ngCorner,
+    ngTempC,
+    simRev,
+  ]);
+
+  const acBodeResult =
+    simEngine === 'ngspice' && ngAcResult ? ngAcResult : fastAcBodeResult;
+
+  // Broadcast latest OP result to parent so Layout Canvas can render Live DC OP Back-Annotation badges!
+  useEffect(() => {
+    if (!onLatestOpResult) return;
+    const latest =
+      simEngine === 'ngspice'
+        ? ngOpResult ?? ngAcResult?.opResult ?? null
+        : Object.keys(fastOpResult.mosfetOps).length > 0
+        ? fastOpResult
+        : null;
+    onLatestOpResult(latest);
+  }, [onLatestOpResult, simEngine, ngOpResult, ngAcResult, fastOpResult]);
+
+  // 5. Run 5-Corner PVT Sign-Off Sweep (TT / FF / SS / SF / FS) — Fast TS or Native ngspice-46 BSIM4!
+  const fastPvtResults = useMemo(() => {
+    if (simEngine === 'ngspice') return null;
     if (analysisMode !== 'pvt' || simMosfets.length === 0) return null;
     return runPvtCornerAnalysis(
       simMosfets,
@@ -767,25 +1350,102 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       simVdd,
       loadCapFf,
       pvtTempC,
-      pvtVoltMarginPct
+      pvtVoltMarginPct,
+      activeDcOutput,
+      hasAnyAnalogStim ? analogFixedBias : undefined,
+      activeMnaOpts
     );
   }, [
+    simEngine,
     analysisMode,
     simMosfets,
     simNets,
     simTech,
     activeSweepInput,
+    activeDcOutput,
     simInputs,
     simVdd,
     loadCapFf,
     pvtTempC,
     pvtVoltMarginPct,
+    hasAnyAnalogStim,
+    analogFixedBias,
+    activeMnaOpts,
     simRev,
   ]);
 
-  // 6. Run True 2-Port Complex MNA S-Parameter & Z-Parameter Extraction on demand
-  const rfNetworkResult = useMemo(() => {
-    if ((analysisMode !== 'sparam' && analysisMode !== 'zparam') || simMosfets.length === 0) {
+  useEffect(() => {
+    if (simEngine !== 'ngspice') return;
+    if (analysisMode !== 'pvt' || simMosfets.length === 0) return;
+    let cancelled = false;
+    setNgRunning(true);
+    setNgError(null);
+    const fixed: Record<string, number> = {};
+    for (const inNet of activeDrivenNets) {
+      if (inNet === activeSweepInput || pinStimuli[inNet]?.kind === 'idc') continue;
+      fixed[inNet] =
+        hasAnyAnalogStim && inNet in analogFixedBias
+          ? analogFixedBias[inNet]
+          : simInputs[inNet]
+          ? simVdd
+          : 0;
+    }
+    ngspiceClient
+      .runPvtCorners({
+        mosfets: simMosfets,
+        nets: simNets,
+        passives: simPassives,
+        tech: simTech,
+        sweepInput: activeSweepInput,
+        primaryOutput: activeDcOutput,
+        fixedInputs: fixed,
+        nominalVdd: simVdd,
+        loadCapFf,
+        tempC: pvtTempC,
+        voltageMarginPct: pvtVoltMarginPct,
+        mnaOpts: activeMnaOpts,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setNgPvtResult(res);
+        setNgRunning(false);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setNgError(err instanceof Error ? err.message : String(err));
+        setNgRunning(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    simEngine,
+    analysisMode,
+    simMosfets,
+    simNets,
+    simPassives,
+    simTech,
+    activeSweepInput,
+    activeDcOutput,
+    activeDrivenNets,
+    pinStimuli,
+    hasAnyAnalogStim,
+    analogFixedBias,
+    simInputs,
+    simVdd,
+    loadCapFf,
+    pvtTempC,
+    pvtVoltMarginPct,
+    activeMnaOpts,
+    simRev,
+  ]);
+
+  const pvtResults = simEngine === 'ngspice' ? ngPvtResult?.corners ?? null : fastPvtResults;
+
+  // 6. Run True 2-Port Complex MNA S-Parameter & Z-Parameter Extraction — Fast TS or Native ngspice-46 BSIM4!
+  const fastRfNetworkResult = useMemo(() => {
+    if (simEngine === 'ngspice') return null;
+    if ((analysisMode !== 'sparam' && analysisMode !== 'zparam') || !hasSimDevices) {
       return null;
     }
     return runSpiceRfNetworkAnalysis(
@@ -804,7 +1464,9 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       activeMnaOpts
     );
   }, [
+    simEngine,
     analysisMode,
+    hasSimDevices,
     simMosfets,
     simNets,
     simTech,
@@ -821,9 +1483,86 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     simRev,
   ]);
 
-  // 7. Run True Adjoint-MNA SPICE .NOISE Analysis (Thermal + 1/f + Poly Gate + Wire + IEEE NF) on demand
-  const noiseResult = useMemo(() => {
-    if (analysisMode !== 'noise' || simMosfets.length === 0) return null;
+  useEffect(() => {
+    if (simEngine !== 'ngspice') return;
+    if ((analysisMode !== 'sparam' && analysisMode !== 'zparam') || !hasSimDevices) return;
+    let cancelled = false;
+    setNgRunning(true);
+    setNgError(null);
+    const rfFixed: Record<string, number> = {};
+    for (const inNet of activeDrivenNets) {
+      if (pinStimuli[inNet]?.kind === 'idc') continue;
+      if (hasAnyAnalogStim && inNet in analogFixedBias) {
+        rfFixed[inNet] = analogFixedBias[inNet];
+      } else if (inNet !== activeAcInput) {
+        rfFixed[inNet] = simInputs[inNet] ? simVdd : 0;
+      }
+    }
+    if (hasAnyAnalogStim) {
+      for (const [k, v] of Object.entries(analogFixedBias)) rfFixed[k] = v;
+    }
+    ngspiceClient
+      .runRfNetwork({
+        mosfets: simMosfets,
+        nets: simNets,
+        passives: simPassives,
+        tech: simTech,
+        port1: activeAcInput,
+        port2: activeAcOutput,
+        fixedInputs: rfFixed,
+        vddVoltage: simVdd,
+        z0Ohm: rfZ0Ohm,
+        loadCapFf,
+        includeLoadCap: rfIncludeLoadCap,
+        mnaOpts: activeMnaOpts,
+        corner: ngCorner,
+        tempC: ngTempC,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setNgRfResult(res);
+        setNgRunning(false);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setNgError(err instanceof Error ? err.message : String(err));
+        setNgRunning(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    simEngine,
+    analysisMode,
+    hasSimDevices,
+    simMosfets,
+    simNets,
+    simPassives,
+    simTech,
+    activeAcInput,
+    activeAcOutput,
+    activeDrivenNets,
+    pinStimuli,
+    simInputs,
+    hasAnyAnalogStim,
+    analogFixedBias,
+    simVdd,
+    rfZ0Ohm,
+    loadCapFf,
+    rfIncludeLoadCap,
+    activeMnaOpts,
+    ngCorner,
+    ngTempC,
+    simRev,
+  ]);
+
+  const rfNetworkResult =
+    simEngine === 'ngspice' ? ngRfResult : fastRfNetworkResult;
+
+  // 7. Run True Adjoint-MNA SPICE .NOISE Analysis (Fast TS) or Native ngspice-46 BSIM4 .NOISE
+  const fastNoiseResult = useMemo(() => {
+    if (simEngine === 'ngspice') return null;
+    if (analysisMode !== 'noise' || !hasSimDevices) return null;
     return runSpiceNoiseAnalysis(
       simMosfets,
       simNets,
@@ -840,6 +1579,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       activeMnaOpts
     );
   }, [
+    simEngine,
     analysisMode,
     simMosfets,
     simNets,
@@ -855,6 +1595,175 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     analogFixedBias,
     activeMnaOpts,
     simRev,
+  ]);
+
+  useEffect(() => {
+    if (simEngine !== 'ngspice') return;
+    if (analysisMode !== 'noise' || !hasSimDevices) return;
+    let cancelled = false;
+    setNgRunning(true);
+    setNgError(null);
+    const noiseFixed: Record<string, number> = {};
+    for (const inNet of activeDrivenNets) {
+      if (pinStimuli[inNet]?.kind === 'idc') continue;
+      if (hasAnyAnalogStim && inNet in analogFixedBias) {
+        noiseFixed[inNet] = analogFixedBias[inNet];
+      } else if (inNet !== activeAcInput) {
+        noiseFixed[inNet] = simInputs[inNet] ? simVdd : 0;
+      }
+    }
+    if (hasAnyAnalogStim) {
+      for (const [k, v] of Object.entries(analogFixedBias)) noiseFixed[k] = v;
+    }
+    ngspiceClient
+      .runNoise({
+        mosfets: simMosfets,
+        nets: simNets,
+        passives: simPassives,
+        tech: simTech,
+        port1: activeAcInput,
+        port2: activeAcOutput,
+        fixedInputs: noiseFixed,
+        vddVoltage: simVdd,
+        sourceResOhm: noiseSourceResOhm,
+        tempC: noiseTempC,
+        loadCapFf,
+        mnaOpts: activeMnaOpts,
+        corner: ngCorner,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setNgNoiseResult(res);
+        setNgRunning(false);
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        setNgError(err instanceof Error ? err.message : String(err));
+        setNgRunning(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    simEngine,
+    analysisMode,
+    simMosfets,
+    simNets,
+    simPassives,
+    simTech,
+    activeAcInput,
+    activeAcOutput,
+    activeDrivenNets,
+    pinStimuli,
+    simInputs,
+    hasAnyAnalogStim,
+    analogFixedBias,
+    simVdd,
+    noiseSourceResOhm,
+    noiseTempC,
+    loadCapFf,
+    activeMnaOpts,
+    ngCorner,
+    simRev,
+  ]);
+
+  const noiseResult =
+    simEngine === 'ngspice' && ngNoiseResult ? ngNoiseResult : fastNoiseResult;
+
+  const activeNgArtifact = useMemo(() => {
+    if (simEngine !== 'ngspice') return null;
+    if (analysisMode === 'tran' && ngTranResult)
+      return {
+        netlist: ngTranResult.netlist,
+        log: ngTranResult.log,
+        ms: ngTranResult.solveMs,
+        deckLabel: ngTranResult.deckLabel,
+        warningEn: ngTranResult.warningEn,
+        warningTr: ngTranResult.warningTr,
+        engineLabel: ngTranResult.engineLabel,
+      };
+    if (analysisMode === 'dc' && ngDcResult)
+      return {
+        netlist: ngDcResult.netlist,
+        log: ngDcResult.log,
+        ms: ngDcResult.solveMs,
+        deckLabel: ngDcResult.deckLabel,
+        warningEn: ngDcResult.warningEn,
+        warningTr: ngDcResult.warningTr,
+        engineLabel: ngDcResult.engineLabel,
+      };
+    if (analysisMode === 'ac' && ngAcResult)
+      return {
+        netlist: ngAcResult.netlist,
+        log: ngAcResult.log,
+        ms: ngAcResult.solveMs,
+        deckLabel: ngAcResult.deckLabel,
+        warningEn: ngAcResult.warningEn,
+        warningTr: ngAcResult.warningTr,
+        engineLabel: ngAcResult.engineLabel,
+      };
+    if (analysisMode === 'noise' && ngNoiseResult)
+      return {
+        netlist: ngNoiseResult.netlist,
+        log: ngNoiseResult.log,
+        ms: ngNoiseResult.solveMs,
+        deckLabel: ngNoiseResult.deckLabel,
+        warningEn: ngNoiseResult.warningEn,
+        warningTr: ngNoiseResult.warningTr,
+        engineLabel: ngNoiseResult.engineLabel,
+      };
+    if (analysisMode === 'op' && ngOpResult?.netlist)
+      return {
+        netlist: ngOpResult.netlist,
+        log: ngOpResult.log || '',
+        ms: ngOpResult.solveMs || 0,
+        deckLabel: ngOpResult.deckLabel,
+        warningEn: ngOpResult.warningEn,
+        warningTr: ngOpResult.warningTr,
+        engineLabel: ngOpResult.engineLabel,
+      };
+    if (analysisMode === 'pvt' && ngPvtResult)
+      return {
+        netlist: ngPvtResult.netlist,
+        log: ngPvtResult.log,
+        ms: ngPvtResult.solveMs,
+        deckLabel: ngPvtResult.deckLabel,
+        warningEn: ngPvtResult.warningEn,
+        warningTr: ngPvtResult.warningTr,
+        engineLabel: ngPvtResult.engineLabel,
+      };
+    if (analysisMode === 'mc' && ngMcResult)
+      return {
+        netlist: ngMcResult.netlist,
+        log: ngMcResult.log,
+        ms: ngMcResult.solveMs,
+        deckLabel: ngMcResult.deckLabel,
+        warningEn: ngMcResult.warningEn,
+        warningTr: ngMcResult.warningTr,
+        engineLabel: ngMcResult.engineLabel,
+      };
+    if ((analysisMode === 'sparam' || analysisMode === 'zparam') && ngRfResult)
+      return {
+        netlist: ngRfResult.netlist,
+        log: ngRfResult.log,
+        ms: ngRfResult.solveMs,
+        deckLabel: ngRfResult.deckLabel,
+        warningEn: ngRfResult.warningEn,
+        warningTr: ngRfResult.warningTr,
+        engineLabel: ngRfResult.engineLabel,
+      };
+    return null;
+  }, [
+    simEngine,
+    analysisMode,
+    ngTranResult,
+    ngDcResult,
+    ngAcResult,
+    ngNoiseResult,
+    ngOpResult,
+    ngPvtResult,
+    ngMcResult,
+    ngRfResult,
   ]);
 
   // Complete catalog of EVERY node/pin in the circuit (Inputs, Outputs, Internal, Rails) for Probe Picker!
@@ -1076,10 +1985,24 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     }
   };
 
+  useEffect(() => {
+    setScopeZoom(1);
+    setScopePanFrac(0);
+  }, [presetSignature]);
+
+  useEffect(() => {
+    if (!isFullModalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsFullModalOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isFullModalOpen]);
+
   // Interactive SVG Oscilloscope Renderer for Transient (.TRAN)
   const renderTransientChart = (isLarge = false) => {
-    const pts = tranResult.points;
-    if (isSimulatingTran && pts.length === 0) {
+    const allPts = tranResult.points;
+    if (isSimulatingTran && allPts.length === 0) {
       return (
         <div className="p-6 text-center text-xs text-sky-300 bg-slate-950 rounded-xl border border-slate-800 flex items-center justify-center gap-2">
           <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
@@ -1091,7 +2014,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         </div>
       );
     }
-    if (pts.length === 0 || visibleSignals.length === 0) {
+    if (allPts.length === 0 || visibleSignals.length === 0) {
       return (
         <div className="p-6 text-center text-xs text-slate-400 bg-slate-950 rounded-xl border border-slate-800">
           {lang === 'en'
@@ -1101,31 +2024,52 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       );
     }
 
-    const width = isLarge ? 860 : 395;
-    const padL = 44;
-    const padR = 14;
-    const padT = 16;
-    const padB = 26;
+    const totalMaxTime = Math.max(0.1, allPts[allPts.length - 1].timeNs);
+    const activeZoom = isLarge ? Math.max(1, scopeZoom) : 1;
+    const winSpan = totalMaxTime / activeZoom;
+    const winStart = activeZoom > 1 ? scopePanFrac * (totalMaxTime - winSpan) : 0;
+    const winEnd = winStart + winSpan;
+
+    // Slice visible window (keeping 1 boundary point on either side so edge strokes reach borders cleanly)
+    let startIdx = 0;
+    let endIdx = allPts.length - 1;
+    if (activeZoom > 1) {
+      while (startIdx < allPts.length - 2 && allPts[startIdx + 1].timeNs < winStart) startIdx++;
+      while (endIdx > startIdx + 1 && allPts[endIdx - 1].timeNs > winEnd) endIdx--;
+    }
+    const pts = allPts.slice(startIdx, endIdx + 1);
+
+    const width = isLarge ? 1160 : 395;
+    const padL = isLarge ? 66 : 44;
+    const padR = isLarge ? 18 : 14;
+    const padT = isLarge ? 22 : 16;
+    const padB = isLarge ? 30 : 26;
     const plotW = width - padL - padR;
 
-    const maxTime = Math.max(0.1, pts[pts.length - 1].timeNs);
     const maxIdd = Math.max(
       10,
       ...pts.map((p) => p.iddUa)
     );
 
-    const xOf = (tNs: number) => padL + (tNs / maxTime) * plotW;
+    const xOf = (tNs: number) =>
+      padL + (Math.max(0, Math.min(1, (tNs - winStart) / Math.max(1e-6, winSpan)))) * plotW;
+
+    const gridFracs = isLarge
+      ? [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1]
+      : [0, 0.25, 0.5, 0.75, 1];
+    const axisFont = isLarge ? 11 : 9.5;
+    const subFont = isLarge ? 9.5 : 7.8;
 
     const activeHoverIdx =
       hoverIndexTran !== null && hoverIndexTran < pts.length
         ? hoverIndexTran
         : pts.length - 1;
-    const hoverPt = pts[activeHoverIdx];
+    const hoverPt = pts[activeHoverIdx] ?? pts[pts.length - 1];
 
     if (plotDisplayMode === 'stacked') {
-      const rowH = isLarge ? 68 : 48;
-      const iddRowH = isLarge ? 56 : 42;
-      const gap = 8;
+      const rowH = isLarge ? 104 : 48;
+      const iddRowH = isLarge ? 82 : 42;
+      const gap = isLarge ? 10 : 8;
       const height =
         padT +
         visibleSignals.length * (rowH + gap) +
@@ -1167,9 +2111,9 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             onMouseLeave={() => setHoverIndexTran(null)}
           >
             {/* Vertical Time Grid Lines */}
-            {[0, 0.25, 0.5, 0.75, 1].map((f, gi) => {
+            {gridFracs.map((f, gi) => {
               const gx = padL + f * plotW;
-              const gt = (f * maxTime).toFixed(2);
+              const gt = (winStart + f * winSpan).toFixed(winSpan < 1 ? 3 : 2);
               return (
                 <g key={gi}>
                   <line
@@ -1177,19 +2121,21 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     y1={padT}
                     x2={gx}
                     y2={height - padB}
-                    stroke="#1e293b"
+                    stroke={isLarge && gi % 2 === 0 ? '#1e293b' : '#141e30'}
                     strokeDasharray="3 3"
                   />
-                  <text
-                    x={gx}
-                    y={height - 8}
-                    textAnchor="middle"
-                    fill="#64748b"
-                    fontSize={9.5}
-                    fontFamily="monospace"
-                  >
-                    {gt}ns
-                  </text>
+                  {(!isLarge || gi % 2 === 0) && (
+                    <text
+                      x={gx}
+                      y={height - 8}
+                      textAnchor="middle"
+                      fill="#94a3b8"
+                      fontSize={axisFont}
+                      fontFamily="monospace"
+                    >
+                      {gt}ns
+                    </text>
+                  )}
                 </g>
               );
             })}
@@ -1287,22 +2233,22 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   />
                   {/* Y axis labels */}
                   <text
-                    x={padL - 4}
-                    y={topY + 11}
+                    x={padL - 6}
+                    y={topY + (isLarge ? 16 : 11)}
                     textAnchor="end"
                     fill={sig.color}
-                    fontSize={9.5}
+                    fontSize={axisFont}
                     fontWeight="bold"
                     fontFamily="monospace"
                   >
-                    {sig.name.length > 6 ? sig.name.slice(0, 6) : sig.name}
+                    {sig.name.length > (isLarge ? 9 : 6) ? sig.name.slice(0, isLarge ? 9 : 6) : sig.name}
                   </text>
                   <text
-                    x={padL - 4}
-                    y={botY - 3}
+                    x={padL - 6}
+                    y={botY - (isLarge ? 6 : 3)}
                     textAnchor="end"
                     fill="#64748b"
-                    fontSize={7.8}
+                    fontSize={subFont}
                     fontFamily="monospace"
                   >
                     {autoScaleY
@@ -1317,16 +2263,16 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     d={pathD}
                     fill="none"
                     stroke={sig.color}
-                    strokeWidth={2}
+                    strokeWidth={isLarge ? 2.4 : 2}
                   />
 
                   {/* Live value pill at right of lane */}
                   <text
-                    x={padL + plotW - 6}
-                    y={topY + 12}
+                    x={padL + plotW - 8}
+                    y={topY + (isLarge ? 16 : 12)}
                     textAnchor="end"
                     fill={sig.color}
-                    fontSize={9.5}
+                    fontSize={axisFont}
                     fontWeight="bold"
                     fontFamily="monospace"
                   >
@@ -1338,10 +2284,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     <circle
                       cx={xOf(hoverPt.timeNs)}
                       cy={yOfV(hoverV)}
-                      r={3.5}
+                      r={isLarge ? 4.5 : 3.5}
                       fill={sig.color}
                       stroke="#0f172a"
-                      strokeWidth={1.2}
+                      strokeWidth={1.4}
                     />
                   )}
                 </g>
@@ -1378,22 +2324,22 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     rx={3}
                   />
                   <text
-                    x={padL - 4}
-                    y={topY + 12}
+                    x={padL - 6}
+                    y={topY + (isLarge ? 16 : 12)}
                     textAnchor="end"
                     fill="#f43f5e"
-                    fontSize={9.5}
+                    fontSize={axisFont}
                     fontWeight="bold"
                     fontFamily="monospace"
                   >
                     I(VDD)
                   </text>
                   <text
-                    x={padL - 4}
-                    y={botY - 3}
+                    x={padL - 6}
+                    y={botY - (isLarge ? 6 : 3)}
                     textAnchor="end"
                     fill="#64748b"
-                    fontSize={8}
+                    fontSize={subFont}
                     fontFamily="monospace"
                   >
                     µA
@@ -1402,14 +2348,14 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     d={pathI}
                     fill="none"
                     stroke="#f43f5e"
-                    strokeWidth={1.6}
+                    strokeWidth={isLarge ? 2 : 1.6}
                   />
                   <text
-                    x={padL + plotW - 6}
-                    y={topY + 12}
+                    x={padL + plotW - 8}
+                    y={topY + (isLarge ? 16 : 12)}
                     textAnchor="end"
                     fill="#fb7185"
-                    fontSize={9.5}
+                    fontSize={axisFont}
                     fontWeight="bold"
                     fontFamily="monospace"
                   >
@@ -1433,11 +2379,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             )}
 
             {/* Pro Dual Measurement Cursors C1 (Cyan) & C2 (Amber) */}
-            {showTranCursors && pts.length > 1 && (() => {
-              const i1 = Math.min(pts.length - 1, Math.max(0, Math.round(cursor1Frac * (pts.length - 1))));
-              const i2 = Math.min(pts.length - 1, Math.max(0, Math.round(cursor2Frac * (pts.length - 1))));
-              const x1 = xOf(pts[i1].timeNs);
-              const x2 = xOf(pts[i2].timeNs);
+            {showTranCursors && allPts.length > 1 && (() => {
+              const i1 = Math.min(allPts.length - 1, Math.max(0, Math.round(cursor1Frac * (allPts.length - 1))));
+              const i2 = Math.min(allPts.length - 1, Math.max(0, Math.round(cursor2Frac * (allPts.length - 1))));
+              const x1 = xOf(allPts[i1].timeNs);
+              const x2 = xOf(allPts[i2].timeNs);
               return (
                 <g>
                   <rect
@@ -1448,14 +2394,14 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     fill="#38bdf8"
                     fillOpacity={0.07}
                   />
-                  <line x1={x1} y1={padT} x2={x1} y2={height - padB} stroke="#22d3ee" strokeWidth={1.6} />
-                  <rect x={x1 - 10} y={padT - 12} width={20} height={11} rx={2} fill="#0891b2" />
-                  <text x={x1} y={padT - 4} textAnchor="middle" fill="#fff" fontSize={8} fontWeight="bold" fontFamily="monospace">
+                  <line x1={x1} y1={padT} x2={x1} y2={height - padB} stroke="#22d3ee" strokeWidth={1.7} />
+                  <rect x={x1 - 11} y={padT - 14} width={22} height={13} rx={3} fill="#0891b2" />
+                  <text x={x1} y={padT - 4} textAnchor="middle" fill="#fff" fontSize={9} fontWeight="bold" fontFamily="monospace">
                     C1
                   </text>
-                  <line x1={x2} y1={padT} x2={x2} y2={height - padB} stroke="#fbbf24" strokeWidth={1.6} />
-                  <rect x={x2 - 10} y={padT - 12} width={20} height={11} rx={2} fill="#d97706" />
-                  <text x={x2} y={padT - 4} textAnchor="middle" fill="#fff" fontSize={8} fontWeight="bold" fontFamily="monospace">
+                  <line x1={x2} y1={padT} x2={x2} y2={height - padB} stroke="#fbbf24" strokeWidth={1.7} />
+                  <rect x={x2 - 11} y={padT - 14} width={22} height={13} rx={3} fill="#d97706" />
+                  <text x={x2} y={padT - 4} textAnchor="middle" fill="#fff" fontSize={9} fontWeight="bold" fontFamily="monospace">
                     C2
                   </text>
                 </g>
@@ -1467,16 +2413,32 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     }
 
     // OVERLAY MODE: All voltages superimposed on [-14% .. +114% VDD] axis to preserve Miller overshoot/undershoot!
-    const mainH = isLarge ? 250 : 170;
-    const iddH = isLarge ? 70 : 50;
-    const gap = 12;
+    const mainH = isLarge ? 360 : 170;
+    const iddH = isLarge ? 96 : 50;
+    const gap = isLarge ? 14 : 12;
     const height = padT + mainH + gap + iddH + padB;
-    const ovMin = -0.14 * Math.max(0.1, simVdd);
-    const ovMax = 1.14 * Math.max(0.1, simVdd);
+    let ovMin = -0.14 * Math.max(0.1, simVdd);
+    let ovMax = 1.14 * Math.max(0.1, simVdd);
+    if (autoScaleY && visibleSignals.length > 0) {
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (const pt of pts) {
+        for (const sig of visibleSignals) {
+          const v = pt.nodeVoltages[sig.name] ?? 0;
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+        }
+      }
+      if (Number.isFinite(lo) && Number.isFinite(hi)) {
+        const pad = Math.max(0.005, (hi - lo) * 0.15);
+        ovMin = lo - pad;
+        ovMax = hi + pad;
+      }
+    }
     const yOfV = (v: number) =>
       padT +
       mainH -
-      ((Math.max(ovMin, Math.min(ovMax, v)) - ovMin) / Math.max(0.1, ovMax - ovMin)) *
+      ((Math.max(ovMin, Math.min(ovMax, v)) - ovMin) / Math.max(0.01, ovMax - ovMin)) *
         mainH;
 
     return (
@@ -1550,7 +2512,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         })}
 
         {/* Vertical Time Grid */}
-        {[0, 0.25, 0.5, 0.75, 1].map((f, gi) => {
+        {gridFracs.map((f, gi) => {
           const gx = padL + f * plotW;
           return (
             <g key={gi}>
@@ -1559,19 +2521,21 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                 y1={padT}
                 x2={gx}
                 y2={height - padB}
-                stroke="#1e293b"
+                stroke={isLarge && gi % 2 === 0 ? '#1e293b' : '#141e30'}
                 strokeDasharray="3 3"
               />
-              <text
-                x={gx}
-                y={height - 8}
-                textAnchor="middle"
-                fill="#64748b"
-                fontSize={9.5}
-                fontFamily="monospace"
-              >
-                {(f * maxTime).toFixed(2)}ns
-              </text>
+              {(!isLarge || gi % 2 === 0) && (
+                <text
+                  x={gx}
+                  y={height - 8}
+                  textAnchor="middle"
+                  fill="#94a3b8"
+                  fontSize={axisFont}
+                  fontFamily="monospace"
+                >
+                  {(winStart + f * winSpan).toFixed(winSpan < 1 ? 3 : 2)}ns
+                </text>
+              )}
             </g>
           );
         })}
@@ -1654,6 +2618,36 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             strokeDasharray="2 2"
           />
         )}
+
+        {/* Pro Dual Measurement Cursors C1 (Cyan) & C2 (Amber) in Overlay Mode too! */}
+        {showTranCursors && allPts.length > 1 && (() => {
+          const i1 = Math.min(allPts.length - 1, Math.max(0, Math.round(cursor1Frac * (allPts.length - 1))));
+          const i2 = Math.min(allPts.length - 1, Math.max(0, Math.round(cursor2Frac * (allPts.length - 1))));
+          const x1 = xOf(allPts[i1].timeNs);
+          const x2 = xOf(allPts[i2].timeNs);
+          return (
+            <g>
+              <rect
+                x={Math.min(x1, x2)}
+                y={padT}
+                width={Math.abs(x2 - x1)}
+                height={height - padT - padB}
+                fill="#38bdf8"
+                fillOpacity={0.07}
+              />
+              <line x1={x1} y1={padT} x2={x1} y2={height - padB} stroke="#22d3ee" strokeWidth={1.7} />
+              <rect x={x1 - 11} y={padT - 14} width={22} height={13} rx={3} fill="#0891b2" />
+              <text x={x1} y={padT - 4} textAnchor="middle" fill="#fff" fontSize={9} fontWeight="bold" fontFamily="monospace">
+                C1
+              </text>
+              <line x1={x2} y1={padT} x2={x2} y2={height - padB} stroke="#fbbf24" strokeWidth={1.7} />
+              <rect x={x2 - 11} y={padT - 14} width={22} height={13} rx={3} fill="#d97706" />
+              <text x={x2} y={padT - 4} textAnchor="middle" fill="#fff" fontSize={9} fontWeight="bold" fontFamily="monospace">
+                C2
+              </text>
+            </g>
+          );
+        })()}
       </svg>
     );
   };
@@ -1663,14 +2657,14 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     const pts = dcSweepResult.points;
     if (pts.length === 0) return null;
 
-    const width = isLarge ? 860 : 395;
-    const vtcH = isLarge ? 250 : 175;
-    const iddH = isLarge ? 75 : 52;
-    const padL = 44;
-    const padR = 14;
-    const padT = 16;
-    const padB = 28;
-    const gap = 12;
+    const width = isLarge ? 1160 : 395;
+    const vtcH = isLarge ? 350 : 175;
+    const iddH = isLarge ? 105 : 52;
+    const padL = isLarge ? 58 : 44;
+    const padR = isLarge ? 18 : 14;
+    const padT = isLarge ? 20 : 16;
+    const padB = isLarge ? 30 : 28;
+    const gap = isLarge ? 16 : 12;
     const plotW = width - padL - padR;
     const height = padT + vtcH + gap + iddH + padB;
 
@@ -1931,32 +2925,617 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     );
   };
 
-  return (
-    <div className="flex-1 flex flex-col min-h-0 overflow-hidden text-xs">
-      {/* Top SPICE Simulator Mode Switcher Bar */}
-      <div className="p-2.5 bg-slate-950/80 border-b border-slate-800 space-y-2 shrink-0">
-        <div className="flex items-center justify-between gap-1.5">
-          <div className="flex items-center gap-1.5 min-w-0">
-            <div className="w-6 h-6 rounded-md bg-gradient-to-br from-emerald-500 to-sky-600 flex items-center justify-center shadow shrink-0">
-              <Activity className="w-3.5 h-3.5 text-white" />
-            </div>
-            <div className="min-w-0">
-              <div className="font-bold text-white text-xs flex items-center gap-1.5">
-                <span className="truncate">
-                  {lang === 'en' ? 'SPICE Simulator' : 'SPICE Simülatörü'}
+  // Custom user-driven net add/remove helpers (lets engineers drive ANY arbitrary non-rail net in .TRAN & .OP!)
+  const addCustomDrivenNet = (netName: string) => {
+    if (!netName) return;
+    setCustomDrivenNets((prev) => (prev.includes(netName) ? prev : [...prev, netName]));
+    setPinStimuli((prev) =>
+      prev[netName]
+        ? prev
+        : {
+            ...prev,
+            [netName]: hasAnyAnalogStim
+              ? { kind: 'dc', dcV: Number((simVdd * 0.5).toFixed(2)) }
+              : { kind: 'clock' },
+          }
+    );
+  };
+
+  const removeCustomDrivenNet = (netName: string) => {
+    setCustomDrivenNets((prev) => prev.filter((n) => n !== netName));
+    setPinStimuli((prev) => {
+      if (!(netName in prev)) return prev;
+      const next = { ...prev };
+      delete next[netName];
+      return next;
+    });
+  };
+
+  const formatAcFreqHz = (freqHz: number): string => {
+    if (!Number.isFinite(freqHz) || freqHz <= 0) return '—';
+    if (freqHz >= 1e9) return `${(freqHz / 1e9).toFixed(freqHz >= 1e10 ? 1 : 2)} GHz`;
+    if (freqHz >= 1e6) return `${(freqHz / 1e6).toFixed(freqHz >= 1e7 ? 1 : 2)} MHz`;
+    if (freqHz >= 1e3) return `${(freqHz / 1e3).toFixed(freqHz >= 1e4 ? 1 : 2)} kHz`;
+    return `${freqHz.toFixed(1)} Hz`;
+  };
+
+  // Interactive SVG Chart for .AC Bode Plot (with Hover Crosshair + Dual Measurement Cursors C1/C2 + Roll-off Slope dB/dec!)
+  const renderAcBodeChart = (isLarge = false) => {
+    if (!acBodeResult || acBodeResult.points.length === 0) return null;
+    const pts = acBodeResult.points;
+    const m = acBodeResult.metrics;
+
+    const svgW = isLarge ? 1140 : 395;
+    const svgH = isLarge ? 445 : 235;
+    const padL = isLarge ? 62 : 42;
+    const padR = isLarge ? 24 : 14;
+    const padT = isLarge ? 24 : 18;
+    const magH = isLarge ? 202 : 96;
+    const gapH = isLarge ? 30 : 20;
+    const phTop = padT + magH + gapH;
+    const phH = isLarge ? 148 : 74;
+    const plotW = svgW - padL - padR;
+
+    const logMin = Math.log10(Math.max(1e-6, pts[0]?.freqHz || 10));
+    const logMax = Math.log10(Math.max(100, pts[pts.length - 1]?.freqHz || 1e10));
+    const logSpan = Math.max(1, logMax - logMin);
+    const xOfHz = (fHz: number) =>
+      padL + ((Math.log10(Math.max(1e-6, fHz)) - logMin) / logSpan) * plotW;
+
+    const allMags = pts.flatMap((p) =>
+      showPreLayoutBode ? [p.postMagDb, p.preMagDb] : [p.postMagDb]
+    );
+    const maxDb = Math.ceil(Math.max(20, ...allMags) / 10) * 10;
+    const minDb = Math.floor(Math.min(-40, ...allMags) / 10) * 10;
+    const yMag = (db: number) =>
+      padT +
+      ((maxDb - Math.max(minDb, Math.min(maxDb, db))) /
+        Math.max(10, maxDb - minDb)) *
+        magH;
+
+    const allPh = pts.flatMap((p) =>
+      showPreLayoutBode ? [p.postPhaseDeg, p.prePhaseDeg] : [p.postPhaseDeg]
+    );
+    const phMin = Math.min(-180, Math.floor(Math.min(...allPh) / 90) * 90);
+    const phMax = Math.max(180, Math.ceil(Math.max(...allPh) / 90) * 90);
+    const yPh = (deg: number) =>
+      phTop +
+      ((phMax - Math.max(phMin, Math.min(phMax, deg))) /
+        Math.max(90, phMax - phMin)) *
+        phH;
+
+    const postMagPath = pts
+      .map((p, i) => `${i === 0 ? 'M' : 'L'}${xOfHz(p.freqHz).toFixed(1)},${yMag(p.postMagDb).toFixed(1)}`)
+      .join(' ');
+    const preMagPath = pts
+      .map((p, i) => `${i === 0 ? 'M' : 'L'}${xOfHz(p.freqHz).toFixed(1)},${yMag(p.preMagDb).toFixed(1)}`)
+      .join(' ');
+    const postPhPath = pts
+      .map((p, i) => `${i === 0 ? 'M' : 'L'}${xOfHz(p.freqHz).toFixed(1)},${yPh(p.postPhaseDeg).toFixed(1)}`)
+      .join(' ');
+    const prePhPath = pts
+      .map((p, i) => `${i === 0 ? 'M' : 'L'}${xOfHz(p.freqHz).toFixed(1)},${yPh(p.prePhaseDeg).toFixed(1)}`)
+      .join(' ');
+
+    const minExp = Math.ceil(logMin);
+    const maxExp = Math.floor(logMax);
+    const decExps: number[] = [];
+    for (let e = minExp; e <= maxExp; e++) decExps.push(e);
+
+    const fmtDecTick = (exp: number) => {
+      if (exp >= 9) return `${Math.pow(10, exp - 9)}G`;
+      if (exp >= 6) return `${Math.pow(10, exp - 6)}M`;
+      if (exp >= 3) return `${Math.pow(10, exp - 3)}k`;
+      return `${Math.pow(10, exp)}`;
+    };
+
+    const pickIdxFromClientX = (clientX: number, rect: DOMRect) => {
+      const relX = ((clientX - rect.left) / Math.max(1, rect.width)) * svgW;
+      const frac = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, plotW)));
+      const targetLog = logMin + frac * logSpan;
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < pts.length; i++) {
+        const d = Math.abs(Math.log10(Math.max(1e-6, pts[i].freqHz)) - targetLog);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      return bestIdx;
+    };
+
+    const hoverPt =
+      hoverIndexAc !== null && hoverIndexAc >= 0 && hoverIndexAc < pts.length
+        ? pts[hoverIndexAc]
+        : null;
+
+    const c1Idx = Math.min(pts.length - 1, Math.max(0, Math.round(acCursor1Frac * (pts.length - 1))));
+    const c2Idx = Math.min(pts.length - 1, Math.max(0, Math.round(acCursor2Frac * (pts.length - 1))));
+    const c1Pt = pts[c1Idx];
+    const c2Pt = pts[c2Idx];
+    const decades =
+      c1Pt && c2Pt && c1Pt.freqHz > 0 && c2Pt.freqHz > 0
+        ? Math.log10(c2Pt.freqHz / c1Pt.freqHz)
+        : 0;
+    const dMagDb = c1Pt && c2Pt ? c2Pt.postMagDb - c1Pt.postMagDb : 0;
+    const dPhDeg = c1Pt && c2Pt ? c2Pt.postPhaseDeg - c1Pt.postPhaseDeg : 0;
+    const slopeDbPerDec = Math.abs(decades) > 0.02 ? dMagDb / decades : null;
+    const fmtMHz = (f: number | null) =>
+      f === null ? '—' : formatAcFreqHz(f * 1e6);
+
+    const magTicks = isLarge
+      ? Array.from({ length: 6 }, (_, i) => minDb + ((maxDb - minDb) * i) / 5)
+      : [maxDb, 0, minDb];
+    const phTicks = isLarge ? [phMax, 90, 0, -90, phMin] : [phMax, 0, phMin];
+
+    return (
+      <div className="space-y-1.5">
+        <div className="bg-slate-950 border border-slate-800 rounded-xl p-2">
+          <svg
+            viewBox={`0 0 ${svgW} ${svgH}`}
+            data-testid={isLarge ? 'scope-ac-bode-svg' : 'inline-ac-bode-svg'}
+            className="w-full h-auto block select-none cursor-crosshair touch-pan-y"
+            onMouseMove={(e) => {
+              setHoverIndexAc(pickIdxFromClientX(e.clientX, e.currentTarget.getBoundingClientRect()));
+            }}
+            onTouchStart={(e) => {
+              const t = e.touches[0];
+              if (!t) return;
+              setHoverIndexAc(pickIdxFromClientX(t.clientX, e.currentTarget.getBoundingClientRect()));
+            }}
+            onTouchMove={(e) => {
+              const t = e.touches[0];
+              if (!t) return;
+              setHoverIndexAc(pickIdxFromClientX(t.clientX, e.currentTarget.getBoundingClientRect()));
+            }}
+            onMouseLeave={() => setHoverIndexAc(null)}
+          >
+            {/* Magnitude & Phase Plot Frames */}
+            <rect x={padL} y={padT} width={plotW} height={magH} fill="#070d1a" stroke="#1e293b" rx={isLarge ? 4 : 2} />
+            <rect x={padL} y={phTop} width={plotW} height={phH} fill="#070d1a" stroke="#1e293b" rx={isLarge ? 4 : 2} />
+
+            {/* Magnitude Grid */}
+            {magTicks.map((dbTick, idx) => (
+              <g key={idx}>
+                <line
+                  x1={padL}
+                  x2={padL + plotW}
+                  y1={yMag(dbTick)}
+                  y2={yMag(dbTick)}
+                  stroke={Math.abs(dbTick) < 1 ? '#475569' : '#1e293b'}
+                  strokeDasharray={Math.abs(dbTick) < 1 ? (isLarge ? undefined : '3,3') : '3 3'}
+                />
+                <text
+                  x={padL - (isLarge ? 8 : 4)}
+                  y={yMag(dbTick) + (isLarge ? 4 : 3)}
+                  textAnchor="end"
+                  fontSize={isLarge ? 11 : 8.5}
+                  fill="#94a3b8"
+                  fontFamily="monospace"
+                >
+                  {dbTick.toFixed(0)}dB
+                </text>
+              </g>
+            ))}
+
+            {/* Phase Grid */}
+            {phTicks.map((phTick, idx) => (
+              <g key={idx}>
+                <line
+                  x1={padL}
+                  x2={padL + plotW}
+                  y1={yPh(phTick)}
+                  y2={yPh(phTick)}
+                  stroke="#1e293b"
+                  strokeDasharray="3 3"
+                />
+                <text
+                  x={padL - (isLarge ? 8 : 4)}
+                  y={yPh(phTick) + (isLarge ? 4 : 3)}
+                  textAnchor="end"
+                  fontSize={isLarge ? 10.5 : 8.5}
+                  fill="#94a3b8"
+                  fontFamily="monospace"
+                >
+                  {phTick}°
+                </text>
+              </g>
+            ))}
+
+            {/* Dynamic Decade Frequency Grid */}
+            {decExps.map((exp, idx) => {
+              const fHz = Math.pow(10, exp);
+              const gx = xOfHz(fHz);
+              const showLbl = isLarge || decExps.length <= 7 || idx % 2 === 0;
+              return (
+                <g key={exp}>
+                  <line x1={gx} x2={gx} y1={padT} y2={padT + magH} stroke="#1e293b" strokeWidth={0.75} strokeDasharray={isLarge ? '3 3' : undefined} />
+                  <line x1={gx} x2={gx} y1={phTop} y2={phTop + phH} stroke="#1e293b" strokeWidth={0.75} strokeDasharray={isLarge ? '3 3' : undefined} />
+                  {showLbl && (
+                    <text
+                      x={gx}
+                      y={phTop + phH + (isLarge ? 18 : 13)}
+                      textAnchor="middle"
+                      fontSize={isLarge ? 11 : 7.8}
+                      fill="#94a3b8"
+                      fontFamily="monospace"
+                    >
+                      {fmtDecTick(exp)}{isLarge ? 'Hz' : ''}
+                    </text>
+                  )}
+                </g>
+              );
+            })}
+
+            {/* Traces */}
+            {showPreLayoutBode && (
+              <>
+                <path d={preMagPath} fill="none" stroke="#38bdf8" strokeWidth={isLarge ? 2 : 1.4} strokeDasharray={isLarge ? '6 4' : '4,3'} opacity={0.85} />
+                <path d={prePhPath} fill="none" stroke="#38bdf8" strokeWidth={isLarge ? 1.8 : 1.3} strokeDasharray={isLarge ? '6 4' : '4,3'} opacity={0.78} />
+              </>
+            )}
+            <path d={postMagPath} fill="none" stroke="#e879f9" strokeWidth={isLarge ? 2.6 : 2.2} />
+            <path d={postPhPath} fill="none" stroke={isLarge ? '#34d399' : '#38bdf8'} strokeWidth={isLarge ? 2.3 : 2.0} />
+
+            {/* Subplot Legends */}
+            {isLarge && (
+              <>
+                <text x={padL + 10} y={padT + 16} fill="#e879f9" fontSize="12" fontWeight="bold" fontFamily="monospace">
+                  |H(jω)| Magnitude (dB) — {acBodeResult.acInput}{isAcDiffMode ? ` − ${activeAcRefInput}` : ''} → {acBodeResult.acOutput}
+                </text>
+                <text x={padL + 10} y={phTop + 16} fill="#34d399" fontSize="12" fontWeight="bold" fontFamily="monospace">
+                  ∠H(jω) Phase (deg) — PM: {m.postPhaseMarginDeg !== null ? `${m.postPhaseMarginDeg}°` : '—'} · UGBW: {fmtMHz(m.postUgbwMHz)}
+                </text>
+              </>
+            )}
+
+            {/* Pro Dual Measurement Cursors C1 (Cyan) & C2 (Amber) */}
+            {showAcCursors && c1Pt && c2Pt && (() => {
+              const x1 = xOfHz(c1Pt.freqHz);
+              const x2 = xOfHz(c2Pt.freqHz);
+              return (
+                <g>
+                  <rect
+                    x={Math.min(x1, x2)}
+                    y={padT}
+                    width={Math.abs(x2 - x1)}
+                    height={magH}
+                    fill="#38bdf8"
+                    fillOpacity={0.08}
+                  />
+                  <rect
+                    x={Math.min(x1, x2)}
+                    y={phTop}
+                    width={Math.abs(x2 - x1)}
+                    height={phH}
+                    fill="#38bdf8"
+                    fillOpacity={0.08}
+                  />
+                  {/* C1 */}
+                  <line x1={x1} y1={padT} x2={x1} y2={phTop + phH} stroke="#22d3ee" strokeWidth={isLarge ? 1.8 : 1.4} />
+                  <rect x={x1 - 11} y={padT - 14} width={22} height={13} rx={3} fill="#0891b2" />
+                  <text x={x1} y={padT - 4} textAnchor="middle" fill="#fff" fontSize={9} fontWeight="bold" fontFamily="monospace">C1</text>
+                  <circle cx={x1} cy={yMag(c1Pt.postMagDb)} r={isLarge ? 4.5 : 3.2} fill="#22d3ee" stroke="#0f172a" strokeWidth={1.3} />
+                  <circle cx={x1} cy={yPh(c1Pt.postPhaseDeg)} r={isLarge ? 4.5 : 3.2} fill="#22d3ee" stroke="#0f172a" strokeWidth={1.3} />
+                  {/* C2 */}
+                  <line x1={x2} y1={padT} x2={x2} y2={phTop + phH} stroke="#fbbf24" strokeWidth={isLarge ? 1.8 : 1.4} />
+                  <rect x={x2 - 11} y={padT - 14} width={22} height={13} rx={3} fill="#d97706" />
+                  <text x={x2} y={padT - 4} textAnchor="middle" fill="#fff" fontSize={9} fontWeight="bold" fontFamily="monospace">C2</text>
+                  <circle cx={x2} cy={yMag(c2Pt.postMagDb)} r={isLarge ? 4.5 : 3.2} fill="#fbbf24" stroke="#0f172a" strokeWidth={1.3} />
+                  <circle cx={x2} cy={yPh(c2Pt.postPhaseDeg)} r={isLarge ? 4.5 : 3.2} fill="#fbbf24" stroke="#0f172a" strokeWidth={1.3} />
+                </g>
+              );
+            })()}
+
+            {/* Live Hover Crosshair */}
+            {hoverPt && (() => {
+              const hx = xOfHz(hoverPt.freqHz);
+              return (
+                <g pointerEvents="none">
+                  <line x1={hx} y1={padT} x2={hx} y2={phTop + phH} stroke="#e2e8f0" strokeWidth={1.1} strokeDasharray="3 2" />
+                  <circle cx={hx} cy={yMag(hoverPt.postMagDb)} r={isLarge ? 5 : 3.5} fill="#e879f9" stroke="#ffffff" strokeWidth={1.4} />
+                  <circle cx={hx} cy={yPh(hoverPt.postPhaseDeg)} r={isLarge ? 5 : 3.5} fill={isLarge ? '#34d399' : '#38bdf8'} stroke="#ffffff" strokeWidth={1.4} />
+                </g>
+              );
+            })()}
+          </svg>
+
+          {/* Footer Legend + Live Hover Readout Strip */}
+          <div className="flex items-center justify-between gap-2 flex-wrap text-[10px] text-slate-400 px-1 pt-1.5 font-mono">
+            {hoverPt ? (
+              <div className="flex items-center gap-2.5 flex-wrap text-[10.5px]" data-testid={isLarge ? 'scope-ac-hover-readout' : 'inline-ac-hover-readout'}>
+                <span className="text-white font-bold">f = {formatAcFreqHz(hoverPt.freqHz)}</span>
+                <span className="text-fuchsia-300 font-bold">
+                  |H| = {hoverPt.postMagDb.toFixed(2)} dB
+                  {showPreLayoutBode && (
+                    <span className="text-sky-300 font-normal ml-1">
+                      (Pre: {hoverPt.preMagDb.toFixed(2)})
+                    </span>
+                  )}
                 </span>
-                <span className="text-[9.5px] px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-mono shrink-0">
-                  VDD={simVdd}V
+                <span className="text-emerald-300 font-bold">
+                  ∠ = {hoverPt.postPhaseDeg.toFixed(1)}°
                 </span>
               </div>
+            ) : (
+              <span className="flex items-center gap-2 font-sans">
+                <span className="text-fuchsia-300 font-bold">━ Post-Layout (R+C PEX)</span>
+                {showPreLayoutBode && <span className="text-sky-300">┄ Pre-Layout</span>}
+                <span className="text-slate-500 hidden sm:inline">
+                  · {lang === 'en' ? 'Hover plot to inspect f, dB, ∠' : 'f, dB, ∠ için grafikte gezinin'}
+                </span>
+              </span>
+            )}
+            <span className="text-sky-300">
+              PEX: R={m.outputRwireOhm}Ω, Cpar={m.outputCparFf}fF
+            </span>
+          </div>
+        </div>
+
+        {/* Pro Dual Measurement Cursors C1/C2 Readout & Sliders */}
+        {showAcCursors && c1Pt && c2Pt && (
+          <div
+            data-testid={isLarge ? 'scope-ac-cursors-readout' : 'inline-ac-cursors-readout'}
+            className="bg-slate-950/95 border border-cyan-500/40 rounded-xl p-2.5 space-y-2 text-[10.5px] font-mono"
+          >
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <span className="text-cyan-300">
+                <b>C1:</b> {formatAcFreqHz(c1Pt.freqHz)} · {c1Pt.postMagDb.toFixed(2)}dB · {c1Pt.postPhaseDeg.toFixed(1)}°
+              </span>
+              <span className="text-amber-300">
+                <b>C2:</b> {formatAcFreqHz(c2Pt.freqHz)} · {c2Pt.postMagDb.toFixed(2)}dB · {c2Pt.postPhaseDeg.toFixed(1)}°
+              </span>
+              <span className="text-emerald-300 font-bold">
+                Δ|H|={dMagDb >= 0 ? '+' : ''}{dMagDb.toFixed(2)}dB · Δ∠={dPhDeg >= 0 ? '+' : ''}{dPhDeg.toFixed(1)}°
+                {slopeDbPerDec !== null && (
+                  <span className="text-fuchsia-300 ml-1.5">
+                    ({slopeDbPerDec.toFixed(1)} dB/dec)
+                  </span>
+                )}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <label className="flex items-center gap-2 text-cyan-300">
+                <span className="px-1.5 py-0.5 rounded bg-cyan-600 text-white font-bold text-[10px]">C1</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.005}
+                  value={acCursor1Frac}
+                  aria-label="AC Cursor 1 Frequency"
+                  onChange={(e) => setAcCursor1Frac(Number(e.target.value))}
+                  className="flex-1 accent-cyan-400 cursor-pointer"
+                />
+                <span className="w-16 text-right">{formatAcFreqHz(c1Pt.freqHz)}</span>
+              </label>
+              <label className="flex items-center gap-2 text-amber-300">
+                <span className="px-1.5 py-0.5 rounded bg-amber-600 text-white font-bold text-[10px]">C2</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.005}
+                  value={acCursor2Frac}
+                  aria-label="AC Cursor 2 Frequency"
+                  onChange={(e) => setAcCursor2Frac(Number(e.target.value))}
+                  className="flex-1 accent-amber-400 cursor-pointer"
+                />
+                <span className="w-16 text-right">{formatAcFreqHz(c2Pt.freqHz)}</span>
+              </label>
             </div>
           </div>
+        )}
+      </div>
+    );
+  };
 
+  return (
+    <div className="flex-1 flex flex-col min-h-0 overflow-hidden text-xs">
+      {/* Calm 2-Row Electronics Bench Header (Row 1: 4 Core Analyses + More ▾ + Run + Scope | Row 2: Engine/Corner/CSV Pill + VDD + OP + .cir) */}
+      <div className="px-2.5 py-2 bg-slate-950/90 border-b border-slate-800 space-y-1.5 shrink-0">
+        {/* ROW 1: Classic SPICE Modes (.TRAN · .DC · .AC · .OP + Grouped More ▾) & Primary Actions */}
+        <div className="flex items-center justify-between gap-1.5">
+          <div className="flex items-center gap-0.5 bg-slate-900 p-0.5 rounded-lg border border-slate-800 min-w-0">
+            {(
+              [
+                { id: 'tran', label: '.TRAN', activeCls: 'bg-sky-600 text-white shadow' },
+                { id: 'dc', label: '.DC', activeCls: 'bg-amber-500 text-slate-950 shadow' },
+                { id: 'ac', label: '.AC', activeCls: 'bg-fuchsia-600 text-white shadow' },
+                { id: 'op', label: '.OP', activeCls: 'bg-emerald-600 text-white shadow' },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                data-testid={`spice-mode-${tab.id}`}
+                onClick={() => {
+                  setAnalysisMode(tab.id);
+                  setShowMoreModesMenu(false);
+                }}
+                className={`px-2 py-1 rounded-md text-[10.5px] font-bold transition cursor-pointer ${
+                  analysisMode === tab.id
+                    ? tab.activeCls
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+
+            {/* Grouped Advanced Modes Dropdown (RF & Noise · Sign-Off · PDK Device Lab) */}
+            {(() => {
+              const advMeta: Record<string, { label: string; activeCls: string }> = {
+                sparam: { label: 'S-Param', activeCls: 'bg-cyan-600 text-white shadow' },
+                zparam: { label: 'Z-Param', activeCls: 'bg-indigo-600 text-white shadow' },
+                noise: { label: '.NOISE', activeCls: 'bg-teal-600 text-white shadow' },
+                pvt: { label: 'PVT', activeCls: 'bg-rose-600 text-white shadow' },
+                mc: { label: '.MC', activeCls: 'bg-violet-600 text-white shadow' },
+                gmid: { label: 'gm/Id', activeCls: 'bg-gradient-to-r from-emerald-500 to-sky-500 text-slate-950 shadow' },
+              };
+              const activeAdv = advMeta[analysisMode];
+              return (
+                <div className="relative" ref={moreMenuRef}>
+                  <button
+                    type="button"
+                    data-testid="spice-more-modes-btn"
+                    onClick={() => {
+                      setShowMoreModesMenu((v) => !v);
+                      setShowEnginePopover(false);
+                    }}
+                    className={`inline-flex items-center gap-0.5 px-2 py-1 rounded-md text-[10.5px] font-bold transition cursor-pointer ${
+                      activeAdv
+                        ? activeAdv.activeCls
+                        : showMoreModesMenu
+                        ? 'bg-slate-800 text-white'
+                        : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
+                    }`}
+                  >
+                    <span>{activeAdv ? activeAdv.label : lang === 'en' ? 'More' : 'Diğer'}</span>
+                    <ChevronDown className="w-3 h-3 opacity-80" />
+                  </button>
+
+                  {showMoreModesMenu && (
+                    <div
+                      data-testid="spice-more-modes-menu"
+                      className="absolute left-0 sm:left-auto sm:right-0 top-full mt-1.5 z-40 w-60 rounded-xl bg-slate-950 border border-slate-700 shadow-2xl p-1.5 space-y-1.5"
+                    >
+                      {/* Group 1: RF & Noise */}
+                      <div className="space-y-0.5">
+                        <div className="px-2 py-0.5 text-[9px] font-extrabold uppercase tracking-wider text-cyan-400/90">
+                          {lang === 'en' ? 'RF & Noise' : 'RF ve Gürültü'}
+                        </div>
+                        {(
+                          [
+                            {
+                              id: 'sparam',
+                              title: 'S-Param',
+                              sub: lang === 'en' ? '2-Port S₁₁/S₂₁ & Smith Chart' : '2-Port S₁₁/S₂₁ ve Smith Diyagramı',
+                              dot: 'bg-cyan-400',
+                            },
+                            {
+                              id: 'zparam',
+                              title: 'Z-Param',
+                              sub: lang === 'en' ? '2-Port Impedance Z(jω)' : '2-Port Empedans Z(jω)',
+                              dot: 'bg-indigo-400',
+                            },
+                            {
+                              id: 'noise',
+                              title: '.NOISE',
+                              sub: lang === 'en' ? 'Thermal, 1/f Flicker & NF' : 'Termal, 1/f ve Gürültü Figürü',
+                              dot: 'bg-teal-400',
+                            },
+                          ] as const
+                        ).map((item) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            data-testid={`spice-mode-${item.id}`}
+                            onClick={() => {
+                              setAnalysisMode(item.id);
+                              setShowMoreModesMenu(false);
+                            }}
+                            className={`w-full text-left px-2 py-1.5 rounded-lg flex items-start gap-2 transition cursor-pointer ${
+                              analysisMode === item.id
+                                ? 'bg-slate-800 text-white'
+                                : 'hover:bg-slate-900 text-slate-200'
+                            }`}
+                          >
+                            <span className={`w-2 h-2 rounded-full mt-1 shrink-0 ${item.dot}`} />
+                            <div className="min-w-0">
+                              <div className="text-[11px] font-bold font-mono">{item.title}</div>
+                              <div className="text-[9.5px] text-slate-400 truncate">{item.sub}</div>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* Group 2: Sign-Off Corners & Mismatch */}
+                      <div className="space-y-0.5 pt-1 border-t border-slate-800">
+                        <div className="px-2 py-0.5 text-[9px] font-extrabold uppercase tracking-wider text-rose-400/90">
+                          {lang === 'en' ? 'Corners & Mismatch' : 'Köşe ve Uyumsuzluk'}
+                        </div>
+                        {(
+                          [
+                            {
+                              id: 'pvt',
+                              title: 'PVT',
+                              sub: lang === 'en' ? '5-Corner Process / VDD / Temp' : '5-Köşe Süreç / VDD / Sıcaklık',
+                              dot: 'bg-rose-400',
+                            },
+                            {
+                              id: 'mc',
+                              title: '.MC',
+                              sub: lang === 'en' ? 'Pelgrom Mismatch Monte Carlo' : 'Pelgrom Uyumsuzluk Monte Carlo',
+                              dot: 'bg-violet-400',
+                            },
+                          ] as const
+                        ).map((item) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            data-testid={`spice-mode-${item.id}`}
+                            onClick={() => {
+                              setAnalysisMode(item.id);
+                              setShowMoreModesMenu(false);
+                            }}
+                            className={`w-full text-left px-2 py-1.5 rounded-lg flex items-start gap-2 transition cursor-pointer ${
+                              analysisMode === item.id
+                                ? 'bg-slate-800 text-white'
+                                : 'hover:bg-slate-900 text-slate-200'
+                            }`}
+                          >
+                            <span className={`w-2 h-2 rounded-full mt-1 shrink-0 ${item.dot}`} />
+                            <div className="min-w-0">
+                              <div className="text-[11px] font-bold font-mono">{item.title}</div>
+                              <div className="text-[9.5px] text-slate-400 truncate">{item.sub}</div>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* Group 3: Standalone PDK Device Lab */}
+                      <div className="space-y-0.5 pt-1 border-t border-slate-800">
+                        <div className="px-2 py-0.5 text-[9px] font-extrabold uppercase tracking-wider text-emerald-400/90">
+                          {lang === 'en' ? 'PDK Device Lab (Standalone)' : 'PDK Cihaz Labı (Bağımsız)'}
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="spice-mode-gmid"
+                          onClick={() => {
+                            setAnalysisMode('gmid');
+                            setShowMoreModesMenu(false);
+                          }}
+                          className={`w-full text-left px-2 py-1.5 rounded-lg flex items-start gap-2 transition cursor-pointer ${
+                            analysisMode === 'gmid'
+                              ? 'bg-emerald-950/70 border border-emerald-500/40 text-white'
+                              : 'hover:bg-slate-900 text-slate-200'
+                          }`}
+                        >
+                          <span className="w-2 h-2 rounded-full mt-1 shrink-0 bg-emerald-400" />
+                          <div className="min-w-0">
+                            <div className="text-[11px] font-bold font-mono text-emerald-300">gm/Id Sizing Lab</div>
+                            <div className="text-[9.5px] text-slate-400 truncate">
+                              {lang === 'en' ? 'Single-MOSFET PDK curves (gm·ro, fT, W)' : 'Tek-MOSFET PDK eğrileri (gm·ro, fT, W)'}
+                            </div>
+                          </div>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+          </div>
+
+          {/* Primary Actions: Single Run + Full-Screen Scope */}
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
+              data-testid="spice-run-btn"
               onClick={handleRunSimulation}
-              className={`flex items-center gap-1 px-2 py-1 rounded-md text-[10.5px] font-bold shadow transition cursor-pointer ${
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10.5px] font-bold shadow transition cursor-pointer ${
                 isLayoutDirty
                   ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 ring-2 ring-amber-400/50'
                   : 'bg-emerald-600 hover:bg-emerald-500 text-white'
@@ -1967,28 +3546,18 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   : 'Mevcut serim üzerinde SPICE simülasyonunu çalıştır'
               }
             >
-              {isSimulatingTran ? (
+              {isSimulatingTran || ngRunning ? (
                 <Loader2 className="w-3 h-3 animate-spin" />
               ) : (
                 <Play className="w-3 h-3 fill-current" />
               )}
-              <span>{lang === 'en' ? 'Run Sim' : 'Simüle Et'}</span>
+              <span>{lang === 'en' ? 'Run' : 'Çalıştır'}</span>
             </button>
             <button
-              onClick={handleExportCsv}
-              className="flex items-center gap-1 px-1.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-semibold text-slate-200"
-              title={
-                lang === 'en'
-                  ? 'Export simulated SPICE waveforms to CSV'
-                  : 'Simülasyon dalga şekillerini CSV olarak indir'
-              }
-            >
-              <Download className="w-3 h-3 text-emerald-400" />
-              <span>CSV</span>
-            </button>
-            <button
+              type="button"
+              data-testid="spice-open-scope-btn"
               onClick={() => setIsFullModalOpen(true)}
-              className="flex items-center gap-1 px-1.5 py-1 rounded-md bg-sky-600 hover:bg-sky-500 text-[10px] font-bold text-white shadow"
+              className="flex items-center gap-1 px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-[10.5px] font-bold text-white shadow cursor-pointer"
               title={
                 lang === 'en'
                   ? 'Open Full-Screen SPICE Oscilloscope & Analysis Lab'
@@ -2001,177 +3570,386 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
           </div>
         </div>
 
-        {/* 9 SPICE Analysis Mode Buttons (Row 1: Time/Freq/RF, Row 2: Noise/Sign-Off/OP) */}
-        <div className="space-y-1 bg-slate-900 p-1 rounded-lg border border-slate-800">
-          <div className="grid grid-cols-5 gap-1">
+        {/* ROW 2: Single Slim Solver/Corner/Export Capsule + VDD + Layout OP Overlay + .cir */}
+        <div className="flex items-center justify-between gap-1.5 text-[10px]">
+          <div className="relative flex items-center gap-1.5 min-w-0" ref={enginePopoverRef}>
             <button
-              onClick={() => setAnalysisMode('tran')}
-              className={`flex items-center justify-center py-1.5 px-1 rounded-md text-[10px] font-bold transition ${
-                analysisMode === 'tran'
-                  ? 'bg-sky-600 text-white shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <span>.TRAN</span>
-            </button>
-            <button
-              onClick={() => setAnalysisMode('dc')}
-              className={`flex items-center justify-center py-1.5 px-1 rounded-md text-[10px] font-bold transition ${
-                analysisMode === 'dc'
-                  ? 'bg-amber-500 text-slate-950 shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <span>.DC</span>
-            </button>
-            <button
-              onClick={() => setAnalysisMode('ac')}
-              className={`flex items-center justify-center py-1.5 px-1 rounded-md text-[10px] font-bold transition ${
-                analysisMode === 'ac'
-                  ? 'bg-fuchsia-600 text-white shadow'
-                  : 'text-slate-400 hover:text-white'
+              type="button"
+              data-testid="spice-engine-pill"
+              onClick={() => {
+                setShowEnginePopover((v) => !v);
+                setShowMoreModesMenu(false);
+              }}
+              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border font-mono font-bold transition cursor-pointer min-w-0 ${
+                simEngine === 'ngspice'
+                  ? 'bg-emerald-950/50 border-emerald-500/40 text-emerald-200 hover:border-emerald-400'
+                  : 'bg-sky-950/50 border-sky-500/40 text-sky-200 hover:border-sky-400'
               }`}
               title={
                 lang === 'en'
-                  ? '.AC Small-Signal Bode Plot (Gain dB, Phase Margin, Pre vs. Post-Layout R+C PEX)'
-                  : '.AC Küçük Sinyal Bode Diyagramı (Kazanç dB, Faz Payı, Pre/Post-Layout RC PEX)'
+                  ? 'Configure SPICE solver engine, process corner, temperature & CSV export'
+                  : 'SPICE çözücü motoru, süreç köşesi, sıcaklık ve CSV dışa aktarma ayarları'
               }
             >
-              <span>.AC</span>
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  simEngine === 'fast'
+                    ? 'bg-sky-400'
+                    : ngWorkerStatus.state === 'error'
+                    ? 'bg-rose-400'
+                    : ngWorkerStatus.state === 'loading' || ngRunning
+                    ? 'bg-amber-400 animate-pulse'
+                    : 'bg-emerald-400'
+                }`}
+              />
+              <span className="truncate">
+                {simEngine === 'ngspice'
+                  ? `BSIM4.8 · ${ngCorner} · ${ngTempC}°C`
+                  : lang === 'en'
+                  ? 'Quick Preview'
+                  : 'Hızlı Önizleme'}
+              </span>
+              {simEngine === 'ngspice' && activeNgArtifact && !ngRunning && (
+                <span className="text-[9px] text-emerald-300/75 hidden sm:inline">
+                  {activeNgArtifact.ms}ms
+                </span>
+              )}
+              <ChevronDown className="w-3 h-3 opacity-75 shrink-0" />
             </button>
-            <button
-              onClick={() => setAnalysisMode('sparam')}
-              className={`flex items-center justify-center py-1.5 px-1 rounded-md text-[10px] font-bold transition ${
-                analysisMode === 'sparam'
-                  ? 'bg-cyan-600 text-white shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-              title={
-                lang === 'en'
-                  ? '2-Port RF S-Parameters (S11, S21, S12, S22), Smith Chart, Rollett K, fT/fmax & .s2p Export'
-                  : '2-Port RF S-Parametreleri (S11, S21, S12, S22), Smith Diyagramı, Rollett K, fT/fmax & .s2p'
-              }
-            >
-              <span>S-Param</span>
-            </button>
-            <button
-              onClick={() => setAnalysisMode('zparam')}
-              className={`flex items-center justify-center py-1.5 px-1 rounded-md text-[10px] font-bold transition ${
-                analysisMode === 'zparam'
-                  ? 'bg-indigo-600 text-white shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-              title={
-                lang === 'en'
-                  ? '2-Port Open-Circuit Impedance Matrix Z(jω) — Z11, Z21, Z12, Z22 Magnitude, Phase, R & X'
-                  : '2-Port Açık Devre Empedans Matrisi Z(jω) — Z11, Z21, Z12, Z22 Genlik, Faz, R ve X'
-              }
-            >
-              <span>Z-Param</span>
-            </button>
+
+            <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-slate-300 font-mono shrink-0">
+              {simVdd}V
+            </span>
+
+            {activeNgArtifact?.deckLabel?.startsWith('User PDK:') && (
+              <span
+                data-testid="spice-user-pdk-badge"
+                className="text-[9px] font-mono text-sky-200 bg-sky-950/70 border border-sky-500/40 rounded px-1.5 py-0.5 truncate max-w-[110px]"
+                title={activeNgArtifact.deckLabel}
+              >
+                PDK
+              </span>
+            )}
+
+            {/* Compact Solver, Corner, Temperature & Export Popover */}
+            {showEnginePopover && (
+              <div
+                data-testid="spice-engine-popover"
+                className="absolute left-0 top-full mt-1.5 z-40 w-72 rounded-xl bg-slate-950 border border-slate-700 shadow-2xl p-2.5 space-y-2.5"
+              >
+                <div className="space-y-1">
+                  <div className="text-[9.5px] font-extrabold uppercase tracking-wider text-slate-400">
+                    {lang === 'en' ? 'Simulation Engine' : 'Simülasyon Motoru'}
+                  </div>
+                  <div className="grid grid-cols-1 gap-1">
+                    <button
+                      type="button"
+                      data-testid="spice-engine-ngspice"
+                      onClick={() => handleSelectEngine('ngspice')}
+                      className={`w-full text-left px-2.5 py-1.5 rounded-lg border transition cursor-pointer flex items-start gap-2 ${
+                        simEngine === 'ngspice'
+                          ? 'bg-emerald-950/70 border-emerald-400 text-white'
+                          : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-600'
+                      }`}
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-emerald-400 mt-0.5 shrink-0" />
+                      <div>
+                        <div className="text-[11px] font-bold">BSIM4.8 · ngspice-46</div>
+                        <div className="text-[9.5px] text-slate-400">
+                          {lang === 'en'
+                            ? 'Standard compact-model SPICE & User PDKs'
+                            : 'Standart BSIM4.8.2 SPICE ve Kullanıcı PDK’ları'}
+                        </div>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="spice-engine-fast"
+                      onClick={() => handleSelectEngine('fast')}
+                      className={`w-full text-left px-2.5 py-1.5 rounded-lg border transition cursor-pointer flex items-start gap-2 ${
+                        simEngine === 'fast'
+                          ? 'bg-sky-950/70 border-sky-400 text-white'
+                          : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-600'
+                      }`}
+                    >
+                      <Zap className="w-3.5 h-3.5 text-sky-400 mt-0.5 shrink-0" />
+                      <div>
+                        <div className="text-[11px] font-bold">
+                          {lang === 'en' ? 'Quick Preview' : 'Hızlı Önizleme'}
+                        </div>
+                        <div className="text-[9.5px] text-slate-400">
+                          {lang === 'en'
+                            ? 'Instant analytical solver for rapid sketching'
+                            : 'Hızlı eskiz için anlık analitik çözücü'}
+                        </div>
+                      </div>
+                    </button>
+                  </div>
+                </div>
+
+                {simEngine === 'ngspice' && (
+                  <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-800">
+                    <label className="space-y-0.5">
+                      <span className="text-[9.5px] text-slate-400 block">
+                        {lang === 'en' ? 'Corner' : 'Köşe'}
+                      </span>
+                      <select
+                        value={ngCorner}
+                        onChange={(e) => setNgCorner(e.target.value as Bsim4Corner)}
+                        className="w-full bg-slate-900 border border-emerald-500/35 rounded px-1.5 py-1 text-[10.5px] font-mono font-bold text-emerald-200"
+                      >
+                        {(['TT', 'FF', 'SS', 'SF', 'FS'] as Bsim4Corner[]).map((c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-[9.5px] text-slate-400 block">
+                        {lang === 'en' ? 'Temperature' : 'Sıcaklık'}
+                      </span>
+                      <select
+                        value={ngTempC}
+                        onChange={(e) => setNgTempC(Number(e.target.value))}
+                        className="w-full bg-slate-900 border border-emerald-500/35 rounded px-1.5 py-1 text-[10.5px] font-mono font-bold text-sky-200"
+                      >
+                        {[-40, 0, 27, 85, 125].map((t) => (
+                          <option key={t} value={t}>
+                            {t}°C
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
-          <div className="grid grid-cols-4 gap-1">
+
+          <div className="flex items-center gap-1 shrink-0">
+            {onToggleAnnotateOpOnLayout && (
+              <button
+                type="button"
+                data-testid="spice-annotate-op-btn"
+                onClick={onToggleAnnotateOpOnLayout}
+                className={`flex items-center gap-1 px-1.5 py-1 rounded-md border text-[10px] font-bold transition cursor-pointer ${
+                  annotateOpOnLayout
+                    ? 'bg-amber-500/25 border-amber-400 text-amber-200 shadow'
+                    : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white hover:border-slate-600'
+                }`}
+                title={
+                  lang === 'en'
+                    ? 'Overlay live DC Operating Point (Id, gm/Id, Vov, SAT) onto MOSFETs in the Layout Canvas'
+                    : 'Canlı DC Çalışma Noktasını (Id, gm/Id, Vov, SAT) serim tuvalindeki MOSFET’lerin üzerine yaz'
+                }
+              >
+                <Eye className="w-3 h-3 shrink-0" />
+                <span>{lang === 'en' ? 'OP' : 'OP'}</span>
+              </button>
+            )}
+            {simEngine === 'ngspice' && activeNgArtifact && (
+              <button
+                type="button"
+                data-testid="spice-ng-console-btn"
+                onClick={() => setShowNgConsole((v) => !v)}
+                className={`inline-flex items-center gap-0.5 px-1.5 py-1 rounded-md border text-[10px] font-mono font-bold transition cursor-pointer ${
+                  showNgConsole
+                    ? 'bg-emerald-600 text-white border-emerald-400'
+                    : 'bg-slate-900 text-slate-300 border-slate-800 hover:text-white hover:border-slate-600'
+                }`}
+                title={
+                  lang === 'en'
+                    ? 'Inspect generated BSIM4 .cir netlist & ngspice-46 solver log'
+                    : 'Üretilen BSIM4 .cir netlist ve ngspice-46 çözücü günlüğünü incele'
+                }
+              >
+                <FileCode2 className="w-3 h-3" />
+                <span>.cir</span>
+              </button>
+            )}
             <button
-              onClick={() => setAnalysisMode('noise')}
-              className={`flex items-center justify-center py-1 px-1 rounded-md text-[10px] font-bold transition ${
-                analysisMode === 'noise'
-                  ? 'bg-teal-600 text-white shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
+              type="button"
+              data-testid="spice-export-csv-btn"
+              onClick={handleExportCsv}
+              className="inline-flex items-center gap-0.5 px-1.5 py-1 rounded-md border bg-slate-900 border-slate-800 hover:border-emerald-500/50 text-emerald-300 hover:text-emerald-200 text-[10px] font-mono font-bold transition cursor-pointer"
               title={
                 lang === 'en'
-                  ? 'Adjoint-MNA SPICE .NOISE: Channel Thermal, 1/f Flicker, Poly Gate & Wire Noise, IEEE Noise Figure & Per-Device Breakdown'
-                  : 'Adjoint-MNA SPICE .NOISE: Termal, 1/f Kırpışma, Gate & Hat Gürültüsü, IEEE NF ve Eleman Bazlı Dağılım'
+                  ? 'Export simulated SPICE waveforms to CSV'
+                  : 'Simülasyon dalga şekillerini CSV olarak indir'
               }
             >
-              <span>.NOISE</span>
-            </button>
-            <button
-              onClick={() => setAnalysisMode('pvt')}
-              className={`flex items-center justify-center py-1 px-1 rounded-md text-[10px] font-bold transition ${
-                analysisMode === 'pvt'
-                  ? 'bg-rose-600 text-white shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-              title={
-                lang === 'en'
-                  ? 'PVT Process / Voltage / Temperature Corner Sign-Off (TT, FF, SS, SF, FS)'
-                  : 'PVT Köşe Analizi (TT, FF, SS, SF, FS + Sıcaklık & Gerilim Marjı)'
-              }
-            >
-              <span>PVT</span>
-            </button>
-            <button
-              onClick={() => setAnalysisMode('mc')}
-              className={`flex items-center justify-center py-1 px-1 rounded-md text-[10px] font-bold transition ${
-                analysisMode === 'mc'
-                  ? 'bg-violet-600 text-white shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-              title={
-                lang === 'en'
-                  ? 'Pelgrom Monte Carlo Mismatch Analysis + Coupled Lateral Wire Capacitance (Ccc) PEX'
-                  : 'Pelgrom Monte Carlo Uyumsuzluk Analizi + Kuplaj Kapasitansı (Ccc) RC PEX'
-              }
-            >
-              <span>.MC</span>
-            </button>
-            <button
-              onClick={() => setAnalysisMode('op')}
-              className={`flex items-center justify-center py-1 px-1 rounded-md text-[10px] font-bold transition ${
-                analysisMode === 'op'
-                  ? 'bg-emerald-600 text-white shadow'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <span>.OP</span>
+              <Download className="w-3 h-3" />
+              <span>CSV</span>
             </button>
           </div>
         </div>
 
-        {/* On-Demand Dirty Layout Notice Banner (No background auto-sim lag!) */}
+        {/* Conditional Notices & Inspectable .cir Netlist Drawer (Only rendered when active!) */}
+        {ngError && (
+          <div className="text-[10px] font-mono text-rose-300 bg-rose-950/60 border border-rose-500/40 rounded-lg px-2 py-1">
+            {ngError}
+          </div>
+        )}
+
+        {(activeNgArtifact?.warningEn || activeNgArtifact?.warningTr) && (
+          <div
+            data-testid="spice-ng-warning"
+            className="text-[9.5px] leading-snug text-amber-200 bg-amber-950/50 border border-amber-500/40 rounded-lg px-2 py-1"
+          >
+            {lang === 'en'
+              ? activeNgArtifact.warningEn
+              : activeNgArtifact.warningTr || activeNgArtifact.warningEn}
+          </div>
+        )}
+
+        {showNgConsole && activeNgArtifact && (
+          <div className="rounded-lg bg-slate-950 border border-slate-800 p-2 space-y-1.5">
+            <div className="flex items-center justify-between text-[9.5px] font-mono text-emerald-300">
+              <span>ngspice-46 BSIM4.8 Netlist & Log</span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const blob = new Blob([activeNgArtifact.netlist], {
+                      type: 'text/plain;charset=utf-8',
+                    });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = `${simCellName.toLowerCase()}_bsim4_${analysisMode}.cir`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  }}
+                  className="inline-flex items-center gap-1 text-sky-300 hover:text-sky-200 underline cursor-pointer"
+                >
+                  <Download className="w-2.5 h-2.5" />
+                  <span>{lang === 'en' ? 'Download .cir' : '.cir İndir'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowNgConsole(false)}
+                  className="text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+            <pre className="max-h-36 overflow-auto text-[9.5px] leading-relaxed font-mono text-slate-300 bg-slate-900/90 p-1.5 rounded border border-slate-800/80 whitespace-pre-wrap">
+              {activeNgArtifact.log.trim().slice(0, 1400)}
+              {'\n\n--- NETLIST ---\n'}
+              {activeNgArtifact.netlist}
+            </pre>
+          </div>
+        )}
+
         {isLayoutDirty && (
-          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-200 text-[10.5px]">
+          <div className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-200 text-[10px]">
             <span className="truncate font-medium">
               {lang === 'en'
-                ? 'Layout modified — click Run Sim to update results'
-                : 'Serim değişti — güncellemek için Simüle Et’e basın'}
+                ? 'Layout changed — click Run to update'
+                : 'Serim değişti — güncellemek için Çalıştır’a basın'}
             </span>
             <button
               type="button"
               onClick={handleRunSimulation}
-              className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-[10px] transition cursor-pointer"
+              className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-slate-950 font-extrabold text-[9.5px] cursor-pointer"
             >
               <Play className="w-2.5 h-2.5 fill-current" />
-              <span>{lang === 'en' ? 'Run Sim' : 'Simüle Et'}</span>
+              <span>{lang === 'en' ? 'Run' : 'Çalıştır'}</span>
             </button>
           </div>
         )}
       </div>
 
       {/* Main Scrollable Analysis Content */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-3">
-        {simMosfets.length === 0 && mosfets.length === 0 ? (
+      <div className="relative flex-1 overflow-y-auto p-3 space-y-3">
+        {/* Unmistakable Live Solving HUD Overlay right over inline Scope plots so users never confuse stale traces with a freeze */}
+        {analysisMode !== 'gmid' &&
+          (isSimulatingTran ||
+            (simEngine === 'ngspice' && (ngRunning || ngWorkerStatus.state === 'loading'))) && (
+            <div
+              data-testid="sidebar-solving-overlay"
+              className="sticky top-0 z-20 -mx-1 px-3 py-2 rounded-xl bg-slate-950/95 border border-emerald-400/60 shadow-lg shadow-emerald-950/60 backdrop-blur-sm space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11px] font-mono font-bold text-emerald-200">
+                <span className="flex items-center gap-2 min-w-0">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400 shrink-0" />
+                  <span className="truncate">
+                    {ngWorkerStatus.state === 'loading'
+                      ? lang === 'en'
+                        ? `Loading ngspice-46 WASM (${ngWorkerStatus.pct}%)...`
+                        : `ngspice-46 WASM yükleniyor (%${ngWorkerStatus.pct})...`
+                      : simEngine === 'ngspice'
+                      ? lang === 'en'
+                        ? `Solving BSIM4.8 · ${analysisMode.toUpperCase()} (${ngWorkerStatus.pct || 55}%)...`
+                        : `BSIM4.8 · ${analysisMode.toUpperCase()} çözülüyor (%${ngWorkerStatus.pct || 55})...`
+                      : lang === 'en'
+                      ? `Solving SPICE .TRAN (${tranProgress?.pct ?? 40}%)...`
+                      : `SPICE .TRAN çözülüyor (%${tranProgress?.pct ?? 40})...`}
+                  </span>
+                </span>
+                <span className="text-[9.5px] text-amber-300 shrink-0">
+                  {lang === 'en' ? 'Updating...' : 'Güncelleniyor...'}
+                </span>
+              </div>
+              <div className="w-full h-1 rounded-full bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-emerald-400 via-sky-400 to-cyan-300 transition-all duration-200"
+                  style={{
+                    width: `${Math.max(
+                      20,
+                      ngWorkerStatus.state === 'loading'
+                        ? ngWorkerStatus.pct
+                        : simEngine === 'ngspice'
+                        ? ngWorkerStatus.pct || 55
+                        : tranProgress?.pct ?? 45
+                    )}%`,
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+        {analysisMode === 'gmid' ? (
+          <GmIdLabView
+            lang={lang}
+            tech={simTech}
+            vddVoltage={simVdd}
+            corner={ngCorner}
+            tempC={ngTempC}
+            workerStatus={ngWorkerStatus}
+            onDownloadNetlist={(filename, text) => {
+              const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+              const url = URL.createObjectURL(blob);
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = filename;
+              a.click();
+              URL.revokeObjectURL(url);
+            }}
+          />
+        ) : !hasSimDevices && !hasLiveDevices ? (
           <div className="p-6 text-center bg-slate-800/40 rounded-xl border border-slate-800 text-slate-400 space-y-2">
             <Cpu className="w-7 h-7 text-sky-400 mx-auto opacity-80" />
             <div className="font-bold text-slate-200">
               {lang === 'en'
-                ? 'No Extracted MOSFETs to Simulate'
-                : 'Simüle Edilecek MOSFET Bulunamadı'}
+                ? 'No Extracted Devices to Simulate'
+                : 'Simüle Edilecek Eleman Bulunamadı'}
             </div>
             <p className="text-[11px]">
               {lang === 'en'
-                ? 'Draw Polysilicon over N+ or P+ Diffusion, add port labels (VDD, GND, IN, OUT), then click Run Sim.'
-                : 'N+ veya P+ Difüzyon üzerinden Polysilicon geçirin, port etiketlerini (VDD, GND, IN, OUT) ekleyin ve Simüle Et’e basın.'}
+                ? 'Draw MOSFETs (Poly over Diffusion) or Poly Resistors / MIM Caps, add port labels (VDD, GND, IN, OUT), then click Run Sim.'
+                : 'MOSFET (Difüzyon üzeri Poly) veya Poly Direnç / MIM Kondansatör çizin, port etiketlerini (VDD, GND, IN, OUT) ekleyin ve Simüle Et’e basın.'}
             </p>
           </div>
-        ) : simMosfets.length === 0 && mosfets.length > 0 ? (
+        ) : !hasSimDevices && hasLiveDevices ? (
           <div className="p-6 text-center bg-emerald-950/30 rounded-xl border border-emerald-500/40 text-slate-300 space-y-3">
             <Cpu className="w-7 h-7 text-emerald-400 mx-auto" />
             <div className="font-bold text-white">
               {lang === 'en'
-                ? `Circuit Ready (${mosfets.length} MOSFETs extracted)`
-                : `Devre Hazır (${mosfets.length} MOSFET çıkarıldı)`}
+                ? `Circuit Ready (${mosfets.length} MOSFETs${passives.length > 0 ? `, ${passives.length} passives` : ''} extracted)`
+                : `Devre Hazır (${mosfets.length} MOSFET${passives.length > 0 ? `, ${passives.length} pasif` : ''} çıkarıldı)`}
             </div>
             <button
               type="button"
@@ -2186,144 +3964,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
           <>
             {/* ==================== MODE 1: .TRAN TIME-DOMAIN OSCILLOSCOPE ==================== */}
             {analysisMode === 'tran' && (
-              <div className="space-y-3">
-                {/* Smart Analog MNA Testbench Banner (OTA / Miller Op-Amp / Current Mirror) */}
-                {isAnalogCircuit && (
-                  <div className="bg-gradient-to-r from-fuchsia-950/60 via-slate-900 to-sky-950/60 border border-fuchsia-500/40 rounded-xl p-2.5 space-y-2">
-                    <div className="flex items-center justify-between gap-2 flex-wrap">
-                      <span className="text-[11px] font-bold text-fuchsia-200 flex items-center gap-1.5">
-                        <Sparkles className="w-3.5 h-3.5 text-fuchsia-400" />
-                        <span>
-                          {lang === 'en' ? analogPreset.titleEn : analogPreset.titleTr}
-                        </span>
-                      </span>
-                      <span className="text-[9.5px] font-mono px-1.5 py-0.5 rounded bg-emerald-950/80 border border-emerald-500/40 text-emerald-300">
-                        Full-MNA · SIN/DC/IDC
-                      </span>
-                    </div>
-
-                    {/* OTA / Miller Op-Amp Open-Loop vs Unity-Gain Feedback Mode */}
-                    {(analogPreset.kind === 'ota_5t' || analogPreset.kind === 'miller_opamp') &&
-                      analogPreset.invFeedbackInput && (
-                        <div className="flex items-center gap-1.5 bg-slate-950/80 p-1 rounded-lg border border-slate-800">
-                          <button
-                            type="button"
-                            onClick={() => handleToggleUnityGainFeedback(false)}
-                            className={`flex-1 py-1 px-2 rounded text-[10.5px] font-bold transition ${
-                              !unityGainFeedback
-                                ? 'bg-fuchsia-600 text-white shadow'
-                                : 'text-slate-400 hover:text-white'
-                            }`}
-                          >
-                            {lang === 'en'
-                              ? 'Open-Loop (Small-Signal SIN)'
-                              : 'Açık Çevrim (Küçük Sinyal SIN)'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleToggleUnityGainFeedback(true)}
-                            className={`flex-1 py-1 px-2 rounded text-[10.5px] font-bold transition ${
-                              unityGainFeedback
-                                ? 'bg-emerald-600 text-white shadow'
-                                : 'text-slate-400 hover:text-white'
-                            }`}
-                          >
-                            {lang === 'en'
-                              ? `Unity-Gain Buffer (${analogPreset.primaryOut}→${analogPreset.invFeedbackInput})`
-                              : `Birim Kazanç Tampon (${analogPreset.primaryOut}→${analogPreset.invFeedbackInput})`}
-                          </button>
-                        </div>
-                      )}
-
-                    {/* Miller Op-Amp Live CC / RZ Compensation Sliders */}
-                    {analogPreset.kind === 'miller_opamp' && (
-                      <div className="grid grid-cols-2 gap-2 pt-0.5">
-                        <label className="space-y-0.5">
-                          <div className="flex justify-between text-[10px]">
-                            <span className="text-slate-300">Miller C_C:</span>
-                            <b className="font-mono text-sky-300">{millerCcFf} fF</b>
-                          </div>
-                          <input
-                            type="range"
-                            min={0}
-                            max={400}
-                            step={20}
-                            value={millerCcFf}
-                            onChange={(e) => setMillerCcFf(parseInt(e.target.value, 10))}
-                            className="w-full accent-sky-500"
-                          />
-                        </label>
-                        <label className="space-y-0.5">
-                          <div className="flex justify-between text-[10px]">
-                            <span className="text-slate-300">Nulling R_Z:</span>
-                            <b className="font-mono text-amber-300">{(millerRzOhm / 1000).toFixed(1)} kΩ</b>
-                          </div>
-                          <input
-                            type="range"
-                            min={0}
-                            max={5000}
-                            step={250}
-                            value={millerRzOhm}
-                            onChange={(e) => setMillerRzOhm(parseInt(e.target.value, 10))}
-                            className="w-full accent-amber-500"
-                          />
-                        </label>
-                      </div>
-                    )}
-
-                    {/* Current Mirror Live Ratio & Load Control */}
-                    {analogPreset.kind === 'current_mirror' && (() => {
-                      const refMos = simMosfets.filter(
-                        (m) => m.drainNet === analogPreset.primaryIn || m.sourceNet === analogPreset.primaryIn
-                      );
-                      const outMos = simMosfets.filter(
-                        (m) => m.drainNet === analogPreset.primaryOut || m.sourceNet === analogPreset.primaryOut
-                      );
-                      const iRefUa = refMos.reduce((s, m) => s + (opResult.mosfetOps[m.id]?.idUa ?? 0), 0);
-                      const iOutUa = outMos.reduce((s, m) => s + (opResult.mosfetOps[m.id]?.idUa ?? 0), 0);
-                      const ratio = iRefUa > 0.05 ? iOutUa / iRefUa : 0;
-                      return (
-                        <div className="space-y-1.5">
-                          <div className="grid grid-cols-3 gap-1.5 font-mono text-[10.5px]">
-                            <div className="bg-slate-950/90 border border-slate-800 rounded p-1.5">
-                              <span className="text-[9.5px] text-slate-400 block font-sans">I_REF</span>
-                              <b className="text-amber-300">{iRefUa.toFixed(1)} µA</b>
-                            </div>
-                            <div className="bg-slate-950/90 border border-slate-800 rounded p-1.5">
-                              <span className="text-[9.5px] text-slate-400 block font-sans">I_OUT</span>
-                              <b className="text-emerald-300">{iOutUa.toFixed(1)} µA</b>
-                            </div>
-                            <div className="bg-slate-950/90 border border-slate-800 rounded p-1.5">
-                              <span className="text-[9.5px] text-slate-400 block font-sans">
-                                {lang === 'en' ? 'Ratio' : 'Oran'}
-                              </span>
-                              <b className="text-sky-300">{ratio.toFixed(2)}×</b>
-                            </div>
-                          </div>
-                          <label className="block space-y-0.5">
-                            <div className="flex justify-between text-[10px]">
-                              <span className="text-slate-300">
-                                {lang === 'en' ? 'IOUT Pull-Up Load (R_L → VDD):' : 'IOUT Yük Direnci (R_L → VDD):'}
-                              </span>
-                              <b className="font-mono text-sky-300">{mirrorLoadKOhm} kΩ</b>
-                            </div>
-                            <input
-                              type="range"
-                              min={1}
-                              max={20}
-                              step={1}
-                              value={mirrorLoadKOhm}
-                              onChange={(e) => setMirrorLoadKOhm(parseInt(e.target.value, 10))}
-                              className="w-full accent-sky-500"
-                            />
-                          </label>
-                        </div>
-                      );
-                    })()}
-                  </div>
-                )}
-
-                {/* Interactive Active Probes Bar + "+ Probe Pin / Node" Picker + Oscilloscope Display Controls */}
+              <div className="space-y-2.5">
+                {/* 1. Slim Active Probes Bar + "+ Probe" Picker + Display Controls (Plot sits IMMEDIATELY below!) */}
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="flex items-center gap-1 flex-wrap">
@@ -2367,7 +4009,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       <button
                         type="button"
                         onClick={() => setShowProbePicker((v) => !v)}
-                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] font-bold border transition ${
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border transition cursor-pointer ${
                           showProbePicker
                             ? 'bg-emerald-600 border-emerald-400 text-white shadow'
                             : 'bg-emerald-950/70 hover:bg-emerald-900/70 border-emerald-500/50 text-emerald-300'
@@ -2379,7 +4021,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                         }
                       >
                         <Plus className="w-3 h-3" />
-                        <span>{lang === 'en' ? 'Add Pin / Node' : 'Pin / Düğüm Ekle'}</span>
+                        <span>{lang === 'en' ? 'Probe' : 'Prob'}</span>
                       </button>
                     </div>
 
@@ -2387,7 +4029,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       <button
                         type="button"
                         onClick={() => setAutoScaleY((v) => !v)}
-                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
                           autoScaleY
                             ? 'bg-fuchsia-600/30 border-fuchsia-400 text-fuchsia-200'
                             : 'border-transparent text-slate-400 hover:text-white'
@@ -2403,7 +4045,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       <button
                         type="button"
                         onClick={() => setShowTranCursors((v) => !v)}
-                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold border cursor-pointer ${
                           showTranCursors
                             ? 'bg-cyan-600/30 border-cyan-400 text-cyan-200'
                             : 'border-transparent text-slate-400 hover:text-white'
@@ -2419,7 +4061,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       <button
                         type="button"
                         onClick={() => setPlotDisplayMode('stacked')}
-                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
                           plotDisplayMode === 'stacked'
                             ? 'bg-sky-600 text-white'
                             : 'text-slate-400 hover:text-white'
@@ -2430,7 +4072,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       <button
                         type="button"
                         onClick={() => setPlotDisplayMode('overlay')}
-                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
                           plotDisplayMode === 'overlay'
                             ? 'bg-sky-600 text-white'
                             : 'text-slate-400 hover:text-white'
@@ -2533,180 +4175,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   })()}
                 </div>
 
-                {/* Pro SPICE .TRAN Setup Bar: Unit Step u(t) / Pulse, T_stop, Δt, tr/tf, Trapezoidal/BE & Live Time-Progress */}
-                <div className="bg-slate-950/85 border border-slate-800 rounded-xl p-2 space-y-2">
-                  {/* Top Row: Quick Stimulus Mode + Run Button + Solver Spec Pill */}
-                  <div className="flex items-center justify-between gap-1.5 flex-wrap">
-                    {!hasAnyAnalogStim ? (
-                      <div className="inline-flex items-center rounded-lg bg-slate-900 p-0.5 border border-slate-800 text-[10px] font-bold">
-                        <button
-                          type="button"
-                          onClick={() => applyDigitalStimPreset('clock')}
-                          className={`px-2 py-0.5 rounded transition ${
-                            activeDigitalPresetKind === 'clock'
-                              ? 'bg-sky-600 text-white shadow'
-                              : 'text-slate-400 hover:text-white'
-                          }`}
-                        >
-                          {lang === 'en' ? 'Pulse' : 'Darbe'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => applyDigitalStimPreset('unit_step')}
-                          className={`px-2 py-0.5 rounded transition ${
-                            activeDigitalPresetKind === 'unit_step'
-                              ? 'bg-emerald-600 text-white shadow'
-                              : 'text-slate-400 hover:text-white'
-                          }`}
-                          title={
-                            lang === 'en'
-                              ? 'Apply crisp 0 → VDD Unit Step u(t-td) to measure step response & Miller Cgd overshoot'
-                              : 'Basamak tepkisi ve Miller Cgd aşımını ölçmek için 0 → VDD Birim Basamak u(t-td) uygula'
-                          }
-                        >
-                          {lang === 'en' ? 'Unit Step u(t)' : 'Birim Basamak u(t)'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => applyDigitalStimPreset('fall_step')}
-                          className={`px-2 py-0.5 rounded transition ${
-                            activeDigitalPresetKind === 'fall_step'
-                              ? 'bg-amber-600 text-white shadow'
-                              : 'text-slate-400 hover:text-white'
-                          }`}
-                          title={
-                            lang === 'en'
-                              ? 'Apply VDD → 0 Falling Step to inspect pull-up rise time & Miller undershoot'
-                              : 'Yükselme süresi ve Miller alt aşımı için VDD → 0 Düşen Basamak uygula'
-                          }
-                        >
-                          {lang === 'en' ? 'Fall Step' : 'Düşen Basamak'}
-                        </button>
-                      </div>
-                    ) : (
-                      <span className="text-[10px] font-mono font-bold text-sky-400">
-                        .TRAN {effectiveStepPs}ps {durationNs}ns ({integrationMethod === 'trapezoidal' ? 'TRAP' : 'BE'})
-                      </span>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={handleRunSimulation}
-                      className="px-2 py-0.5 rounded-md bg-sky-600 hover:bg-sky-500 text-white font-bold text-[10px] inline-flex items-center gap-1 shadow-sm transition cursor-pointer"
-                      title={lang === 'en' ? 'Snapshot latest layout & run transient integration' : 'Güncel serimi al ve geçici hal simülasyonunu çalıştır'}
-                    >
-                      {isSimulatingTran ? (
-                        <Loader2 className="w-3 h-3 animate-spin" />
-                      ) : (
-                        <Play className="w-3 h-3" />
-                      )}
-                      <span>{lang === 'en' ? 'Run .TRAN' : 'Çalıştır'}</span>
-                    </button>
-                  </div>
-
-                  {/* Second Row: Pro T_stop, Δt, Edge tr/tf, Integration Method */}
-                  <div className="grid grid-cols-4 gap-1.5 text-[10px] font-mono">
-                    <label className="space-y-0.5">
-                      <span className="text-slate-400 block font-sans text-[9.5px]">T_stop (ns)</span>
-                      <input
-                        type="number"
-                        step={hasAnyAnalogStim ? 10 : 0.2}
-                        min={hasAnyAnalogStim ? 10 : 0.2}
-                        max={hasAnyAnalogStim ? 500 : 20}
-                        value={hasAnyAnalogStim ? analogDurationNs : durationNs}
-                        onChange={(e) => {
-                          const v = parseFloat(e.target.value);
-                          if (!Number.isFinite(v) || v <= 0) return;
-                          if (hasAnyAnalogStim) setAnalogDurationNs(Math.max(10, Math.min(500, v)));
-                          else setDigitalStopNs(Math.max(0.2, Math.min(20, v)));
-                        }}
-                        className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-sky-300 font-bold"
-                      />
-                    </label>
-                    <label className="space-y-0.5">
-                      <span className="text-slate-400 block font-sans text-[9.5px]">Step Δt</span>
-                      <select
-                        value={String(stepPsChoice)}
-                        onChange={(e) =>
-                          setStepPsChoice(e.target.value === 'auto' ? 'auto' : Number(e.target.value))
-                        }
-                        className="w-full bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-emerald-300 font-bold"
-                      >
-                        <option value="auto">Auto</option>
-                        <option value="1">1 ps</option>
-                        <option value="2">2 ps</option>
-                        <option value="5">5 ps</option>
-                        <option value="10">10 ps</option>
-                        <option value="25">25 ps</option>
-                      </select>
-                    </label>
-                    <label className="space-y-0.5">
-                      <span className="text-slate-400 block font-sans text-[9.5px]">Edge tr/tf</span>
-                      <select
-                        value={riseTimePs}
-                        onChange={(e) => setRiseTimePs(Number(e.target.value))}
-                        className="w-full bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-amber-300 font-bold"
-                      >
-                        <option value={5}>5 ps</option>
-                        <option value={10}>10 ps</option>
-                        <option value={15}>15 ps</option>
-                        <option value={20}>20 ps</option>
-                        <option value={40}>40 ps</option>
-                        <option value={60}>60 ps</option>
-                        <option value={100}>100 ps</option>
-                        <option value={200}>200 ps</option>
-                      </select>
-                    </label>
-                    <label className="space-y-0.5">
-                      <span className="text-slate-400 block font-sans text-[9.5px]">
-                        {lang === 'en' ? 'Method' : 'Yöntem'}
-                      </span>
-                      <select
-                        value={integrationMethod}
-                        onChange={(e) => setIntegrationMethod(e.target.value as TranIntegrationMethod)}
-                        className="w-full bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-fuchsia-300 font-bold"
-                      >
-                        <option value="trapezoidal">Trap (2nd)</option>
-                        <option value="backward_euler">BE (1st)</option>
-                      </select>
-                    </label>
-                  </div>
-
-                  {/* Live Time-Progress Strip (always displays current progress during solve OR completed run stats) */}
-                  <div className="space-y-0.5 pt-0.5">
-                    <div className="flex items-center justify-between text-[9.5px] font-mono text-slate-400">
-                      <span>
-                        {isSimulatingTran && tranProgress
-                          ? lang === 'en'
-                            ? `Integrating .TRAN · t = ${tranProgress.timeNs.toFixed(2)} / ${tranProgress.durationNs.toFixed(2)} ns`
-                            : `Çözülüyor .TRAN · t = ${tranProgress.timeNs.toFixed(2)} / ${tranProgress.durationNs.toFixed(2)} ns`
-                          : `SPICE .TRAN · ${tranResult.metrics.totalSteps ?? tranResult.points.length} pts · Δt=${tranResult.metrics.actualStepPs ?? effectiveStepPs}ps · ${
-                              integrationMethod === 'trapezoidal' ? 'Trapezoidal + Miller Cgd' : 'Backward Euler + Miller Cgd'
-                            }`}
-                      </span>
-                      <span className={`font-bold ${isSimulatingTran ? 'text-sky-400' : 'text-emerald-400'}`}>
-                        {isSimulatingTran && tranProgress ? `${tranProgress.pct}%` : '100%'}
-                      </span>
-                    </div>
-                    <div className="w-full h-1 rounded-full bg-slate-800 overflow-hidden">
-                      <div
-                        className={`h-full transition-[width] duration-75 ${
-                          isSimulatingTran
-                            ? 'bg-gradient-to-r from-sky-500 to-cyan-400'
-                            : 'bg-emerald-500/80'
-                        }`}
-                        style={{
-                          width: `${isSimulatingTran && tranProgress ? Math.max(5, tranProgress.pct) : 100}%`,
-                        }}
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Main Transient Waveform SVG */}
+                {/* 2. Main Transient Waveform SVG — Front & Center Above the Fold! */}
                 {renderTransientChart(false)}
 
-                {/* Pro Dual Cursor Measurement Readout & Sliders */}
+                {/* 3. Pro Dual Cursor Measurement Readout & Sliders */}
                 {showTranCursors && tranResult.points.length > 1 && (() => {
                   const pts = tranResult.points;
                   const i1 = Math.min(pts.length - 1, Math.max(0, Math.round(cursor1Frac * (pts.length - 1))));
@@ -2716,8 +4188,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   const dtNs = Math.abs(p2.timeNs - p1.timeNs);
                   const dtPs = dtNs * 1000;
                   const freqMhz = dtNs > 1e-6 ? 1000 / dtNs : 0;
-                  const probeNet =
-                    classified.outputNets[0] || classified.inputNets[0] || '';
+                  const probeNet = activeTranOutput || activeTranInput || '';
                   const v1 = p1.nodeVoltages[probeNet] ?? 0;
                   const v2 = p2.nodeVoltages[probeNet] ?? 0;
                   const dvMv = (v2 - v1) * 1000;
@@ -2768,7 +4239,37 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   );
                 })()}
 
-                {/* Extracted Analog (Gain/Swing/Slew) OR Digital (Delay/Rise/Fall) & Power Metrics */}
+                {/* 4. Compact Extracted Metrics Strip */}
+                {analogPreset.kind === 'current_mirror' && (() => {
+                  const refMos = simMosfets.filter(
+                    (m) => m.drainNet === analogPreset.primaryIn || m.sourceNet === analogPreset.primaryIn
+                  );
+                  const outMos = simMosfets.filter(
+                    (m) => m.drainNet === analogPreset.primaryOut || m.sourceNet === analogPreset.primaryOut
+                  );
+                  const iRefUa = refMos.reduce((s, m) => s + (opResult.mosfetOps[m.id]?.idUa ?? 0), 0);
+                  const iOutUa = outMos.reduce((s, m) => s + (opResult.mosfetOps[m.id]?.idUa ?? 0), 0);
+                  const ratio = iRefUa > 0.05 ? iOutUa / iRefUa : 0;
+                  return (
+                    <div className="grid grid-cols-3 gap-1.5 font-mono text-[10.5px]">
+                      <div className="bg-slate-950/90 border border-slate-800 rounded-lg p-2">
+                        <span className="text-[9.5px] text-slate-400 block font-sans">I_REF</span>
+                        <b className="text-amber-300">{iRefUa.toFixed(1)} µA</b>
+                      </div>
+                      <div className="bg-slate-950/90 border border-slate-800 rounded-lg p-2">
+                        <span className="text-[9.5px] text-slate-400 block font-sans">I_OUT</span>
+                        <b className="text-emerald-300">{iOutUa.toFixed(1)} µA</b>
+                      </div>
+                      <div className="bg-slate-950/90 border border-slate-800 rounded-lg p-2">
+                        <span className="text-[9.5px] text-slate-400 block font-sans">
+                          {lang === 'en' ? 'Mirror Ratio' : 'Ayna Oranı'}
+                        </span>
+                        <b className="text-sky-300">{ratio.toFixed(2)}×</b>
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {hasAnyAnalogStim ? (
                   <div className="grid grid-cols-3 gap-1.5">
                     <div className="bg-slate-950/90 border border-slate-800 rounded-lg p-2">
@@ -2797,7 +4298,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     </div>
                     <div className="bg-slate-950/90 border border-slate-800 rounded-lg p-2">
                       <span className="text-[10px] text-slate-400 block">
-                        {lang === 'en' ? 'Power / Miller OS' : 'Güç / Miller Aşım'}
+                        {lang === 'en' ? 'Power / Peak' : 'Güç / Tepe'}
                       </span>
                       <span className="font-mono font-bold text-rose-300 text-xs">
                         {tranResult.metrics.avgPowerUw}µW
@@ -2843,7 +4344,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     </div>
                     <div className="bg-slate-950/90 border border-slate-800 rounded-lg p-2">
                       <span className="text-[10px] text-slate-400 block">
-                        {lang === 'en' ? 'Power / Miller OS' : 'Güç / Miller Aşım'}
+                        {lang === 'en' ? 'Power / Overshoot' : 'Güç / Aşım'}
                       </span>
                       <span className="font-mono font-bold text-rose-300 text-xs">
                         {tranResult.metrics.avgPowerUw}µW
@@ -2859,317 +4360,575 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   </div>
                 )}
 
-                {/* Transient SPICE Testbench Controls (Cload, Analog Duration or Clock Period, Per-Pin SIN/DC/IDC/PULSE) */}
-                <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 space-y-2.5">
-                  <div className="font-bold text-sky-400 uppercase tracking-wider text-[10px] flex items-center justify-between">
-                    <span className="flex items-center gap-1.5">
-                      <Sliders className="w-3.5 h-3.5" />
-                      <span>
-                        {lang === 'en'
-                          ? '.TRAN Testbench & Load Capacitance'
-                          : '.TRAN Testbench & Yük Kapasitansı'}
-                      </span>
+                {/* 5. ACCORDION 1: Sources & Ports (Zero duplicates — single clean place for all inputs, modes & pins!) */}
+                <div className="bg-slate-950/80 border border-slate-800 rounded-xl overflow-hidden">
+                  <button
+                    type="button"
+                    data-testid="tran-drawer-sources"
+                    onClick={() => setOpenSourcesDrawer((v) => !v)}
+                    className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-slate-900/70 transition cursor-pointer"
+                  >
+                    <span className="flex items-center gap-1.5 text-[10.5px] font-bold text-slate-200">
+                      {openSourcesDrawer ? (
+                        <ChevronDown className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      )}
+                      <span>{lang === 'en' ? 'Sources & Ports' : 'Kaynaklar & Pinler'}</span>
                     </span>
-                    <span className="font-mono text-slate-400">
-                      0 .. {durationNs} ns
+                    <span className="font-mono text-[10px] text-slate-400 truncate">
+                      {activeTranInput}→{activeTranOutput}
+                      {unityGainFeedback
+                        ? ' · Unity-FB'
+                        : !hasAnyAnalogStim
+                        ? ` · ${activeDigitalPresetKind === 'unit_step' ? 'Step' : activeDigitalPresetKind === 'fall_step' ? 'Fall' : 'Pulse'}`
+                        : ` · ${activeDrivenNets.length} pins`}
                     </span>
-                  </div>
+                  </button>
 
-                  {/* Output Load Capacitance Slider */}
-                  <div>
-                    <div className="flex justify-between text-[11px] mb-0.5">
-                      <span className="text-slate-300">
-                        {lang === 'en'
-                          ? 'External Output Load (C_load):'
-                          : 'Çıkış Yük Kapasitansı (C_load):'}
-                      </span>
-                      <span className="font-mono font-bold text-amber-300">
-                        {loadCapFf} fF
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={200}
-                      step={5}
-                      value={loadCapFf}
-                      onChange={(e) => setLoadCapFf(parseInt(e.target.value, 10))}
-                      className="w-full accent-amber-500"
-                    />
-                  </div>
+                  {openSourcesDrawer && (
+                    <div className="px-3 pb-3 pt-1.5 border-t border-slate-800/80 space-y-2.5">
+                      {/* Quick Topology / Waveform Presets */}
+                      {(analogPreset.kind === 'ota_5t' || analogPreset.kind === 'miller_opamp') &&
+                      analogPreset.invFeedbackInput ? (
+                        <div className="flex items-center gap-1 bg-slate-900 p-0.5 rounded-lg border border-slate-800">
+                          <button
+                            type="button"
+                            onClick={() => handleToggleUnityGainFeedback(false)}
+                            className={`flex-1 py-1 px-2 rounded text-[10px] font-bold transition cursor-pointer ${
+                              !unityGainFeedback
+                                ? 'bg-fuchsia-600 text-white shadow'
+                                : 'text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {lang === 'en' ? 'Open-Loop (SIN)' : 'Açık Çevrim (SIN)'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleToggleUnityGainFeedback(true)}
+                            className={`flex-1 py-1 px-2 rounded text-[10px] font-bold transition cursor-pointer ${
+                              unityGainFeedback
+                                ? 'bg-emerald-600 text-white shadow'
+                                : 'text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {lang === 'en'
+                              ? `Unity-Gain (${analogPreset.primaryOut}→${analogPreset.invFeedbackInput})`
+                              : `Birim Kazanç (${analogPreset.primaryOut}→${analogPreset.invFeedbackInput})`}
+                          </button>
+                        </div>
+                      ) : !hasAnyAnalogStim ? (
+                        <div className="grid grid-cols-3 gap-1 bg-slate-900 p-0.5 rounded-lg border border-slate-800 text-[10px] font-bold">
+                          <button
+                            type="button"
+                            onClick={() => applyDigitalStimPreset('clock')}
+                            className={`py-1 rounded transition cursor-pointer ${
+                              activeDigitalPresetKind === 'clock'
+                                ? 'bg-sky-600 text-white shadow'
+                                : 'text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {lang === 'en' ? 'Pulse' : 'Darbe'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => applyDigitalStimPreset('unit_step')}
+                            className={`py-1 rounded transition cursor-pointer ${
+                              activeDigitalPresetKind === 'unit_step'
+                                ? 'bg-emerald-600 text-white shadow'
+                                : 'text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {lang === 'en' ? 'Step u(t)' : 'Basamak u(t)'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => applyDigitalStimPreset('fall_step')}
+                            className={`py-1 rounded transition cursor-pointer ${
+                              activeDigitalPresetKind === 'fall_step'
+                                ? 'bg-amber-600 text-white shadow'
+                                : 'text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {lang === 'en' ? 'Fall Step' : 'Düşen Basamak'}
+                          </button>
+                        </div>
+                      ) : null}
 
-                  {/* Analog Time Window Slider OR Digital Clock Period & Slew Sliders */}
-                  {hasAnyAnalogStim ? (
-                    <div>
-                      <div className="flex justify-between text-[10.5px] mb-0.5">
-                        <span className="text-slate-300">
-                          {lang === 'en'
-                            ? 'Transient Window (T_stop):'
-                            : 'Simülasyon Süresi (T_stop):'}
-                        </span>
-                        <span className="font-mono font-bold text-sky-300">
-                          {analogDurationNs} ns
-                        </span>
+                      {/* Explicit .TRAN Measure Input & Output Port Picker */}
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <label className="space-y-0.5">
+                          <span className="text-[9.5px] font-semibold text-slate-400 block">
+                            {lang === 'en' ? 'Measure Input:' : 'Ölçüm Girişi:'}
+                          </span>
+                          <select
+                            value={activeTranInput}
+                            data-testid="tran-input-select"
+                            onChange={(e) => setSelectedTranInput(e.target.value)}
+                            className="w-full bg-slate-800 border border-slate-700 rounded px-1.5 py-0.5 text-[10.5px] font-mono font-bold text-amber-300"
+                          >
+                            {allProbeCandidates
+                              .filter((p) => p.role !== 'PWR')
+                              .map((p) => (
+                                <option key={p.name} value={p.name}>
+                                  {p.name} [{p.role}]
+                                </option>
+                              ))}
+                          </select>
+                        </label>
+                        <label className="space-y-0.5">
+                          <span className="text-[9.5px] font-semibold text-slate-400 block">
+                            {lang === 'en' ? 'Measure Output:' : 'Ölçüm Çıkışı:'}
+                          </span>
+                          <select
+                            value={activeTranOutput}
+                            data-testid="tran-output-select"
+                            onChange={(e) => setSelectedTranOutput(e.target.value)}
+                            className="w-full bg-slate-800 border border-slate-700 rounded px-1.5 py-0.5 text-[10.5px] font-mono font-bold text-sky-300"
+                          >
+                            {allProbeCandidates
+                              .filter((p) => p.role !== 'PWR')
+                              .map((p) => (
+                                <option key={p.name} value={p.name}>
+                                  {p.name} [{p.role}]
+                                </option>
+                              ))}
+                          </select>
+                        </label>
                       </div>
-                      <input
-                        type="range"
-                        min={20}
-                        max={500}
-                        step={10}
-                        value={analogDurationNs}
-                        onChange={(e) => setAnalogDurationNs(parseInt(e.target.value, 10))}
-                        className="w-full accent-sky-500"
-                      />
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-2 gap-2.5">
-                      <div>
-                        <div className="flex justify-between text-[10.5px] mb-0.5">
-                          <span className="text-slate-300">
-                            {lang === 'en' ? 'Clock Period:' : 'Saat Periyodu:'}
-                          </span>
-                          <span className="font-mono text-sky-300">
-                            {basePeriodNs} ns
-                          </span>
+
+                      {/* Driven Pin Sources + Drive Any Custom Pin */}
+                      {allProbeCandidates.some((p) => p.role !== 'PWR') && (
+                        <div className="space-y-1.5 pt-1 border-t border-slate-800/80">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span className="text-[10px] font-semibold text-slate-400">
+                              {lang === 'en'
+                                ? 'Driven Pin Sources:'
+                                : 'Sürülen Pin Kaynakları:'}
+                            </span>
+                            {allProbeCandidates.some(
+                              (p) => p.role !== 'PWR' && !activeDrivenNets.includes(p.name)
+                            ) && (
+                              <select
+                                value=""
+                                data-testid="tran-add-drive-pin"
+                                onChange={(e) => {
+                                  if (e.target.value) addCustomDrivenNet(e.target.value);
+                                }}
+                                className="bg-slate-900 border border-emerald-500/45 rounded px-1.5 py-0.5 text-[10px] font-mono font-bold text-emerald-300 cursor-pointer"
+                              >
+                                <option value="">
+                                  {lang === 'en' ? '+ Drive Pin…' : '+ Pin Sür…'}
+                                </option>
+                                {allProbeCandidates
+                                  .filter((p) => p.role !== 'PWR' && !activeDrivenNets.includes(p.name))
+                                  .map((p) => (
+                                    <option key={p.name} value={p.name}>
+                                      + {p.name} [{p.role}]
+                                    </option>
+                                  ))}
+                              </select>
+                            )}
+                          </div>
+                          <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
+                            {activeDrivenNets.map((inName) => {
+                              const isCustomDriven = customDrivenNets.includes(inName) && !classified.inputNets.includes(inName);
+                              const isFbLocked =
+                                unityGainFeedback && analogPreset.invFeedbackInput === inName;
+                              const cfg: PinStimulusConfig = pinStimuli[inName] ?? { kind: 'clock' };
+                              return (
+                                <div
+                                  key={inName}
+                                  className="bg-slate-900/90 px-2 py-1.5 rounded-lg border border-slate-800 space-y-1.5"
+                                >
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <div className="flex items-center gap-1 min-w-0">
+                                      <span className="font-mono font-bold text-white text-[11px] truncate">
+                                        {cfg.kind === 'idc' ? `I(${inName})` : `V(${inName})`}
+                                      </span>
+                                      {isCustomDriven && (
+                                        <button
+                                          type="button"
+                                          onClick={() => removeCustomDrivenNet(inName)}
+                                          title={lang === 'en' ? 'Remove source from pin' : 'Kaynağı pinden kaldır'}
+                                          className="p-0.5 rounded text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
+                                        >
+                                          <X className="w-3 h-3" />
+                                        </button>
+                                      )}
+                                    </div>
+                                    {isFbLocked ? (
+                                      <span className="px-2 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/40 text-emerald-300 font-mono text-[10px] font-bold">
+                                        ⇄ {lang === 'en' ? `Feedback ← ${analogPreset.primaryOut}` : `Geri Besleme ← ${analogPreset.primaryOut}`}
+                                      </span>
+                                    ) : (
+                                      <select
+                                        value={cfg.kind}
+                                        onChange={(e) => {
+                                          const nextKind = e.target.value as StimulusKind;
+                                          updatePinStimulus(inName, {
+                                            kind: nextKind,
+                                            ...(nextKind === 'sine'
+                                              ? {
+                                                  dcV: cfg.dcV ?? Number((vddVoltage * 0.5).toFixed(2)),
+                                                  ampMv: cfg.ampMv ?? 20,
+                                                  freqMHz: cfg.freqMHz ?? 10,
+                                                }
+                                              : {}),
+                                            ...(nextKind === 'dc'
+                                              ? {
+                                                  dcV: cfg.dcV ?? Number((vddVoltage * 0.5).toFixed(2)),
+                                                }
+                                              : {}),
+                                            ...(nextKind === 'idc'
+                                              ? { currentUa: cfg.currentUa ?? 40 }
+                                              : {}),
+                                          });
+                                          if (nextKind === 'sine') setAutoScaleY(true);
+                                        }}
+                                        className="bg-slate-800 border border-slate-700 rounded px-1.5 py-0.5 text-[10.5px] text-sky-300 font-mono"
+                                      >
+                                        <option value="sine">
+                                          {lang === 'en' ? 'SIN (Analog Sine)' : 'SİNÜS (Analog)'}
+                                        </option>
+                                        <option value="dc">
+                                          {lang === 'en' ? 'DC (Analog Bias V)' : 'DC (Analog Voltaj)'}
+                                        </option>
+                                        <option value="idc">
+                                          {lang === 'en' ? 'IDC (Current µA)' : 'IDC (Akım Kaynağı µA)'}
+                                        </option>
+                                        <option value="unit_step">
+                                          {lang === 'en' ? 'UNIT STEP u(t) (0→VDD)' : 'BİRİM BASAMAK u(t) (0→VDD)'}
+                                        </option>
+                                        <option value="fall_step">
+                                          {lang === 'en' ? 'FALL STEP (VDD→0)' : 'DÜŞEN BASAMAK (VDD→0)'}
+                                        </option>
+                                        <option value="clock">
+                                          {lang === 'en' ? 'PULSE (0→VDD)' : 'DARBE (0→VDD)'}
+                                        </option>
+                                        <option value="invert_clock">
+                                          {lang === 'en' ? 'INV PULSE (VDD→0)' : 'TERS DARBE'}
+                                        </option>
+                                        <option value="high">VDC = {vddVoltage}V (1)</option>
+                                        <option value="low">VDC = 0.0V (0)</option>
+                                      </select>
+                                    )}
+                                  </div>
+
+                                  {!isFbLocked && (cfg.kind === 'unit_step' || cfg.kind === 'fall_step') && (
+                                    <div className="flex items-center gap-2 text-[10px] font-mono">
+                                      <span className="text-slate-400 shrink-0">t_delay (ns)</span>
+                                      <input
+                                        type="range"
+                                        min={0.05}
+                                        max={Math.max(0.5, Number((durationNs * 0.7).toFixed(2)))}
+                                        step={0.05}
+                                        value={cfg.stepDelayNs ?? 0.2}
+                                        onChange={(e) =>
+                                          updatePinStimulus(inName, {
+                                            stepDelayNs: parseFloat(e.target.value),
+                                          })
+                                        }
+                                        className="flex-1 accent-emerald-500"
+                                      />
+                                      <span className="text-emerald-300 font-bold w-12 text-right">
+                                        {(cfg.stepDelayNs ?? 0.2).toFixed(2)}ns
+                                      </span>
+                                    </div>
+                                  )}
+
+                                  {!isFbLocked && cfg.kind === 'sine' && (
+                                    <div className="grid grid-cols-3 gap-1.5 text-[10px] font-mono">
+                                      <label className="space-y-0.5">
+                                        <span className="text-slate-400 block">V_dc (V)</span>
+                                        <input
+                                          type="number"
+                                          step={0.02}
+                                          min={0}
+                                          max={vddVoltage}
+                                          value={cfg.dcV ?? Number((vddVoltage * 0.5).toFixed(2))}
+                                          onChange={(e) =>
+                                            updatePinStimulus(inName, {
+                                              dcV: Math.max(0, Math.min(vddVoltage, parseFloat(e.target.value) || 0)),
+                                            })
+                                          }
+                                          className="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-amber-300"
+                                        />
+                                      </label>
+                                      <label className="space-y-0.5">
+                                        <span className="text-slate-400 block">Amp (mV)</span>
+                                        <input
+                                          type="number"
+                                          step={1}
+                                          min={0.5}
+                                          max={Math.round(vddVoltage * 500)}
+                                          value={cfg.ampMv ?? 20}
+                                          onChange={(e) =>
+                                            updatePinStimulus(inName, {
+                                              ampMv: Math.max(0.2, parseFloat(e.target.value) || 1),
+                                            })
+                                          }
+                                          className="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-fuchsia-300"
+                                        />
+                                      </label>
+                                      <label className="space-y-0.5">
+                                        <span className="text-slate-400 block">Freq (MHz)</span>
+                                        <input
+                                          type="number"
+                                          step={1}
+                                          min={0.5}
+                                          max={500}
+                                          value={cfg.freqMHz ?? 10}
+                                          onChange={(e) =>
+                                            updatePinStimulus(inName, {
+                                              freqMHz: Math.max(0.2, parseFloat(e.target.value) || 1),
+                                            })
+                                          }
+                                          className="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-emerald-300"
+                                        />
+                                      </label>
+                                    </div>
+                                  )}
+
+                                  {!isFbLocked && cfg.kind === 'dc' && (
+                                    <div className="flex items-center gap-2">
+                                      <input
+                                        type="range"
+                                        min={0}
+                                        max={vddVoltage}
+                                        step={0.01}
+                                        value={cfg.dcV ?? vddVoltage * 0.5}
+                                        onChange={(e) =>
+                                          updatePinStimulus(inName, { dcV: parseFloat(e.target.value) })
+                                        }
+                                        className="flex-1 accent-amber-500"
+                                      />
+                                      <span className="font-mono text-[10.5px] font-bold text-amber-300 w-14 text-right">
+                                        {(cfg.dcV ?? vddVoltage * 0.5).toFixed(3)}V
+                                      </span>
+                                    </div>
+                                  )}
+
+                                  {!isFbLocked && cfg.kind === 'idc' && (
+                                    <div className="flex items-center gap-2">
+                                      <input
+                                        type="range"
+                                        min={5}
+                                        max={200}
+                                        step={5}
+                                        value={cfg.currentUa ?? 40}
+                                        onChange={(e) =>
+                                          updatePinStimulus(inName, {
+                                            currentUa: parseInt(e.target.value, 10),
+                                          })
+                                        }
+                                        className="flex-1 accent-emerald-500"
+                                      />
+                                      <span className="font-mono text-[10.5px] font-bold text-emerald-300 w-14 text-right">
+                                        {cfg.currentUa ?? 40} µA
+                                      </span>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
                         </div>
-                        <input
-                          type="range"
-                          min={0.5}
-                          max={8.0}
-                          step={0.5}
-                          value={basePeriodNs}
-                          onChange={(e) =>
-                            setBasePeriodNs(parseFloat(e.target.value))
-                          }
-                          className="w-full accent-sky-500"
-                        />
-                      </div>
-                      <div>
-                        <div className="flex justify-between text-[10.5px] mb-0.5">
-                          <span className="text-slate-300">
-                            {lang === 'en' ? 'Input Slew (tr/tf):' : 'Giriş Eğimi:'}
-                          </span>
-                          <span className="font-mono text-emerald-300">
-                            {riseTimePs} ps
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          min={20}
-                          max={300}
-                          step={10}
-                          value={riseTimePs}
-                          onChange={(e) =>
-                            setRiseTimePs(parseInt(e.target.value, 10))
-                          }
-                          className="w-full accent-emerald-500"
-                        />
-                      </div>
+                      )}
                     </div>
                   )}
+                </div>
 
-                  {/* Per-Input Full Analog/Digital Stimulus Sources (SIN / DC / IDC / VPULSE) */}
-                  {classified.inputNets.length > 0 && (
-                    <div className="space-y-1.5 pt-1 border-t border-slate-800/80">
-                      <div className="text-[10px] font-semibold text-slate-400">
-                        {lang === 'en'
-                          ? 'Input Stimulus Sources (SIN / DC / IDC / PULSE):'
-                          : 'Giriş Kaynakları (SİNÜS / DC / IDC / DARBE):'}
+                {/* 6. ACCORDION 2: Simulation & Load Setup (Every parameter appears ONCE — zero duplicates!) */}
+                <div className="bg-slate-950/80 border border-slate-800 rounded-xl overflow-hidden">
+                  <button
+                    type="button"
+                    data-testid="tran-drawer-setup"
+                    onClick={() => setOpenSetupDrawer((v) => !v)}
+                    className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-slate-900/70 transition cursor-pointer"
+                  >
+                    <span className="flex items-center gap-1.5 text-[10.5px] font-bold text-slate-200">
+                      {openSetupDrawer ? (
+                        <ChevronDown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      )}
+                      <span>{lang === 'en' ? 'Simulation & Load' : 'Simülasyon & Yük'}</span>
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-400 truncate">
+                      T={durationNs}ns · C_L={loadCapFf}fF
+                      {analogPreset.kind === 'miller_opamp' ? ` · C_C=${millerCcFf}fF` : ''}
+                    </span>
+                  </button>
+
+                  {openSetupDrawer && (
+                    <div className="px-3 pb-3 pt-2 border-t border-slate-800/80 space-y-2.5">
+                      {/* Time Window, Step, Edge, Method — Single unified grid */}
+                      <div className="grid grid-cols-2 gap-2 text-[10px] font-mono">
+                        <label className="space-y-0.5">
+                          <span className="text-slate-400 block font-sans text-[9.5px]">T_stop (ns)</span>
+                          <input
+                            type="number"
+                            step={hasAnyAnalogStim ? 10 : 0.2}
+                            min={hasAnyAnalogStim ? 10 : 0.2}
+                            max={hasAnyAnalogStim ? 500 : 20}
+                            value={hasAnyAnalogStim ? analogDurationNs : durationNs}
+                            onChange={(e) => {
+                              const v = parseFloat(e.target.value);
+                              if (!Number.isFinite(v) || v <= 0) return;
+                              if (hasAnyAnalogStim) setAnalogDurationNs(Math.max(10, Math.min(500, v)));
+                              else setDigitalStopNs(Math.max(0.2, Math.min(20, v)));
+                            }}
+                            className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-sky-300 font-bold"
+                          />
+                        </label>
+                        <label className="space-y-0.5">
+                          <span className="text-slate-400 block font-sans text-[9.5px]">Step Δt</span>
+                          <select
+                            value={String(stepPsChoice)}
+                            onChange={(e) =>
+                              setStepPsChoice(e.target.value === 'auto' ? 'auto' : Number(e.target.value))
+                            }
+                            className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-emerald-300 font-bold"
+                          >
+                            <option value="auto">Auto</option>
+                            <option value="1">1 ps</option>
+                            <option value="2">2 ps</option>
+                            <option value="5">5 ps</option>
+                            <option value="10">10 ps</option>
+                            <option value="25">25 ps</option>
+                          </select>
+                        </label>
+                        <label className="space-y-0.5">
+                          <span className="text-slate-400 block font-sans text-[9.5px]">Edge tr/tf</span>
+                          <select
+                            value={riseTimePs}
+                            onChange={(e) => setRiseTimePs(Number(e.target.value))}
+                            className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-amber-300 font-bold"
+                          >
+                            <option value={5}>5 ps</option>
+                            <option value={10}>10 ps</option>
+                            <option value={15}>15 ps</option>
+                            <option value={20}>20 ps</option>
+                            <option value={40}>40 ps</option>
+                            <option value={60}>60 ps</option>
+                            <option value={100}>100 ps</option>
+                            <option value={200}>200 ps</option>
+                          </select>
+                        </label>
+                        <label className="space-y-0.5">
+                          <span className="text-slate-400 block font-sans text-[9.5px]">
+                            {lang === 'en' ? 'Integration' : 'Entegrasyon'}
+                          </span>
+                          <select
+                            value={integrationMethod}
+                            onChange={(e) => setIntegrationMethod(e.target.value as TranIntegrationMethod)}
+                            className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-fuchsia-300 font-bold"
+                          >
+                            <option value="trapezoidal">Trapezoidal</option>
+                            <option value="backward_euler">
+                              {simEngine === 'ngspice' ? 'Gear (Stiff)' : 'Backward Euler'}
+                            </option>
+                          </select>
+                        </label>
                       </div>
-                      <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
-                        {classified.inputNets.map((inName) => {
-                          const isFbLocked =
-                            unityGainFeedback && analogPreset.invFeedbackInput === inName;
-                          const cfg: PinStimulusConfig = pinStimuli[inName] ?? { kind: 'clock' };
-                          return (
-                            <div
-                              key={inName}
-                              className="bg-slate-900/90 px-2 py-1.5 rounded-lg border border-slate-800 space-y-1.5"
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="font-mono font-bold text-white text-[11px]">
-                                  {cfg.kind === 'idc' ? `I(${inName})` : `V(${inName})`}
-                                </span>
-                                {isFbLocked ? (
-                                  <span className="px-2 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/40 text-emerald-300 font-mono text-[10px] font-bold">
-                                    ⇄ {lang === 'en' ? `Feedback ← ${analogPreset.primaryOut}` : `Geri Besleme ← ${analogPreset.primaryOut}`}
-                                  </span>
-                                ) : (
-                                  <select
-                                    value={cfg.kind}
-                                    onChange={(e) => {
-                                      const nextKind = e.target.value as StimulusKind;
-                                      updatePinStimulus(inName, {
-                                        kind: nextKind,
-                                        ...(nextKind === 'sine'
-                                          ? {
-                                              dcV: cfg.dcV ?? Number((vddVoltage * 0.5).toFixed(2)),
-                                              ampMv: cfg.ampMv ?? 20,
-                                              freqMHz: cfg.freqMHz ?? 10,
-                                            }
-                                          : {}),
-                                        ...(nextKind === 'dc'
-                                          ? {
-                                              dcV: cfg.dcV ?? Number((vddVoltage * 0.5).toFixed(2)),
-                                            }
-                                          : {}),
-                                        ...(nextKind === 'idc'
-                                          ? { currentUa: cfg.currentUa ?? 40 }
-                                          : {}),
-                                      });
-                                      if (nextKind === 'sine') setAutoScaleY(true);
-                                    }}
-                                    className="bg-slate-800 border border-slate-700 rounded px-1.5 py-0.5 text-[10.5px] text-sky-300 font-mono"
-                                  >
-                                    <option value="sine">
-                                      {lang === 'en' ? 'SIN (Analog Sine)' : 'SİNÜS (Analog)'}
-                                    </option>
-                                    <option value="dc">
-                                      {lang === 'en' ? 'DC (Analog Bias V)' : 'DC (Analog Voltaj)'}
-                                    </option>
-                                    <option value="idc">
-                                      {lang === 'en' ? 'IDC (Current µA)' : 'IDC (Akım Kaynağı µA)'}
-                                    </option>
-                                    <option value="unit_step">
-                                      {lang === 'en' ? 'UNIT STEP u(t) (0→VDD)' : 'BİRİM BASAMAK u(t) (0→VDD)'}
-                                    </option>
-                                    <option value="fall_step">
-                                      {lang === 'en' ? 'FALL STEP (VDD→0)' : 'DÜŞEN BASAMAK (VDD→0)'}
-                                    </option>
-                                    <option value="clock">
-                                      {lang === 'en' ? 'PULSE (0→VDD)' : 'DARBE (0→VDD)'}
-                                    </option>
-                                    <option value="invert_clock">
-                                      {lang === 'en' ? 'INV PULSE (VDD→0)' : 'TERS DARBE'}
-                                    </option>
-                                    <option value="high">VDC = {vddVoltage}V (1)</option>
-                                    <option value="low">VDC = 0.0V (0)</option>
-                                  </select>
-                                )}
-                              </div>
 
-                              {/* Inline Unit Step / Fall Step Delay Control */}
-                              {!isFbLocked && (cfg.kind === 'unit_step' || cfg.kind === 'fall_step') && (
-                                <div className="flex items-center gap-2 text-[10px] font-mono">
-                                  <span className="text-slate-400 shrink-0">t_delay (ns)</span>
-                                  <input
-                                    type="range"
-                                    min={0.05}
-                                    max={Math.max(0.5, Number((durationNs * 0.7).toFixed(2)))}
-                                    step={0.05}
-                                    value={cfg.stepDelayNs ?? 0.2}
-                                    onChange={(e) =>
-                                      updatePinStimulus(inName, {
-                                        stepDelayNs: parseFloat(e.target.value),
-                                      })
-                                    }
-                                    className="flex-1 accent-emerald-500"
-                                  />
-                                  <span className="text-emerald-300 font-bold w-12 text-right">
-                                    {(cfg.stepDelayNs ?? 0.2).toFixed(2)}ns
-                                  </span>
-                                </div>
-                              )}
+                      {/* Output Load Capacitance Slider */}
+                      <div>
+                        <div className="flex justify-between text-[10.5px] mb-0.5">
+                          <span className="text-slate-300">
+                            {lang === 'en' ? 'Output Load (C_load):' : 'Çıkış Yükü (C_load):'}
+                          </span>
+                          <span className="font-mono font-bold text-amber-300">{loadCapFf} fF</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={200}
+                          step={5}
+                          value={loadCapFf}
+                          onChange={(e) => setLoadCapFf(parseInt(e.target.value, 10))}
+                          className="w-full accent-amber-500"
+                        />
+                      </div>
 
-                              {/* Inline Analog SIN Controls (DC Offset V, Amplitude mV, Freq MHz) */}
-                              {!isFbLocked && cfg.kind === 'sine' && (
-                                <div className="grid grid-cols-3 gap-1.5 text-[10px] font-mono">
-                                  <label className="space-y-0.5">
-                                    <span className="text-slate-400 block">V_dc (V)</span>
-                                    <input
-                                      type="number"
-                                      step={0.02}
-                                      min={0}
-                                      max={vddVoltage}
-                                      value={cfg.dcV ?? Number((vddVoltage * 0.5).toFixed(2))}
-                                      onChange={(e) =>
-                                        updatePinStimulus(inName, {
-                                          dcV: Math.max(0, Math.min(vddVoltage, parseFloat(e.target.value) || 0)),
-                                        })
-                                      }
-                                      className="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-amber-300"
-                                    />
-                                  </label>
-                                  <label className="space-y-0.5">
-                                    <span className="text-slate-400 block">Amp (mV)</span>
-                                    <input
-                                      type="number"
-                                      step={1}
-                                      min={0.5}
-                                      max={Math.round(vddVoltage * 500)}
-                                      value={cfg.ampMv ?? 20}
-                                      onChange={(e) =>
-                                        updatePinStimulus(inName, {
-                                          ampMv: Math.max(0.2, parseFloat(e.target.value) || 1),
-                                        })
-                                      }
-                                      className="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-fuchsia-300"
-                                    />
-                                  </label>
-                                  <label className="space-y-0.5">
-                                    <span className="text-slate-400 block">Freq (MHz)</span>
-                                    <input
-                                      type="number"
-                                      step={1}
-                                      min={0.5}
-                                      max={500}
-                                      value={cfg.freqMHz ?? 10}
-                                      onChange={(e) =>
-                                        updatePinStimulus(inName, {
-                                          freqMHz: Math.max(0.2, parseFloat(e.target.value) || 1),
-                                        })
-                                      }
-                                      className="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-emerald-300"
-                                    />
-                                  </label>
-                                </div>
-                              )}
+                      {/* Digital Clock Period (only when in digital Pulse mode) */}
+                      {!hasAnyAnalogStim && (
+                        <div>
+                          <div className="flex justify-between text-[10.5px] mb-0.5">
+                            <span className="text-slate-300">
+                              {lang === 'en' ? 'Clock Period:' : 'Saat Periyodu:'}
+                            </span>
+                            <span className="font-mono font-bold text-sky-300">{basePeriodNs} ns</span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0.5}
+                            max={8.0}
+                            step={0.5}
+                            value={basePeriodNs}
+                            onChange={(e) => setBasePeriodNs(parseFloat(e.target.value))}
+                            className="w-full accent-sky-500"
+                          />
+                        </div>
+                      )}
 
-                              {/* Inline Analog DC Bias Slider + Numeric */}
-                              {!isFbLocked && cfg.kind === 'dc' && (
-                                <div className="flex items-center gap-2">
-                                  <input
-                                    type="range"
-                                    min={0}
-                                    max={vddVoltage}
-                                    step={0.01}
-                                    value={cfg.dcV ?? vddVoltage * 0.5}
-                                    onChange={(e) =>
-                                      updatePinStimulus(inName, { dcV: parseFloat(e.target.value) })
-                                    }
-                                    className="flex-1 accent-amber-500"
-                                  />
-                                  <span className="font-mono text-[10.5px] font-bold text-amber-300 w-14 text-right">
-                                    {(cfg.dcV ?? vddVoltage * 0.5).toFixed(3)}V
-                                  </span>
-                                </div>
-                              )}
-
-                              {/* Inline Constant DC Current Source (IDC uA) */}
-                              {!isFbLocked && cfg.kind === 'idc' && (
-                                <div className="flex items-center gap-2">
-                                  <input
-                                    type="range"
-                                    min={5}
-                                    max={200}
-                                    step={5}
-                                    value={cfg.currentUa ?? 40}
-                                    onChange={(e) =>
-                                      updatePinStimulus(inName, {
-                                        currentUa: parseInt(e.target.value, 10),
-                                      })
-                                    }
-                                    className="flex-1 accent-emerald-500"
-                                  />
-                                  <span className="font-mono text-[10.5px] font-bold text-emerald-300 w-14 text-right">
-                                    {cfg.currentUa ?? 40} µA
-                                  </span>
-                                </div>
-                              )}
+                      {/* Miller Op-Amp Compensation Sliders (when Miller Op-Amp is loaded) */}
+                      {analogPreset.kind === 'miller_opamp' && (
+                        <div className="grid grid-cols-2 gap-2 pt-1.5 border-t border-slate-800/80">
+                          <label className="space-y-0.5">
+                            <div className="flex justify-between text-[10px]">
+                              <span className="text-slate-300">Miller C_C:</span>
+                              <b className="font-mono text-sky-300">{millerCcFf} fF</b>
                             </div>
-                          );
-                        })}
-                      </div>
+                            <input
+                              type="range"
+                              min={0}
+                              max={400}
+                              step={20}
+                              value={millerCcFf}
+                              onChange={(e) => setMillerCcFf(parseInt(e.target.value, 10))}
+                              className="w-full accent-sky-500"
+                            />
+                          </label>
+                          <label className="space-y-0.5">
+                            <div className="flex justify-between text-[10px]">
+                              <span className="text-slate-300">Nulling R_Z:</span>
+                              <b className="font-mono text-amber-300">{(millerRzOhm / 1000).toFixed(1)} kΩ</b>
+                            </div>
+                            <input
+                              type="range"
+                              min={0}
+                              max={5000}
+                              step={250}
+                              value={millerRzOhm}
+                              onChange={(e) => setMillerRzOhm(parseInt(e.target.value, 10))}
+                              className="w-full accent-amber-500"
+                            />
+                          </label>
+                        </div>
+                      )}
+
+                      {/* Current Mirror Pull-Up Load (when Current Mirror is loaded) */}
+                      {analogPreset.kind === 'current_mirror' && (
+                        <div className="pt-1.5 border-t border-slate-800/80">
+                          <div className="flex justify-between text-[10px] mb-0.5">
+                            <span className="text-slate-300">
+                              {lang === 'en' ? 'IOUT Pull-Up Load (R_L):' : 'IOUT Yük Direnci (R_L):'}
+                            </span>
+                            <b className="font-mono text-sky-300">{mirrorLoadKOhm} kΩ</b>
+                          </div>
+                          <input
+                            type="range"
+                            min={1}
+                            max={20}
+                            step={1}
+                            value={mirrorLoadKOhm}
+                            onChange={(e) => setMirrorLoadKOhm(parseInt(e.target.value, 10))}
+                            className="w-full accent-sky-500"
+                          />
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -3221,7 +4980,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   </div>
 
                   {/* Secondary Input Bias toggles for multi-input gates (e.g. NAND2, NOR2, XOR2) */}
-                  {classified.inputNets.length > 1 && (
+                  {activeDrivenNets.length > 1 && (
                     <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-slate-800 flex-wrap">
                       <span className="text-[10.5px] text-slate-400">
                         {lang === 'en'
@@ -3229,7 +4988,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                           : 'Diğer Girişlerin Sabit Gerilimi:'}
                       </span>
                       <div className="flex items-center gap-1 flex-wrap">
-                        {classified.inputNets
+                        {activeDrivenNets
                           .filter((n) => n !== activeSweepInput)
                           .map((otherIn) => {
                             const isHigh = !!simInputs[otherIn];
@@ -3319,40 +5078,121 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             {/* ==================== MODE 3: .OP OPERATING POINT & TRUTH TABLE ==================== */}
             {analysisMode === 'op' && (
               <div className="space-y-3">
-                {/* Interactive Input Port Voltage Switches */}
+                {/* Interactive Input Port Voltage Switches + Drive Any Pin */}
                 <div className="space-y-1.5">
-                  <div className="font-bold text-slate-400 uppercase text-[10px] flex items-center justify-between">
+                  <div className="font-bold text-slate-400 uppercase text-[10px] flex items-center justify-between gap-1.5 flex-wrap">
                     <span>
                       {lang === 'en'
                         ? 'Interactive DC Input Sources'
                         : 'Etkileşimli DC Giriş Kaynakları'}
                     </span>
-                    <span className="font-mono text-emerald-300">
-                      Idd = {opResult.iddUa} µA • P = {opResult.staticPowerUw} µW
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-emerald-300">
+                        Idd = {opResult.iddUa} µA • P = {opResult.staticPowerUw} µW
+                      </span>
+                      {allProbeCandidates.some(
+                        (p) => p.role !== 'PWR' && !activeDrivenNets.includes(p.name)
+                      ) && (
+                        <select
+                          value=""
+                          onChange={(e) => {
+                            if (e.target.value) addCustomDrivenNet(e.target.value);
+                          }}
+                          className="bg-slate-900 border border-emerald-500/45 rounded px-1 py-0.5 text-[9.5px] font-mono font-bold text-emerald-300 normal-case cursor-pointer"
+                        >
+                          <option value="">{lang === 'en' ? '+ Drive Pin' : '+ Pin Sür'}</option>
+                          {allProbeCandidates
+                            .filter((p) => p.role !== 'PWR' && !activeDrivenNets.includes(p.name))
+                            .map((p) => (
+                              <option key={p.name} value={p.name}>
+                                + {p.name}
+                              </option>
+                            ))}
+                        </select>
+                      )}
+                    </div>
                   </div>
-                  {classified.inputNets.map((inName) => {
+                  {activeDrivenNets.map((inName) => {
+                    const isCustomDriven = customDrivenNets.includes(inName) && !classified.inputNets.includes(inName);
+                    const isAnalogPin = hasAnyAnalogStim && inName in analogFixedBias;
+                    const analogV = analogFixedBias[inName] ?? simVdd * 0.5;
                     const isHigh = !!simInputs[inName];
                     return (
                       <div
                         key={inName}
-                        className="flex items-center justify-between p-2 rounded-lg bg-slate-800/90 border border-slate-700"
+                        className="flex items-center justify-between gap-2 p-2 rounded-lg bg-slate-800/90 border border-slate-700"
                       >
-                        <span className="font-mono font-bold text-xs text-white">
-                          V({inName})
-                        </span>
-                        <button
-                          onClick={() => handleToggleSimInput(inName)}
-                          className={`px-3 py-1 rounded-md font-mono font-bold text-xs transition ${
-                            isHigh
-                              ? 'bg-emerald-600 text-white shadow'
-                              : 'bg-slate-700 text-slate-300'
-                          }`}
-                        >
-                          {isHigh
-                            ? `${lang === 'en' ? 'Logic 1' : 'Lojik 1'} (${simVdd}V)`
-                            : `${lang === 'en' ? 'Logic 0' : 'Lojik 0'} (0.00V)`}
-                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <span className="font-mono font-bold text-xs text-white">
+                            V({inName})
+                          </span>
+                          {isCustomDriven && (
+                            <button
+                              type="button"
+                              onClick={() => removeCustomDrivenNet(inName)}
+                              className="p-0.5 rounded text-slate-400 hover:text-rose-300 cursor-pointer"
+                              title={lang === 'en' ? 'Remove DC source' : 'DC kaynağı kaldır'}
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                        {isAnalogPin ? (
+                          <div className="flex items-center gap-1.5 flex-1 justify-end min-w-0">
+                            <input
+                              type="range"
+                              min={0}
+                              max={simVdd}
+                              step={0.01}
+                              value={analogV}
+                              aria-label={`DC Bias ${inName}`}
+                              onChange={(e) => {
+                                const nextV = Number(e.target.value);
+                                if (Number.isFinite(nextV)) {
+                                  updatePinStimulus(inName, {
+                                    kind: pinStimuli[inName]?.kind === 'sine' ? 'sine' : 'dc',
+                                    dcV: Number(Math.max(0, Math.min(simVdd, nextV)).toFixed(3)),
+                                  });
+                                }
+                              }}
+                              className="w-24 sm:w-28 accent-amber-400 cursor-pointer"
+                            />
+                            <div className="flex items-center bg-slate-950 border border-amber-400/40 rounded px-1.5 py-0.5">
+                              <input
+                                type="number"
+                                min={0}
+                                max={simVdd}
+                                step={0.01}
+                                value={Number(analogV.toFixed(3))}
+                                data-testid={`op-bias-${inName.toLowerCase()}`}
+                                onChange={(e) => {
+                                  const nextV = parseFloat(e.target.value);
+                                  if (Number.isFinite(nextV)) {
+                                    updatePinStimulus(inName, {
+                                      kind: pinStimuli[inName]?.kind === 'sine' ? 'sine' : 'dc',
+                                      dcV: Number(Math.max(0, Math.min(simVdd, nextV)).toFixed(3)),
+                                    });
+                                  }
+                                }}
+                                className="w-12 bg-transparent text-amber-200 font-mono font-bold text-[11px] text-right focus:outline-none"
+                              />
+                              <span className="text-[10px] font-mono text-amber-300/80 ml-0.5">V</span>
+                            </div>
+                          </div>
+                        ) : (
+                          <button
+                            onClick={() => handleToggleSimInput(inName)}
+                            className={`px-3 py-1 rounded-md font-mono font-bold text-xs transition ${
+                              isHigh
+                                ? 'bg-emerald-600 text-white shadow'
+                                : 'bg-slate-700 text-slate-300'
+                            }`}
+                          >
+                            {isHigh
+                              ? `${lang === 'en' ? 'Logic 1' : 'Lojik 1'} (${simVdd}V)`
+                              : `${lang === 'en' ? 'Logic 0' : 'Lojik 0'} (0.00V)`}
+                          </button>
+                        )}
                       </div>
                     );
                   })}
@@ -3445,6 +5285,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                               className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                                 mop.region === 'SATURATION'
                                   ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                                  : mop.region === 'SUBTHRESHOLD'
+                                  ? 'bg-violet-500/20 text-violet-200 border border-violet-400/50'
                                   : mop.region === 'LINEAR'
                                   ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
                                   : 'bg-slate-800 text-slate-400 border border-slate-700'
@@ -3454,6 +5296,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                                 ? lang === 'en'
                                   ? 'SATURATION'
                                   : 'DOYUM (SAT)'
+                                : mop.region === 'SUBTHRESHOLD'
+                                ? lang === 'en'
+                                  ? 'SUBTHRESHOLD'
+                                  : 'EŞİK ALTI (SUBTH)'
                                 : mop.region === 'LINEAR'
                                 ? lang === 'en'
                                   ? 'LINEAR (TRIODE)'
@@ -3475,7 +5321,27 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                             </span>
                             <span>Vgs: {mop.vgs}V</span>
                             <span>Vds: {mop.vds}V</span>
-                            <span>Cg: {mop.cGateFf}fF</span>
+                            <span>Cgg: {mop.cGateFf}fF</span>
+                            {mop.roKOhm !== undefined && (
+                              <>
+                                <span>
+                                  ro: <b className="text-cyan-300">{mop.roKOhm > 9999 ? '∞' : `${mop.roKOhm}kΩ`}</b>
+                                </span>
+                                <span>
+                                  gm·ro: <b className="text-fuchsia-300">{mop.intrinsicGain}</b>
+                                </span>
+                                <span>
+                                  gm/Id: <b className="text-emerald-300">{mop.gmOverId}V⁻¹</b>
+                                </span>
+                                <span>
+                                  Vov: <b className="text-amber-200">{mop.vov}V</b>
+                                </span>
+                                <span>Vdsat: {mop.vdsat}V</span>
+                                <span>
+                                  fT: <b className="text-sky-300">{mop.fTGHz}GHz</b>
+                                </span>
+                              </>
+                            )}
                           </div>
                         </div>
                       );
@@ -3549,60 +5415,30 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
               </div>
             )}
 
-            {/* ==================== MODE 4: .AC BODE PLOT (PRE vs POST-LAYOUT R+C PEX) ==================== */}
+            {/* ==================== MODE 4: .AC BODE PLOT (PLOT FIRST, UNIFIED SPEC CARD, COLLAPSIBLE BIAS) ==================== */}
             {analysisMode === 'ac' && acBodeResult && (() => {
-              const pts = acBodeResult.points;
               const m = acBodeResult.metrics;
-              const svgW = 390;
-              const svgH = 225;
-              const padL = 40;
-              const padR = 14;
-              const padT = 16;
-              const magH = 95;
-              const gapH = 18;
-              const phTop = padT + magH + gapH;
-              const phH = 74;
-              const plotW = svgW - padL - padR;
-
-              const logMin = Math.log10(pts[0]?.freqMHz || 0.1);
-              const logMax = Math.log10(pts[pts.length - 1]?.freqMHz || 100000);
-              const xOf = (fMHz: number) =>
-                padL + ((Math.log10(Math.max(1e-3, fMHz)) - logMin) / Math.max(1, logMax - logMin)) * plotW;
-
-              const allMags = pts.flatMap((p) => [p.postMagDb, p.preMagDb]);
-              const maxDb = Math.ceil(Math.max(20, ...allMags) / 10) * 10;
-              const minDb = Math.floor(Math.min(-40, ...allMags) / 10) * 10;
-              const yMag = (db: number) =>
-                padT + ((maxDb - Math.max(minDb, Math.min(maxDb, db))) / Math.max(10, maxDb - minDb)) * magH;
-              const yPh = (deg: number) =>
-                phTop + ((180 - Math.max(-180, Math.min(180, deg))) / 360) * phH;
-
-              const postMagPath = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.freqMHz).toFixed(1)},${yMag(p.postMagDb).toFixed(1)}`).join(' ');
-              const preMagPath = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.freqMHz).toFixed(1)},${yMag(p.preMagDb).toFixed(1)}`).join(' ');
-              const postPhPath = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.freqMHz).toFixed(1)},${yPh(p.postPhaseDeg).toFixed(1)}`).join(' ');
-              const prePhPath = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.freqMHz).toFixed(1)},${yPh(p.prePhaseDeg).toFixed(1)}`).join(' ');
-
               const fmtFreq = (f: number | null) =>
-                f === null
-                  ? '—'
-                  : f >= 1000
-                  ? `${(f / 1000).toFixed(2)} GHz`
-                  : f < 1
-                  ? `${(f * 1000).toFixed(0)} kHz`
-                  : `${f.toFixed(1)} MHz`;
+                f === null ? '—' : formatAcFreqHz(f * 1e6);
+              const bsimSpec = simEngine === 'ngspice' ? ngAcResult?.specCard ?? null : null;
+              const hasBiasOrComp =
+                (hasAnyAnalogStim && Object.keys(analogFixedBias).length > 0) ||
+                analogPreset.kind === 'miller_opamp';
 
               return (
                 <div className="space-y-2.5">
-                  <div className="bg-slate-950/80 border border-slate-800 rounded-xl p-2 space-y-2">
-                    <div className="grid grid-cols-2 gap-2">
+                  {/* 1. Compact Port + Cursor Strip directly above Bode Plot */}
+                  <div className="bg-slate-950/85 border border-slate-800 rounded-xl p-2 space-y-1.5">
+                    <div className="grid grid-cols-3 gap-1.5">
                       <label className="space-y-0.5">
                         <span className="text-[9.5px] font-semibold text-slate-400 block">
-                          {lang === 'en' ? 'AC Input Pin:' : 'AC Giriş Pini:'}
+                          {lang === 'en' ? 'AC In (+):' : 'AC Giriş (+):'}
                         </span>
                         <select
                           value={activeAcInput}
+                          data-testid="inline-ac-input-select"
                           onChange={(e) => setSelectedAcInput(e.target.value)}
-                          className="w-full bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-[11px] font-mono font-bold text-amber-300"
+                          className="w-full bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-[10.5px] font-mono font-bold text-amber-300"
                         >
                           {allProbeCandidates
                             .filter((p) => p.role !== 'PWR')
@@ -3615,12 +5451,35 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       </label>
                       <label className="space-y-0.5">
                         <span className="text-[9.5px] font-semibold text-slate-400 block">
-                          {lang === 'en' ? 'AC Output Probe:' : 'AC Çıkış Probu:'}
+                          {lang === 'en' ? 'In (−) / Mode:' : 'Giriş (−) / Mod:'}
+                        </span>
+                        <select
+                          value={activeAcRefInput}
+                          data-testid="inline-ac-ref-select"
+                          onChange={(e) => setSelectedAcRefInput(e.target.value)}
+                          className="w-full bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-[10.5px] font-mono font-bold text-cyan-300"
+                        >
+                          <option value="single">
+                            {lang === 'en' ? 'Single-Ended' : 'Tek Uçlu'}
+                          </option>
+                          {allProbeCandidates
+                            .filter((p) => p.role !== 'PWR' && p.name !== activeAcInput)
+                            .map((p) => (
+                              <option key={p.name} value={p.name}>
+                                Diff: {p.name}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                      <label className="space-y-0.5">
+                        <span className="text-[9.5px] font-semibold text-slate-400 block">
+                          {lang === 'en' ? 'AC Out:' : 'AC Çıkış:'}
                         </span>
                         <select
                           value={activeAcOutput}
+                          data-testid="inline-ac-output-select"
                           onChange={(e) => setSelectedAcOutput(e.target.value)}
-                          className="w-full bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-[11px] font-mono font-bold text-fuchsia-300"
+                          className="w-full bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-[10.5px] font-mono font-bold text-fuchsia-300"
                         >
                           {allProbeCandidates
                             .filter((p) => p.role !== 'PWR')
@@ -3632,164 +5491,239 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                         </select>
                       </label>
                     </div>
-                    {analogPreset.kind === 'miller_opamp' && (
-                      <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-800/80">
-                        <label className="space-y-0.5">
-                          <div className="flex justify-between text-[10px]">
-                            <span className="text-slate-300">Miller C_C:</span>
-                            <b className="font-mono text-sky-300">{millerCcFf} fF</b>
-                          </div>
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-[10px] font-bold text-fuchsia-300 font-mono">
+                        {acBodeResult.acInput}{isAcDiffMode ? ` − ${activeAcRefInput}` : ''} → {acBodeResult.acOutput} · DC={m.biasVinV}V
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          data-testid="inline-ac-cursors-btn"
+                          onClick={() => setShowAcCursors((v) => !v)}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold transition cursor-pointer ${
+                            showAcCursors
+                              ? 'bg-cyan-600/25 border-cyan-400 text-cyan-200'
+                              : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          <Crosshair className="w-3 h-3" />
+                          <span>C1/C2</span>
+                        </button>
+                        <label className="flex items-center gap-1 text-[10px] text-slate-300 cursor-pointer">
                           <input
-                            type="range"
-                            min={0}
-                            max={400}
-                            step={20}
-                            value={millerCcFf}
-                            onChange={(e) => setMillerCcFf(parseInt(e.target.value, 10))}
-                            className="w-full accent-sky-500"
+                            type="checkbox"
+                            checked={showPreLayoutBode}
+                            onChange={(e) => setShowPreLayoutBode(e.target.checked)}
+                            className="rounded accent-fuchsia-500"
                           />
-                        </label>
-                        <label className="space-y-0.5">
-                          <div className="flex justify-between text-[10px]">
-                            <span className="text-slate-300">Nulling R_Z:</span>
-                            <b className="font-mono text-amber-300">{(millerRzOhm / 1000).toFixed(1)} kΩ</b>
-                          </div>
-                          <input
-                            type="range"
-                            min={0}
-                            max={5000}
-                            step={250}
-                            value={millerRzOhm}
-                            onChange={(e) => setMillerRzOhm(parseInt(e.target.value, 10))}
-                            className="w-full accent-amber-500"
-                          />
+                          <span>Pre-Layout</span>
                         </label>
                       </div>
-                    )}
-                    <div className="flex items-center justify-between gap-2 flex-wrap pt-0.5">
-                      <span className="text-[10.5px] font-bold text-fuchsia-300 font-mono">
-                        {acBodeResult.acInput} → {acBodeResult.acOutput} @ DC={m.biasVinV}V
-                      </span>
-                      <label className="flex items-center gap-1.5 text-[10.5px] text-slate-300 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={showPreLayoutBode}
-                          onChange={(e) => setShowPreLayoutBode(e.target.checked)}
-                          className="rounded accent-fuchsia-500"
-                        />
-                        <span>{lang === 'en' ? 'Overlay Pre-Layout' : 'Pre-Layout Karşılaştır'}</span>
-                      </label>
                     </div>
                   </div>
 
-                  {/* Dual Bode SVG: Magnitude (dB) + Phase (deg) */}
-                  <div className="bg-slate-950 border border-slate-800 rounded-xl p-2">
-                    <svg viewBox={`0 0 ${svgW} ${svgH}`} className="w-full h-auto block">
-                      {/* Magnitude Grid */}
-                      <rect x={padL} y={padT} width={plotW} height={magH} fill="#070d1a" stroke="#1e293b" />
-                      {[maxDb, 0, minDb].map((dbTick) => (
-                        <g key={dbTick}>
-                          <line
-                            x1={padL}
-                            x2={padL + plotW}
-                            y1={yMag(dbTick)}
-                            y2={yMag(dbTick)}
-                            stroke={dbTick === 0 ? '#475569' : '#1e293b'}
-                            strokeDasharray={dbTick === 0 ? '3,3' : undefined}
-                          />
-                          <text x={padL - 4} y={yMag(dbTick) + 3} textAnchor="end" fontSize="8.5" fill="#94a3b8" fontFamily="monospace">
-                            {dbTick}dB
-                          </text>
-                        </g>
-                      ))}
+                  {/* 2. Interactive Dual Bode SVG — Immediately Visible Above the Fold! */}
+                  {renderAcBodeChart(false)}
 
-                      {/* Decade vertical grid lines */}
-                      {(logMin < -1.5
-                        ? [0.01, 0.1, 1, 10, 100, 1000, 10000, 100000]
-                        : [0.1, 1, 10, 100, 1000, 10000, 100000]
-                      ).map((fDec) => {
-                        const x = xOf(fDec);
-                        const lbl =
-                          fDec >= 1000
-                            ? `${fDec / 1000}G`
-                            : fDec < 1
-                            ? `${Math.round(fDec * 1000)}k`
-                            : `${fDec}M`;
-                        return (
-                          <g key={fDec}>
-                            <line x1={x} x2={x} y1={padT} y2={padT + magH} stroke="#1e293b" strokeWidth="0.7" />
-                            <line x1={x} x2={x} y1={phTop} y2={phTop + phH} stroke="#1e293b" strokeWidth="0.7" />
-                            <text x={x} y={phTop + phH + 12} textAnchor="middle" fontSize="7.8" fill="#64748b" fontFamily="monospace">
-                              {lbl}
-                            </text>
-                          </g>
-                        );
-                      })}
+                  {/* 3. Unified Single Spec / Metrics Card (Zero Duplication!) */}
+                  {bsimSpec ? (
+                    <div
+                      data-testid="bsim4-opamp-spec-card"
+                      className="p-2.5 rounded-xl bg-slate-950/90 border border-emerald-500/40 space-y-2 font-mono"
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-300 flex items-center gap-1">
+                          <Sparkles className="w-3 h-3" />
+                          <span>{lang === 'en' ? 'AC Summary (BSIM4.8)' : 'AC Özeti (BSIM4.8)'}</span>
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/40 text-[9px] text-emerald-200">
+                          SAT {bsimSpec.satCount}/{bsimSpec.totalMos}
+                          {bsimSpec.subthCount > 0 ? ` · SUB ${bsimSpec.subthCount}` : ''}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 gap-1.5 text-[10px]">
+                        <div className="p-1.5 rounded-lg bg-slate-900/90 border border-slate-800">
+                          <div className="text-[9px] text-slate-400">DC Gain Av0</div>
+                          <div className="text-xs font-extrabold text-fuchsia-300">
+                            {bsimSpec.dcGainDb.toFixed(1)} dB
+                          </div>
+                        </div>
+                        <div className="p-1.5 rounded-lg bg-slate-900/90 border border-slate-800">
+                          <div className="text-[9px] text-slate-400">UGBW (Post)</div>
+                          <div className="text-xs font-extrabold text-sky-300">
+                            {fmtFreq(bsimSpec.postUgbwMHz)}
+                          </div>
+                        </div>
+                        <div className="p-1.5 rounded-lg bg-slate-900/90 border border-slate-800">
+                          <div className="text-[9px] text-slate-400">Phase Margin</div>
+                          <div
+                            className={`text-xs font-extrabold ${
+                              (bsimSpec.postPhaseMarginDeg ?? 0) >= 55
+                                ? 'text-emerald-300'
+                                : (bsimSpec.postPhaseMarginDeg ?? 0) >= 35
+                                ? 'text-amber-300'
+                                : 'text-rose-300'
+                            }`}
+                          >
+                            {bsimSpec.postPhaseMarginDeg !== null
+                              ? `${bsimSpec.postPhaseMarginDeg.toFixed(1)}°`
+                              : '—'}
+                          </div>
+                        </div>
+                        <div className="p-1.5 rounded-lg bg-slate-900/90 border border-slate-800">
+                          <div className="text-[9px] text-slate-400">-3dB BW</div>
+                          <div className="text-[10.5px] font-bold text-cyan-300">
+                            {fmtFreq(m.postBw3dBMHz)}
+                          </div>
+                        </div>
+                        <div className="p-1.5 rounded-lg bg-slate-900/90 border border-slate-800">
+                          <div className="text-[9px] text-slate-400">Gain Margin</div>
+                          <div className="text-[10.5px] font-bold text-slate-200">
+                            {bsimSpec.gainMarginDb !== null ? `${bsimSpec.gainMarginDb.toFixed(1)} dB` : '> 20 dB'}
+                          </div>
+                        </div>
+                        <div className="p-1.5 rounded-lg bg-slate-900/90 border border-slate-800">
+                          <div className="text-[9px] text-slate-400">Idd / Power</div>
+                          <div className="text-[10.5px] font-bold text-amber-200">
+                            {bsimSpec.iddUa.toFixed(1)}µA · {bsimSpec.powerUw.toFixed(0)}µW
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-1.5 font-mono">
+                      <div className="bg-slate-950 border border-slate-800 rounded-lg p-2">
+                        <span className="text-[10px] text-slate-400 block font-sans">
+                          {lang === 'en' ? 'DC Gain (Av0)' : 'DC Kazanç (Av0)'}
+                        </span>
+                        <b className="text-fuchsia-300 text-xs">{m.dcGainDb} dB</b>
+                      </div>
+                      <div className="bg-slate-950 border border-slate-800 rounded-lg p-2">
+                        <span className="text-[10px] text-slate-400 block font-sans">
+                          {lang === 'en' ? 'Phase Margin (PM)' : 'Faz Payı (PM)'}
+                        </span>
+                        <b className="text-emerald-300 text-xs">
+                          {m.postPhaseMarginDeg !== null ? `${m.postPhaseMarginDeg}°` : '—'}
+                        </b>
+                      </div>
+                      <div className="bg-slate-950 border border-slate-800 rounded-lg p-2">
+                        <span className="text-[10px] text-slate-400 block font-sans">
+                          -3dB BW (Post / Pre)
+                        </span>
+                        <b className="text-sky-300 text-[11px]">
+                          {fmtFreq(m.postBw3dBMHz)} / {fmtFreq(m.preBw3dBMHz)}
+                        </b>
+                      </div>
+                      <div className="bg-slate-950 border border-slate-800 rounded-lg p-2">
+                        <span className="text-[10px] text-slate-400 block font-sans">
+                          UGBW (Post / Pre)
+                        </span>
+                        <b className="text-amber-300 text-[11px]">
+                          {fmtFreq(m.postUgbwMHz)} / {fmtFreq(m.preUgbwMHz)}
+                        </b>
+                      </div>
+                    </div>
+                  )}
 
-                      {showPreLayoutBode && (
-                        <path d={preMagPath} fill="none" stroke="#94a3b8" strokeWidth="1.4" strokeDasharray="4,3" />
+                  {/* 4. Collapsible DC Bias & Miller Compensation Drawer (only shown on analog topologies) */}
+                  {hasBiasOrComp && (
+                    <div className="bg-slate-950/80 border border-slate-800 rounded-xl overflow-hidden">
+                      <button
+                        type="button"
+                        data-testid="ac-drawer-bias"
+                        onClick={() => setOpenAcBiasDrawer((v) => !v)}
+                        className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-slate-900/70 transition cursor-pointer"
+                      >
+                        <span className="flex items-center gap-1.5 text-[10.5px] font-bold text-slate-200">
+                          {openAcBiasDrawer ? (
+                            <ChevronDown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          )}
+                          <span>
+                            {lang === 'en' ? 'DC Bias & Compensation' : 'DC Kutuplama & Kompanzasyon'}
+                          </span>
+                        </span>
+                        <span className="font-mono text-[10px] text-slate-400 truncate">
+                          {analogPreset.kind === 'miller_opamp'
+                            ? `C_C=${millerCcFf}fF · R_Z=${(millerRzOhm / 1000).toFixed(1)}kΩ`
+                            : `${Object.keys(analogFixedBias).length} bias`}
+                        </span>
+                      </button>
+
+                      {openAcBiasDrawer && (
+                        <div className="px-3 pb-3 pt-2 border-t border-slate-800/80 space-y-2.5">
+                          {hasAnyAnalogStim && Object.keys(analogFixedBias).length > 0 && (
+                            <div className="space-y-1.5">
+                              {Object.entries(analogFixedBias).map(([pinName, vVal]) => (
+                                <div key={pinName} className="flex items-center justify-between gap-2 text-[10px]">
+                                  <span className="font-mono font-bold text-slate-200 w-12 truncate">
+                                    {pinName}
+                                  </span>
+                                  <input
+                                    type="range"
+                                    min={0}
+                                    max={simVdd}
+                                    step={0.01}
+                                    value={vVal}
+                                    aria-label={`AC DC Bias ${pinName}`}
+                                    onChange={(e) => {
+                                      const nextV = Number(e.target.value);
+                                      if (Number.isFinite(nextV)) {
+                                        updatePinStimulus(pinName, {
+                                          kind: pinStimuli[pinName]?.kind === 'sine' ? 'sine' : 'dc',
+                                          dcV: Number(Math.max(0, Math.min(simVdd, nextV)).toFixed(3)),
+                                        });
+                                      }
+                                    }}
+                                    className="flex-1 accent-amber-400 cursor-pointer"
+                                  />
+                                  <span className="font-mono font-bold text-amber-200 w-11 text-right">
+                                    {vVal.toFixed(2)}V
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {analogPreset.kind === 'miller_opamp' && (
+                            <div className="grid grid-cols-2 gap-2 pt-1.5 border-t border-slate-800/80">
+                              <label className="space-y-0.5">
+                                <div className="flex justify-between text-[10px]">
+                                  <span className="text-slate-300">Miller C_C:</span>
+                                  <b className="font-mono text-sky-300">{millerCcFf} fF</b>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={400}
+                                  step={20}
+                                  value={millerCcFf}
+                                  onChange={(e) => setMillerCcFf(parseInt(e.target.value, 10))}
+                                  className="w-full accent-sky-500"
+                                />
+                              </label>
+                              <label className="space-y-0.5">
+                                <div className="flex justify-between text-[10px]">
+                                  <span className="text-slate-300">Nulling R_Z:</span>
+                                  <b className="font-mono text-amber-300">{(millerRzOhm / 1000).toFixed(1)} kΩ</b>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={0}
+                                  max={5000}
+                                  step={250}
+                                  value={millerRzOhm}
+                                  onChange={(e) => setMillerRzOhm(parseInt(e.target.value, 10))}
+                                  className="w-full accent-amber-500"
+                                />
+                              </label>
+                            </div>
+                          )}
+                        </div>
                       )}
-                      <path d={postMagPath} fill="none" stroke="#e879f9" strokeWidth="2.2" />
-
-                      {/* Phase Grid */}
-                      <rect x={padL} y={phTop} width={plotW} height={phH} fill="#070d1a" stroke="#1e293b" />
-                      {[180, 0, -180].map((phTick) => (
-                        <g key={phTick}>
-                          <line x1={padL} x2={padL + plotW} y1={yPh(phTick)} y2={yPh(phTick)} stroke="#1e293b" />
-                          <text x={padL - 4} y={yPh(phTick) + 3} textAnchor="end" fontSize="8.5" fill="#94a3b8" fontFamily="monospace">
-                            {phTick}°
-                          </text>
-                        </g>
-                      ))}
-                      {showPreLayoutBode && (
-                        <path d={prePhPath} fill="none" stroke="#94a3b8" strokeWidth="1.3" strokeDasharray="4,3" />
-                      )}
-                      <path d={postPhPath} fill="none" stroke="#38bdf8" strokeWidth="2" />
-                    </svg>
-                    <div className="flex items-center justify-between text-[10px] text-slate-400 px-1 pt-1">
-                      <span className="flex items-center gap-2">
-                        <span className="text-fuchsia-300 font-bold">━ Post-Layout (R+C PEX)</span>
-                        {showPreLayoutBode && <span className="text-slate-400">┄ Pre-Layout Ideal</span>}
-                      </span>
-                      <span className="font-mono text-sky-300">
-                        PEX: R={m.outputRwireOhm}Ω, Cpar={m.outputCparFf}fF
-                      </span>
                     </div>
-                  </div>
-
-                  {/* AC Metrics Grid */}
-                  <div className="grid grid-cols-2 gap-1.5 font-mono">
-                    <div className="bg-slate-950 border border-slate-800 rounded-lg p-2">
-                      <span className="text-[10px] text-slate-400 block font-sans">
-                        {lang === 'en' ? 'DC Gain (Av0)' : 'DC Kazanç (Av0)'}
-                      </span>
-                      <b className="text-fuchsia-300 text-xs">{m.dcGainDb} dB</b>
-                    </div>
-                    <div className="bg-slate-950 border border-slate-800 rounded-lg p-2">
-                      <span className="text-[10px] text-slate-400 block font-sans">
-                        {lang === 'en' ? 'Phase Margin (PM)' : 'Faz Payı (PM)'}
-                      </span>
-                      <b className="text-emerald-300 text-xs">
-                        {m.postPhaseMarginDeg !== null ? `${m.postPhaseMarginDeg}°` : '—'}
-                      </b>
-                    </div>
-                    <div className="bg-slate-950 border border-slate-800 rounded-lg p-2">
-                      <span className="text-[10px] text-slate-400 block font-sans">
-                        -3dB BW (Post / Pre)
-                      </span>
-                      <b className="text-sky-300 text-[11px]">
-                        {fmtFreq(m.postBw3dBMHz)} / {fmtFreq(m.preBw3dBMHz)}
-                      </b>
-                    </div>
-                    <div className="bg-slate-950 border border-slate-800 rounded-lg p-2">
-                      <span className="text-[10px] text-slate-400 block font-sans">
-                        UGBW f_T (Post / Pre)
-                      </span>
-                      <b className="text-amber-300 text-[11px]">
-                        {fmtFreq(m.postUgbwMHz)} / {fmtFreq(m.preUgbwMHz)}
-                      </b>
-                    </div>
-                  </div>
+                  )}
                 </div>
               );
             })()}
@@ -3810,6 +5744,46 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
               return (
                 <div className="space-y-2.5">
+                  <div className="grid grid-cols-2 gap-2 bg-slate-950/80 border border-slate-800 rounded-lg p-2">
+                    <label className="space-y-0.5">
+                      <span className="text-[9.5px] font-semibold text-slate-400 block">
+                        {lang === 'en' ? 'PVT Input (Sweep):' : 'PVT Giriş (Tarama):'}
+                      </span>
+                      <select
+                        value={activeSweepInput}
+                        data-testid="inline-pvt-input-select"
+                        onChange={(e) => setSelectedSweepInput(e.target.value)}
+                        className="w-full bg-slate-800 border border-slate-700 rounded px-1.5 py-0.5 text-[10.5px] font-mono font-bold text-amber-300"
+                      >
+                        {allProbeCandidates
+                          .filter((p) => p.role !== 'PWR')
+                          .map((p) => (
+                            <option key={p.name} value={p.name}>
+                              {p.name}
+                            </option>
+                          ))}
+                      </select>
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-[9.5px] font-semibold text-slate-400 block">
+                        {lang === 'en' ? 'PVT Output:' : 'PVT Çıkış:'}
+                      </span>
+                      <select
+                        value={activeDcOutput}
+                        data-testid="inline-pvt-output-select"
+                        onChange={(e) => setSelectedDcOutput(e.target.value)}
+                        className="w-full bg-slate-800 border border-slate-700 rounded px-1.5 py-0.5 text-[10.5px] font-mono font-bold text-sky-300"
+                      >
+                        {allProbeCandidates
+                          .filter((p) => p.role !== 'PWR')
+                          .map((p) => (
+                            <option key={p.name} value={p.name}>
+                              V({p.name}) [{p.role}]
+                            </option>
+                          ))}
+                      </select>
+                    </label>
+                  </div>
                   <div className="grid grid-cols-2 gap-2 bg-slate-950/80 border border-slate-800 rounded-lg p-2">
                     <label className="space-y-0.5">
                       <div className="flex justify-between text-[10.5px]">
@@ -3969,6 +5943,70 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                         </button>
                       ))}
                     </div>
+                  </div>
+
+                  {/* Explicit .MC Input / Diff Reference / Output Port Bar */}
+                  <div className="grid grid-cols-3 gap-1.5 bg-slate-950/80 border border-slate-800 rounded-lg p-2">
+                    <label className="space-y-0.5">
+                      <span className="text-[9.5px] font-semibold text-slate-400 block">
+                        {lang === 'en' ? 'In (+):' : 'Giriş (+):'}
+                      </span>
+                      <select
+                        value={activeSweepInput}
+                        data-testid="inline-mc-input-select"
+                        onChange={(e) => setSelectedSweepInput(e.target.value)}
+                        className="w-full bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-[10.5px] font-mono font-bold text-amber-300"
+                      >
+                        {allProbeCandidates
+                          .filter((p) => p.role !== 'PWR')
+                          .map((p) => (
+                            <option key={p.name} value={p.name}>
+                              {p.name}
+                            </option>
+                          ))}
+                      </select>
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-[9.5px] font-semibold text-slate-400 block">
+                        {lang === 'en' ? 'Ref / Mode:' : 'Ref / Mod:'}
+                      </span>
+                      <select
+                        value={activeAcRefInput}
+                        data-testid="inline-mc-ref-select"
+                        onChange={(e) => setSelectedAcRefInput(e.target.value)}
+                        className="w-full bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-[10.5px] font-mono font-bold text-violet-300"
+                      >
+                        <option value="single">
+                          {lang === 'en' ? 'Single (VM)' : 'Tek (VM)'}
+                        </option>
+                        {allProbeCandidates
+                          .filter((p) => p.role !== 'PWR' && p.name !== activeSweepInput)
+                          .map((p) => (
+                            <option key={p.name} value={p.name}>
+                              Diff: {p.name}
+                            </option>
+                          ))}
+                      </select>
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-[9.5px] font-semibold text-slate-400 block">
+                        {lang === 'en' ? 'Out:' : 'Çıkış:'}
+                      </span>
+                      <select
+                        value={activeDcOutput}
+                        data-testid="inline-mc-output-select"
+                        onChange={(e) => setSelectedDcOutput(e.target.value)}
+                        className="w-full bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-[10.5px] font-mono font-bold text-sky-300"
+                      >
+                        {allProbeCandidates
+                          .filter((p) => p.role !== 'PWR')
+                          .map((p) => (
+                            <option key={p.name} value={p.name}>
+                              {p.name}
+                            </option>
+                          ))}
+                      </select>
+                    </label>
                   </div>
 
                   {/* Common-Centroid / Spatial Gradient Detection Banner */}
@@ -4210,327 +6248,1428 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                 }
               />
             )}
+
+            {/* Non-blocking BSIM4 loading placeholder when switching into a BSIM4 mode */}
+            {simEngine === 'ngspice' &&
+              ngRunning &&
+              ((analysisMode === 'ac' && !acBodeResult) ||
+                (analysisMode === 'pvt' && !pvtResults) ||
+                (analysisMode === 'mc' && !monteCarloResult) ||
+                ((analysisMode === 'sparam' || analysisMode === 'zparam') && !rfNetworkResult) ||
+                (analysisMode === 'noise' && !noiseResult)) && (
+                <div className="p-6 rounded-xl bg-slate-950/90 border border-emerald-500/35 text-center space-y-2.5">
+                  <Loader2 className="w-6 h-6 animate-spin text-emerald-400 mx-auto" />
+                  <div className="text-xs font-bold text-emerald-200 font-mono">
+                    {lang === 'en'
+                      ? `Running BSIM4.8 (${analysisMode.toUpperCase()}) in ngspice-46 (${ngWorkerStatus.pct || 50}%)...`
+                      : `ngspice-46 BSIM4.8 (${analysisMode.toUpperCase()}) çözülüyor (%${ngWorkerStatus.pct || 50})...`}
+                  </div>
+                  <div className="w-48 mx-auto h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-emerald-400 to-sky-400 transition-all duration-300"
+                      style={{ width: `${Math.max(20, ngWorkerStatus.pct || 50)}%` }}
+                    />
+                  </div>
+                </div>
+              )}
           </>
         )}
       </div>
 
-      {/* ==================== FULL-SCREEN SPICE OSCILLOSCOPE & LAB MODAL ==================== */}
-      {isFullModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-1.5 sm:p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-6xl h-[94dvh] sm:h-[88dvh] flex flex-col shadow-2xl overflow-hidden vlsi-safe-bottom">
-            {/* Responsive Modal Header */}
-            <div className="px-3 sm:px-4 py-2.5 sm:py-3 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0">
-              <div className="flex items-center gap-2 min-w-0 flex-1">
-                <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-sky-600 flex items-center justify-center shadow shrink-0">
-                  <Activity className="w-4 h-4 text-white" />
-                </div>
-                <div className="min-w-0">
-                  <h2 className="text-xs sm:text-sm font-bold text-white flex items-center gap-1.5 flex-wrap">
-                    <span className="truncate">
-                      {lang === 'en'
-                        ? `SPICE Oscilloscope — ${simCellName}`
-                        : `SPICE Osiloskop — ${simCellName}`}
-                    </span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 font-mono whitespace-nowrap">
-                      VDD={simVdd}V
-                    </span>
-                  </h2>
-                  <p className="hidden md:block text-[11px] text-slate-400">
-                    {lang === 'en'
-                      ? 'On-demand Level-1 Shichman-Hodges + Subthreshold CMOS Solver with extracted Gate Oxide (Cox), Overlap (Cov), Junction (Cj/Cjsw) & Interconnect (Cpar) capacitances'
-                      : 'Özütlenen Gate Oksit (Cox), Örtüşme (Cov), Jonksiyon (Cj/Cjsw) ve Hat (Cpar) kapasitanslarıyla isteğe bağlı Shichman-Hodges CMOS SPICE çözücü'}
-                  </p>
-                </div>
+      {/* ==================== PRO FULL-SCREEN SPICE OSCILLOSCOPE & ANALYZER (PC + MOBILE) ==================== */}
+      {isFullModalOpen && (() => {
+        const allTranPts = tranResult.points;
+        const c1Idx =
+          allTranPts.length > 1
+            ? Math.min(allTranPts.length - 1, Math.max(0, Math.round(cursor1Frac * (allTranPts.length - 1))))
+            : 0;
+        const c2Idx =
+          allTranPts.length > 1
+            ? Math.min(allTranPts.length - 1, Math.max(0, Math.round(cursor2Frac * (allTranPts.length - 1))))
+            : 0;
+        const c1Pt = allTranPts[c1Idx];
+        const c2Pt = allTranPts[c2Idx];
+        const dtNs = c1Pt && c2Pt ? Math.abs(c2Pt.timeNs - c1Pt.timeNs) : 0;
+        const invFreqMHz = dtNs > 1e-6 ? 1000 / dtNs : null;
+
+        const scopeModes: Array<{ id: SpiceAnalysisMode; label: string; activeCls: string }> = [
+          { id: 'tran', label: '.TRAN', activeCls: 'bg-sky-600 text-white' },
+          { id: 'dc', label: '.DC', activeCls: 'bg-amber-500 text-slate-950' },
+          { id: 'ac', label: '.AC', activeCls: 'bg-fuchsia-600 text-white' },
+          { id: 'sparam', label: 'S-Param', activeCls: 'bg-cyan-600 text-white' },
+          { id: 'zparam', label: 'Z-Param', activeCls: 'bg-indigo-600 text-white' },
+          { id: 'noise', label: '.NOISE', activeCls: 'bg-teal-600 text-white' },
+          { id: 'pvt', label: 'PVT', activeCls: 'bg-rose-600 text-white' },
+          { id: 'mc', label: '.MC', activeCls: 'bg-violet-600 text-white' },
+          { id: 'op', label: '.OP', activeCls: 'bg-emerald-600 text-white' },
+          { id: 'gmid', label: 'gm/Id', activeCls: 'bg-gradient-to-r from-emerald-500 to-sky-500 text-slate-950' },
+        ];
+
+        // Reusable Widescreen Bode Renderer inside Pro Scope (with Port Bar + Hover Crosshair + C1/C2 Dual Cursors!)
+        const renderScopeAcBode = () => {
+          const acToolbar = (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-slate-900/95 border border-slate-800 text-[11px]">
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1.5">
+                  <span className="text-[10px] font-bold text-slate-400">
+                    {lang === 'en' ? 'In (+):' : 'Giriş (+):'}
+                  </span>
+                  <select
+                    value={activeAcInput}
+                    data-testid="scope-ac-input-select"
+                    onChange={(e) => setSelectedAcInput(e.target.value)}
+                    className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-amber-300"
+                  >
+                    {allProbeCandidates
+                      .filter((p) => p.role !== 'PWR')
+                      .map((p) => (
+                        <option key={p.name} value={p.name}>
+                          {p.name}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <span className="text-[10px] font-bold text-slate-400">
+                    {lang === 'en' ? 'In (−):' : 'Giriş (−):'}
+                  </span>
+                  <select
+                    value={activeAcRefInput}
+                    data-testid="scope-ac-ref-select"
+                    onChange={(e) => setSelectedAcRefInput(e.target.value)}
+                    className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-cyan-300"
+                  >
+                    <option value="single">
+                      {lang === 'en' ? 'Single-Ended' : 'Tek Uçlu'}
+                    </option>
+                    {allProbeCandidates
+                      .filter((p) => p.role !== 'PWR' && p.name !== activeAcInput)
+                      .map((p) => (
+                        <option key={p.name} value={p.name}>
+                          Diff: {p.name}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <span className="text-[10px] font-bold text-slate-400">
+                    {lang === 'en' ? 'Out:' : 'Çıkış:'}
+                  </span>
+                  <select
+                    value={activeAcOutput}
+                    data-testid="scope-ac-output-select"
+                    onChange={(e) => setSelectedAcOutput(e.target.value)}
+                    className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-fuchsia-300"
+                  >
+                    {allProbeCandidates
+                      .filter((p) => p.role !== 'PWR')
+                      .map((p) => (
+                        <option key={p.name} value={p.name}>
+                          V({p.name}) [{p.role}]
+                        </option>
+                      ))}
+                  </select>
+                </label>
               </div>
-
-              <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap w-full sm:w-auto justify-between sm:justify-end">
-                <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 overflow-x-auto vlsi-no-scrollbar max-w-full">
-                  <button
-                    onClick={() => setAnalysisMode('tran')}
-                    className={`shrink-0 px-2 py-1 rounded text-[11px] sm:text-xs font-bold ${
-                      analysisMode === 'tran'
-                        ? 'bg-sky-600 text-white'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    .TRAN
-                  </button>
-                  <button
-                    onClick={() => setAnalysisMode('dc')}
-                    className={`shrink-0 px-2 py-1 rounded text-[11px] sm:text-xs font-bold ${
-                      analysisMode === 'dc'
-                        ? 'bg-amber-500 text-slate-950'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    .DC
-                  </button>
-                  <button
-                    onClick={() => setAnalysisMode('sparam')}
-                    className={`shrink-0 px-2 py-1 rounded text-[11px] sm:text-xs font-bold ${
-                      analysisMode === 'sparam'
-                        ? 'bg-cyan-600 text-white'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    S-Param
-                  </button>
-                  <button
-                    onClick={() => setAnalysisMode('zparam')}
-                    className={`shrink-0 px-2 py-1 rounded text-[11px] sm:text-xs font-bold ${
-                      analysisMode === 'zparam'
-                        ? 'bg-indigo-600 text-white'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    Z-Param
-                  </button>
-                  <button
-                    onClick={() => setAnalysisMode('noise')}
-                    className={`shrink-0 px-2 py-1 rounded text-[11px] sm:text-xs font-bold ${
-                      analysisMode === 'noise'
-                        ? 'bg-teal-600 text-white'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    .NOISE
-                  </button>
-                </div>
-
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={handleRunSimulation}
-                    className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] sm:text-xs font-bold shadow transition cursor-pointer ${
-                      isLayoutDirty
-                        ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
-                        : 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                    }`}
-                  >
-                    {isSimulatingTran ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Play className="w-3.5 h-3.5 fill-current" />
-                    )}
-                    <span>{lang === 'en' ? 'Run' : 'Çalıştır'}</span>
-                  </button>
-                  <button
-                    onClick={handleExportCsv}
-                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] sm:text-xs font-bold text-emerald-300 flex items-center gap-1"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">{lang === 'en' ? 'CSV' : 'CSV'}</span>
-                  </button>
-                  <button
-                    onClick={() => setIsFullModalOpen(false)}
-                    className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-[11px] sm:text-xs font-bold text-white flex items-center gap-1"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                    <span>{lang === 'en' ? 'Close' : 'Kapat'}</span>
-                  </button>
-                </div>
+              <div className="flex items-center gap-2">
+                <label className="flex items-center gap-1 text-[10.5px] text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={showPreLayoutBode}
+                    onChange={(e) => setShowPreLayoutBode(e.target.checked)}
+                    className="rounded accent-fuchsia-500"
+                  />
+                  <span>Pre-Layout</span>
+                </label>
+                <button
+                  type="button"
+                  data-testid="scope-ac-cursors-btn"
+                  onClick={() => setShowAcCursors((v) => !v)}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[10.5px] font-bold transition cursor-pointer ${
+                    showAcCursors
+                      ? 'bg-cyan-600/25 border-cyan-400 text-cyan-200'
+                      : 'bg-slate-950 border-slate-700 text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <Crosshair className="w-3 h-3" />
+                  <span>C1/C2</span>
+                </button>
               </div>
             </div>
+          );
 
-            {/* Modal Body: Stacks Vertically on Phone/Tablet (100% full-width waveforms!), Side-by-Side on Desktop! */}
-            <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-y-auto lg:overflow-hidden">
-              <div className="flex-none lg:flex-1 p-2.5 sm:p-4 lg:overflow-y-auto space-y-3 bg-slate-950/60">
-                {analysisMode === 'sparam' && rfNetworkResult ? (
-                  <SParamView
-                    lang={lang}
-                    cellName={simCellName}
-                    nets={simNets}
-                    result={rfNetworkResult}
-                    port1={activeAcInput}
-                    port2={activeAcOutput}
-                    onChangePort1={setSelectedAcInput}
-                    onChangePort2={setSelectedAcOutput}
-                    z0Ohm={rfZ0Ohm}
-                    onChangeZ0Ohm={setRfZ0Ohm}
-                    includeLoadCap={rfIncludeLoadCap}
-                    onChangeIncludeLoadCap={setRfIncludeLoadCap}
-                    showPreLayout={rfShowPreLayout}
-                    onChangeShowPreLayout={setRfShowPreLayout}
-                    isLarge
-                  />
-                ) : analysisMode === 'zparam' && rfNetworkResult ? (
-                  <ZParamView
-                    lang={lang}
-                    nets={simNets}
-                    result={rfNetworkResult}
-                    port1={activeAcInput}
-                    port2={activeAcOutput}
-                    onChangePort1={setSelectedAcInput}
-                    onChangePort2={setSelectedAcOutput}
-                    includeLoadCap={rfIncludeLoadCap}
-                    onChangeIncludeLoadCap={setRfIncludeLoadCap}
-                    showPreLayout={rfShowPreLayout}
-                    onChangeShowPreLayout={setRfShowPreLayout}
-                    isLarge
-                  />
-                ) : analysisMode === 'noise' && noiseResult ? (
-                  <NoiseSimView
-                    lang={lang}
-                    nets={simNets}
-                    result={noiseResult}
-                    port1={activeAcInput}
-                    port2={activeAcOutput}
-                    onChangePort1={setSelectedAcInput}
-                    onChangePort2={setSelectedAcOutput}
-                    sourceResOhm={noiseSourceResOhm}
-                    onChangeSourceResOhm={setNoiseSourceResOhm}
-                    tempC={noiseTempC}
-                    onChangeTempC={setNoiseTempC}
-                    onSelectMosfet={(mid) =>
-                      onSelectMosfet(highlightedMosfetId === mid ? null : mid)
-                    }
-                    isLarge
-                  />
-                ) : analysisMode === 'dc' ? (
-                  renderDcSweepChart(true)
-                ) : (
-                  renderTransientChart(true)
-                )}
-              </div>
-
-              {/* Right Parameter & Measurement Sidebar inside Modal (stacks cleanly below waveform on mobile!) */}
-              <aside className="w-full lg:w-80 bg-slate-900 border-t lg:border-t-0 lg:border-l border-slate-800 p-3 sm:p-4 lg:overflow-y-auto space-y-3 sm:space-y-4 shrink-0">
-                <div className="space-y-2 bg-slate-950/80 p-3 rounded-xl border border-slate-800">
-                  <div className="font-bold text-sky-400 uppercase text-[10px] flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>
-                      {lang === 'en'
-                        ? 'Extracted Timing & VTC Measurements'
-                        : 'Simülasyon Ölçüm Sonuçları'}
-                    </span>
+          if (simEngine === 'ngspice' && ngRunning && !acBodeResult) {
+            return (
+              <div className="space-y-3">
+                {acToolbar}
+                <div className="p-10 rounded-xl bg-slate-950 border border-emerald-500/35 text-center space-y-2">
+                  <Loader2 className="w-7 h-7 animate-spin text-emerald-400 mx-auto" />
+                  <div className="text-xs font-mono text-emerald-200">
+                    {lang === 'en' ? 'Solving BSIM4.8 .AC Bode...' : 'BSIM4.8 .AC Bode çözülüyor...'}
                   </div>
-                  <div className="space-y-1 font-mono text-[11px]">
-                    <div className="flex justify-between">
-                      <span className="text-slate-400">tpHL (50%):</span>
-                      <b className="text-sky-300">
-                        {tranResult.metrics.tpHLPs !== null
-                          ? `${tranResult.metrics.tpHLPs} ps`
-                          : '—'}
-                      </b>
+                </div>
+              </div>
+            );
+          }
+          if (!acBodeResult || acBodeResult.points.length === 0) return acToolbar;
+          const fmtF = (f: number | null) =>
+            f === null ? '—' : formatAcFreqHz(f * 1e6);
+          const bsimSpec = simEngine === 'ngspice' ? ngAcResult?.specCard ?? null : null;
+
+          return (
+            <div className="space-y-3">
+              {acToolbar}
+              {bsimSpec && (
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 font-mono">
+                  <div className="p-2.5 rounded-xl bg-slate-950 border border-emerald-500/40">
+                    <div className="text-[10px] text-slate-400">DC Gain Av0</div>
+                    <div className="text-sm font-extrabold text-fuchsia-300">{bsimSpec.dcGainDb.toFixed(2)} dB</div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
+                    <div className="text-[10px] text-slate-400">UGBW (Post)</div>
+                    <div className="text-sm font-extrabold text-sky-300">{fmtF(bsimSpec.postUgbwMHz)}</div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
+                    <div className="text-[10px] text-slate-400">Phase Margin</div>
+                    <div className={`text-sm font-extrabold ${(bsimSpec.postPhaseMarginDeg ?? 0) >= 45 ? 'text-emerald-300' : 'text-amber-300'}`}>
+                      {bsimSpec.postPhaseMarginDeg !== null ? `${bsimSpec.postPhaseMarginDeg.toFixed(1)}°` : '—'}
                     </div>
-                    <div className="flex justify-between">
-                      <span className="text-slate-400">tpLH (50%):</span>
-                      <b className="text-sky-300">
-                        {tranResult.metrics.tpLHPs !== null
-                          ? `${tranResult.metrics.tpLHPs} ps`
-                          : '—'}
-                      </b>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
+                    <div className="text-[10px] text-slate-400">Gain Margin</div>
+                    <div className="text-sm font-extrabold text-slate-200">
+                      {bsimSpec.gainMarginDb !== null ? `${bsimSpec.gainMarginDb.toFixed(1)} dB` : '> 20 dB'}
                     </div>
-                    <div className="flex justify-between">
-                      <span className="text-slate-400">tpd (Avg):</span>
-                      <b className="text-emerald-300">
-                        {tranResult.metrics.tpdPs !== null
-                          ? `${tranResult.metrics.tpdPs} ps`
-                          : '—'}
-                      </b>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-slate-400">tr / tf (10-90%):</span>
-                      <b className="text-emerald-300">
-                        {tranResult.metrics.trPs ?? '—'} /{' '}
-                        {tranResult.metrics.tfPs ?? '—'} ps
-                      </b>
-                    </div>
-                    <div className="flex justify-between pt-1 border-t border-slate-800">
-                      <span className="text-slate-400">VM (Vout=Vin):</span>
-                      <b className="text-amber-300">
-                        {dcSweepResult.metrics.vm} V
-                      </b>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-slate-400">NML / NMH:</span>
-                      <b className="text-amber-300">
-                        {dcSweepResult.metrics.nml}V / {dcSweepResult.metrics.nmh}V
-                      </b>
-                    </div>
-                    <div className="flex justify-between">
-                      <span className="text-slate-400">P_avg / E_cycle:</span>
-                      <b className="text-rose-300">
-                        {tranResult.metrics.avgPowerUw}µW /{' '}
-                        {tranResult.metrics.energyPerCycleFj}fJ
-                      </b>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
+                    <div className="text-[10px] text-slate-400">Idd / Power</div>
+                    <div className="text-xs font-extrabold text-amber-200">{bsimSpec.iddUa.toFixed(1)}µA · {bsimSpec.powerUw.toFixed(1)}µW</div>
+                  </div>
+                  <div className="p-2.5 rounded-xl bg-slate-950 border border-emerald-500/35">
+                    <div className="text-[10px] text-slate-400">Operating Region</div>
+                    <div className="text-xs font-extrabold text-emerald-300">
+                      SAT {bsimSpec.satCount}/{bsimSpec.totalMos}{bsimSpec.subthCount > 0 ? ` · SUB ${bsimSpec.subthCount}` : ''}
                     </div>
                   </div>
                 </div>
+              )}
 
-                {/* Controls inside modal */}
-                <div className="space-y-3 bg-slate-950/80 p-3 rounded-xl border border-slate-800">
-                  <div className="font-bold text-amber-400 uppercase text-[10px]">
-                    {lang === 'en'
-                      ? 'Simulation Parameters'
-                      : 'Simülasyon Parametreleri'}
-                  </div>
+              {renderAcBodeChart(true)}
+            </div>
+          );
+        };
 
-                  <div>
-                    <div className="flex justify-between text-[11px] mb-1">
-                      <span>C_load:</span>
-                      <b className="font-mono text-amber-300">{loadCapFf} fF</b>
+        // Reusable Widescreen PVT Renderer inside Pro Scope
+        const renderScopePvt = () => {
+          if (simEngine === 'ngspice' && ngRunning && !pvtResults) {
+            return (
+              <div className="p-10 rounded-xl bg-slate-950 border border-emerald-500/35 text-center space-y-2">
+                <Loader2 className="w-7 h-7 animate-spin text-emerald-400 mx-auto" />
+                <div className="text-xs font-mono text-emerald-200">
+                  {lang === 'en'
+                    ? `Running 5-Corner BSIM4 PVT (TT/FF/SS/SF/FS) — ${ngWorkerStatus.pct || 40}%...`
+                    : `5-Köşe BSIM4 PVT (TT/FF/SS/SF/FS) çalışıyor — %${ngWorkerStatus.pct || 40}...`}
+                </div>
+              </div>
+            );
+          }
+          if (!pvtResults) return null;
+          const svgW = 1140;
+          const svgH = 340;
+          const padL = 58;
+          const padR = 24;
+          const padT = 20;
+          const padB = 34;
+          const plotW = svgW - padL - padR;
+          const plotH = svgH - padT - padB;
+          const maxV = Math.max(simVdd * 1.15, ...pvtResults.map((c) => c.vddV));
+          const xOf = (v: number) => padL + (v / maxV) * plotW;
+          const yOf = (v: number) => padT + plotH - (v / maxV) * plotH;
+
+          return (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-slate-900/95 border border-slate-800 text-[11px]">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <label className="flex items-center gap-1.5">
+                    <span className="text-[10px] font-bold text-slate-400">
+                      {lang === 'en' ? 'Sweep Input:' : 'Tarama Girişi:'}
+                    </span>
+                    <select
+                      value={activeSweepInput}
+                      data-testid="scope-pvt-input-select"
+                      onChange={(e) => setSelectedSweepInput(e.target.value)}
+                      className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-amber-300"
+                    >
+                      {allProbeCandidates
+                        .filter((p) => p.role !== 'PWR')
+                        .map((p) => (
+                          <option key={p.name} value={p.name}>
+                            {p.name}
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <span className="text-[10px] font-bold text-slate-400">
+                      {lang === 'en' ? 'Output Probe:' : 'Çıkış Probu:'}
+                    </span>
+                    <select
+                      value={activeDcOutput}
+                      data-testid="scope-pvt-output-select"
+                      onChange={(e) => setSelectedDcOutput(e.target.value)}
+                      className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-sky-300"
+                    >
+                      {allProbeCandidates
+                        .filter((p) => p.role !== 'PWR')
+                        .map((p) => (
+                          <option key={p.name} value={p.name}>
+                            V({p.name}) [{p.role}]
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                </div>
+                <span className="font-mono text-[10.5px] text-rose-300">
+                  TT/FF/SS/SF/FS · {pvtTempC}°C · ±{pvtVoltMarginPct}% VDD
+                </span>
+              </div>
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5">
+                <svg viewBox={`0 0 ${svgW} ${svgH}`} className="w-full h-auto block">
+                  <rect x={padL} y={padT} width={plotW} height={plotH} fill="#070c17" stroke="#1e293b" rx={4} />
+                  {[0, 0.25, 0.5, 0.75, 1].map((f) => {
+                    const v = maxV * f;
+                    return (
+                      <g key={f}>
+                        <line x1={padL} x2={padL + plotW} y1={yOf(v)} y2={yOf(v)} stroke="#1e293b" strokeDasharray="3 3" />
+                        <line x1={xOf(v)} x2={xOf(v)} y1={padT} y2={padT + plotH} stroke="#1e293b" strokeDasharray="3 3" />
+                        <text x={padL - 8} y={yOf(v) + 4} textAnchor="end" fontSize="11" fill="#94a3b8" fontFamily="monospace">{v.toFixed(2)}V</text>
+                        <text x={xOf(v)} y={svgH - 10} textAnchor="middle" fontSize="11" fill="#94a3b8" fontFamily="monospace">{v.toFixed(2)}V</text>
+                      </g>
+                    );
+                  })}
+                  <line x1={xOf(0)} y1={yOf(0)} x2={xOf(maxV)} y2={yOf(maxV)} stroke="#334155" strokeDasharray="4 4" />
+                  {pvtResults.map((c) => {
+                    const d = c.vtcPoints.map((pt, i) => `${i === 0 ? 'M' : 'L'}${xOf(pt.vIn).toFixed(1)},${yOf(pt.vOut).toFixed(1)}`).join(' ');
+                    return <path key={c.corner} d={d} fill="none" stroke={c.color} strokeWidth={c.corner === 'TT' ? 3 : 2.1} />;
+                  })}
+                </svg>
+                <div className="flex flex-wrap gap-4 justify-center pt-2 text-xs font-mono">
+                  {pvtResults.map((c) => (
+                    <span key={c.corner} className="flex items-center gap-1.5 font-bold" style={{ color: c.color }}>
+                      <span className="w-3.5 h-1.5 rounded inline-block" style={{ backgroundColor: c.color }} />
+                      {c.label}
+                    </span>
+                  ))}
+                </div>
+              </div>
+              <div className="overflow-x-auto bg-slate-950 border border-slate-800 rounded-xl">
+                <table className="w-full text-xs font-mono text-left">
+                  <thead className="bg-slate-900 text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="px-3 py-2">Corner</th>
+                      <th className="px-3 py-2">VDD / Temp</th>
+                      <th className="px-3 py-2">VM</th>
+                      <th className="px-3 py-2">NML / NMH</th>
+                      <th className="px-3 py-2">Max Gain</th>
+                      <th className="px-3 py-2">tpd</th>
+                      <th className="px-3 py-2">P_avg</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/80">
+                    {pvtResults.map((c) => (
+                      <tr key={c.corner} className="hover:bg-slate-900/60">
+                        <td className="px-3 py-2 font-bold" style={{ color: c.color }}>{c.label}</td>
+                        <td className="px-3 py-2 text-slate-300">{c.vddV}V / {c.tempC}°C</td>
+                        <td className="px-3 py-2 text-amber-300 font-bold">{c.vmV}V</td>
+                        <td className="px-3 py-2 text-slate-300">{c.nmlV}V / {c.nmhV}V</td>
+                        <td className="px-3 py-2 text-fuchsia-300">{c.maxGain} V/V</td>
+                        <td className="px-3 py-2 text-sky-300 font-bold">{c.tpdPs !== null ? `${c.tpdPs} ps` : '—'}</td>
+                        <td className="px-3 py-2 text-emerald-300">{c.avgPowerUw} µW</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          );
+        };
+
+        // Reusable Widescreen Monte Carlo Renderer inside Pro Scope
+        const renderScopeMc = () => {
+          if (simEngine === 'ngspice' && ngRunning && !monteCarloResult) {
+            return (
+              <div className="p-10 rounded-xl bg-slate-950 border border-emerald-500/35 text-center space-y-2">
+                <Loader2 className="w-7 h-7 animate-spin text-emerald-400 mx-auto" />
+                <div className="text-xs font-mono text-emerald-200">
+                  {lang === 'en' ? `Running ${mcRuns} BSIM4 Pelgrom Monte Carlo trials...` : `${mcRuns} BSIM4 Pelgrom Monte Carlo koşusu çalışıyor...`}
+                </div>
+              </div>
+            );
+          }
+          if (!monteCarloResult) return null;
+          const mc = monteCarloResult;
+          const maxBin = Math.max(1, ...mc.bins.map((b) => b.count));
+          const svgW = 1140;
+          const svgH = 340;
+          const padL = 56;
+          const padR = 24;
+          const padT = 24;
+          const padB = 38;
+          const plotW = svgW - padL - padR;
+          const plotH = svgH - padT - padB;
+          const barW = plotW / mc.bins.length;
+          const span = Math.max(1e-3, mc.max - mc.min);
+          const gaussPts: string[] = [];
+          for (let s = 0; s <= 90; s++) {
+            const frac = s / 90;
+            const xv = mc.min + frac * span;
+            const z = (xv - mc.mean) / Math.max(0.1, mc.sigma);
+            const gx = padL + frac * plotW;
+            const gy = padT + plotH - Math.exp(-0.5 * z * z) * plotH * 0.92;
+            gaussPts.push(`${s === 0 ? 'M' : 'L'}${gx.toFixed(1)},${gy.toFixed(1)}`);
+          }
+          const mx = padL + ((mc.mean - mc.min) / span) * plotW;
+
+          return (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-slate-900/95 border border-slate-800 text-[11px]">
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="flex items-center gap-1.5">
+                    <span className="text-[10px] font-bold text-slate-400">
+                      {lang === 'en' ? 'In (+):' : 'Giriş (+):'}
+                    </span>
+                    <select
+                      value={activeSweepInput}
+                      data-testid="scope-mc-input-select"
+                      onChange={(e) => setSelectedSweepInput(e.target.value)}
+                      className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-amber-300"
+                    >
+                      {allProbeCandidates
+                        .filter((p) => p.role !== 'PWR')
+                        .map((p) => (
+                          <option key={p.name} value={p.name}>
+                            {p.name}
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <span className="text-[10px] font-bold text-slate-400">
+                      {lang === 'en' ? 'Ref / Mode:' : 'Ref / Mod:'}
+                    </span>
+                    <select
+                      value={activeAcRefInput}
+                      data-testid="scope-mc-ref-select"
+                      onChange={(e) => setSelectedAcRefInput(e.target.value)}
+                      className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-violet-300"
+                    >
+                      <option value="single">
+                        {lang === 'en' ? 'Single (VM)' : 'Tek (VM)'}
+                      </option>
+                      {allProbeCandidates
+                        .filter((p) => p.role !== 'PWR' && p.name !== activeSweepInput)
+                        .map((p) => (
+                          <option key={p.name} value={p.name}>
+                            Diff: {p.name} (V_OS)
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <span className="text-[10px] font-bold text-slate-400">
+                      {lang === 'en' ? 'Out:' : 'Çıkış:'}
+                    </span>
+                    <select
+                      value={activeDcOutput}
+                      data-testid="scope-mc-output-select"
+                      onChange={(e) => setSelectedDcOutput(e.target.value)}
+                      className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-sky-300"
+                    >
+                      {allProbeCandidates
+                        .filter((p) => p.role !== 'PWR')
+                        .map((p) => (
+                          <option key={p.name} value={p.name}>
+                            V({p.name}) [{p.role}]
+                          </option>
+                        ))}
+                    </select>
+                  </label>
+                </div>
+                <div className="flex items-center gap-1">
+                  {[100, 250, 500].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => setMcRuns(n)}
+                      className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold cursor-pointer ${
+                        mcRuns === n ? 'bg-violet-600 text-white' : 'bg-slate-800 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      N={n}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono">
+                <div className="p-3 rounded-xl bg-slate-950 border border-slate-800">
+                  <div className="text-[10px] text-slate-400">Mean (μ)</div>
+                  <div className="text-base font-extrabold text-amber-300">{mc.mean.toFixed(2)} mV</div>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-950 border border-slate-800">
+                  <div className="text-[10px] text-slate-400">Std Dev (1σ)</div>
+                  <div className="text-base font-extrabold text-violet-300">±{mc.sigma.toFixed(2)} mV</div>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-950 border border-slate-800">
+                  <div className="text-[10px] text-slate-400">3σ Yield Spread</div>
+                  <div className="text-base font-extrabold text-emerald-300">±{mc.threeSigma.toFixed(2)} mV</div>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-950 border border-slate-800">
+                  <div className="text-[10px] text-slate-400">Trials / Pelgrom A_VT</div>
+                  <div className="text-sm font-extrabold text-sky-300">N={mc.numRuns} · {mc.pelgromAvtMvUm} mV·µm</div>
+                </div>
+              </div>
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5">
+                <svg viewBox={`0 0 ${svgW} ${svgH}`} className="w-full h-auto block">
+                  <rect x={padL} y={padT} width={plotW} height={plotH} fill="#070c17" stroke="#1e293b" rx={4} />
+                  {mc.bins.map((b, bi) => {
+                    const bh = (b.count / maxBin) * (plotH - 10);
+                    return (
+                      <rect
+                        key={bi}
+                        x={padL + bi * barW + 3}
+                        y={padT + plotH - bh}
+                        width={Math.max(4, barW - 6)}
+                        height={Math.max(2, bh)}
+                        rx={3}
+                        fill="#8b5cf6"
+                        fillOpacity={0.65}
+                        stroke="#a78bfa"
+                        strokeWidth={1.2}
+                      />
+                    );
+                  })}
+                  <path d={gaussPts.join(' ')} fill="none" stroke="#34d399" strokeWidth={2.6} />
+                  <line x1={mx} x2={mx} y1={padT} y2={padT + plotH} stroke="#fbbf24" strokeWidth={2} strokeDasharray="5 3" />
+                  <text x={padL} y={svgH - 12} fill="#94a3b8" fontSize="11.5" fontFamily="monospace">{mc.min.toFixed(1)} mV</text>
+                  <text x={padL + plotW / 2} y={svgH - 12} textAnchor="middle" fill="#fbbf24" fontSize="12" fontWeight="bold" fontFamily="monospace">
+                    μ = {mc.mean.toFixed(2)} mV · 1σ = ±{mc.sigma.toFixed(2)} mV ({mc.pairSummary})
+                  </text>
+                  <text x={padL + plotW} y={svgH - 12} textAnchor="end" fill="#94a3b8" fontSize="11.5" fontFamily="monospace">{mc.max.toFixed(1)} mV</text>
+                </svg>
+              </div>
+            </div>
+          );
+        };
+
+        // Reusable Widescreen DC Operating Point View inside Pro Scope
+        const renderScopeOp = () => (
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2 font-mono">
+              {simNets.map((n) => {
+                const v = opResult.nodeVoltages[n.name] ?? 0;
+                return (
+                  <div key={n.id} className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
+                    <div className="text-[10px] text-slate-400 truncate">{n.name}</div>
+                    <div className={`text-sm font-extrabold ${v >= simVdd * 0.7 ? 'text-emerald-400' : v <= simVdd * 0.3 ? 'text-sky-400' : 'text-amber-300'}`}>
+                      {v.toFixed(4)} V
                     </div>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="overflow-x-auto bg-slate-950 border border-slate-800 rounded-xl">
+              <table className="w-full text-xs font-mono text-left">
+                <thead className="bg-slate-900 text-slate-400 border-b border-slate-800">
+                  <tr>
+                    <th className="px-3 py-2">MOSFET</th>
+                    <th className="px-3 py-2">Region</th>
+                    <th className="px-3 py-2">Id (µA)</th>
+                    <th className="px-3 py-2">Vgs / Vds</th>
+                    <th className="px-3 py-2">Vth / Vov</th>
+                    <th className="px-3 py-2">gm (µS)</th>
+                    <th className="px-3 py-2">ro (kΩ)</th>
+                    <th className="px-3 py-2">gm·ro</th>
+                    <th className="px-3 py-2">gm/Id</th>
+                    <th className="px-3 py-2">fT (GHz)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80">
+                  {simMosfets.map((m) => {
+                    const mop = opResult.mosfetOps[m.id];
+                    if (!mop) return null;
+                    return (
+                      <tr key={m.id} className="hover:bg-slate-900/60">
+                        <td className="px-3 py-2 font-bold text-white">
+                          {m.id} <span className={m.type === 'nmos' ? 'text-emerald-400' : 'text-amber-400'}>({m.type.toUpperCase()} {m.wUm}/{m.lUm}µ)</span>
+                        </td>
+                        <td className="px-3 py-2">
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                            mop.region === 'SATURATION' ? 'bg-amber-500/20 text-amber-300' :
+                            mop.region === 'SUBTHRESHOLD' ? 'bg-violet-500/20 text-violet-200' :
+                            mop.region === 'LINEAR' ? 'bg-emerald-500/20 text-emerald-300' : 'bg-slate-800 text-slate-400'
+                          }`}>{mop.region}</span>
+                        </td>
+                        <td className="px-3 py-2 text-sky-300 font-bold">{mop.idUa}</td>
+                        <td className="px-3 py-2 text-slate-300">{mop.vgs} / {mop.vds}V</td>
+                        <td className="px-3 py-2 text-amber-200">{mop.vth}V / {mop.vov ?? '—'}V</td>
+                        <td className="px-3 py-2 text-emerald-300">{mop.gmUs}</td>
+                        <td className="px-3 py-2 text-cyan-300">{mop.roKOhm !== undefined ? (mop.roKOhm > 9999 ? '∞' : mop.roKOhm) : '—'}</td>
+                        <td className="px-3 py-2 text-fuchsia-300 font-bold">{mop.intrinsicGain ?? '—'}</td>
+                        <td className="px-3 py-2 text-emerald-300">{mop.gmOverId ?? '—'}</td>
+                        <td className="px-3 py-2 text-sky-300">{mop.fTGHz ?? '—'}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+
+        // Shared Inspector Sections (used in Desktop collapsible sidebar AND Mobile 3-tab drawer!)
+        const renderMeasuresSection = () => (
+          <div className="space-y-3">
+            {showAcCursors && analysisMode === 'ac' && acBodeResult && acBodeResult.points.length > 1 && (() => {
+              const ap = acBodeResult.points;
+              const a1 = ap[Math.min(ap.length - 1, Math.max(0, Math.round(acCursor1Frac * (ap.length - 1))))];
+              const a2 = ap[Math.min(ap.length - 1, Math.max(0, Math.round(acCursor2Frac * (ap.length - 1))))];
+              const dec = a1.freqHz > 0 && a2.freqHz > 0 ? Math.log10(a2.freqHz / a1.freqHz) : 0;
+              const dDb = a2.postMagDb - a1.postMagDb;
+              const dDeg = a2.postPhaseDeg - a1.postPhaseDeg;
+              const slope = Math.abs(dec) > 0.02 ? dDb / dec : null;
+              return (
+                <div className="space-y-1.5 bg-slate-950 p-2.5 rounded-xl border border-cyan-500/35 font-mono text-[11px]">
+                  <div className="font-bold text-cyan-300 uppercase text-[10px] flex items-center justify-between">
+                    <span>{lang === 'en' ? 'AC Bode Cursors (C1 ↔ C2)' : 'AC Bode İmleçleri (C1 ↔ C2)'}</span>
+                    {slope !== null && <span className="text-fuchsia-300">{slope.toFixed(1)} dB/dec</span>}
+                  </div>
+                  <div className="flex justify-between text-[10.5px]">
+                    <span className="text-cyan-300">C1: {formatAcFreqHz(a1.freqHz)}</span>
+                    <span className="text-slate-200">{a1.postMagDb.toFixed(2)} dB · {a1.postPhaseDeg.toFixed(1)}°</span>
+                  </div>
+                  <div className="flex justify-between text-[10.5px]">
+                    <span className="text-amber-300">C2: {formatAcFreqHz(a2.freqHz)}</span>
+                    <span className="text-slate-200">{a2.postMagDb.toFixed(2)} dB · {a2.postPhaseDeg.toFixed(1)}°</span>
+                  </div>
+                  <div className="flex justify-between pt-1 border-t border-slate-800 text-[10.5px]">
+                    <span className="text-slate-400">Δ|H| / Δ∠:</span>
+                    <b className="text-emerald-300">
+                      {dDb >= 0 ? '+' : ''}{dDb.toFixed(2)} dB / {dDeg >= 0 ? '+' : ''}{dDeg.toFixed(1)}°
+                    </b>
+                  </div>
+                </div>
+              );
+            })()}
+            {showTranCursors && analysisMode === 'tran' && c1Pt && c2Pt && (
+              <div className="space-y-1.5 bg-slate-950 p-2.5 rounded-xl border border-cyan-500/35 font-mono text-[11px]">
+                <div className="font-bold text-cyan-300 uppercase text-[10px] flex items-center justify-between">
+                  <span>{lang === 'en' ? 'Dual Cursor Deltas (C1 ↔ C2)' : 'Çift İmleç Farkları (C1 ↔ C2)'}</span>
+                  <span className="text-amber-300">Δt = {dtNs < 1 ? `${(dtNs * 1000).toFixed(1)} ps` : `${dtNs.toFixed(3)} ns`}</span>
+                </div>
+                <div className="text-[10px] text-slate-400 flex justify-between">
+                  <span>C1: {c1Pt.timeNs.toFixed(3)}ns · C2: {c2Pt.timeNs.toFixed(3)}ns</span>
+                  <span className="text-sky-300">{invFreqMHz ? `1/Δt = ${invFreqMHz >= 1000 ? `${(invFreqMHz / 1000).toFixed(2)} GHz` : `${invFreqMHz.toFixed(1)} MHz`}` : '—'}</span>
+                </div>
+                <div className="divide-y divide-slate-800/80 pt-1">
+                  {visibleSignals.map((sig) => {
+                    const v1 = c1Pt.nodeVoltages[sig.name] ?? 0;
+                    const v2 = c2Pt.nodeVoltages[sig.name] ?? 0;
+                    const dv = v2 - v1;
+                    return (
+                      <div key={sig.name} className="flex items-center justify-between py-0.5 text-[10.5px]">
+                        <span className="font-bold truncate" style={{ color: sig.color }}>{sig.name}</span>
+                        <span className="text-slate-300">
+                          {v1.toFixed(3)} → {v2.toFixed(3)}V{' '}
+                          <b className={dv >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                            ({dv >= 0 ? '+' : ''}{(dv * 1000).toFixed(1)}mV)
+                          </b>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-2 bg-slate-950/90 p-3 rounded-xl border border-slate-800">
+              <div className="font-bold text-sky-400 uppercase text-[10px] flex items-center justify-between">
+                <span className="flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>{lang === 'en' ? 'Bench Measurements' : 'Ölçüm Sonuçları'}</span>
+                </span>
+                {activeNgArtifact && (
+                  <span className="text-[9.5px] font-mono text-emerald-300">{activeNgArtifact.ms}ms</span>
+                )}
+              </div>
+              <div className="space-y-1 font-mono text-[11px]">
+                <div className="flex justify-between">
+                  <span className="text-slate-400">tpHL / tpLH:</span>
+                  <b className="text-sky-300">
+                    {tranResult.metrics.tpHLPs !== null ? `${tranResult.metrics.tpHLPs}` : '—'} / {tranResult.metrics.tpLHPs !== null ? `${tranResult.metrics.tpLHPs}` : '—'} ps
+                  </b>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-400">tpd (Avg):</span>
+                  <b className="text-emerald-300">{tranResult.metrics.tpdPs !== null ? `${tranResult.metrics.tpdPs} ps` : '—'}</b>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-400">tr / tf (10-90%):</span>
+                  <b className="text-emerald-300">{tranResult.metrics.trPs ?? '—'} / {tranResult.metrics.tfPs ?? '—'} ps</b>
+                </div>
+                <div className="flex justify-between pt-1 border-t border-slate-800">
+                  <span className="text-slate-400">VM (Vout=Vin):</span>
+                  <b className="text-amber-300">{dcSweepResult.metrics.vm} V</b>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-400">NML / NMH:</span>
+                  <b className="text-amber-300">{dcSweepResult.metrics.nml}V / {dcSweepResult.metrics.nmh}V</b>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-400">P_avg / E_cycle:</span>
+                  <b className="text-rose-300">{tranResult.metrics.avgPowerUw}µW / {tranResult.metrics.energyPerCycleFj}fJ</b>
+                </div>
+                {acBodeResult && (
+                  <div className="flex justify-between pt-1 border-t border-slate-800">
+                    <span className="text-slate-400">AC Av0 / PM:</span>
+                    <b className="text-fuchsia-300">
+                      {acBodeResult.metrics.dcGainDb} dB / {acBodeResult.metrics.postPhaseMarginDeg ?? '—'}°
+                    </b>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+
+        const renderControlsSection = () => (
+          <div className="space-y-3 bg-slate-950/90 p-3 rounded-xl border border-slate-800">
+            <div className="font-bold text-amber-400 uppercase text-[10px]">
+              {lang === 'en' ? 'Bench Parameters & Bias' : 'Simülasyon ve Kutuplama'}
+            </div>
+
+            <div>
+              <div className="flex justify-between text-[11px] mb-1">
+                <span>C_load:</span>
+                <b className="font-mono text-amber-300">{loadCapFf} fF</b>
+              </div>
+              <input
+                type="range"
+                min={0}
+                max={200}
+                step={5}
+                value={loadCapFf}
+                onChange={(e) => setLoadCapFf(parseInt(e.target.value, 10))}
+                className="w-full accent-amber-500 cursor-pointer"
+              />
+            </div>
+
+            {!hasAnyAnalogStim && (
+              <div>
+                <div className="flex justify-between text-[11px] mb-1">
+                  <span>{lang === 'en' ? 'Clock Period:' : 'Saat Periyodu:'}</span>
+                  <b className="font-mono text-sky-300">{basePeriodNs} ns</b>
+                </div>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={8.0}
+                  step={0.5}
+                  value={basePeriodNs}
+                  onChange={(e) => setBasePeriodNs(parseFloat(e.target.value))}
+                  className="w-full accent-sky-500 cursor-pointer"
+                />
+              </div>
+            )}
+
+            {hasAnyAnalogStim && Object.keys(analogFixedBias).length > 0 && (
+              <div className="space-y-1.5 pt-1 border-t border-slate-800">
+                <div className="text-[10px] font-bold uppercase text-amber-300">
+                  {lang === 'en' ? 'Live DC Bias Voltages' : 'Canlı DC Kutuplama'}
+                </div>
+                {Object.entries(analogFixedBias).map(([pinName, vVal]) => (
+                  <div key={pinName} className="flex items-center gap-2 text-[10.5px]">
+                    <span className="font-mono font-bold text-slate-200 w-12 truncate">{pinName}</span>
                     <input
                       type="range"
                       min={0}
-                      max={200}
-                      step={5}
-                      value={loadCapFf}
-                      onChange={(e) => setLoadCapFf(parseInt(e.target.value, 10))}
-                      className="w-full accent-amber-500"
+                      max={simVdd}
+                      step={0.01}
+                      value={vVal}
+                      onChange={(e) =>
+                        updatePinStimulus(pinName, {
+                          kind: pinStimuli[pinName]?.kind === 'sine' ? 'sine' : 'dc',
+                          dcV: Number(e.target.value),
+                        })
+                      }
+                      className="flex-1 accent-amber-400 cursor-pointer"
                     />
+                    <span className="font-mono text-amber-200 w-11 text-right">{vVal.toFixed(2)}V</span>
                   </div>
+                ))}
+              </div>
+            )}
 
-                  <div>
-                    <div className="flex justify-between text-[11px] mb-1">
-                      <span>
-                        {lang === 'en' ? 'Clock Period:' : 'Saat Periyodu:'}
-                      </span>
-                      <b className="font-mono text-sky-300">{basePeriodNs} ns</b>
-                    </div>
-                    <input
-                      type="range"
-                      min={0.5}
-                      max={8.0}
-                      step={0.5}
-                      value={basePeriodNs}
-                      onChange={(e) => setBasePeriodNs(parseFloat(e.target.value))}
-                      className="w-full accent-sky-500"
-                    />
+            {analogPreset.kind === 'miller_opamp' && (
+              <div className="space-y-2 pt-1 border-t border-slate-800">
+                <div>
+                  <div className="flex justify-between text-[11px]">
+                    <span>Miller C_C:</span>
+                    <b className="font-mono text-sky-300">{millerCcFf} fF</b>
                   </div>
-
-                  <div className="flex items-center justify-between pt-1">
-                    <span>{lang === 'en' ? 'Trace Layout:' : 'Grafik Tipi:'}</span>
-                    <div className="flex gap-1">
-                      <button
-                        onClick={() => setPlotDisplayMode('stacked')}
-                        className={`px-2 py-1 rounded text-[10.5px] font-bold ${
-                          plotDisplayMode === 'stacked'
-                            ? 'bg-sky-600 text-white'
-                            : 'bg-slate-800 text-slate-400'
-                        }`}
-                      >
-                        {lang === 'en' ? 'Stacked' : 'Ayrı'}
-                      </button>
-                      <button
-                        onClick={() => setPlotDisplayMode('overlay')}
-                        className={`px-2 py-1 rounded text-[10.5px] font-bold ${
-                          plotDisplayMode === 'overlay'
-                            ? 'bg-sky-600 text-white'
-                            : 'bg-slate-800 text-slate-400'
-                        }`}
-                      >
-                        {lang === 'en' ? 'Overlay' : 'Üst Üste'}
-                      </button>
-                    </div>
-                  </div>
+                  <input type="range" min={20} max={800} step={20} value={millerCcFf} onChange={(e) => setMillerCcFf(Number(e.target.value))} className="w-full accent-sky-400 cursor-pointer" />
                 </div>
-              </aside>
+                <div>
+                  <div className="flex justify-between text-[11px]">
+                    <span>Nulling R_Z:</span>
+                    <b className="font-mono text-amber-300">{(millerRzOhm / 1000).toFixed(1)} kΩ</b>
+                  </div>
+                  <input type="range" min={0} max={10000} step={250} value={millerRzOhm} onChange={(e) => setMillerRzOhm(Number(e.target.value))} className="w-full accent-amber-400 cursor-pointer" />
+                </div>
+              </div>
+            )}
+
+            {analysisMode === 'mc' && (
+              <div className="flex items-center justify-between pt-1 border-t border-slate-800 text-[11px]">
+                <span>{lang === 'en' ? 'MC Samples:' : 'MC Örnek:'}</span>
+                <div className="flex gap-1">
+                  {[100, 250, 500].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => setMcRuns(n)}
+                      className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold cursor-pointer ${mcRuns === n ? 'bg-violet-600 text-white' : 'bg-slate-800 text-slate-400'}`}
+                    >
+                      N={n}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {analysisMode === 'pvt' && (
+              <div className="space-y-1.5 pt-1 border-t border-slate-800 text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span>Temp: <b className="font-mono text-rose-300">{pvtTempC}°C</b></span>
+                  <span>±VDD: <b className="font-mono text-amber-300">±{pvtVoltMarginPct}%</b></span>
+                </div>
+                <input type="range" min={-40} max={125} step={5} value={pvtTempC} onChange={(e) => setPvtTempC(Number(e.target.value))} className="w-full accent-rose-400 cursor-pointer" />
+              </div>
+            )}
+          </div>
+        );
+
+        const renderProbesSection = () => (
+          <div className="space-y-2 bg-slate-950/90 p-3 rounded-xl border border-slate-800">
+            <div className="font-bold text-emerald-400 uppercase text-[10px]">
+              {lang === 'en' ? 'Signal Channels & Probes' : 'Sinyal Kanalları ve Problar'}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {allProbeCandidates.map((cand) => {
+                const active = visibleSignals.some((s) => s.name === cand.name);
+                return (
+                  <button
+                    key={cand.name}
+                    type="button"
+                    onClick={() => toggleProbeNet(cand.name)}
+                    className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[10.5px] font-mono font-bold transition cursor-pointer ${
+                      active
+                        ? 'bg-slate-800 border-slate-500 text-white shadow'
+                        : 'bg-slate-950 border-slate-800 text-slate-500 hover:text-slate-300'
+                    }`}
+                  >
+                    <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: active ? cand.color : '#475569' }} />
+                    <span>{cand.name}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
-        </div>
-      )}
+        );
+
+        const isScopeBusy =
+          isSimulatingTran ||
+          (simEngine === 'ngspice' && (ngRunning || ngWorkerStatus.state === 'loading'));
+        const scopeBusyPct =
+          ngWorkerStatus.state === 'loading'
+            ? ngWorkerStatus.pct
+            : simEngine === 'ngspice'
+            ? ngWorkerStatus.pct || 55
+            : tranProgress?.pct ?? 45;
+
+        const scopeModalNode = (
+          <div
+            data-testid="pro-spice-scope-modal"
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/85 backdrop-blur-sm p-0 sm:p-2 lg:p-3"
+          >
+            <div className="bg-slate-900 border-0 sm:border border-slate-700/90 rounded-none sm:rounded-2xl w-screen sm:w-[98vw] max-w-[1880px] h-[100dvh] sm:h-[95dvh] flex flex-col shadow-2xl overflow-hidden vlsi-safe-bottom">
+              {/* Pro Benchtop Header Bar (Row 1: Identity + Engine + Corner/Temp + Actions) */}
+              <div className="px-2.5 sm:px-4 py-2 bg-slate-950 border-b border-slate-800 space-y-2 shrink-0">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  {/* Left: Title + VDD + Active Engine Switcher */}
+                  <div className="flex items-center gap-2 min-w-0">
+                    <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-emerald-500 to-sky-600 flex items-center justify-center shadow shrink-0">
+                      <Activity className="w-4 h-4 text-white" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <h2 className="text-xs sm:text-sm font-extrabold text-white truncate max-w-[150px] sm:max-w-[260px]">
+                          {simCellName}
+                        </h2>
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 font-mono whitespace-nowrap">
+                          {simVdd}V
+                        </span>
+                        {activeNgArtifact?.deckLabel?.startsWith('User PDK:') && (
+                          <span className="hidden md:inline text-[10px] px-1.5 py-0.5 rounded bg-sky-950 text-sky-200 border border-sky-500/40 font-mono truncate max-w-[210px]">
+                            {activeNgArtifact.deckLabel}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Inline Pro Engine Switcher right inside Scope Header (BSIM4 Primary + Quick Preview) */}
+                    <div className="hidden md:flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-900 border border-slate-800 ml-1">
+                      <button
+                        type="button"
+                        data-testid="scope-engine-ngspice"
+                        onClick={() => handleSelectEngine('ngspice')}
+                        className={`flex items-center gap-1 px-2 py-1 rounded text-[10.5px] font-bold transition cursor-pointer ${
+                          simEngine === 'ngspice'
+                            ? 'bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow'
+                            : 'text-emerald-300/80 hover:text-emerald-200'
+                        }`}
+                      >
+                        {simEngine === 'ngspice' && (ngRunning || ngWorkerStatus.state === 'loading') ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3 h-3" />
+                        )}
+                        <span>BSIM4.8 · ngspice-46</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectEngine('fast')}
+                        className={`flex items-center gap-1 px-2 py-1 rounded text-[10.5px] font-bold transition cursor-pointer ${
+                          simEngine === 'fast' ? 'bg-sky-600 text-white shadow' : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        <Zap className="w-3 h-3" />
+                        <span>{lang === 'en' ? 'Quick Preview' : 'Hızlı'}</span>
+                      </button>
+                    </div>
+
+                    {simEngine === 'ngspice' && (
+                      <div className="hidden xl:flex items-center gap-1">
+                        <select
+                          value={ngCorner}
+                          onChange={(e) => setNgCorner(e.target.value as Bsim4Corner)}
+                          className="bg-slate-900 border border-emerald-500/35 rounded px-1.5 py-1 text-[10.5px] font-mono font-bold text-emerald-200"
+                        >
+                          {(['TT', 'FF', 'SS', 'SF', 'FS'] as Bsim4Corner[]).map((c) => (
+                            <option key={c} value={c}>{c}</option>
+                          ))}
+                        </select>
+                        <select
+                          value={ngTempC}
+                          onChange={(e) => setNgTempC(Number(e.target.value))}
+                          className="bg-slate-900 border border-emerald-500/35 rounded px-1.5 py-1 text-[10.5px] font-mono font-bold text-sky-200"
+                        >
+                          {[-40, 0, 27, 85, 125].map((t) => (
+                            <option key={t} value={t}>{t}°C</option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Right: Action Buttons */}
+                  <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+                    {/* Compact Mobile Engine Toggle */}
+                    <button
+                      type="button"
+                      onClick={() => handleSelectEngine(simEngine === 'ngspice' ? 'fast' : 'ngspice')}
+                      className={`md:hidden px-2 py-1.5 rounded-lg text-[10.5px] font-bold border cursor-pointer ${
+                        simEngine === 'ngspice'
+                          ? 'bg-emerald-600/25 border-emerald-400/60 text-emerald-200'
+                          : 'bg-sky-600/25 border-sky-400/60 text-sky-200'
+                      }`}
+                    >
+                      {simEngine === 'ngspice' ? 'BSIM4.8' : lang === 'en' ? 'Quick' : 'Hızlı'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleRunSimulation}
+                      className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold shadow transition cursor-pointer ${
+                        isLayoutDirty
+                          ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                          : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                      }`}
+                    >
+                      {isSimulatingTran || ngRunning ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Play className="w-3.5 h-3.5 fill-current" />
+                      )}
+                      <span className="hidden sm:inline">{lang === 'en' ? 'Run' : 'Çalıştır'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={handleExportCsv}
+                      className="px-2 sm:px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-emerald-300 flex items-center gap-1 cursor-pointer"
+                      title={lang === 'en' ? 'Export CSV' : 'CSV Dışa Aktar'}
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">CSV</span>
+                    </button>
+
+                    {/* Desktop Collapsible Inspector Toggle (gives 100% full screen waveform!) */}
+                    <button
+                      type="button"
+                      data-testid="scope-toggle-inspector"
+                      onClick={() => setShowScopeInspector((v) => !v)}
+                      className={`hidden lg:flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold transition cursor-pointer ${
+                        showScopeInspector
+                          ? 'bg-slate-800 border-slate-600 text-sky-300 hover:bg-slate-700'
+                          : 'bg-sky-600/20 border-sky-400/50 text-sky-200 hover:bg-sky-600/30'
+                      }`}
+                      title={lang === 'en' ? 'Toggle right measurement inspector (100% full-width plot)' : 'Sağ ölçüm panelini aç/kapat (%100 tam ekran grafik)'}
+                    >
+                      {showScopeInspector ? <PanelRightClose className="w-3.5 h-3.5" /> : <PanelRightOpen className="w-3.5 h-3.5" />}
+                      <span>{showScopeInspector ? (lang === 'en' ? 'Wide' : 'Geniş') : (lang === 'en' ? 'Panel' : 'Panel')}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="scope-close-btn"
+                      onClick={() => setIsFullModalOpen(false)}
+                      className="px-2 sm:px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-[11px] font-bold text-white flex items-center gap-1 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">{lang === 'en' ? 'Close' : 'Kapat'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Row 2: All 10 SPICE Modes Strip (Horizontal Scroll on Phone, Full Bar on PC) */}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 overflow-x-auto vlsi-no-scrollbar w-full">
+                    {scopeModes.map((m) => (
+                      <button
+                        key={m.id}
+                        type="button"
+                        data-testid={`scope-mode-${m.id}`}
+                        onClick={() => setAnalysisMode(m.id)}
+                        className={`shrink-0 px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
+                          analysisMode === m.id ? `${m.activeCls} shadow` : 'text-slate-400 hover:text-white'
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              {/* Pro Scope Main Body: Full-Width Canvas on Desktop (with Collapsible Inspector) + Touch Canvas + 3-Tab Drawer on Mobile */}
+              <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-y-auto lg:overflow-hidden">
+                <div className="relative flex-none lg:flex-1 p-2 sm:p-3.5 lg:p-4 lg:overflow-y-auto space-y-2.5 bg-slate-950/75 min-w-0">
+                  {/* Live Solving HUD Veil over Pro Scope Canvas so users NEVER mistake active BSIM4 solve for a frozen UI */}
+                  {isScopeBusy && analysisMode !== 'gmid' && (
+                    <div
+                      data-testid="scope-solving-overlay"
+                      className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/65 backdrop-blur-[2px] p-4"
+                    >
+                      <div className="px-5 py-4 rounded-2xl bg-slate-900/95 border border-emerald-400/60 shadow-2xl max-w-sm w-full text-center space-y-2.5">
+                        <div className="flex items-center justify-center gap-2 text-emerald-300 font-mono font-extrabold text-xs sm:text-sm">
+                          <Loader2 className="w-4 h-4 animate-spin text-emerald-400 shrink-0" />
+                          <span>
+                            {ngWorkerStatus.state === 'loading'
+                              ? lang === 'en'
+                                ? `Loading ngspice-46 WASM (${scopeBusyPct}%)`
+                                : `ngspice-46 WASM Yükleniyor (%${scopeBusyPct})`
+                              : simEngine === 'ngspice'
+                              ? lang === 'en'
+                                ? `Solving BSIM4.8 · ${analysisMode.toUpperCase()} (${scopeBusyPct}%)`
+                                : `BSIM4.8 · ${analysisMode.toUpperCase()} Çözülüyor (%${scopeBusyPct})`
+                              : lang === 'en'
+                              ? `Solving SPICE .TRAN (${scopeBusyPct}%)`
+                              : `SPICE .TRAN Çözülüyor (%${scopeBusyPct})`}
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                          <div
+                            className="h-full bg-gradient-to-r from-emerald-400 via-sky-400 to-cyan-300 transition-all duration-200"
+                            style={{ width: `${Math.max(18, scopeBusyPct)}%` }}
+                          />
+                        </div>
+                        <p className="text-[11px] text-slate-400">
+                          {lang === 'en'
+                            ? 'Computing waveforms in background Web Worker — please wait...'
+                            : 'Dalga formları arka plandaki Web Worker’da hesaplanıyor — lütfen bekleyin...'}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Pro Oscilloscope Toolbar for .TRAN: Zoom 1x..8x, Pan, Stacked/Overlay, Auto-Y, Dual Cursors C1/C2 */}
+                  {analysisMode === 'tran' && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-slate-900/95 border border-slate-800 text-[11px]">
+                      <div className="flex items-center gap-1 flex-wrap">
+                        <span className="text-[10px] font-bold text-slate-400 uppercase mr-0.5 hidden sm:inline">
+                          {lang === 'en' ? 'Time Zoom:' : 'Zaman:'}
+                        </span>
+                        {[1, 2, 4, 8].map((z) => (
+                          <button
+                            key={z}
+                            type="button"
+                            data-testid={`scope-zoom-${z}x`}
+                            onClick={() => {
+                              setScopeZoom(z);
+                              if (z === 1) setScopePanFrac(0);
+                            }}
+                            className={`px-2 py-0.5 rounded font-mono text-[10.5px] font-bold transition cursor-pointer ${
+                              scopeZoom === z
+                                ? 'bg-sky-600 text-white shadow'
+                                : 'bg-slate-800 text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {z}×
+                          </button>
+                        ))}
+                        {scopeZoom > 1 && (
+                          <div className="flex items-center gap-1.5 ml-1">
+                            <ZoomOut className="w-3 h-3 text-slate-400" />
+                            <input
+                              type="range"
+                              min={0}
+                              max={1}
+                              step={0.01}
+                              value={scopePanFrac}
+                              onChange={(e) => setScopePanFrac(Number(e.target.value))}
+                              aria-label="Time Window Pan"
+                              className="w-20 sm:w-32 accent-sky-400 cursor-pointer"
+                            />
+                            <ZoomIn className="w-3 h-3 text-sky-400" />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setScopeZoom(1);
+                                setScopePanFrac(0);
+                              }}
+                              className="p-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
+                              title={lang === 'en' ? 'Reset Zoom' : 'Yakınlaştırmayı Sıfırla'}
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <label className="hidden xl:flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg px-1.5 py-0.5 text-[10px]">
+                          <span className="text-slate-400 font-bold">In:</span>
+                          <select
+                            value={activeTranInput}
+                            onChange={(e) => setSelectedTranInput(e.target.value)}
+                            className="bg-transparent text-amber-300 font-mono font-bold focus:outline-none"
+                          >
+                            {allProbeCandidates
+                              .filter((p) => p.role !== 'PWR')
+                              .map((p) => (
+                                <option key={p.name} value={p.name} className="bg-slate-900">
+                                  {p.name}
+                                </option>
+                              ))}
+                          </select>
+                          <span className="text-slate-500">→</span>
+                          <select
+                            value={activeTranOutput}
+                            onChange={(e) => setSelectedTranOutput(e.target.value)}
+                            className="bg-transparent text-sky-300 font-mono font-bold focus:outline-none"
+                          >
+                            {allProbeCandidates
+                              .filter((p) => p.role !== 'PWR')
+                              .map((p) => (
+                                <option key={p.name} value={p.name} className="bg-slate-900">
+                                  {p.name}
+                                </option>
+                              ))}
+                          </select>
+                        </label>
+                        <div className="flex items-center bg-slate-950 p-0.5 rounded-lg border border-slate-800">
+                          <button
+                            type="button"
+                            onClick={() => setPlotDisplayMode('stacked')}
+                            className={`px-2 py-0.5 rounded text-[10.5px] font-bold cursor-pointer ${
+                              plotDisplayMode === 'stacked' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {lang === 'en' ? 'Stacked' : 'Ayrı'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPlotDisplayMode('overlay')}
+                            className={`px-2 py-0.5 rounded text-[10.5px] font-bold cursor-pointer ${
+                              plotDisplayMode === 'overlay' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'
+                            }`}
+                          >
+                            {lang === 'en' ? 'Overlay' : 'Üst Üste'}
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => setAutoScaleY((v) => !v)}
+                          className={`px-2 py-1 rounded-lg border text-[10.5px] font-bold cursor-pointer ${
+                            autoScaleY
+                              ? 'bg-emerald-600/25 border-emerald-400 text-emerald-200'
+                              : 'bg-slate-950 border-slate-700 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          Auto-Y
+                        </button>
+
+                        <button
+                          type="button"
+                          data-testid="scope-cursors-btn"
+                          onClick={() => setShowTranCursors((v) => !v)}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[10.5px] font-bold cursor-pointer ${
+                            showTranCursors
+                              ? 'bg-cyan-600/25 border-cyan-400 text-cyan-200'
+                              : 'bg-slate-950 border-slate-700 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          <Crosshair className="w-3 h-3" />
+                          <span>C1/C2</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Active Mode Widescreen Plot Canvas */}
+                  {analysisMode === 'gmid' ? (
+                    <GmIdLabView
+                      lang={lang}
+                      tech={simTech}
+                      vddVoltage={simVdd}
+                      corner={ngCorner}
+                      tempC={ngTempC}
+                      workerStatus={ngWorkerStatus}
+                    />
+                  ) : analysisMode === 'ac' ? (
+                    renderScopeAcBode()
+                  ) : analysisMode === 'pvt' ? (
+                    renderScopePvt()
+                  ) : analysisMode === 'mc' ? (
+                    renderScopeMc()
+                  ) : analysisMode === 'op' ? (
+                    renderScopeOp()
+                  ) : analysisMode === 'sparam' && rfNetworkResult ? (
+                    <SParamView
+                      lang={lang}
+                      cellName={simCellName}
+                      nets={simNets}
+                      result={rfNetworkResult}
+                      port1={activeAcInput}
+                      port2={activeAcOutput}
+                      onChangePort1={setSelectedAcInput}
+                      onChangePort2={setSelectedAcOutput}
+                      z0Ohm={rfZ0Ohm}
+                      onChangeZ0Ohm={setRfZ0Ohm}
+                      includeLoadCap={rfIncludeLoadCap}
+                      onChangeIncludeLoadCap={setRfIncludeLoadCap}
+                      showPreLayout={rfShowPreLayout}
+                      onChangeShowPreLayout={setRfShowPreLayout}
+                      isLarge
+                    />
+                  ) : analysisMode === 'zparam' && rfNetworkResult ? (
+                    <ZParamView
+                      lang={lang}
+                      nets={simNets}
+                      result={rfNetworkResult}
+                      port1={activeAcInput}
+                      port2={activeAcOutput}
+                      onChangePort1={setSelectedAcInput}
+                      onChangePort2={setSelectedAcOutput}
+                      includeLoadCap={rfIncludeLoadCap}
+                      onChangeIncludeLoadCap={setRfIncludeLoadCap}
+                      showPreLayout={rfShowPreLayout}
+                      onChangeShowPreLayout={setRfShowPreLayout}
+                      isLarge
+                    />
+                  ) : analysisMode === 'noise' && noiseResult ? (
+                    <NoiseSimView
+                      lang={lang}
+                      nets={simNets}
+                      result={noiseResult}
+                      port1={activeAcInput}
+                      port2={activeAcOutput}
+                      onChangePort1={setSelectedAcInput}
+                      onChangePort2={setSelectedAcOutput}
+                      sourceResOhm={noiseSourceResOhm}
+                      onChangeSourceResOhm={setNoiseSourceResOhm}
+                      tempC={noiseTempC}
+                      onChangeTempC={setNoiseTempC}
+                      onSelectMosfet={(mid) =>
+                        onSelectMosfet(highlightedMosfetId === mid ? null : mid)
+                      }
+                      isLarge
+                    />
+                  ) : analysisMode === 'dc' ? (
+                    <div className="space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-slate-900/95 border border-slate-800 text-[11px]">
+                        <div className="flex flex-wrap items-center gap-2.5">
+                          <label className="flex items-center gap-1.5">
+                            <span className="text-[10px] font-bold text-slate-400">
+                              {lang === 'en' ? 'Sweep Input (X):' : 'Giriş (X):'}
+                            </span>
+                            <select
+                              value={activeSweepInput}
+                              data-testid="scope-dc-input-select"
+                              onChange={(e) => setSelectedSweepInput(e.target.value)}
+                              className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-amber-300"
+                            >
+                              {allProbeCandidates
+                                .filter((p) => p.role !== 'PWR')
+                                .map((p) => (
+                                  <option key={p.name} value={p.name}>
+                                    {p.name}
+                                  </option>
+                                ))}
+                            </select>
+                          </label>
+                          <label className="flex items-center gap-1.5">
+                            <span className="text-[10px] font-bold text-slate-400">
+                              {lang === 'en' ? 'Output Probe (Y):' : 'Çıkış (Y):'}
+                            </span>
+                            <select
+                              value={activeDcOutput}
+                              data-testid="scope-dc-output-select"
+                              onChange={(e) => setSelectedDcOutput(e.target.value)}
+                              className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-sky-300"
+                            >
+                              {allProbeCandidates
+                                .filter((p) => p.role !== 'PWR')
+                                .map((p) => (
+                                  <option key={p.name} value={p.name}>
+                                    V({p.name}) [{p.role}]
+                                  </option>
+                                ))}
+                            </select>
+                          </label>
+                        </div>
+                        {activeDrivenNets.filter((n) => n !== activeSweepInput).length > 0 && (
+                          <div className="flex items-center gap-1 flex-wrap">
+                            {activeDrivenNets
+                              .filter((n) => n !== activeSweepInput)
+                              .map((otherIn) => {
+                                const isHigh = !!simInputs[otherIn];
+                                return (
+                                  <button
+                                    key={otherIn}
+                                    type="button"
+                                    onClick={() => handleToggleSimInput(otherIn)}
+                                    className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold border cursor-pointer ${
+                                      isHigh
+                                        ? 'bg-emerald-600/30 border-emerald-400 text-emerald-200'
+                                        : 'bg-slate-950 border-slate-700 text-slate-300'
+                                    }`}
+                                  >
+                                    {otherIn}={isHigh ? `${simVdd}V` : '0V'}
+                                  </button>
+                                );
+                              })}
+                          </div>
+                        )}
+                      </div>
+                      {renderDcSweepChart(true)}
+                    </div>
+                  ) : (
+                    <>
+                      {renderTransientChart(true)}
+                      {/* Precision C1/C2 Cursor Sliders directly below widescreen waveform */}
+                      {showTranCursors && allTranPts.length > 1 && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 px-3 py-2 rounded-xl bg-slate-900 border border-cyan-500/30 font-mono text-[11px]">
+                          <div className="flex items-center gap-2">
+                            <span className="px-1.5 py-0.5 rounded bg-cyan-600 text-white font-bold text-[10px]">C1</span>
+                            <input
+                              type="range"
+                              min={0}
+                              max={1}
+                              step={0.002}
+                              value={cursor1Frac}
+                              onChange={(e) => setCursor1Frac(Number(e.target.value))}
+                              className="flex-1 accent-cyan-400 cursor-pointer"
+                            />
+                            <span className="text-cyan-300 w-16 text-right">{c1Pt?.timeNs.toFixed(3)}ns</span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span className="px-1.5 py-0.5 rounded bg-amber-600 text-white font-bold text-[10px]">C2</span>
+                            <input
+                              type="range"
+                              min={0}
+                              max={1}
+                              step={0.002}
+                              value={cursor2Frac}
+                              onChange={(e) => setCursor2Frac(Number(e.target.value))}
+                              className="flex-1 accent-amber-400 cursor-pointer"
+                            />
+                            <span className="text-amber-300 w-16 text-right">{c2Pt?.timeNs.toFixed(3)}ns</span>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+
+                {/* Desktop Collapsible Right Pro Inspector (hidden when user toggles Wide 100% mode!) */}
+                {showScopeInspector && (
+                  <aside className="hidden lg:block w-80 xl:w-88 bg-slate-900 border-l border-slate-800 p-3.5 overflow-y-auto space-y-3 shrink-0">
+                    {renderMeasuresSection()}
+                    {renderControlsSection()}
+                    {renderProbesSection()}
+                  </aside>
+                )}
+
+                {/* Mobile Clean 3-Tab Bottom Drawer (Zero cluttered multi-screen scrolling!) */}
+                <div className="lg:hidden bg-slate-900 border-t border-slate-800 p-2.5 space-y-2.5 shrink-0">
+                  <div className="grid grid-cols-3 gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800 text-[11px] font-bold">
+                    <button
+                      type="button"
+                      onClick={() => setMobileScopeTab('measures')}
+                      className={`py-1.5 rounded-md transition ${mobileScopeTab === 'measures' ? 'bg-sky-600 text-white' : 'text-slate-400'}`}
+                    >
+                      {lang === 'en' ? 'Measures' : 'Ölçümler'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMobileScopeTab('controls')}
+                      className={`py-1.5 rounded-md transition ${mobileScopeTab === 'controls' ? 'bg-amber-500 text-slate-950' : 'text-slate-400'}`}
+                    >
+                      {lang === 'en' ? 'Controls' : 'Ayarlar'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMobileScopeTab('probes')}
+                      className={`py-1.5 rounded-md transition ${mobileScopeTab === 'probes' ? 'bg-emerald-600 text-white' : 'text-slate-400'}`}
+                    >
+                      {lang === 'en' ? 'Probes' : 'Problar'}
+                    </button>
+                  </div>
+                  {mobileScopeTab === 'measures' && renderMeasuresSection()}
+                  {mobileScopeTab === 'controls' && renderControlsSection()}
+                  {mobileScopeTab === 'probes' && renderProbesSection()}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+
+        return typeof document !== 'undefined'
+          ? createPortal(scopeModalNode, document.body)
+          : scopeModalNode;
+      })()}
     </div>
   );
 };

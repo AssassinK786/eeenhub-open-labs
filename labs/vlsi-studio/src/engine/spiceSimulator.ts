@@ -5,7 +5,7 @@ import {
   TechFile,
 } from '../types/vlsi';
 
-export type MosfetRegion = 'CUTOFF' | 'LINEAR' | 'SATURATION';
+export type MosfetRegion = 'CUTOFF' | 'SUBTHRESHOLD' | 'LINEAR' | 'SATURATION';
 
 export interface MosfetOpPoint {
   id: string;
@@ -20,6 +20,16 @@ export interface MosfetOpPoint {
   cGateFf: number;
   cDrainFf: number;
   cSourceFf: number;
+  /** Optional BSIM4 / Pro Analog small-signal parameters (populated by ngspice-46 or enriched OP) */
+  gdsUs?: number;
+  roKOhm?: number;
+  intrinsicGain?: number; // gm * ro (V/V)
+  vdsat?: number;
+  vov?: number; // |Vgs| - |Vth| (V)
+  gmOverId?: number; // gm / Id (V^-1)
+  fTGHz?: number; // gm / (2 * pi * Cgg) (GHz)
+  cgdFf?: number;
+  cgsFf?: number;
 }
 
 export interface DcOpResult {
@@ -28,6 +38,13 @@ export interface DcOpResult {
   mosfetOps: Record<string, MosfetOpPoint>;
   iddUa: number;
   staticPowerUw: number;
+  engineLabel?: string;
+  deckLabel?: string;
+  warningEn?: string;
+  warningTr?: string;
+  solveMs?: number;
+  netlist?: string;
+  log?: string;
 }
 
 export interface DcSweepPoint {
@@ -299,9 +316,25 @@ export function classifyCircuitNets(
   }
 
   for (const n of nets) {
-    if (n.isGround || n.name === '0') {
+    const up = n.name.toUpperCase();
+    if (
+      n.isGround ||
+      up === '0' ||
+      up === 'GND' ||
+      up === 'VSS' ||
+      up === 'AGND' ||
+      up === 'AVSS' ||
+      up === 'DVSS'
+    ) {
       groundNets.push(n.name);
-    } else if (n.isSupply || n.name.toUpperCase() === 'VDD') {
+    } else if (
+      n.isSupply ||
+      up === 'VDD' ||
+      up === 'AVDD' ||
+      up === 'DVDD' ||
+      up === 'VCC' ||
+      up === 'VCCA'
+    ) {
       supplyNets.push(n.name);
     }
   }
@@ -313,6 +346,10 @@ export function classifyCircuitNets(
   const knownOutNames = new Set([
     'OUT',
     'VOUT',
+    'OUTP',
+    'OUTN',
+    'VOUTP',
+    'VOUTN',
     'IOUT',
     'Y',
     'Y0',
@@ -335,8 +372,19 @@ export function classifyCircuitNets(
     'IN',
     'VIP',
     'VIN',
+    'INP',
+    'INM',
+    'INN',
+    'VP',
+    'VN',
+    'VPLUS',
+    'VMINUS',
     'VBIAS',
+    'VB',
+    'IBIAS',
     'IREF',
+    'VCM',
+    'VREF',
     'A',
     'B',
     'C',
@@ -363,18 +411,27 @@ export function classifyCircuitNets(
     'PAD_IN_A',
     'PAD_IN_B',
   ]);
-  const knownInternalAnalogNames = new Set(['TAIL', 'V1', 'VMID', 'VG', 'VTAIL']);
+  const knownInternalAnalogNames = new Set(['TAIL', 'V1', 'VMID', 'VG', 'VTAIL', 'NTAIL']);
 
   for (const n of nets) {
+    const upper = n.name.toUpperCase();
     if (
       n.isGround ||
-      n.name === '0' ||
+      upper === '0' ||
+      upper === 'GND' ||
+      upper === 'VSS' ||
+      upper === 'AGND' ||
+      upper === 'AVSS' ||
+      upper === 'DVSS' ||
       n.isSupply ||
-      n.name.toUpperCase() === 'VDD'
+      upper === 'VDD' ||
+      upper === 'AVDD' ||
+      upper === 'DVDD' ||
+      upper === 'VCC' ||
+      upper === 'VCCA'
     ) {
       continue;
     }
-    const upper = n.name.toUpperCase();
     if (knownOutNames.has(upper) || upper.startsWith('OUT') || upper.startsWith('VOUT')) {
       outputNets.push(n.name);
     } else if (knownInternalAnalogNames.has(upper)) {
@@ -435,14 +492,31 @@ export function detectAnalogTestbenchPreset(
   const netByUpper = new Map<string, string>();
   for (const n of nets) netByUpper.set(n.name.toUpperCase(), n.name);
 
-  const vip = netByUpper.get('VIP');
-  const vin = netByUpper.get('VIN');
-  const vbias = netByUpper.get('VBIAS');
-  const vout = netByUpper.get('VOUT') || netByUpper.get('OUT');
+  const vip =
+    netByUpper.get('VIP') ||
+    netByUpper.get('INP') ||
+    netByUpper.get('VP') ||
+    netByUpper.get('VPLUS');
+  const vin =
+    netByUpper.get('VIN') ||
+    netByUpper.get('INM') ||
+    netByUpper.get('INN') ||
+    netByUpper.get('VN') ||
+    netByUpper.get('VMINUS');
+  const vbias =
+    netByUpper.get('VBIAS') ||
+    netByUpper.get('VB') ||
+    netByUpper.get('VBIAS_N') ||
+    netByUpper.get('VBN');
+  const vout =
+    netByUpper.get('VOUT') ||
+    netByUpper.get('OUT') ||
+    netByUpper.get('VOUTP') ||
+    netByUpper.get('OUTP');
   const v1 = netByUpper.get('V1');
   const vmid = netByUpper.get('VMID');
-  const tail = netByUpper.get('TAIL');
-  const iref = netByUpper.get('IREF');
+  const tail = netByUpper.get('TAIL') || netByUpper.get('VTAIL') || netByUpper.get('NTAIL');
+  const iref = netByUpper.get('IREF') || netByUpper.get('IBIAS');
   const iout = netByUpper.get('IOUT');
 
   const nVto = Math.abs(tech.models.nmos.vto ?? 0.45);
@@ -583,26 +657,37 @@ export function detectAnalogTestbenchPreset(
     };
   }
 
-  // 4. Default Digital / Mixed-Signal Circuit
+  // 4. Default Digital / Mixed-Signal Circuit (including autonomous circuits like Ring Oscillators)
   const defaultStimuli: Record<string, PinStimulusConfig> = {};
   inputNets.forEach((n) => {
     defaultStimuli[n] = { kind: 'clock' };
   });
+  const nonRailNets = nets.filter((n) => !n.isGround && !n.isSupply && n.name !== '0');
   const defaultProbes = [
     ...inputNets.slice(0, 3),
     ...outputNets.slice(0, 4),
   ];
+  const resolvedOut = outputNets[0] || nonRailNets[0]?.name || 'OUT';
+  const resolvedIn =
+    inputNets[0] ||
+    outputNets.find((n) => n !== resolvedOut) ||
+    nonRailNets.find((n) => n.name !== resolvedOut)?.name ||
+    nonRailNets[0]?.name ||
+    'IN';
   return {
     kind: 'digital',
     titleEn: 'CMOS Digital / Mixed-Signal Testbench',
     titleTr: 'CMOS Dijital / Karma Sinyal Test Düzeneği',
-    primaryIn: inputNets[0] || nets[0]?.name || 'IN',
-    primaryOut: outputNets[0] || nets[0]?.name || 'OUT',
+    primaryIn: resolvedIn,
+    primaryOut: resolvedOut,
     defaultDurationNs: 5,
     defaultStimuli,
     defaultPassives: [],
     defaultVddLoads: [],
-    defaultProbes: defaultProbes.length > 0 ? defaultProbes : nets.slice(0, 4).map((n) => n.name),
+    defaultProbes:
+      defaultProbes.length > 0
+        ? defaultProbes
+        : nonRailNets.slice(0, 4).map((n) => n.name),
   };
 }
 
@@ -698,7 +783,10 @@ export interface MosEvalResult {
 }
 
 /**
- * Evaluates a single MOSFET using Level-1 Shichman-Hodges + smooth subthreshold + body effect + CLM.
+ * Evaluates a single MOSFET using a C1-continuous short-channel compact model
+ * (Sodini–Ko–Moll velocity saturation + vertical-field mobility degradation + smooth
+ * subthreshold + body effect + channel-length modulation) so Fast TS tracks BSIM4.8
+ * cleanly across short-channel (45nm/130nm/180nm) and long-channel (350nm/500nm) nodes.
  * Automatically handles bidirectional Source/Drain terminal swap.
  */
 export function evaluateMosfetDevice(
@@ -714,11 +802,84 @@ export function evaluateMosfetDevice(
   const vb =
     voltages[m.bulkNet] ?? (m.type === 'nmos' ? 0 : vdd);
 
-  const wOverL = Math.max(0.25, m.wUm / Math.max(0.05, m.lUm));
+  const lEffUm = Math.max(0.045, m.lUm);
+  const wOverL = Math.max(0.25, m.wUm / lEffUm);
   const vtThermal = 0.02585; // kT/q at 300K
 
+  // Helper: C1-continuous short-channel velocity saturation + vertical-field mobility degradation
+  const evalChannel = (
+    vgsMag: number,
+    vdsMag: number,
+    vth: number,
+    kp: number,
+    lambdaClm: number,
+    toxM: number,
+    ecVPerUm: number,
+    nSub: number
+  ): { idAmps: number; gm: number; gds: number; region: MosfetRegion } => {
+    const beta = kp * wOverL;
+    const vov = vgsMag - vth;
+    const vSubSlope = nSub * vtThermal;
+    // Textbook short-channel CLM + DIBL scaling: lambda(L) = lambda0 * max(1, 0.5um / Leff)
+    // Preserves classic Level-1 lambda0 for L >= 0.5um while matching BSIM4 gm*ro on 45nm-180nm!
+    const lambdaEff = Math.min(0.45, lambdaClm * Math.max(1, 0.5 / Math.max(0.05, lEffUm)));
+
+    if (vov <= 0) {
+      const i0 = 0.5 * beta * vSubSlope * vSubSlope;
+      const expGate = Math.exp(Math.max(-30, vov / vSubSlope));
+      const oneMinusExpVds = 1 - Math.exp(-vdsMag / vtThermal);
+      const idAmps = i0 * expGate * oneMinusExpVds * (1 + lambdaEff * vdsMag);
+      const gm = idAmps / vSubSlope + 1e-11;
+      const gds =
+        (i0 * expGate * Math.exp(-vdsMag / vtThermal)) / vtThermal +
+        idAmps * lambdaEff +
+        1e-11;
+      const region: MosfetRegion =
+        idAmps > 1e-11 && vgsMag > 0.05 ? 'SUBTHRESHOLD' : 'CUTOFF';
+      return { idAmps, gm, gds, region };
+    }
+
+    // Vertical-field mobility degradation theta ~ 1.45nm / tox (smoothly vanishes for thick-oxide nodes)
+    const theta = Math.min(0.65, 1.45e-9 / Math.max(1.2e-9, toxM));
+    const denomMob = 1 + theta * vov;
+    const betaEff = beta / denomMob;
+    const dBetaEffDvov = (-beta * theta) / (denomMob * denomMob);
+
+    // Velocity-saturation critical voltage Vc = Ec * Leff (small for 45nm/130nm, large for >=500nm!)
+    const vc = Math.max(0.25, ecVPerUm * lEffUm);
+    const rootTerm = Math.sqrt(1 + (2 * vov) / vc);
+    const vdsat = vc * (rootTerm - 1);
+    const clm = 1 + lambdaEff * vdsMag;
+
+    if (vdsMag < vdsat) {
+      // C1-continuous Linear (Triode) with velocity saturation denominator (1 + Vds/Vc)
+      const velDenom = 1 + vdsMag / vc;
+      const num = vov * vdsMag - 0.5 * vdsMag * vdsMag;
+      const iCore = (betaEff * num) / velDenom;
+      const idAmps = iCore * clm;
+      const gm = ((dBetaEffDvov * num + betaEff * vdsMag) / velDenom) * clm;
+      const diCoreDvds =
+        (betaEff * ((vov - vdsMag) * velDenom - num / vc)) / (velDenom * velDenom);
+      const gds = Math.max(1e-11, diCoreDvds * clm + iCore * lambdaEff);
+      return { idAmps, gm: Math.max(1e-11, gm), gds, region: 'LINEAR' };
+    }
+
+    // C1-continuous Saturation: Id = 0.5 * betaEff * Vdsat^2 * (1 + lambdaEff * Vds)
+    const halfVdsat2 = 0.5 * vdsat * vdsat;
+    const iCore = betaEff * halfVdsat2;
+    const idAmps = iCore * clm;
+    const dHalfVdsat2Dvov = vdsat / rootTerm;
+    const gm = (dBetaEffDvov * halfVdsat2 + betaEff * dHalfVdsat2Dvov) * clm;
+    const gds = iCore * lambdaEff;
+    return {
+      idAmps,
+      gm: Math.max(1e-11, gm),
+      gds: Math.max(1e-11, gds),
+      region: 'SATURATION',
+    };
+  };
+
   if (m.type === 'nmos') {
-    // For NMOS, Source is the lower-potential terminal between D and S
     const swapped = vdRaw < vsRaw;
     const vs = swapped ? vdRaw : vsRaw;
     const vd = swapped ? vsRaw : vdRaw;
@@ -735,60 +896,21 @@ export function evaluateMosfetDevice(
       nModel.gamma *
         (Math.sqrt(Math.max(0.1, nModel.phi + vsb)) - Math.sqrt(nModel.phi));
 
-    const beta = nModel.kp * wOverL;
-    const vov = vgs - vth;
-
-    let idAmps = 0;
-    let gm = 1e-11;
-    let gds = 1e-11;
-    let region: MosfetRegion = 'CUTOFF';
-
-    // Subthreshold slope parameter
-    const nSub = 1.45;
-    const vSubSlope = nSub * vtThermal;
-
-    if (vov <= 0) {
-      // Subthreshold leakage / weak inversion
-      region = 'CUTOFF';
-      const i0 = 0.5 * beta * vSubSlope * vSubSlope;
-      const expGate = Math.exp(Math.max(-30, vov / vSubSlope));
-      const oneMinusExpVds = 1 - Math.exp(-vds / vtThermal);
-      idAmps = i0 * expGate * oneMinusExpVds;
-      gm = (idAmps / vSubSlope) + 1e-11;
-      gds =
-        ((i0 * expGate * Math.exp(-vds / vtThermal)) / vtThermal) + 1e-11;
-    } else if (vds < vov) {
-      // Linear (Triode) region
-      region = 'LINEAR';
-      const clm = 1 + nModel.lambda * vds;
-      idAmps = beta * (vov * vds - 0.5 * vds * vds) * clm;
-      gm = beta * vds * clm;
-      gds =
-        beta * (vov - vds) * clm +
-        beta * (vov * vds - 0.5 * vds * vds) * nModel.lambda;
-    } else {
-      // Saturation region
-      region = 'SATURATION';
-      const clm = 1 + nModel.lambda * vds;
-      idAmps = 0.5 * beta * vov * vov * clm;
-      gm = beta * vov * clm;
-      gds = 0.5 * beta * vov * vov * nModel.lambda;
-    }
+    const ch = evalChannel(vgs, vds, vth, nModel.kp, nModel.lambda, nModel.tox, 4.8, 1.35);
 
     return {
-      idAmps,
+      idAmps: ch.idAmps,
       drainNode,
       sourceNode,
-      region,
+      region: ch.region,
       vgs,
       vds,
       vsb,
       vth,
-      gm: Math.max(1e-11, gm),
-      gds: Math.max(1e-11, gds),
+      gm: ch.gm,
+      gds: ch.gds,
     };
   } else {
-    // For PMOS, Source is the higher-potential terminal between D and S
     const swapped = vdRaw > vsRaw;
     const vs = swapped ? vdRaw : vsRaw;
     const vd = swapped ? vsRaw : vdRaw;
@@ -805,54 +927,20 @@ export function evaluateMosfetDevice(
       pModel.gamma *
         (Math.sqrt(Math.max(0.1, pModel.phi + vbs)) - Math.sqrt(pModel.phi));
 
-    const beta = pModel.kp * wOverL;
-    const vov = vsg - vth;
-
-    let idAmps = 0;
-    let gm = 1e-11;
-    let gds = 1e-11;
-    let region: MosfetRegion = 'CUTOFF';
-
-    const nSub = 1.5;
-    const vSubSlope = nSub * vtThermal;
-
-    if (vov <= 0) {
-      region = 'CUTOFF';
-      const i0 = 0.5 * beta * vSubSlope * vSubSlope;
-      const expGate = Math.exp(Math.max(-30, vov / vSubSlope));
-      const oneMinusExpVsd = 1 - Math.exp(-vsd / vtThermal);
-      idAmps = i0 * expGate * oneMinusExpVsd;
-      gm = (idAmps / vSubSlope) + 1e-11;
-      gds =
-        ((i0 * expGate * Math.exp(-vsd / vtThermal)) / vtThermal) + 1e-11;
-    } else if (vsd < vov) {
-      region = 'LINEAR';
-      const clm = 1 + pModel.lambda * vsd;
-      idAmps = beta * (vov * vsd - 0.5 * vsd * vsd) * clm;
-      gm = beta * vsd * clm;
-      gds =
-        beta * (vov - vsd) * clm +
-        beta * (vov * vsd - 0.5 * vsd * vsd) * pModel.lambda;
-    } else {
-      region = 'SATURATION';
-      const clm = 1 + pModel.lambda * vsd;
-      idAmps = 0.5 * beta * vov * vov * clm;
-      gm = beta * vov * clm;
-      gds = 0.5 * beta * vov * vov * pModel.lambda;
-    }
+    const ch = evalChannel(vsg, vsd, vth, pModel.kp, pModel.lambda, pModel.tox, 6.2, 1.4);
 
     // Convention: idAmps > 0 flows from effective Source (higher V) into effective Drain (lower V)
     return {
-      idAmps,
+      idAmps: ch.idAmps,
       drainNode,
       sourceNode,
-      region,
+      region: ch.region,
       vgs: -vsg,
       vds: -vsd,
       vsb: -vbs,
       vth: -vth,
-      gm: Math.max(1e-11, gm),
-      gds: Math.max(1e-11, gds),
+      gm: ch.gm,
+      gds: ch.gds,
     };
   }
 }
@@ -2371,7 +2459,7 @@ export function solveComplexLinearSystem(
 }
 
 export function estimateNetWireResistanceOhm(net: ExtractedNet | undefined, tech: TechFile): number {
-  if (!net) return 0;
+  if (!net || !net.layerBreakdown) return 0;
   let rTotal = 0;
   for (const [lid, info] of Object.entries(net.layerBreakdown)) {
     if (!info || info.areaLambda2 <= 0) continue;
@@ -2402,7 +2490,8 @@ export function runSpiceAcBodeAnalysis(
   numPoints = 72,
   customFixedBias?: Record<string, number>,
   targetOutputNet?: string,
-  mnaOpts?: AnalogMnaOptions
+  mnaOpts?: AnalogMnaOptions,
+  invInputNet?: string
 ): AcBodeResult {
   const { inputNets, outputNets } = classifyCircuitNets(mosfets, nets);
   const actualIn = acInput || inputNets[0] || nets[0]?.name || 'IN';
@@ -2417,11 +2506,20 @@ export function runSpiceAcBodeAnalysis(
   const passives = mnaOpts?.passives ?? [];
   const externalVddLoads = mnaOpts?.externalVddLoads ?? [];
   const feedbackPair = mnaOpts?.feedbackPair ?? null;
+  const actualInvIn =
+    invInputNet &&
+    invInputNet !== actualIn &&
+    !(feedbackPair && invInputNet === feedbackPair.fbInNode) &&
+    nets.some((n) => n.name === invInputNet)
+      ? invInputNet
+      : null;
+  const posAcAmp = actualInvIn ? 0.5 : 1.0;
+  const negAcAmp = actualInvIn ? -0.5 : 0.0;
 
   // 1. Locate optimal DC operating point:
   //    If caller provided explicit analog bias (e.g. VCM/VBIAS), evaluate peak-gain sweep around it or use it directly!
   let biasVin = customFixedBias && actualIn in customFixedBias ? customFixedBias[actualIn] : vdd * 0.5;
-  if (!(customFixedBias && actualIn in customFixedBias)) {
+  if (!(customFixedBias && actualIn in customFixedBias) && !actualInvIn) {
     const dcQuick = runSpiceDcSweep(
       mosfets,
       nets,
@@ -2453,13 +2551,16 @@ export function runSpiceAcBodeAnalysis(
     }
   }
   fixedBias[actualIn] = biasVin;
+  if (actualInvIn && !(actualInvIn in fixedBias)) {
+    fixedBias[actualInvIn] = biasVin;
+  }
 
   const op = solveAnalogDcOp(mosfets, nets, tech, fixedBias, vdd, loadCapFf, undefined, mnaOpts);
   const nModel = parseModelCard(tech.models.nmos, false);
   const pModel = parseModelCard(tech.models.pmos, true);
   const epsOx = 3.9 * 8.8541878e-12;
 
-  // Identify AC-grounded nodes (VDD, GND, and all fixed DC inputs EXCEPT actualIn and unity-feedback node!)
+  // Identify AC-grounded nodes (VDD, GND, and all fixed DC inputs EXCEPT actualIn, actualInvIn, and unity-feedback node!)
   const acGroundSet = new Set<string>();
   for (const n of nets) {
     if (n.isGround || n.name === '0' || n.isSupply || n.name.toUpperCase() === 'VDD') {
@@ -2467,14 +2568,18 @@ export function runSpiceAcBodeAnalysis(
     }
   }
   for (const inName of Object.keys(fixedBias)) {
-    if (inName !== actualIn && !(feedbackPair && inName === feedbackPair.fbInNode)) {
+    if (
+      inName !== actualIn &&
+      inName !== actualInvIn &&
+      !(feedbackPair && inName === feedbackPair.fbInNode)
+    ) {
       acGroundSet.add(inName);
     }
   }
 
   const freeNodes = nets
     .map((n) => n.name)
-    .filter((name) => !acGroundSet.has(name) && name !== actualIn);
+    .filter((name) => !acGroundSet.has(name) && name !== actualIn && name !== actualInvIn);
   const nodeIndex = new Map<string, number>();
   freeNodes.forEach((name, idx) => nodeIndex.set(name, idx));
   const outIdx = nodeIndex.get(actualOut) ?? -1;
@@ -2523,7 +2628,11 @@ export function runSpiceAcBodeAnalysis(
     const bRe = new Float64Array(n);
     const bIm = new Float64Array(n);
 
-    // Helper: stamp conductance g between nodeA and nodeB (handling AC input V=1+j0)
+    // Helper: small-signal excitation voltage at driven input nodes (single-ended 1V, or differential +0.5V / -0.5V)
+    const acAmpOf = (node: string): number =>
+      node === actualIn ? posAcAmp : actualInvIn && node === actualInvIn ? negAcAmp : 0;
+
+    // Helper: stamp conductance g between nodeA and nodeB (handling single-ended or differential AC sources)
     const stampY = (
       nodeA: string,
       nodeB: string,
@@ -2532,8 +2641,8 @@ export function runSpiceAcBodeAnalysis(
     ) => {
       const iA = nodeIndex.get(nodeA);
       const iB = nodeIndex.get(nodeB);
-      const aIsIn = nodeA === actualIn;
-      const bIsIn = nodeB === actualIn;
+      const vA = acAmpOf(nodeA);
+      const vB = acAmpOf(nodeB);
 
       if (iA !== undefined) {
         aRe[iA * n + iA] += gRe;
@@ -2541,9 +2650,9 @@ export function runSpiceAcBodeAnalysis(
         if (iB !== undefined) {
           aRe[iA * n + iB] -= gRe;
           aIm[iA * n + iB] -= gIm;
-        } else if (bIsIn) {
-          bRe[iA] += gRe;
-          bIm[iA] += gIm;
+        } else if (vB !== 0) {
+          bRe[iA] += gRe * vB;
+          bIm[iA] += gIm * vB;
         }
       }
       if (iB !== undefined) {
@@ -2552,9 +2661,9 @@ export function runSpiceAcBodeAnalysis(
         if (iA !== undefined) {
           aRe[iB * n + iA] -= gRe;
           aIm[iB * n + iA] -= gIm;
-        } else if (aIsIn) {
-          bRe[iB] += gRe;
-          bIm[iB] += gIm;
+        } else if (vA !== 0) {
+          bRe[iB] += gRe * vA;
+          bIm[iB] += gIm * vA;
         }
       }
     };
@@ -2571,20 +2680,20 @@ export function runSpiceAcBodeAnalysis(
       const iON = nodeIndex.get(outN);
       const iCP = nodeIndex.get(ctrlP);
       const iCN = nodeIndex.get(ctrlN);
-      const cpIsIn = ctrlP === actualIn;
-      const cnIsIn = ctrlN === actualIn;
+      const vCP = acAmpOf(ctrlP);
+      const vCN = acAmpOf(ctrlN);
 
       if (iOP !== undefined) {
         if (iCP !== undefined) aRe[iOP * n + iCP] += gm;
-        else if (cpIsIn) bRe[iOP] -= gm;
+        else if (vCP !== 0) bRe[iOP] -= gm * vCP;
         if (iCN !== undefined) aRe[iOP * n + iCN] -= gm;
-        else if (cnIsIn) bRe[iOP] += gm;
+        else if (vCN !== 0) bRe[iOP] += gm * vCN;
       }
       if (iON !== undefined) {
         if (iCP !== undefined) aRe[iON * n + iCP] -= gm;
-        else if (cpIsIn) bRe[iON] += gm;
+        else if (vCP !== 0) bRe[iON] += gm * vCP;
         if (iCN !== undefined) aRe[iON * n + iCN] += gm;
-        else if (cnIsIn) bRe[iON] -= gm;
+        else if (vCN !== 0) bRe[iON] -= gm * vCN;
       }
     };
 
@@ -2654,10 +2763,9 @@ export function runSpiceAcBodeAnalysis(
     return { magDb, phaseDeg };
   };
 
-  // Sweep 10 kHz -> 100 GHz (extends lower when Miller compensation caps push dominant pole into kHz!)
-  const hasCompCap = passives.some((p) => p.kind === 'cap' && p.value >= 20e-15);
-  const fMinExp = hasCompCap ? 4 : 5; // 10 kHz or 100 kHz
-  const fMaxExp = 11; // 100 GHz
+  // Sweep 10 Hz -> 10 GHz (covers low-frequency Miller/RC dominant poles AND multi-GHz transit frequencies!)
+  const fMinExp = 1; // 10 Hz
+  const fMaxExp = 10; // 10 GHz
   const points: AcBodePoint[] = [];
 
   for (let i = 0; i < numPoints; i++) {
@@ -2819,7 +2927,10 @@ export function runPvtCornerAnalysis(
   nominalVdd = 1.8,
   loadCapFf = 10,
   tempC = 27,
-  voltageMarginPct = 10
+  voltageMarginPct = 10,
+  targetOutputNet?: string,
+  customFixedBias?: Record<string, number>,
+  mnaOpts?: AnalogMnaOptions
 ): PvtCornerResult[] {
   const specs: Array<{
     id: PvtCornerId;
@@ -2838,7 +2949,33 @@ export function runPvtCornerAnalysis(
   return specs.map((sp) => {
     const cVdd = Number((nominalVdd * sp.vScale).toFixed(2));
     const cTech = buildCornerTech(tech, sp.id, sp.tOverride);
-    const dc = runSpiceDcSweep(mosfets, nets, cTech, sweepInput, otherInputStates, cVdd, 42);
+    const scaledBias = customFixedBias
+      ? Object.fromEntries(
+          Object.entries(customFixedBias).map(([k, v]) => [
+            k,
+            Number(((v / Math.max(0.1, nominalVdd)) * cVdd).toFixed(4)),
+          ])
+        )
+      : undefined;
+    const dc = runSpiceDcSweep(
+      mosfets,
+      nets,
+      cTech,
+      sweepInput,
+      otherInputStates,
+      cVdd,
+      42,
+      scaledBias,
+      targetOutputNet,
+      mnaOpts
+    );
+    const pvtStimuli: Record<string, PinStimulusConfig> = {};
+    if (sweepInput) pvtStimuli[sweepInput] = { kind: 'clock' };
+    if (scaledBias) {
+      for (const [k, v] of Object.entries(scaledBias)) {
+        if (k !== sweepInput) pvtStimuli[k] = { kind: 'dc', dcV: v };
+      }
+    }
     const tr = runSpiceTransient(mosfets, nets, cTech, {
       durationNs: 3.0,
       stepPs: 20,
@@ -2846,6 +2983,10 @@ export function runPvtCornerAnalysis(
       riseTimePs: 60,
       loadCapFf,
       supplyVdd: cVdd,
+      pinStimuli: pvtStimuli,
+      mnaOpts,
+      primaryInputOverride: sweepInput,
+      primaryOutputOverride: targetOutputNet || dc.primaryOutput,
     });
 
     return {
@@ -3104,7 +3245,11 @@ export function runMonteCarloMismatch(
   sweepInput: string,
   otherInputStates: Record<string, boolean>,
   vdd = 1.8,
-  numRuns = 100
+  numRuns = 100,
+  targetOutputNet?: string,
+  diffPairOverride?: { posNet: string; negNet: string } | 'single',
+  customFixedBias?: Record<string, number>,
+  mnaOpts?: AnalogMnaOptions
 ): MonteCarloReport {
   // Deterministic PRNG (Mulberry32) + Box-Muller Gaussian so sweeps are reproducible & flicker-free
   let seed = 0x51a7c0de ^ (mosfets.length * 2654435761);
@@ -3168,25 +3313,33 @@ export function runMonteCarloMismatch(
   }
   const groups = Array.from(groupMap.values());
 
-  // Check for a Differential Pair (two same-type groups with DIFFERENT gates sharing a Source/Tail net!)
+  // Check for a Differential Pair (honor explicit user selection first, else auto-detect same-type pair sharing tail)
   let matchedDiffPair: [MosGroup, MosGroup] | null = null;
-  for (let i = 0; i < groups.length; i++) {
-    for (let j = i + 1; j < groups.length; j++) {
-      const gA = groups[i];
-      const gB = groups[j];
-      if (gA.type !== gB.type || gA.gateNet === gB.gateNet) continue;
-      const srcA = new Set(gA.members.flatMap((m) => [m.sourceNet, m.drainNet]));
-      const sharesTail = gB.members.some(
-        (m) =>
-          (srcA.has(m.sourceNet) && m.sourceNet !== '0' && m.sourceNet !== 'VDD') ||
-          (srcA.has(m.drainNet) && m.drainNet !== '0' && m.drainNet !== 'VDD')
-      );
-      if (sharesTail || (gA.members.length >= 2 && gB.members.length >= 2)) {
-        matchedDiffPair = [gA, gB];
-        break;
-      }
+  if (diffPairOverride && diffPairOverride !== 'single') {
+    const gPos = groups.find((g) => g.gateNet === diffPairOverride.posNet);
+    const gNeg = groups.find((g) => g.gateNet === diffPairOverride.negNet);
+    if (gPos && gNeg && gPos.gateNet !== gNeg.gateNet) {
+      matchedDiffPair = [gPos, gNeg];
     }
-    if (matchedDiffPair) break;
+  } else if (diffPairOverride !== 'single') {
+    for (let i = 0; i < groups.length; i++) {
+      for (let j = i + 1; j < groups.length; j++) {
+        const gA = groups[i];
+        const gB = groups[j];
+        if (gA.type !== gB.type || gA.gateNet === gB.gateNet) continue;
+        const srcA = new Set(gA.members.flatMap((m) => [m.sourceNet, m.drainNet]));
+        const sharesTail = gB.members.some(
+          (m) =>
+            (srcA.has(m.sourceNet) && m.sourceNet !== '0' && m.sourceNet !== 'VDD') ||
+            (srcA.has(m.drainNet) && m.drainNet !== '0' && m.drainNet !== 'VDD')
+        );
+        if (sharesTail || (gA.members.length >= 2 && gB.members.length >= 2)) {
+          matchedDiffPair = [gA, gB];
+          break;
+        }
+      }
+      if (matchedDiffPair) break;
+    }
   }
 
   const samples: number[] = [];
@@ -3222,7 +3375,18 @@ export function runMonteCarloMismatch(
   } else {
     // Switching Threshold V_M Monte Carlo for CMOS gates / inverters!
     mode = 'switching_vm';
-    const nomDc = runSpiceDcSweep(mosfets, nets, tech, sweepInput, otherInputStates, vdd, 36);
+    const nomDc = runSpiceDcSweep(
+      mosfets,
+      nets,
+      tech,
+      sweepInput,
+      otherInputStates,
+      vdd,
+      36,
+      customFixedBias,
+      targetOutputNet,
+      mnaOpts
+    );
     const nomVmMv = nomDc.metrics.vm * 1000;
 
     const nmosMos = mosfets.filter((m) => m.type === 'nmos');

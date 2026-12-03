@@ -9,7 +9,20 @@ import {
   syncArcadeEvents,
   triggerArcadeDropPuff,
 } from '../engine/arcadeFx';
+import {
+  drawDaVinciConstructionGeometry,
+  drawDaVinciContactRivet,
+  drawDaVinciDrcSanguine,
+  drawDaVinciFolioFrameAndStamp,
+  drawDaVinciMosfetCallout,
+  drawDaVinciParchmentAndGrid,
+  drawDaVinciPortLabel,
+  fillDaVinciMaskBox,
+  getDaVinciLayerStyle,
+  strokeQuillSegment,
+} from '../engine/daVinciCodex';
 import type { CanvasSurfaceColors } from '../data/themes';
+import type { DcOpResult } from '../engine/spiceSimulator';
 import {
   AlignCenterHorizontal,
   AlignCenterVertical,
@@ -24,6 +37,7 @@ import {
   ArrowUpRight,
   BookmarkPlus,
   Boxes,
+  BoxSelect,
   ClipboardPaste,
   Copy,
   CopyPlus,
@@ -686,6 +700,17 @@ interface LayoutCanvasProps {
   disableShortcuts?: boolean;
   zenMode?: boolean;
   shannonMode?: boolean;
+  /** Da Vinci Codex Mode ("Codex Silicii") — Florentine parchment, mineral glazes & quill ink */
+  daVinciMode?: boolean;
+  /** Optional custom lab / university / author name for Da Vinci folio colophon */
+  daVinciLabName?: string;
+  /** Optional custom course / note subtitle for Da Vinci folio colophon */
+  daVinciSubtitle?: string;
+  /** Live DC Operating Point Back-Annotation overlay (Id, gm/Id, Vov, SAT/SUBTH/LIN/OFF on MOSFETs) */
+  showDcOpOverlay?: boolean;
+  dcOpOverlay?: DcOpResult | null;
+  /** Active cell name for Da Vinci folio cartouche */
+  cellName?: string;
   passives?: ExtractedPassive[];
   simResult?: SimResult;
   simInputMap?: Record<string, boolean>;
@@ -769,6 +794,12 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   disableShortcuts = false,
   zenMode = false,
   shannonMode = false,
+  daVinciMode = false,
+  daVinciLabName = '',
+  daVinciSubtitle = '',
+  showDcOpOverlay = false,
+  dcOpOverlay = null,
+  cellName = 'CMOS_CELL',
   passives = [],
   simResult,
   simInputMap,
@@ -781,6 +812,40 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const arcadeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [showMobileGeoEdit, setShowMobileGeoEdit] = useState<boolean>(false);
+  const isTouchPrimaryNow = () =>
+    typeof window !== 'undefined' &&
+    (Boolean(window.matchMedia?.('(pointer: coarse)').matches) ||
+      Boolean(window.matchMedia?.('(hover: none)').matches));
+  const [isTouchDevice, setIsTouchDevice] = useState<boolean>(isTouchPrimaryNow);
+  const [mobileMultiSelect, setMobileMultiSelect] = useState<boolean>(false);
+  const [longPressRing, setLongPressRing] = useState<{ x: number; y: number } | null>(null);
+
+  useEffect(() => {
+    const mqCoarse = window.matchMedia?.('(pointer: coarse)');
+    const mqHover = window.matchMedia?.('(hover: none)');
+    const syncTouch = () => {
+      const touch = isTouchPrimaryNow();
+      setIsTouchDevice(touch);
+      if (!touch) setMobileMultiSelect(false);
+    };
+    const onFirstTouch = () => setIsTouchDevice(true);
+    mqCoarse?.addEventListener?.('change', syncTouch);
+    mqHover?.addEventListener?.('change', syncTouch);
+    window.addEventListener('touchstart', onFirstTouch, { passive: true, once: true });
+    return () => {
+      mqCoarse?.removeEventListener?.('change', syncTouch);
+      mqHover?.removeEventListener?.('change', syncTouch);
+      window.removeEventListener('touchstart', onFirstTouch);
+    };
+  }, []);
+
+  const showTouchMultiUi = isCompactMobile && isTouchDevice;
+
+  useEffect(() => {
+    if (activeTool !== 'select' || placingCell) {
+      setMobileMultiSelect(false);
+    }
+  }, [activeTool, placingCell]);
 
   const [zoom, setZoom] = useState<number>(18);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 140, y: 580 });
@@ -3317,72 +3382,77 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     const cMajor = canvasColors?.majorGrid ?? '#1e293b';
     const cAxis = canvasColors?.axis ?? '#334155';
     const cGridText = canvasColors?.gridText ?? '#64748b';
-    const isLightPaper = canvasColors?.isLightPaper ?? false;
+    const isLightPaper = daVinciMode || (canvasColors?.isLightPaper ?? false);
 
-    ctx.fillStyle = cBg;
-    ctx.fillRect(0, 0, width, height);
+    if (daVinciMode) {
+      drawDaVinciParchmentAndGrid(ctx, width, height, pan, zoom, showGridNumbers);
+      drawDaVinciConstructionGeometry(ctx, boxes, tech, lambdaToScreen, zoom);
+    } else {
+      ctx.fillStyle = cBg;
+      ctx.fillRect(0, 0, width, height);
 
-    const minLambdaX = Math.floor(-pan.x / zoom) - 1;
-    const maxLambdaX = Math.ceil((width - pan.x) / zoom) + 1;
-    const minLambdaY = Math.floor((pan.y - height) / zoom) - 1;
-    const maxLambdaY = Math.ceil(pan.y / zoom) + 1;
+      const minLambdaX = Math.floor(-pan.x / zoom) - 1;
+      const maxLambdaX = Math.ceil((width - pan.x) / zoom) + 1;
+      const minLambdaY = Math.floor((pan.y - height) / zoom) - 1;
+      const maxLambdaY = Math.ceil(pan.y / zoom) + 1;
 
-    if (zoom >= 8) {
-      ctx.strokeStyle = cMinor;
+      if (zoom >= 8) {
+        ctx.strokeStyle = cMinor;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (let lx = minLambdaX; lx <= maxLambdaX; lx++) {
+          const sx = Math.round(pan.x + lx * zoom) + 0.5;
+          ctx.moveTo(sx, 0);
+          ctx.lineTo(sx, height);
+        }
+        for (let ly = minLambdaY; ly <= maxLambdaY; ly++) {
+          const sy = Math.round(pan.y - ly * zoom) + 0.5;
+          ctx.moveTo(0, sy);
+          ctx.lineTo(width, sy);
+        }
+        ctx.stroke();
+      }
+
+      ctx.strokeStyle = cMajor;
       ctx.lineWidth = 1;
       ctx.beginPath();
       for (let lx = minLambdaX; lx <= maxLambdaX; lx++) {
+        if (lx % 5 !== 0) continue;
         const sx = Math.round(pan.x + lx * zoom) + 0.5;
         ctx.moveTo(sx, 0);
         ctx.lineTo(sx, height);
       }
       for (let ly = minLambdaY; ly <= maxLambdaY; ly++) {
+        if (ly % 5 !== 0) continue;
         const sy = Math.round(pan.y - ly * zoom) + 0.5;
         ctx.moveTo(0, sy);
         ctx.lineTo(width, sy);
       }
       ctx.stroke();
-    }
 
-    ctx.strokeStyle = cMajor;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    for (let lx = minLambdaX; lx <= maxLambdaX; lx++) {
-      if (lx % 5 !== 0) continue;
-      const sx = Math.round(pan.x + lx * zoom) + 0.5;
-      ctx.moveTo(sx, 0);
-      ctx.lineTo(sx, height);
-    }
-    for (let ly = minLambdaY; ly <= maxLambdaY; ly++) {
-      if (ly % 5 !== 0) continue;
-      const sy = Math.round(pan.y - ly * zoom) + 0.5;
-      ctx.moveTo(0, sy);
-      ctx.lineTo(width, sy);
-    }
-    ctx.stroke();
+      ctx.strokeStyle = cAxis;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      const ox = Math.round(pan.x) + 0.5;
+      const oy = Math.round(pan.y) + 0.5;
+      ctx.moveTo(ox, 0);
+      ctx.lineTo(ox, height);
+      ctx.moveTo(0, oy);
+      ctx.lineTo(width, oy);
+      ctx.stroke();
 
-    ctx.strokeStyle = cAxis;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    const ox = Math.round(pan.x) + 0.5;
-    const oy = Math.round(pan.y) + 0.5;
-    ctx.moveTo(ox, 0);
-    ctx.lineTo(ox, height);
-    ctx.moveTo(0, oy);
-    ctx.lineTo(width, oy);
-    ctx.stroke();
-
-    if (showGridNumbers && zoom >= 11) {
-      ctx.fillStyle = cGridText;
-      ctx.font = '10px monospace';
-      for (let lx = minLambdaX; lx <= maxLambdaX; lx += 5) {
-        const sx = pan.x + lx * zoom;
-        ctx.fillText(`${lx}λ`, sx + 2, Math.min(height - 6, Math.max(14, oy + 12)));
-      }
-      for (let ly = minLambdaY; ly <= maxLambdaY; ly += 5) {
-        if (ly === 0) continue;
-        const sy = pan.y - ly * zoom;
-        ctx.fillText(`${ly}λ`, Math.min(width - 28, Math.max(4, ox + 4)), sy - 3);
+      if (showGridNumbers && zoom >= 11) {
+        ctx.fillStyle = cGridText;
+        ctx.font = '10px monospace';
+        for (let lx = minLambdaX; lx <= maxLambdaX; lx += 5) {
+          const sx = pan.x + lx * zoom;
+          ctx.fillText(`${lx}λ`, sx + 2, Math.min(height - 6, Math.max(14, oy + 12)));
+        }
+        for (let ly = minLambdaY; ly <= maxLambdaY; ly += 5) {
+          if (ly === 0) continue;
+          const sy = pan.y - ly * zoom;
+          ctx.fillText(`${ly}λ`, Math.min(width - 28, Math.max(4, ox + 4)), sy - 3);
+        }
       }
     }
 
@@ -3451,13 +3521,28 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           const sh = p2.sy - p1.sy;
           if (p2.sx < 0 || p1.sx > width || p2.sy < 0 || p1.sy > height) continue;
           ctx.save();
-          ctx.globalAlpha = shannonMode ? lDef.opacity * 0.28 : lDef.opacity;
-          ctx.fillStyle = fillStyle;
-          ctx.fillRect(p1.sx, p1.sy, sw, sh);
-          ctx.globalAlpha = shannonMode ? 0.2 : Math.min(1, lDef.opacity + 0.25);
-          ctx.strokeStyle = lDef.borderColor;
-          ctx.lineWidth = 1;
-          ctx.strokeRect(p1.sx, p1.sy, sw, sh);
+          if (daVinciMode) {
+            if (shannonMode) ctx.globalAlpha *= 0.25;
+            if (lDef.pattern === 'contact-cut' || lDef.pattern === 'via-cut') {
+              drawDaVinciContactRivet(ctx, p1.sx, p1.sy, sw, sh, x1, y1, lDef.pattern === 'via-cut');
+            } else {
+              fillDaVinciMaskBox(ctx, p1.sx, p1.sy, sw, sh, lid, x1, y1, lDef.color);
+              const dvSt = getDaVinciLayerStyle(lid, lDef.color);
+              ctx.strokeStyle = dvSt.ink;
+              ctx.lineWidth = 1;
+              if (dvSt.dashed) ctx.setLineDash([5, 4]);
+              ctx.strokeRect(p1.sx, p1.sy, sw, sh);
+              ctx.setLineDash([]);
+            }
+          } else {
+            ctx.globalAlpha = shannonMode ? lDef.opacity * 0.28 : lDef.opacity;
+            ctx.fillStyle = fillStyle;
+            ctx.fillRect(p1.sx, p1.sy, sw, sh);
+            ctx.globalAlpha = shannonMode ? 0.2 : Math.min(1, lDef.opacity + 0.25);
+            ctx.strokeStyle = lDef.borderColor;
+            ctx.lineWidth = 1;
+            ctx.strokeRect(p1.sx, p1.sy, sw, sh);
+          }
           ctx.restore();
         }
       }
@@ -3497,6 +3582,20 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           const w = p2.sx - p1.sx;
           const h = p2.sy - p1.sy;
 
+          if (daVinciMode) {
+            drawDaVinciContactRivet(
+              ctx,
+              p1.sx,
+              p1.sy,
+              w,
+              h,
+              x1,
+              y1,
+              lDef.pattern === 'via-cut'
+            );
+            continue;
+          }
+
           const invertContact = isLightPaper && lDef.pattern === 'contact-cut';
           ctx.fillStyle = invertContact ? '#1e293bdd' : lDef.color + 'cc';
           ctx.fillRect(p1.sx, p1.sy, w, h);
@@ -3521,20 +3620,41 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         }));
 
         // 1. Fill all boxes on this layer
-        ctx.fillStyle = patternsCache.get(lid) || lDef.color;
-        for (const nb of normBoxes) {
-          const p1 = lambdaToScreen(nb.x1, nb.y2);
-          const p2 = lambdaToScreen(nb.x2, nb.y1);
-          ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+        if (daVinciMode) {
+          for (const nb of normBoxes) {
+            const p1 = lambdaToScreen(nb.x1, nb.y2);
+            const p2 = lambdaToScreen(nb.x2, nb.y1);
+            fillDaVinciMaskBox(
+              ctx,
+              p1.sx,
+              p1.sy,
+              p2.sx - p1.sx,
+              p2.sy - p1.sy,
+              lid,
+              nb.x1,
+              nb.y1,
+              lDef.color
+            );
+          }
+        } else {
+          ctx.fillStyle = patternsCache.get(lid) || lDef.color;
+          for (const nb of normBoxes) {
+            const p1 = lambdaToScreen(nb.x1, nb.y2);
+            const p2 = lambdaToScreen(nb.x2, nb.y1);
+            ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+          }
         }
 
         // 2. Stroke outer perimeter edges (hide internal seam edges where merged same-layer boxes cleanly abut)
-        ctx.strokeStyle = lDef.borderColor;
-        ctx.lineWidth = lid === 'nwell' ? 1.5 : 1.2;
-        if (lid === 'nwell') {
-          ctx.setLineDash([6, 4]);
+        const dvStyle = daVinciMode ? getDaVinciLayerStyle(lid, lDef.color) : null;
+        if (!daVinciMode) {
+          ctx.strokeStyle = lDef.borderColor;
+          ctx.lineWidth = lid === 'nwell' ? 1.5 : 1.2;
+          if (lid === 'nwell') {
+            ctx.setLineDash([6, 4]);
+          }
+          ctx.beginPath();
         }
-        ctx.beginPath();
         for (let i = 0; i < normBoxes.length; i++) {
           const nb = normBoxes[i];
           const topCuts: Array<[number, number]> = [];
@@ -3562,30 +3682,48 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           for (const [sx1, sx2] of subtractIntervals1D(nb.x1, nb.x2, topCuts)) {
             const pA = lambdaToScreen(sx1, nb.y2);
             const pB = lambdaToScreen(sx2, nb.y2);
-            ctx.moveTo(pA.sx, pA.sy);
-            ctx.lineTo(pB.sx, pB.sy);
+            if (dvStyle) {
+              strokeQuillSegment(ctx, pA.sx, pA.sy, pB.sx, pB.sy, sx1, nb.y2, dvStyle.ink, dvStyle.lineWidth, dvStyle.dashed);
+            } else {
+              ctx.moveTo(pA.sx, pA.sy);
+              ctx.lineTo(pB.sx, pB.sy);
+            }
           }
           for (const [sx1, sx2] of subtractIntervals1D(nb.x1, nb.x2, botCuts)) {
             const pA = lambdaToScreen(sx1, nb.y1);
             const pB = lambdaToScreen(sx2, nb.y1);
-            ctx.moveTo(pA.sx, pA.sy);
-            ctx.lineTo(pB.sx, pB.sy);
+            if (dvStyle) {
+              strokeQuillSegment(ctx, pA.sx, pA.sy, pB.sx, pB.sy, sx1, nb.y1, dvStyle.ink, dvStyle.lineWidth, dvStyle.dashed);
+            } else {
+              ctx.moveTo(pA.sx, pA.sy);
+              ctx.lineTo(pB.sx, pB.sy);
+            }
           }
           for (const [sy1, sy2] of subtractIntervals1D(nb.y1, nb.y2, leftCuts)) {
             const pA = lambdaToScreen(nb.x1, sy1);
             const pB = lambdaToScreen(nb.x1, sy2);
-            ctx.moveTo(pA.sx, pA.sy);
-            ctx.lineTo(pB.sx, pB.sy);
+            if (dvStyle) {
+              strokeQuillSegment(ctx, pA.sx, pA.sy, pB.sx, pB.sy, nb.x1, sy1, dvStyle.ink, dvStyle.lineWidth, dvStyle.dashed);
+            } else {
+              ctx.moveTo(pA.sx, pA.sy);
+              ctx.lineTo(pB.sx, pB.sy);
+            }
           }
           for (const [sy1, sy2] of subtractIntervals1D(nb.y1, nb.y2, rightCuts)) {
             const pA = lambdaToScreen(nb.x2, sy1);
             const pB = lambdaToScreen(nb.x2, sy2);
-            ctx.moveTo(pA.sx, pA.sy);
-            ctx.lineTo(pB.sx, pB.sy);
+            if (dvStyle) {
+              strokeQuillSegment(ctx, pA.sx, pA.sy, pB.sx, pB.sy, nb.x2, sy1, dvStyle.ink, dvStyle.lineWidth, dvStyle.dashed);
+            } else {
+              ctx.moveTo(pA.sx, pA.sy);
+              ctx.lineTo(pB.sx, pB.sy);
+            }
           }
         }
-        ctx.stroke();
-        ctx.setLineDash([]);
+        if (!daVinciMode) {
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
       }
     }
     ctx.restore();
@@ -4410,7 +4548,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       ctx.restore();
     }
 
-    if (showTransistorOverlay && !shannonMode) {
+    if ((showTransistorOverlay || (showDcOpOverlay && dcOpOverlay)) && !shannonMode) {
       // When inside Edit-in-Place, gently dim MOSFET channel overlays that belong to the surrounding
       // dimmed parent context so the active cell's transistors stand out cleanly.
       let activeLocalBounds: Rect | null = null;
@@ -4452,6 +4590,102 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         const p2 = lambdaToScreen(chRect.x2, chRect.y1);
         const w = p2.sx - p1.sx;
         const h = p2.sy - p1.sy;
+
+        // Live SPICE DC Operating Point Back-Annotation Badge (SAT / SUBTH / LIN / OFF + Id + gm/Id)
+        const liveMop = showDcOpOverlay && dcOpOverlay ? dcOpOverlay.mosfetOps[m.id] : undefined;
+        if (liveMop && !isDimmedContextMos) {
+          ctx.save();
+          const regColor =
+            liveMop.region === 'SATURATION'
+              ? '#34d399'
+              : liveMop.region === 'SUBTHRESHOLD'
+              ? '#a78bfa'
+              : liveMop.region === 'LINEAR'
+              ? '#fbbf24'
+              : '#94a3b8';
+          const regShort =
+            liveMop.region === 'SATURATION'
+              ? 'SAT'
+              : liveMop.region === 'SUBTHRESHOLD'
+              ? 'SUBTH'
+              : liveMop.region === 'LINEAR'
+              ? 'LIN'
+              : 'OFF';
+          ctx.strokeStyle = isHighlighted ? '#fde047' : regColor;
+          ctx.lineWidth = isHighlighted ? 3 : 2;
+          ctx.strokeRect(p1.sx, p1.sy, w, h);
+
+          if (zoom >= 2.8) {
+            const cx = (p1.sx + p2.sx) / 2;
+            const cy = (p1.sy + p2.sy) / 2;
+            const idStr =
+              liveMop.idUa >= 100
+                ? `${liveMop.idUa.toFixed(0)}µA`
+                : liveMop.idUa >= 1
+                ? `${liveMop.idUa.toFixed(1)}µA`
+                : `${(liveMop.idUa * 1000).toFixed(0)}nA`;
+
+            if (zoom >= 7.5) {
+              const line1 = `${m.id} · ${regShort}${liveMop.gmOverId ? ` · ${liveMop.gmOverId}V⁻¹` : ''}`;
+              const line2 =
+                liveMop.region === 'CUTOFF'
+                  ? `Vgs=${liveMop.vgs.toFixed(2)}V`
+                  : liveMop.vov !== undefined
+                  ? `Id=${idStr} · Vov=${liveMop.vov >= 0 ? '+' : ''}${liveMop.vov.toFixed(2)}V`
+                  : `Id=${idStr} · gm=${liveMop.gmUs.toFixed(0)}µS`;
+              ctx.font = 'bold 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+              const w1 = ctx.measureText(line1).width;
+              ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+              const w2 = ctx.measureText(line2).width;
+              const bw = Math.max(w1, w2) + 12;
+              const bh = 28;
+              ctx.fillStyle = isLightPaper ? 'rgba(255, 252, 244, 0.94)' : 'rgba(9, 13, 24, 0.92)';
+              ctx.strokeStyle = regColor;
+              ctx.lineWidth = isHighlighted ? 2 : 1.4;
+              ctx.beginPath();
+              ctx.roundRect(cx - bw / 2, cy - bh / 2, bw, bh, 5);
+              ctx.fill();
+              ctx.stroke();
+
+              ctx.font = 'bold 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+              ctx.fillStyle = isLightPaper ? '#1e293b' : regColor;
+              ctx.fillText(line1, cx - w1 / 2, cy - 2);
+              ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+              ctx.fillStyle = isLightPaper ? '#334155' : '#e2e8f0';
+              ctx.fillText(line2, cx - w2 / 2, cy + 10);
+            } else {
+              // Compact stacked 2-line mini-pill so adjacent matched diff-pair/mirror devices never overlap!
+              const l1 = `${m.id}·${regShort}`;
+              const l2 = liveMop.region === 'CUTOFF' ? 'OFF' : idStr;
+              ctx.font = 'bold 8.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+              const w1 = ctx.measureText(l1).width;
+              ctx.font = '600 8px ui-monospace, SFMono-Regular, Menlo, monospace';
+              const w2 = ctx.measureText(l2).width;
+              const bw = Math.max(w1, w2) + 8;
+              const bh = 21;
+              ctx.fillStyle = isLightPaper ? 'rgba(255, 252, 244, 0.94)' : 'rgba(9, 13, 24, 0.92)';
+              ctx.strokeStyle = regColor;
+              ctx.lineWidth = 1.25;
+              ctx.beginPath();
+              ctx.roundRect(cx - bw / 2, cy - bh / 2, bw, bh, 4);
+              ctx.fill();
+              ctx.stroke();
+              ctx.font = 'bold 8.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+              ctx.fillStyle = isLightPaper ? '#0f172a' : regColor;
+              ctx.fillText(l1, cx - w1 / 2, cy - 1);
+              ctx.font = '600 8px ui-monospace, SFMono-Regular, Menlo, monospace';
+              ctx.fillStyle = isLightPaper ? '#334155' : '#e2e8f0';
+              ctx.fillText(l2, cx - w2 / 2, cy + 8.5);
+            }
+          }
+          ctx.restore();
+          continue;
+        }
+
+        if (daVinciMode) {
+          drawDaVinciMosfetCallout(ctx, m, p1.sx, p1.sy, w, h, zoom, isHighlighted, isDimmedContextMos);
+          continue;
+        }
 
         ctx.save();
         if (isDimmedContextMos) {
@@ -4498,6 +4732,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         const p2 = lambdaToScreen(vb.x2, vb.y1);
         const w = Math.max(8, p2.sx - p1.sx);
         const h = Math.max(8, p2.sy - p1.sy);
+
+        if (daVinciMode) {
+          drawDaVinciDrcSanguine(ctx, v, p1.sx, p1.sy, w, h, isSel);
+          continue;
+        }
 
         ctx.save();
         ctx.fillStyle = isSel
@@ -4725,6 +4964,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           ctx.fillText(pillText, pt.sx + 13, pt.sy + 4);
         }
         ctx.restore();
+        continue;
+      }
+
+      if (daVinciMode) {
+        drawDaVinciPortLabel(ctx, lbl, pt.sx, pt.sy, isLblSelected);
         continue;
       }
 
@@ -5740,6 +5984,23 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       ctx.setLineDash([]);
       ctx.restore();
     }
+
+    // Da Vinci Codex Folio Double-Border, Compass Rose, Wax Seal & Leonardo Mirror-Script Stamp
+    if (daVinciMode) {
+      drawDaVinciFolioFrameAndStamp(
+        ctx,
+        width,
+        height,
+        cellName,
+        tech.name,
+        mosfets.length,
+        nets.length,
+        isCompactMobile,
+        lang,
+        daVinciLabName,
+        daVinciSubtitle
+      );
+    }
   }, [
     lang,
     boxes,
@@ -5758,6 +6019,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     highlightedDrcId,
     showTransistorOverlay,
     shannonMode,
+    daVinciMode,
+    daVinciLabName,
+    daVinciSubtitle,
+    showDcOpOverlay,
+    dcOpOverlay,
+    cellName,
+    isCompactMobile,
     simResult,
     simInputMap,
     shannonInputNets,
@@ -7140,6 +7408,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     ly0: number;
     singleActive: boolean;
     singleButton: number;
+    singleShift: boolean;
     lastX: number;
     lastY: number;
     startX: number;
@@ -7149,6 +7418,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     wireDragging: boolean;
     wireHadAnchorAtDown: boolean;
     wireStartedNearAnchor: boolean;
+    longPressTimer: number | null;
+    longPressPromoted: boolean;
   }>({
     pinching: false,
     suppressUntilZero: false,
@@ -7158,6 +7429,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     ly0: 0,
     singleActive: false,
     singleButton: 0,
+    singleShift: false,
     lastX: 0,
     lastY: 0,
     startX: 0,
@@ -7167,6 +7439,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     wireDragging: false,
     wireHadAnchorAtDown: false,
     wireStartedNearAnchor: false,
+    longPressTimer: null,
+    longPressPromoted: false,
   });
 
   const commitTouchWireEnd = (clientX: number, clientY: number) => {
@@ -7207,6 +7481,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     wireAnchor,
     shannonMode,
     mosfets,
+    mobileMultiSelect,
   });
   touchCameraRef.current = {
     zoom,
@@ -7220,20 +7495,29 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     wireAnchor,
     shannonMode,
     mosfets,
+    mobileMultiSelect,
   };
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    const mkMouseEvt = (clientX: number, clientY: number, button = 0) =>
+    const clearLongPress = () => {
+      const ts = touchStateRef.current;
+      if (ts.longPressTimer !== null) {
+        window.clearTimeout(ts.longPressTimer);
+        ts.longPressTimer = null;
+      }
+    };
+
+    const mkMouseEvt = (clientX: number, clientY: number, button = 0, shiftKey = false) =>
       ({
         clientX,
         clientY,
         button,
         buttons: button === 1 ? 4 : 1,
         altKey: false,
-        shiftKey: false,
+        shiftKey,
         ctrlKey: false,
         metaKey: false,
         preventDefault: () => {},
@@ -7247,6 +7531,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       const cam = touchCameraRef.current;
 
       if (e.touches.length >= 2) {
+        clearLongPress();
+        ts.longPressPromoted = false;
         // Cancel any accidental 1-finger draft when 2nd finger lands for pinch/pan!
         if (ts.singleActive) {
           ts.singleActive = false;
@@ -7280,6 +7566,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       }
 
       if (e.touches.length === 1 && !ts.suppressUntilZero) {
+        clearLongPress();
+        ts.longPressPromoted = false;
         const t = e.touches[0];
         ts.startX = t.clientX;
         ts.startY = t.clientY;
@@ -7295,6 +7583,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         // Touch-Native Wire Routing: supports BOTH 1-finger drag-to-wire AND tap-to-tap chains!
         if (cam.activeTool === 'wire' && !cam.placingCell) {
           ts.singleButton = 0;
+          ts.singleShift = false;
           ts.wireDragging = true;
           if (cam.wireAnchor) {
             const anchorSx = rect.left + cam.pan.x + cam.wireAnchor.x * cam.zoom;
@@ -7303,16 +7592,20 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             if (distToAnchor <= 30) {
               // User touched near existing wire endpoint to drag the NEXT chained segment!
               ts.wireStartedNearAnchor = true;
-              handleMouseMoveRef.current(mkMouseEvt(t.clientX, t.clientY, 0));
+              handleMouseMoveRef.current(mkMouseEvt(t.clientX, t.clientY, 0, false));
               return;
             }
           }
-          handleMouseDownRef.current(mkMouseEvt(t.clientX, t.clientY, 0));
+          handleMouseDownRef.current(mkMouseEvt(t.clientX, t.clientY, 0, false));
           return;
         }
 
-        // In Select mode on touch (when not placing a subcell), dragging empty background pans smoothly!
+        // Pro Hybrid Mobile Select:
+        // - When Multi mode is ON: drag empty space = Marquee Box Select; tap shapes = Shift-toggle add/remove!
+        // - When Multi mode is OFF: quick drag empty space = smooth 1-finger Pan;
+        //   350ms Long-Press on empty space = auto-promote to Marquee Box Select (Figma/Miro style)!
         let btn = 0;
+        let shift = false;
         if (cam.activeTool === 'select' && !cam.placingCell) {
           const sx = t.clientX - rect.left;
           const sy = t.clientY - rect.top;
@@ -7341,12 +7634,44 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
               const ch = m.channelBbox;
               return lx >= ch.x1 - tol * 1.4 && lx <= ch.x2 + tol * 1.4 && ly >= ch.y1 - tol * 1.4 && ly <= ch.y2 + tol * 1.4;
             });
-          if (!hitBox && !hitLbl && !hitInst && !hitShannonMos) {
-            btn = 1; // middle-click pan path -> instant 1-finger pan even on hierarchical chips!
+          const hitAnything = hitBox || hitLbl || hitInst || hitShannonMos;
+
+          if (cam.mobileMultiSelect) {
+            // Multi-Select mode: 1-finger empty drag draws Marquee box; tapping shapes toggles them in/out!
+            btn = 0;
+            shift = hitAnything;
+          } else if (!hitAnything) {
+            btn = 1; // instant 1-finger pan on quick swipe
+            const downClientX = t.clientX;
+            const downClientY = t.clientY;
+            ts.longPressTimer = window.setTimeout(() => {
+              const cur = touchStateRef.current;
+              cur.longPressTimer = null;
+              if (!cur.singleActive || cur.pinching || cur.moved) return;
+              // Promote stationary 350ms hold on empty space into Marquee Box Selection!
+              cur.longPressPromoted = true;
+              try {
+                navigator.vibrate?.(12);
+              } catch {
+                // ignore unsupported haptics
+              }
+              const liveRect = canvas.getBoundingClientRect();
+              setLongPressRing({
+                x: downClientX - liveRect.left,
+                y: downClientY - liveRect.top,
+              });
+              window.setTimeout(() => setLongPressRing(null), 460);
+              // Cleanly end Pan and begin live cyan Marquee Selection Box right under finger
+              handleMouseUpRef.current(mkMouseEvt(cur.lastX, cur.lastY, 1, false));
+              cur.singleButton = 0;
+              cur.singleShift = false;
+              handleMouseDownRef.current(mkMouseEvt(cur.lastX, cur.lastY, 0, false));
+            }, 350);
           }
         }
         ts.singleButton = btn;
-        handleMouseDownRef.current(mkMouseEvt(t.clientX, t.clientY, btn));
+        ts.singleShift = shift;
+        handleMouseDownRef.current(mkMouseEvt(t.clientX, t.clientY, btn, shift));
       }
     };
 
@@ -7378,14 +7703,16 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         const t = e.touches[0];
         ts.lastX = t.clientX;
         ts.lastY = t.clientY;
-        if (!ts.moved && Math.hypot(t.clientX - ts.startX, t.clientY - ts.startY) >= 10) {
+        if (!ts.moved && Math.hypot(t.clientX - ts.startX, t.clientY - ts.startY) >= 8) {
           ts.moved = true;
+          clearLongPress();
         }
-        handleMouseMoveRef.current(mkMouseEvt(t.clientX, t.clientY, ts.singleButton));
+        handleMouseMoveRef.current(mkMouseEvt(t.clientX, t.clientY, ts.singleButton, ts.singleShift));
       }
     };
 
     const onTouchEnd = (e: TouchEvent) => {
+      clearLongPress();
       const ts = touchStateRef.current;
       if (ts.pinching) {
         if (e.touches.length < 2) {
@@ -7409,8 +7736,9 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             setWireStartFlush(false);
           }
         } else {
-          handleMouseUpRef.current(mkMouseEvt(ts.lastX, ts.lastY, ts.singleButton));
+          handleMouseUpRef.current(mkMouseEvt(ts.lastX, ts.lastY, ts.singleButton, ts.singleShift));
         }
+        ts.longPressPromoted = false;
       }
       if (e.touches.length === 0) {
         ts.suppressUntilZero = false;
@@ -7422,6 +7750,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     canvas.addEventListener('touchend', onTouchEnd, { passive: false });
     canvas.addEventListener('touchcancel', onTouchEnd, { passive: false });
     return () => {
+      clearLongPress();
       canvas.removeEventListener('touchstart', onTouchStart);
       canvas.removeEventListener('touchmove', onTouchMove);
       canvas.removeEventListener('touchend', onTouchEnd);
@@ -8185,7 +8514,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           )}
 
           {/* Primary Single-Row Mobile Selection Action Pill — DELETE ALWAYS FIRST & UNCLIPPED! */}
-          <div className="pointer-events-auto mx-auto max-w-full flex items-center gap-1.5 overflow-x-auto vlsi-no-scrollbar bg-slate-900/95 border border-amber-400/80 rounded-2xl px-2 py-1.5 shadow-2xl text-xs text-slate-100 backdrop-blur-md">
+          <div className="pointer-events-auto mx-auto max-w-full flex items-center gap-1 overflow-x-auto vlsi-no-scrollbar bg-slate-900/95 border border-amber-400/80 rounded-2xl px-1.5 py-1 shadow-2xl text-[11px] text-slate-100 backdrop-blur-md">
             <button
               type="button"
               onClick={() => {
@@ -8205,16 +8534,37 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                 setOverlappingBoxIds([]);
                 setShowMobileGeoEdit(false);
               }}
-              className="shrink-0 flex items-center gap-1 px-3 py-1.5 rounded-xl bg-rose-600 active:bg-rose-500 text-white font-bold shadow-md"
+              className="shrink-0 flex items-center gap-1 px-2 py-1.5 rounded-xl bg-rose-600 active:bg-rose-500 text-white font-bold shadow-md"
             >
               <Trash2 className="w-3.5 h-3.5" />
               <span>
-                {lang === 'en' ? 'Delete' : 'Sil'}
+                {lang === 'en' ? 'Del' : 'Sil'}
                 {selectedBoxIds.length + selectedInstanceIds.length > 1
                   ? ` (${selectedBoxIds.length + selectedInstanceIds.length})`
                   : ''}
               </span>
             </button>
+
+            {showTouchMultiUi && (
+              <button
+                type="button"
+                data-testid="mobile-layout-multi-toggle"
+                onClick={() => setMobileMultiSelect((v) => !v)}
+                className={`shrink-0 flex items-center gap-1 px-1.5 py-1.5 rounded-xl border font-bold text-[11px] transition ${
+                  mobileMultiSelect
+                    ? 'bg-cyan-400 border-cyan-300 text-slate-950 shadow shadow-cyan-500/40'
+                    : 'bg-slate-800 border-slate-700 text-cyan-300'
+                }`}
+                title={
+                  lang === 'en'
+                    ? 'Multi-Select Mode: drag marquee box or tap shapes to add/remove'
+                    : 'Çoklu Seçim Modu: kutu çiz veya elemanlara dokunarak ekle/çıkar'
+                }
+              >
+                <BoxSelect className="w-3.5 h-3.5" />
+                <span>{mobileMultiSelect ? (lang === 'en' ? 'Multi' : 'Çoklu') : '+'}</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -8240,6 +8590,16 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             >
               <FlipHorizontal2 className="w-4 h-4" />
             </button>
+            {selectedBoxIds.length + selectedInstanceIds.length >= 2 && (
+              <button
+                type="button"
+                onClick={handleGroupSelection}
+                className="shrink-0 p-1.5 rounded-xl bg-slate-800 border border-slate-700 text-emerald-300"
+                title={lang === 'en' ? 'Group Selection' : 'Seçimi Grupla'}
+              >
+                <Group className="w-4 h-4" />
+              </button>
+            )}
             {selectedBox && CONTINUABLE_LAYERS.includes(selectedBox.layer) && (
               <button
                 type="button"
@@ -8282,14 +8642,82 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                 setSelectedLabelIds([]);
                 setOverlappingBoxIds([]);
                 setShowMobileGeoEdit(false);
+                setMobileMultiSelect(false);
               }}
-              className="shrink-0 px-2.5 py-1.5 rounded-xl bg-slate-800 text-slate-300 font-bold"
+              className="shrink-0 px-2 py-1.5 rounded-xl bg-slate-800 text-slate-300 font-bold"
               aria-label="Deselect"
             >
               ✕
             </button>
           </div>
         </div>
+      )}
+
+      {/* Compact Mobile Multi-Select Pill — ONLY on genuine touch devices (never on PC with mouse/keyboard!) */}
+      {showTouchMultiUi &&
+        activeTool === 'select' &&
+        !placingCell &&
+        selectedBoxIds.length === 0 &&
+        selectedInstanceIds.length === 0 &&
+        selectedLabelIds.length === 0 && (
+          <div className="absolute vlsi-bottom-above-dock left-1/2 -translate-x-1/2 z-20 pointer-events-none max-w-[calc(100vw-20px)]">
+            <div
+              data-testid="mobile-layout-multi-pill"
+              className={`pointer-events-auto flex items-center gap-1.5 px-2.5 py-1 rounded-full border shadow-xl backdrop-blur-md text-[11px] transition ${
+                mobileMultiSelect
+                  ? 'bg-cyan-950/95 border-cyan-400/80 text-cyan-100'
+                  : 'bg-slate-900/85 border-slate-700/70 text-slate-300'
+              }`}
+            >
+              <button
+                type="button"
+                data-testid="mobile-layout-multi-toggle"
+                onClick={() => setMobileMultiSelect((v) => !v)}
+                className="flex items-center gap-1.5 font-bold whitespace-nowrap"
+              >
+                <BoxSelect className={`w-3.5 h-3.5 ${mobileMultiSelect ? 'text-cyan-300' : 'text-sky-400'}`} />
+                <span>
+                  {mobileMultiSelect
+                    ? lang === 'en'
+                      ? 'Multi: Drag Box / Tap'
+                      : 'Çoklu: Kutu Çiz / Dokun'
+                    : lang === 'en'
+                    ? 'Multi-Select'
+                    : 'Çoklu Seç'}
+                </span>
+              </button>
+              {mobileMultiSelect && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedBoxIds(boxes.map((b) => b.id));
+                      syncSelectedInstances(instances.map((i) => i.id));
+                      setSelectedLabelIds(labels.map((l) => l.id));
+                    }}
+                    className="px-2 py-0.5 rounded-full bg-slate-800 hover:bg-slate-700 text-cyan-200 font-bold"
+                  >
+                    {lang === 'en' ? 'All' : 'Tümü'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMobileMultiSelect(false)}
+                    className="px-2 py-0.5 rounded-full bg-cyan-400 text-slate-950 font-bold"
+                  >
+                    {lang === 'en' ? 'Done' : 'Bitti'}
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+      {/* Figma/Miro-style Long-Press Marquee Activation Halo */}
+      {longPressRing && (
+        <div
+          className="pointer-events-none absolute z-30 w-12 h-12 -ml-6 -mt-6 rounded-full border-2 border-cyan-300 bg-cyan-400/20 animate-ping"
+          style={{ left: longPressRing.x, top: longPressRing.y }}
+        />
       )}
 
       {/* Desktop Bottom Selected Rectangle / Multi-Unit Inspector, Alignment, Copy/Paste, Transform & Group Controls */}

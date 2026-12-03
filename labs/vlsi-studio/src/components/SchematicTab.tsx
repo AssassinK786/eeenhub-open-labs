@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Download,
   Maximize2,
@@ -483,6 +484,7 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
               y2={vddY}
               stroke={vddColor}
               strokeWidth={highlightedNetName === 'VDD' ? 3.5 : 2.5}
+              data-export-stroke-width="2.5"
               strokeLinecap="round"
             />
             <line
@@ -528,6 +530,7 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
               y2={gndY}
               stroke={gndColor}
               strokeWidth={highlightedNetName === '0' ? 3.5 : 2.5}
+              data-export-stroke-width="2.5"
               strokeLinecap="round"
             />
             {/* IEEE Ground Symbol */}
@@ -1454,45 +1457,52 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
         </div>
       )}
 
-      {/* Full-Screen Expanded Schematic Modal */}
-      {isExpandedModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-5xl h-[92dvh] sm:h-[86dvh] flex flex-col shadow-2xl overflow-hidden vlsi-safe-bottom">
-            <div className="px-4 py-3 bg-slate-950 border-b border-slate-800 flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-sky-400" />
-                <span className="font-bold text-sm text-white">
-                  {cellName} —{' '}
-                  {lang === 'en'
-                    ? 'Extracted IEEE CMOS Transistor Schematic'
-                    : 'Özütlenen IEEE CMOS Transistör Şeması'}
+      {/* Full-Screen Expanded Schematic Modal (portaled to document.body so sidebar transform never traps fixed inset-0!) */}
+      {isExpandedModal &&
+        createPortal(
+          <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 backdrop-blur-sm p-2 sm:p-4">
+            <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-6xl h-[92dvh] sm:h-[90dvh] flex flex-col shadow-2xl overflow-hidden vlsi-safe-bottom">
+            <div className="px-3 py-2.5 sm:px-4 sm:py-3 bg-slate-950 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Sparkles className="w-4 h-4 text-sky-400 shrink-0" />
+                <span className="font-bold text-xs sm:text-sm text-white truncate">
+                  {cellName}
+                  <span className="hidden sm:inline">
+                    {' '}
+                    —{' '}
+                    {lang === 'en'
+                      ? 'Extracted IEEE CMOS Transistor Schematic'
+                      : 'Özütlenen IEEE CMOS Transistör Şeması'}
+                  </span>
                 </span>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
                 <button
                   onClick={handleDownloadSvg}
-                  className="px-3 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold text-xs flex items-center gap-1.5"
+                  className="px-2.5 sm:px-3 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold text-xs flex items-center gap-1"
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{lang === 'en' ? 'Download SVG' : 'SVG İndir'}</span>
+                  <Download className="w-3.5 h-3.5 shrink-0" />
+                  <span className="sm:hidden">SVG</span>
+                  <span className="hidden sm:inline">{lang === 'en' ? 'Download SVG' : 'SVG İndir'}</span>
                 </button>
                 <button
                   onClick={handleDownloadPng}
-                  className="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs flex items-center gap-1.5"
+                  className="px-2.5 sm:px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold text-xs flex items-center gap-1"
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{lang === 'en' ? 'Download PNG' : 'PNG İndir'}</span>
+                  <Download className="w-3.5 h-3.5 shrink-0" />
+                  <span className="sm:hidden">PNG</span>
+                  <span className="hidden sm:inline">{lang === 'en' ? 'Download PNG' : 'PNG İndir'}</span>
                 </button>
                 <button
                   onClick={() => setIsExpandedModal(false)}
-                  className="px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs flex items-center gap-1"
+                  className="px-2.5 sm:px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs flex items-center gap-1"
                 >
-                  <Minimize2 className="w-3.5 h-3.5" />
+                  <Minimize2 className="w-3.5 h-3.5 shrink-0" />
                   <span>{lang === 'en' ? 'Close' : 'Kapat'}</span>
                 </button>
               </div>
             </div>
-            <div className="flex-1 bg-slate-950 overflow-auto p-6 flex items-start justify-center">
+            <div className="flex-1 bg-slate-950 overflow-auto p-3 sm:p-6 flex items-start justify-center">
               {activeView === 'block' ? (
                 <ArchitecturalBlockSchematic
                   lang={lang}
@@ -1543,8 +1553,9 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
               )}
             </div>
           </div>
-        </div>
-      )}
+        </div>,
+          document.body
+        )}
     </div>
   );
 };

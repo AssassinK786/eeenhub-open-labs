@@ -45,11 +45,12 @@ import {
   getGdsLayerMapForTech,
 } from './engine/gdsExporter';
 import { simulateCmosDc } from './engine/quickSim';
-import { classifyCircuitNets } from './engine/spiceSimulator';
+import { classifyCircuitNets, DcOpResult } from './engine/spiceSimulator';
 import {
   ArcadeFxSettings,
   DEFAULT_ARCADE_FX_SETTINGS,
 } from './engine/arcadeFx';
+import { buildDaVinciCodexPosterSvg } from './engine/daVinciCodex';
 import { EditorTool, LayoutCanvas } from './components/LayoutCanvas';
 import { TechFileModal } from './components/TechFileModal';
 import { Layout3DModal } from './components/Layout3DModal';
@@ -127,6 +128,7 @@ import {
 } from './engine/lvsEngine';
 import {
   Box,
+  Compass,
   Copy,
   Download,
   Upload,
@@ -187,7 +189,7 @@ import {
 } from 'lucide-react';
 
 const EM_STUDIO_PROMO_SEEN_KEY = 'vlsi-studio-seen-em-promo-v1';
-const MODES_TIP_SEEN_KEY = `vlsi-studio-modes-tip-seen-v${APP_VERSION}`;
+const MODES_TIP_SEEN_KEY = 'vlsi-studio-modes-tip-seen-v1.7.0';
 const UI_ANIMATIONS_STORAGE_KEY = 'vlsi-studio-ui-animations-v1';
 const VLSI_SPLASH_SEEN_KEY = `vlsi-studio-splash-seen-v${APP_VERSION}`;
 const GITHUB_REPO_URL = 'https://github.com/baykalsarioglu/eeenhub-open-labs';
@@ -1650,6 +1652,40 @@ export function App() {
   });
   const [isShannonMode, setIsShannonMode] = useState(false);
   const [shannonAutoPlay, setShannonAutoPlay] = useState(false);
+  /** Da Vinci Codex Mode ("Codex Silicii") — Florentine parchment, mineral glazes & quill ink */
+  const [isDaVinciMode, setIsDaVinciMode] = useState(false);
+  /** Live SPICE DC Operating Point Back-Annotation overlay on Layout Canvas */
+  const [annotateOpOnLayout, setAnnotateOpOnLayout] = useState(false);
+  const [latestOpResult, setLatestOpResult] = useState<DcOpResult | null>(null);
+  /** User-customizable Lab / University / Designer signature for Da Vinci Codex folio & posters */
+  const [daVinciLabName, setDaVinciLabName] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('vlsi-studio-codex-lab-v1') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [daVinciSubtitle, setDaVinciSubtitle] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem('vlsi-studio-codex-sub-v1') || '';
+    } catch {
+      return '';
+    }
+  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('vlsi-studio-codex-lab-v1', daVinciLabName);
+    } catch {
+      /* ignore storage quota / private mode */
+    }
+  }, [daVinciLabName]);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('vlsi-studio-codex-sub-v1', daVinciSubtitle);
+    } catch {
+      /* ignore storage quota / private mode */
+    }
+  }, [daVinciSubtitle]);
   /** Experimental removable fun toy mode (granular toggles in unified Modes menu) */
   const [arcadeSettings, setArcadeSettings] = useState<ArcadeFxSettings>(
     DEFAULT_ARCADE_FX_SETTINGS
@@ -1971,7 +2007,13 @@ export function App() {
       setIsShannonMode((v) => !v);
       return;
     }
-    if (k === 'd' || k === 'b') { setActiveTool('draw'); return; }
+    if (k === 'd' && e.shiftKey) {
+      e.preventDefault();
+      dismissModesTip();
+      setIsDaVinciMode((v) => !v);
+      return;
+    }
+    if ((k === 'd' && !e.shiftKey) || k === 'b') { setActiveTool('draw'); return; }
     if (k === 'w') { setActiveTool('wire'); return; }
     if (k === 'v' && !e.shiftKey) { setActiveTool('select'); return; }
     if (k === 'e') { setActiveTool('erase'); return; }
@@ -2379,6 +2421,23 @@ export function App() {
   };
 
   const handleExportLayoutSvg = () => {
+    if (isDaVinciMode) {
+      const svg = buildDaVinciCodexPosterSvg(
+        flattened.boxes,
+        flattened.labels,
+        extraction.mosfets,
+        tech,
+        cellName,
+        { labName: daVinciLabName, subtitle: daVinciSubtitle }
+      );
+      downloadSvgFile(svg, `${cellName.toLowerCase()}_codex_poster.svg`);
+      showStatusBanner(
+        lang === 'en'
+          ? `Exported ${cellName.toLowerCase()}_codex_poster.svg (Da Vinci Codex vector poster)`
+          : `${cellName.toLowerCase()}_codex_poster.svg indirildi (Da Vinci Codex vektör poster)`
+      );
+      return;
+    }
     const bg = activeCanvasColors?.bg ?? '#090d16';
     const svg = buildStandaloneLayoutExportSvg(
       flattened.boxes,
@@ -2396,6 +2455,26 @@ export function App() {
   };
 
   const handleExportLayoutPng = () => {
+    if (isDaVinciMode) {
+      const svg = buildDaVinciCodexPosterSvg(
+        flattened.boxes,
+        flattened.labels,
+        extraction.mosfets,
+        tech,
+        cellName,
+        { labName: daVinciLabName, subtitle: daVinciSubtitle }
+      );
+      void downloadSvgAsPng(svg, `${cellName.toLowerCase()}_codex_poster.png`, {
+        scale: 3,
+        background: '#f2e5cb',
+      });
+      showStatusBanner(
+        lang === 'en'
+          ? `Exported ${cellName.toLowerCase()}_codex_poster.png (3× HiDPI Da Vinci Codex poster)`
+          : `${cellName.toLowerCase()}_codex_poster.png indirildi (3× HiDPI Da Vinci Codex posteri)`
+      );
+      return;
+    }
     const bg = activeCanvasColors?.bg ?? '#090d16';
     const svg = buildStandaloneLayoutExportSvg(
       flattened.boxes,
@@ -3498,10 +3577,10 @@ export function App() {
             </button>
           )}
 
-          {/* Unified Lab Modes Menu (Zen · Shannon · Arcade) + One-Time Discovery Callout */}
+          {/* Unified Lab Modes Menu (Zen · Shannon · Da Vinci · Arcade) + One-Time Discovery Callout */}
           <div className="relative shrink-0">
             {(() => {
-              const hasActiveMode = isShannonMode || arcadeSettings.enabled;
+              const hasActiveMode = isShannonMode || isDaVinciMode || arcadeSettings.enabled;
               const isTipHighlighted =
                 showModesTip &&
                 !isZenMode &&
@@ -3527,14 +3606,16 @@ export function App() {
                   }`}
                   title={
                     lang === 'en'
-                      ? 'Lab Modes — Zen Canvas (Z), Shannon Switch View (Shift+S), and Arcade Lab FX'
-                      : 'Stüdyo Modları — Zen Tuvali (Z), Shannon Anahtar Görünümü (Shift+S) ve Arcade Lab Efektleri'
+                      ? 'Lab Modes — Zen Canvas (Z), Shannon Switch View (Shift+S), Da Vinci Codex (Shift+D), and Arcade Lab FX'
+                      : 'Stüdyo Modları — Zen Tuvali (Z), Shannon Anahtar (Shift+S), Da Vinci Codex (Shift+D) ve Arcade Lab Efektleri'
                   }
                 >
                   <Sparkles
                     className={`w-3.5 h-3.5 ${
                       arcadeSettings.enabled
                         ? 'text-fuchsia-300'
+                        : isDaVinciMode
+                        ? 'text-amber-200'
                         : isShannonMode
                         ? 'text-amber-300'
                         : 'text-indigo-300'
@@ -3554,6 +3635,13 @@ export function App() {
                         isShannonMode
                           ? 'bg-amber-400 shadow-[0_0_6px_#fbbf24]'
                           : 'bg-amber-400/40'
+                      }`}
+                    />
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full transition ${
+                        isDaVinciMode
+                          ? 'bg-orange-300 shadow-[0_0_6px_#fdba74]'
+                          : 'bg-orange-300/35'
                       }`}
                     />
                     <span
@@ -3598,8 +3686,8 @@ export function App() {
                         <div>
                           <div className="text-[12.5px] font-bold text-slate-100 leading-tight">
                             {lang === 'en'
-                              ? `New in v${APP_VERSION} — Modes are right here!`
-                              : `v${APP_VERSION} Yeniliği — Modlar tam burada!`}
+                              ? 'Studio Modes are right here!'
+                              : 'Stüdyo Modları tam burada!'}
                           </div>
                           <div className="text-[10px] font-semibold text-indigo-300">
                             Zen · Shannon (1937) · Arcade FX
@@ -4602,6 +4690,12 @@ export function App() {
             disableShortcuts={isAnyModalOpen}
             zenMode={isZenMode}
             shannonMode={isShannonMode}
+            daVinciMode={isDaVinciMode}
+            daVinciLabName={daVinciLabName}
+            daVinciSubtitle={daVinciSubtitle}
+            showDcOpOverlay={annotateOpOnLayout}
+            dcOpOverlay={latestOpResult}
+            cellName={cellName}
             passives={extraction.passives ?? []}
             simResult={simResult}
             simInputMap={effectiveSimInputMap}
@@ -4612,10 +4706,13 @@ export function App() {
             isCompactMobile={isMobileViewport}
           />
 
-          {/* ==================== UNIFIED LAB MODES POPOVER (OPTION A: CLEAN WORKSPACE + COMPACT 2×3 OVERLAYS) ==================== */}
+          {/* ==================== UNIFIED LAB MODES POPOVER (OPTION A: CLEAN WORKSPACE + COMPACT OVERLAYS) ==================== */}
           {isModesMenuOpen && (() => {
             const hasAnyActiveMode =
-              (!isMobileViewport && isZenMode) || isShannonMode || arcadeSettings.enabled;
+              (!isMobileViewport && isZenMode) ||
+              isShannonMode ||
+              isDaVinciMode ||
+              arcadeSettings.enabled;
             return (
               <>
                 {isMobileViewport && (
@@ -4662,6 +4759,7 @@ export function App() {
                           onClick={() => {
                             if (!isMobileViewport) setIsZenMode(false);
                             setIsShannonMode(false);
+                            setIsDaVinciMode(false);
                             setArcadeSettings((prev) => ({ ...prev, enabled: false }));
                             setShowArcadeFxDetails(false);
                             setIsModesMenuOpen(false);
@@ -4802,6 +4900,153 @@ export function App() {
                         <span className="w-3.5 h-3.5 rounded-full bg-white shadow" />
                       </span>
                     </button>
+
+                    {/* Da Vinci Codex Mode ("Codex Silicii" — Florentine Parchment, Mineral Pigments & Quill Ink) */}
+                    <div
+                      className={`rounded-xl border transition ${
+                        isDaVinciMode
+                          ? 'bg-amber-900/28 border-amber-400/70'
+                          : 'bg-slate-950/70 border-slate-800 hover:border-amber-400/45'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        data-testid="modes-davinci-toggle"
+                        onClick={() => {
+                          dismissModesTip();
+                          setIsDaVinciMode((v) => !v);
+                        }}
+                        className="w-full flex items-center justify-between gap-2.5 p-2 text-left transition cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div
+                            className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                              isDaVinciMode
+                                ? 'bg-amber-600 text-amber-50 shadow'
+                                : 'bg-amber-600/20 text-amber-300'
+                            }`}
+                          >
+                            <Compass className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-slate-100 leading-tight">
+                              <span>{lang === 'en' ? 'Da Vinci Codex' : 'Da Vinci Codex'}</span>
+                              {!isMobileViewport && (
+                                <span className="px-1 py-0.2 rounded bg-slate-800 text-[9px] font-mono text-amber-300">
+                                  ⇧D
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10px] text-slate-400 truncate">
+                              {lang === 'en'
+                                ? '1490 parchment, quill ink & poster'
+                                : '1490 parşömen, divit kalem & poster'}
+                            </div>
+                          </div>
+                        </div>
+                        <span
+                          className={`w-8 h-4.5 rounded-full p-0.5 flex items-center transition shrink-0 ${
+                            isDaVinciMode ? 'bg-amber-500 justify-end' : 'bg-slate-700 justify-start'
+                          }`}
+                        >
+                          <span className="w-3.5 h-3.5 rounded-full bg-white shadow" />
+                        </span>
+                      </button>
+
+                      {isDaVinciMode && (
+                        <div className="px-2 pb-2 pt-1.5 space-y-1.5 border-t border-amber-500/20">
+                          {/* Customizable Lab / University / Designer Signature (live on parchment + Poster exports) */}
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between text-[9.5px] font-semibold text-amber-300/90 px-0.5">
+                              <span>
+                                {lang === 'en'
+                                  ? 'Folio & Poster Signature (optional)'
+                                  : 'Folio ve Poster İmzası (isteğe bağlı)'}
+                              </span>
+                              {(daVinciLabName || daVinciSubtitle) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDaVinciLabName('');
+                                    setDaVinciSubtitle('');
+                                  }}
+                                  className="text-[9px] text-amber-400/80 hover:text-amber-200 underline cursor-pointer"
+                                >
+                                  {lang === 'en' ? 'Clear' : 'Temizle'}
+                                </button>
+                              )}
+                            </div>
+                            <input
+                              type="text"
+                              data-testid="davinci-lab-name-input"
+                              maxLength={56}
+                              value={daVinciLabName}
+                              onChange={(e) => setDaVinciLabName(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') {
+                                  e.currentTarget.blur();
+                                } else {
+                                  e.stopPropagation();
+                                }
+                              }}
+                              placeholder={
+                                lang === 'en'
+                                  ? 'Lab / University / Designer name...'
+                                  : 'Laboratuvar / Üniversite / Tasarımcı...'
+                              }
+                              className="w-full rounded-lg bg-slate-950/90 border border-amber-500/30 focus:border-amber-400 px-2 py-1 text-[10.5px] text-amber-50 placeholder:text-slate-500 focus:outline-none"
+                            />
+                            <input
+                              type="text"
+                              data-testid="davinci-subtitle-input"
+                              maxLength={64}
+                              value={daVinciSubtitle}
+                              onChange={(e) => setDaVinciSubtitle(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Escape') {
+                                  e.currentTarget.blur();
+                                } else {
+                                  e.stopPropagation();
+                                }
+                              }}
+                              placeholder={
+                                lang === 'en'
+                                  ? 'Course / Project note (e.g. EE 412 · Rev 1.0)'
+                                  : 'Ders / Proje notu (örn. EE 412 · Rev 1.0)'
+                              }
+                              className="w-full rounded-lg bg-slate-950/90 border border-amber-500/25 focus:border-amber-400 px-2 py-1 text-[10px] text-amber-100/90 placeholder:text-slate-500 focus:outline-none"
+                            />
+                          </div>
+
+                          <div className="flex items-center gap-1.5 pt-0.5">
+                            <button
+                              type="button"
+                              data-testid="davinci-export-poster-png"
+                              onClick={() => {
+                                setIsModesMenuOpen(false);
+                                handleExportLayoutPng();
+                              }}
+                              className="flex-1 py-1 px-2 rounded-lg bg-amber-600/30 hover:bg-amber-600/50 border border-amber-400/50 text-amber-100 font-bold text-[10px] flex items-center justify-center gap-1 transition cursor-pointer"
+                            >
+                              <Download className="w-3 h-3 shrink-0" />
+                              <span>{lang === 'en' ? 'Poster PNG (3×)' : 'Poster PNG (3×)'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="davinci-export-poster-svg"
+                              onClick={() => {
+                                setIsModesMenuOpen(false);
+                                handleExportLayoutSvg();
+                              }}
+                              className="flex-1 py-1 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-amber-500/35 text-amber-200 font-bold text-[10px] flex items-center justify-center gap-1 transition cursor-pointer"
+                            >
+                              <Download className="w-3 h-3 shrink-0" />
+                              <span>{lang === 'en' ? 'Poster SVG' : 'Poster SVG'}</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
 
                     {/* Arcade Lab FX + Compact 2×3 Pill Grid (zero scroll even on landscape phones!) */}
                     <div
@@ -4991,11 +5236,11 @@ export function App() {
                     <span className="text-slate-400 truncate">
                       {isMobileViewport
                         ? lang === 'en'
-                          ? 'Shannon + Arcade work great together'
-                          : 'Shannon + Arcade birlikte harika çalışır'
+                          ? 'Mix Shannon, Da Vinci & Arcade freely'
+                          : 'Shannon, Da Vinci ve Arcade birlikte çalışır'
                         : lang === 'en'
-                        ? 'Shortcuts: Z (Zen) · Shift+S (Shannon)'
-                        : 'Kısayol: Z (Zen) · Shift+S (Shannon)'}
+                        ? 'Z (Zen) · ⇧S (Shannon) · ⇧D (Da Vinci)'
+                        : 'Z (Zen) · ⇧S (Shannon) · ⇧D (Da Vinci)'}
                     </span>
                     <button
                       type="button"
@@ -5573,11 +5818,11 @@ export function App() {
                   }}
                   title={
                     lang === 'en'
-                      ? 'Lab Modes — Zen, Shannon Switch View & Arcade Lab FX'
-                      : 'Stüdyo Modları — Zen, Shannon Anahtar ve Arcade Lab Efektleri'
+                      ? 'Lab Modes — Zen, Shannon Switch View, Da Vinci Codex & Arcade Lab FX'
+                      : 'Stüdyo Modları — Zen, Shannon Anahtar, Da Vinci Codex ve Arcade Lab Efektleri'
                   }
                   className={`flex items-center gap-1 px-2 py-1.5 sm:px-2 sm:py-1 rounded-full transition ${
-                    isModesMenuOpen || isShannonMode || arcadeSettings.enabled
+                    isModesMenuOpen || isShannonMode || isDaVinciMode || arcadeSettings.enabled
                       ? 'bg-fuchsia-500/22 text-white ring-1 ring-fuchsia-400/65 shadow'
                       : isMobileViewport && showModesTip && !isWelcomeOpen && !isAnyModalOpen
                       ? 'bg-indigo-600/40 text-white ring-2 ring-indigo-400/80 shadow-[0_0_16px_rgba(129,140,248,0.55)] animate-pulse'
@@ -5588,6 +5833,8 @@ export function App() {
                     className={`w-4 h-4 sm:w-3.5 sm:h-3.5 ${
                       arcadeSettings.enabled
                         ? 'text-fuchsia-300'
+                        : isDaVinciMode
+                        ? 'text-amber-200'
                         : isShannonMode
                         ? 'text-amber-300'
                         : 'text-indigo-300'
@@ -5603,6 +5850,11 @@ export function App() {
                     <span
                       className={`w-1.5 h-1.5 rounded-full ${
                         isShannonMode ? 'bg-amber-400 shadow-[0_0_5px_#fbbf24]' : 'bg-amber-400/35'
+                      }`}
+                    />
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        isDaVinciMode ? 'bg-orange-300 shadow-[0_0_5px_#fdba74]' : 'bg-orange-300/35'
                       }`}
                     />
                     <span
@@ -7157,6 +7409,7 @@ export function App() {
               cellName={cellName}
               mosfets={extraction.mosfets}
               nets={extraction.nets}
+              passives={extraction.passives}
               tech={tech}
               vddVoltage={spiceOptions.vddVoltage}
               simInputMap={simInputMap}
@@ -7171,6 +7424,9 @@ export function App() {
               onSelectNet={setHighlightedNetId}
               onSelectMosfet={setHighlightedMosfetId}
               requestedModeSignal={requestedSpiceModeSignal}
+              annotateOpOnLayout={annotateOpOnLayout}
+              onToggleAnnotateOpOnLayout={() => setAnnotateOpOnLayout((v) => !v)}
+              onLatestOpResult={setLatestOpResult}
             />
           )}
           </div>

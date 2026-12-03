@@ -2838,6 +2838,7 @@ export function parseTechFileDetailed(
     const updated: TechFile = normalizeTechFile(JSON.parse(JSON.stringify(baseTech)) as TechFile);
     updated.rawSpiceModels = trimmed;
     updated.prmFileName = fileName;
+    updated.isCustom = true;
     updated.name = `${fileName} (${updated.lambdaUm}µm λ)`;
 
     // Unfold '+' continuation lines and strip '*' & '//' comments

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { APP_VERSION } from '../data/releaseNotes';
 import {
   AlertTriangle,
+  BoxSelect,
   Check,
   CheckCircle2,
   Copy,
@@ -10,16 +11,19 @@ import {
   GitCompare,
   Layers,
   Maximize2,
+  MoreHorizontal,
   MousePointer2,
   Plus,
   Redo2,
   RotateCw,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Undo2,
   Wand2,
   Waypoints,
   Wrench,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -1688,7 +1692,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   const [placeFlipX, setPlaceFlipX] = useState<boolean>(false);
 
   const [selectedCompIds, setSelectedCompIds] = useState<string[]>([]);
-  const [selectedWireId, setSelectedWireId] = useState<string | null>(null);
+  const [selectedWireIds, setSelectedWireIds] = useState<string[]>([]);
   const [highlightedNet, setHighlightedNet] = useState<string | null>(null);
 
   // Wiring state
@@ -1888,6 +1892,93 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     }
   };
 
+  const isCompactSchematicNow = () =>
+    typeof window !== 'undefined' &&
+    (window.innerWidth < 1024 || (window.innerHeight < 540 && window.innerWidth < 1100));
+  const isTouchPrimaryNow = () =>
+    typeof window !== 'undefined' &&
+    (Boolean(window.matchMedia?.('(pointer: coarse)').matches) ||
+      Boolean(window.matchMedia?.('(hover: none)').matches));
+  const [isCompactSchematic, setIsCompactSchematic] = useState<boolean>(isCompactSchematicNow);
+  const [isTouchDevice, setIsTouchDevice] = useState<boolean>(isTouchPrimaryNow);
+  const [mobileDrawer, setMobileDrawer] = useState<'none' | 'palette' | 'inspector'>('none');
+  const [mobileMoreOpen, setMobileMoreOpen] = useState<boolean>(false);
+  const [mobileMultiSelect, setMobileMultiSelect] = useState<boolean>(false);
+
+  useEffect(() => {
+    const mqCoarse = window.matchMedia?.('(pointer: coarse)');
+    const mqHover = window.matchMedia?.('(hover: none)');
+    const syncTouch = () => {
+      const touch = isTouchPrimaryNow();
+      setIsTouchDevice(touch);
+      if (!touch) setMobileMultiSelect(false);
+    };
+    const onFirstTouch = () => setIsTouchDevice(true);
+    mqCoarse?.addEventListener?.('change', syncTouch);
+    mqHover?.addEventListener?.('change', syncTouch);
+    window.addEventListener('touchstart', onFirstTouch, { passive: true, once: true });
+    return () => {
+      mqCoarse?.removeEventListener?.('change', syncTouch);
+      mqHover?.removeEventListener?.('change', syncTouch);
+      window.removeEventListener('touchstart', onFirstTouch);
+    };
+  }, []);
+
+  const showTouchMultiUi = isCompactSchematic && isTouchDevice;
+  const [marqueeBox, setMarqueeBox] = useState<{
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+    additive: boolean;
+  } | null>(null);
+  const [longPressRing, setLongPressRing] = useState<{ x: number; y: number } | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const lastTouchTsRef = useRef<number>(0);
+  const touchGestureRef = useRef<{
+    mode: 'none' | 'pan' | 'pinch' | 'comp' | 'wireSeg' | 'marquee';
+    startX: number;
+    startY: number;
+    startPanX: number;
+    startPanY: number;
+    moved: boolean;
+    pinchDist: number;
+    pinchZoom: number;
+    pinchMidX: number;
+    pinchMidY: number;
+    pinchPanX: number;
+    pinchPanY: number;
+  }>({
+    mode: 'none',
+    startX: 0,
+    startY: 0,
+    startPanX: 0,
+    startPanY: 0,
+    moved: false,
+    pinchDist: 0,
+    pinchZoom: 1,
+    pinchMidX: 0,
+    pinchMidY: 0,
+    pinchPanX: 0,
+    pinchPanY: 0,
+  });
+
+  const clearSchLongPress = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tool !== 'select') {
+      setMobileMultiSelect(false);
+      setMarqueeBox(null);
+    }
+  }, [tool]);
+
+  useEffect(() => () => clearSchLongPress(), [clearSchLongPress]);
+
   const selectedComp = useMemo(
     () => (selectedCompIds.length === 1 ? comps.find((c) => c.id === selectedCompIds[0]) || null : null),
     [comps, selectedCompIds]
@@ -1913,15 +2004,38 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     const rect = svg ? svg.getBoundingClientRect() : null;
     const vw = rect && rect.width > 120 ? rect.width : 800;
     const vh = rect && rect.height > 120 ? rect.height : 600;
+    const compactDockPad = isCompactSchematicNow() ? 64 : 0;
+    const usableH = Math.max(160, vh - compactDockPad);
     const spanX = Math.max(200, maxX - minX);
     const spanY = Math.max(200, maxY - minY);
-    const nextZ = Math.max(0.14, Math.min(1.4, Math.min((vw * 0.86) / spanX, (vh * 0.86) / spanY)));
+    const nextZ = Math.max(
+      0.14,
+      Math.min(1.4, Math.min((vw * 0.86) / spanX, (usableH * 0.86) / spanY))
+    );
     setZoom(Number(nextZ.toFixed(2)));
     setPan({
       x: vw / 2 - ((minX + maxX) / 2) * nextZ,
-      y: vh / 2 - ((minY + maxY) / 2) * nextZ,
+      y: usableH / 2 - ((minY + maxY) / 2) * nextZ,
     });
   }, []);
+
+  useEffect(() => {
+    const onResize = () => {
+      const compact = isCompactSchematicNow();
+      setIsCompactSchematic(compact);
+      if (!compact) {
+        setMobileDrawer('none');
+        setMobileMoreOpen(false);
+      }
+      window.setTimeout(() => fitViewFor(initialCompsRef.current), 45);
+    };
+    window.addEventListener('resize', onResize);
+    window.addEventListener('orientationchange', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('orientationchange', onResize);
+    };
+  }, [fitViewFor]);
 
   // Non-destructive Layout -> Schematic ECO Sync:
   // Updates finger multipliers in-place, removes deleted layout devices, appends only genuinely new devices,
@@ -1968,7 +2082,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     if (nextCellName !== cellName) setCellName(nextCellName);
     commitChange(eco.snapshot.comps, eco.snapshot.wires);
     setSelectedCompIds(eco.addedMosIds);
-    setSelectedWireId(null);
+    setSelectedWireIds([]);
     setShowLayoutSyncPrompt(false);
     setLastSyncedLayoutSig(initialLayoutSignature);
     const nextSpice = analyzeSchematic(
@@ -2029,7 +2143,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     setCellName(nextCellName);
     commitChange(imp.comps, imp.wires);
     setSelectedCompIds([]);
-    setSelectedWireId(null);
+    setSelectedWireIds([]);
     setShowLayoutSyncPrompt(false);
     setLastSyncedLayoutSig(initialLayoutSignature);
     const nextSpice = analyzeSchematic(
@@ -2086,7 +2200,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     const { snapshot, summary } = autoTidySchematic(comps, wires, analysis.nodeNetMap);
     commitChange(snapshot.comps, snapshot.wires);
     setSelectedCompIds([]);
-    setSelectedWireId(null);
+    setSelectedWireIds([]);
     setWireDraftPts([]);
     setTidyNotice(formatAutoTidySummary(summary, lang));
     window.setTimeout(() => fitViewFor(snapshot.comps), 20);
@@ -2108,7 +2222,9 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     setPlaceFlipX(false);
     setWireDraftPts([]);
     setSelectedCompIds([]);
-    setSelectedWireId(null);
+    setSelectedWireIds([]);
+    setMobileDrawer('none');
+    setMobileMoreOpen(false);
   };
 
   const allocateUniqueCompName = useCallback(
@@ -2177,21 +2293,17 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   );
 
   const handleDeleteSelected = useCallback(() => {
-    if (selectedCompIds.length > 0) {
-      const s = new Set(selectedCompIds);
-      commitChange(
-        comps.filter((c) => !s.has(c.id)),
-        wires
-      );
-      setSelectedCompIds([]);
-    } else if (selectedWireId) {
-      commitChange(
-        comps,
-        wires.filter((w) => w.id !== selectedWireId)
-      );
-      setSelectedWireId(null);
-    }
-  }, [selectedCompIds, selectedWireId, comps, wires, commitChange]);
+    if (selectedCompIds.length === 0 && selectedWireIds.length === 0) return;
+    const compSet = new Set(selectedCompIds);
+    const wireSet = new Set(selectedWireIds);
+    commitChange(
+      compSet.size > 0 ? comps.filter((c) => !compSet.has(c.id)) : comps,
+      wireSet.size > 0 ? wires.filter((w) => !wireSet.has(w.id)) : wires
+    );
+    setSelectedCompIds([]);
+    setSelectedWireIds([]);
+    setHighlightedNet(null);
+  }, [selectedCompIds, selectedWireIds, comps, wires, commitChange]);
 
   const handleRotateSelected = useCallback(() => {
     if (tool === 'place') {
@@ -2294,6 +2406,15 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
       handleRedo();
       return;
     }
+    if (mod && k === 'a') {
+      e.preventDefault();
+      setTool('select');
+      setPlacingKind(null);
+      setWireDraftPts([]);
+      setSelectedCompIds(comps.map((c) => c.id));
+      setSelectedWireIds(wires.map((w) => w.id));
+      return;
+    }
     if (mod && k === 'd') {
       e.preventDefault();
       handleDuplicateSelected();
@@ -2307,7 +2428,8 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
         setPlacingKind(null);
       } else {
         setSelectedCompIds([]);
-        setSelectedWireId(null);
+        setSelectedWireIds([]);
+        setHighlightedNet(null);
       }
       return;
     }
@@ -2389,6 +2511,8 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   };
 
   const handleCanvasMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (Date.now() - lastTouchTsRef.current < 450) return;
+    if (mobileMoreOpen) setMobileMoreOpen(false);
     if (e.button === 1 || (e.button === 0 && e.altKey)) {
       e.preventDefault();
       setIsPanning(true);
@@ -2450,9 +2574,13 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
       return;
     }
 
-    // Select mode clicked empty canvas
-    setSelectedCompIds([]);
-    setSelectedWireId(null);
+    // Select mode clicked empty canvas -> start desktop marquee box (deselects if released without drag)
+    if (!e.shiftKey) {
+      setSelectedCompIds([]);
+      setSelectedWireIds([]);
+      setHighlightedNet(null);
+    }
+    setMarqueeBox({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y, additive: e.shiftKey });
   };
 
   const handleCanvasMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
@@ -2466,8 +2594,13 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     const pt = screenToWorld(e.clientX, e.clientY);
     setCursorWorld(pt);
 
-    if ((e.buttons & 1) === 0 && (dragState || wireDragState)) {
+    if ((e.buttons & 1) === 0 && (dragState || wireDragState || marqueeBox)) {
       handleCanvasMouseUp();
+      return;
+    }
+
+    if (marqueeBox) {
+      setMarqueeBox((prev) => (prev ? { ...prev, x2: pt.x, y2: pt.y } : null));
       return;
     }
 
@@ -2512,7 +2645,77 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     }
   };
 
+  const commitMarqueeSelection = useCallback(
+    (mb: { x1: number; y1: number; x2: number; y2: number; additive: boolean }) => {
+      const minX = Math.min(mb.x1, mb.x2);
+      const maxX = Math.max(mb.x1, mb.x2);
+      const minY = Math.min(mb.y1, mb.y2);
+      const maxY = Math.max(mb.y1, mb.y2);
+      if (maxX - minX >= 10 || maxY - minY >= 10) {
+        const hitCompIds = comps
+          .filter((c) => c.x + 26 >= minX && c.x - 26 <= maxX && c.y + 26 >= minY && c.y - 26 <= maxY)
+          .map((c) => c.id);
+        const wireHitsRect = (w: SchematicWire): boolean => {
+          for (let i = 0; i < w.points.length - 1; i++) {
+            const a = w.points[i];
+            const b = w.points[i + 1];
+            const segMinX = Math.min(a.x, b.x);
+            const segMaxX = Math.max(a.x, b.x);
+            const segMinY = Math.min(a.y, b.y);
+            const segMaxY = Math.max(a.y, b.y);
+            if (segMaxX < minX || segMinX > maxX || segMaxY < minY || segMinY > maxY) continue;
+            // Orthogonal segments (horizontal/vertical) or endpoint inside marquee -> exact hit
+            if (
+              a.x === b.x ||
+              a.y === b.y ||
+              (a.x >= minX && a.x <= maxX && a.y >= minY && a.y <= maxY) ||
+              (b.x >= minX && b.x <= maxX && b.y >= minY && b.y <= maxY)
+            ) {
+              return true;
+            }
+            // Diagonal segment Cohen-Sutherland / Liang-Barsky clip
+            const dx = b.x - a.x;
+            const dy = b.y - a.y;
+            let t0 = 0;
+            let t1 = 1;
+            const checks: Array<[number, number]> = [
+              [-dx, a.x - minX],
+              [dx, maxX - a.x],
+              [-dy, a.y - minY],
+              [dy, maxY - a.y],
+            ];
+            let ok = true;
+            for (const [p, q] of checks) {
+              if (p === 0) {
+                if (q < 0) { ok = false; break; }
+              } else {
+                const t = q / p;
+                if (p < 0) { if (t > t1) { ok = false; break; } if (t > t0) t0 = t; }
+                else { if (t < t0) { ok = false; break; } if (t < t1) t1 = t; }
+              }
+            }
+            if (ok && t0 <= t1) return true;
+          }
+          return false;
+        };
+        const hitWireIds = wires.filter(wireHitsRect).map((w) => w.id);
+        setSelectedCompIds((prev) =>
+          mb.additive ? Array.from(new Set([...prev, ...hitCompIds])) : hitCompIds
+        );
+        setSelectedWireIds((prev) =>
+          mb.additive ? Array.from(new Set([...prev, ...hitWireIds])) : hitWireIds
+        );
+      }
+      setMarqueeBox(null);
+    },
+    [comps, wires]
+  );
+
   const handleCanvasMouseUp = () => {
+    if (marqueeBox) {
+      commitMarqueeSelection(marqueeBox);
+      return;
+    }
     if (isPanning) {
       setIsPanning(false);
       return;
@@ -2528,8 +2731,8 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
           },
         ]);
         setFuture([]);
-        // Clear stale pre-normalized wire ID if merged; highlightedNet keeps visual focus cleanly
-        setSelectedWireId((cur) => (cur && wires.some((w) => w.id === cur) ? cur : null));
+        // Prune any stale pre-normalized wire IDs after segment merge
+        setSelectedWireIds((cur) => cur.filter((id) => wires.some((w) => w.id === id)));
       }
       setHoveredWireSeg(null);
       setWireDragState(null);
@@ -2573,14 +2776,283 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     setZoom(nextZ);
   };
 
+  // Multi-touch support for mobile Schematic Composer:
+  // - 2 fingers: smooth pinch-to-zoom + pan anchored at finger midpoint
+  // - 1 finger on empty canvas (Select): smooth pan (or tap to deselect)
+  // - 1 finger in Place mode: tap to stamp component
+  // - 1 finger in Wire mode: tap pins/points to route orthogonal wire
+  const handleCanvasTouchStart = (e: React.TouchEvent<SVGSVGElement>) => {
+    lastTouchTsRef.current = Date.now();
+    if (mobileMoreOpen) setMobileMoreOpen(false);
+    const svg = svgRef.current;
+    if (!svg) return;
+
+    if (e.touches.length === 2) {
+      e.preventDefault();
+      clearSchLongPress();
+      // Cancel any in-progress 1-finger component, wire-segment, or marquee drag before pinching
+      if (dragState) setDragState(null);
+      if (wireDragState) setWireDragState(null);
+      if (marqueeBox) setMarqueeBox(null);
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const rect = svg.getBoundingClientRect();
+      const dist = Math.max(10, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+      const midX = (t0.clientX + t1.clientX) / 2 - rect.left;
+      const midY = (t0.clientY + t1.clientY) / 2 - rect.top;
+      touchGestureRef.current = {
+        ...touchGestureRef.current,
+        mode: 'pinch',
+        moved: true,
+        pinchDist: dist,
+        pinchZoom: zoom,
+        pinchMidX: midX,
+        pinchMidY: midY,
+        pinchPanX: pan.x,
+        pinchPanY: pan.y,
+      };
+      return;
+    }
+
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const pt = screenToWorld(t.clientX, t.clientY);
+    setCursorWorld(pt);
+
+    if (tool === 'place' && placingKind) {
+      const nc = makeNewComp(placingKind, pt.x, pt.y, placeRot, placeFlipX);
+      commitChange([...comps, nc], wires);
+      setSelectedCompIds([nc.id]);
+      touchGestureRef.current.mode = 'none';
+      return;
+    }
+
+    if (tool === 'wire') {
+      touchGestureRef.current.mode = 'none';
+      if (wireDraftPts.length === 0) {
+        setWireDraftPts([pt]);
+        return;
+      }
+      const prev = wireDraftPts[wireDraftPts.length - 1];
+      if (prev.x === pt.x && prev.y === pt.y) {
+        if (wireDraftPts.length >= 2) {
+          commitChange(
+            comps,
+            normalizeSchematicWires(comps, [
+              ...wires,
+              { id: `w_${Date.now().toString(36)}`, points: wireDraftPts },
+            ])
+          );
+        }
+        setWireDraftPts([]);
+        return;
+      }
+      const seg = makeManhattanPoints(prev, pt, wireBend);
+      const nextPts = [...wireDraftPts, ...seg.slice(1)];
+      if (isConnectionTarget(pt)) {
+        commitChange(
+          comps,
+          normalizeSchematicWires(comps, [
+            ...wires,
+            { id: `w_${Date.now().toString(36)}`, points: nextPts },
+          ])
+        );
+        setWireDraftPts([]);
+      } else {
+        setWireDraftPts(nextPts);
+      }
+      return;
+    }
+
+    // Select mode on empty canvas:
+    // - If Multi mode is ON: 1-finger drag draws live Marquee Box Select!
+    // - If Multi mode is OFF: quick drag pans smoothly; 350ms Long-Press promotes to Marquee Box Select!
+    clearSchLongPress();
+    if (mobileMultiSelect) {
+      touchGestureRef.current = {
+        ...touchGestureRef.current,
+        mode: 'marquee',
+        startX: t.clientX,
+        startY: t.clientY,
+        moved: false,
+      };
+      setMarqueeBox({ x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y, additive: true });
+      return;
+    }
+
+    touchGestureRef.current = {
+      ...touchGestureRef.current,
+      mode: 'pan',
+      startX: t.clientX,
+      startY: t.clientY,
+      startPanX: pan.x,
+      startPanY: pan.y,
+      moved: false,
+    };
+    const downX = t.clientX;
+    const downY = t.clientY;
+    const startPt = pt;
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTimerRef.current = null;
+      const g = touchGestureRef.current;
+      if (g.mode !== 'pan' || g.moved) return;
+      g.mode = 'marquee';
+      g.moved = true;
+      try {
+        navigator.vibrate?.(12);
+      } catch {
+        // ignore unsupported haptics
+      }
+      const r = svg.getBoundingClientRect();
+      setLongPressRing({ x: downX - r.left, y: downY - r.top });
+      window.setTimeout(() => setLongPressRing(null), 460);
+      setMarqueeBox({ x1: startPt.x, y1: startPt.y, x2: startPt.x, y2: startPt.y, additive: false });
+    }, 350);
+  };
+
+  const handleCanvasTouchMove = (e: React.TouchEvent<SVGSVGElement>) => {
+    lastTouchTsRef.current = Date.now();
+    const g = touchGestureRef.current;
+    const svg = svgRef.current;
+    if (!svg) return;
+
+    if (e.touches.length === 2) {
+      clearSchLongPress();
+      e.preventDefault();
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const rect = svg.getBoundingClientRect();
+      const dist = Math.max(10, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+      const midX = (t0.clientX + t1.clientX) / 2 - rect.left;
+      const midY = (t0.clientY + t1.clientY) / 2 - rect.top;
+      if (g.mode !== 'pinch') {
+        touchGestureRef.current = {
+          ...g,
+          mode: 'pinch',
+          moved: true,
+          pinchDist: dist,
+          pinchZoom: zoom,
+          pinchMidX: midX,
+          pinchMidY: midY,
+          pinchPanX: pan.x,
+          pinchPanY: pan.y,
+        };
+        return;
+      }
+      const nextZ = Math.max(
+        0.14,
+        Math.min(2.6, Number((g.pinchZoom * (dist / g.pinchDist)).toFixed(3)))
+      );
+      const wx = (g.pinchMidX - g.pinchPanX) / g.pinchZoom;
+      const wy = (g.pinchMidY - g.pinchPanY) / g.pinchZoom;
+      setZoom(nextZ);
+      setPan({
+        x: midX - wx * nextZ,
+        y: midY - wy * nextZ,
+      });
+      return;
+    }
+
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const pt = screenToWorld(t.clientX, t.clientY);
+    setCursorWorld(pt);
+
+    if (g.mode === 'marquee') {
+      g.moved = true;
+      setMarqueeBox((prev) => (prev ? { ...prev, x2: pt.x, y2: pt.y } : null));
+      return;
+    }
+
+    if (g.mode === 'pan') {
+      const dxPx = t.clientX - g.startX;
+      const dyPx = t.clientY - g.startY;
+      if (!g.moved && Math.hypot(dxPx, dyPx) > 7) {
+        g.moved = true;
+        clearSchLongPress();
+      }
+      if (g.moved) {
+        setPan({ x: g.startPanX + dxPx, y: g.startPanY + dyPx });
+      }
+      return;
+    }
+
+    if (g.mode === 'comp' && dragState) {
+      const dx = pt.x - dragState.startWorld.x;
+      const dy = pt.y - dragState.startWorld.y;
+      if (dx !== 0 || dy !== 0) g.moved = true;
+      const s = new Set(dragState.movingIds);
+      setComps(
+        dragState.initialComps.map((c) =>
+          s.has(c.id) ? { ...c, x: c.x + dx, y: c.y + dy } : c
+        )
+      );
+      if (rubberBandWires) {
+        setWires(
+          stretchSchematicWiresForDrag(
+            dragState.initialComps,
+            dragState.initialWires,
+            s,
+            dx,
+            dy
+          )
+        );
+      }
+      return;
+    }
+
+    if (g.mode === 'wireSeg' && wireDragState) {
+      const dx = pt.x - wireDragState.startWorld.x;
+      const dy = pt.y - wireDragState.startWorld.y;
+      const nextCoord =
+        wireDragState.axis === 'v' ? wireDragState.origCoord + dx : wireDragState.origCoord + dy;
+      if (nextCoord !== wireDragState.curCoord) {
+        g.moved = true;
+        setWireDragState((prev) => (prev ? { ...prev, curCoord: nextCoord } : null));
+      }
+      setWires(
+        slideSchematicWireSegment(
+          wireDragState.initialComps,
+          wireDragState.initialWires,
+          wireDragState.wireId,
+          wireDragState.segIdx,
+          dx,
+          dy
+        )
+      );
+    }
+  };
+
+  const handleCanvasTouchEnd = (e: React.TouchEvent<SVGSVGElement>) => {
+    lastTouchTsRef.current = Date.now();
+    clearSchLongPress();
+    const g = touchGestureRef.current;
+    if (e.touches.length === 0) {
+      if (g.mode === 'marquee' && marqueeBox) {
+        commitMarqueeSelection(marqueeBox);
+      } else if (g.mode === 'pan' && !g.moved && tool === 'select') {
+        setSelectedCompIds([]);
+        setSelectedWireIds([]);
+        setHighlightedNet(null);
+      }
+      if (dragState || wireDragState) {
+        handleCanvasMouseUp();
+      }
+      g.mode = 'none';
+      g.moved = false;
+    }
+  };
+
   const applyLoadTemplate = (tpl: SchematicTemplate) => {
     const nextComps: SchematicComp[] = JSON.parse(JSON.stringify(tpl.comps));
     commitChange(nextComps, JSON.parse(JSON.stringify(tpl.wires)));
     setCellName(tpl.cellName);
     setSelectedCompIds([]);
-    setSelectedWireId(null);
+    setSelectedWireIds([]);
     setWireDraftPts([]);
     setHighlightedNet(null);
+    setMobileDrawer('none');
+    setMobileMoreOpen(false);
     fitViewFor(nextComps);
   };
 
@@ -2602,11 +3074,12 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   };
 
   const handleRequestBlankSheet = () => {
+    setMobileDrawer('none');
     const clearNow = () => {
       commitChange([], []);
       setCellName('CUSTOM_SCH');
       setSelectedCompIds([]);
-      setSelectedWireId(null);
+      setSelectedWireIds([]);
       setWireDraftPts([]);
       setHighlightedNet(null);
     };
@@ -2696,6 +3169,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     const worldPins = getWorldPins(c);
 
     const onCompMouseDown = (e: React.MouseEvent) => {
+      if (Date.now() - lastTouchTsRef.current < 450) return;
       if (isGhost) return;
       if (tool === 'wire') return; // let pin or wire handler fire
       e.stopPropagation();
@@ -2708,7 +3182,10 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
         ? selectedCompIds
         : [c.id];
       setSelectedCompIds(nextSel);
-      setSelectedWireId(null);
+      if (!e.shiftKey && !selectedCompIds.includes(c.id)) {
+        setSelectedWireIds([]);
+        setHighlightedNet(null);
+      }
       const snapComps: SchematicComp[] = JSON.parse(JSON.stringify(comps));
       const snapWires: SchematicWire[] = JSON.parse(JSON.stringify(wires));
       setDragState({
@@ -2719,6 +3196,49 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
         originWires: snapWires,
         movingIds: nextSel,
       });
+    };
+
+    const onCompTouchStart = (e: React.TouchEvent) => {
+      if (e.touches.length !== 1 || isGhost || tool === 'wire' || tool === 'place') return;
+      lastTouchTsRef.current = Date.now();
+      clearSchLongPress();
+      if (mobileMoreOpen) setMobileMoreOpen(false);
+      e.stopPropagation();
+      const t = e.touches[0];
+      const pt = screenToWorld(t.clientX, t.clientY);
+      setCursorWorld(pt);
+      if (mobileMultiSelect) {
+        // Canva-style tap-to-add/remove in Multi-Select mode!
+        const nextSel = selectedCompIds.includes(c.id)
+          ? selectedCompIds.filter((id) => id !== c.id)
+          : [...selectedCompIds, c.id];
+        setSelectedCompIds(nextSel);
+        touchGestureRef.current.mode = 'none';
+        return;
+      }
+      const nextSel = selectedCompIds.includes(c.id) ? selectedCompIds : [c.id];
+      setSelectedCompIds(nextSel);
+      if (!selectedCompIds.includes(c.id)) {
+        setSelectedWireIds([]);
+        setHighlightedNet(null);
+      }
+      const snapComps: SchematicComp[] = JSON.parse(JSON.stringify(comps));
+      const snapWires: SchematicWire[] = JSON.parse(JSON.stringify(wires));
+      setDragState({
+        startWorld: pt,
+        initialComps: snapComps,
+        initialWires: snapWires,
+        originComps: snapComps,
+        originWires: snapWires,
+        movingIds: nextSel,
+      });
+      touchGestureRef.current = {
+        ...touchGestureRef.current,
+        mode: 'comp',
+        startX: t.clientX,
+        startY: t.clientY,
+        moved: false,
+      };
     };
 
     const drawBody = () => {
@@ -2855,6 +3375,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
         <g
           transform={transformStr}
           onMouseDown={onCompMouseDown}
+          onTouchStart={onCompTouchStart}
           className={isGhost ? 'pointer-events-none' : tool === 'select' ? 'cursor-move' : ''}
         >
           {/* Invisible hit target */}
@@ -3013,6 +3534,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                 key={wp.id}
                 data-export-ignore="true"
                 onMouseDown={(e) => {
+                  if (Date.now() - lastTouchTsRef.current < 450) return;
                   e.stopPropagation();
                   if (tool !== 'wire') {
                     setTool('wire');
@@ -3025,16 +3547,46 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                   } else {
                     const prev = wireDraftPts[wireDraftPts.length - 1];
                     const seg = makeManhattanPoints(prev, { x: wp.x, y: wp.y }, wireBend);
-                    commitChange(comps, [
-                      ...wires,
-                      { id: `w_${Date.now().toString(36)}`, points: [...wireDraftPts, ...seg.slice(1)] },
-                    ]);
+                    commitChange(
+                      comps,
+                      normalizeSchematicWires(comps, [
+                        ...wires,
+                        { id: `w_${Date.now().toString(36)}`, points: [...wireDraftPts, ...seg.slice(1)] },
+                      ])
+                    );
+                    setWireDraftPts([]);
+                  }
+                }}
+                onTouchStart={(e) => {
+                  if (e.touches.length !== 1 || tool === 'place') return;
+                  lastTouchTsRef.current = Date.now();
+                  if (mobileMoreOpen) setMobileMoreOpen(false);
+                  e.stopPropagation();
+                  setCursorWorld({ x: wp.x, y: wp.y });
+                  if (tool !== 'wire') {
+                    setTool('wire');
+                    setPlacingKind(null);
+                    setWireDraftPts([{ x: wp.x, y: wp.y }]);
+                    return;
+                  }
+                  if (wireDraftPts.length === 0) {
+                    setWireDraftPts([{ x: wp.x, y: wp.y }]);
+                  } else {
+                    const prev = wireDraftPts[wireDraftPts.length - 1];
+                    const seg = makeManhattanPoints(prev, { x: wp.x, y: wp.y }, wireBend);
+                    commitChange(
+                      comps,
+                      normalizeSchematicWires(comps, [
+                        ...wires,
+                        { id: `w_${Date.now().toString(36)}`, points: [...wireDraftPts, ...seg.slice(1)] },
+                      ])
+                    );
                     setWireDraftPts([]);
                   }
                 }}
                 className="cursor-crosshair"
               >
-                <circle cx={wp.x} cy={wp.y} r={10} fill="transparent" />
+                <circle cx={wp.x} cy={wp.y} r={isCompactSchematic ? 16 : 10} fill="transparent" />
                 {(c.kind !== 'net_label' || isHiNet) && (
                   <circle
                     cx={wp.x}
@@ -3054,8 +3606,232 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950 flex flex-col text-xs text-slate-200 select-none">
+    <div className="fixed inset-0 h-[100dvh] z-50 bg-slate-950 flex flex-col text-xs text-slate-200 select-none overflow-hidden">
       {/* ==================== TOP INDUSTRIAL SCHEMATIC TOOLBAR ==================== */}
+      {isCompactSchematic ? (
+        <header className="min-h-11 px-2 py-1.5 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-1.5 shrink-0 relative z-30">
+          <div className="flex items-center gap-1.5 min-w-0 shrink">
+            <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center shadow shrink-0">
+              <Waypoints className="w-3.5 h-3.5 text-white" />
+            </div>
+            <input
+              type="text"
+              value={cellName}
+              onChange={(e) => setCellName(e.target.value.toUpperCase())}
+              className="bg-slate-950 border border-slate-700 rounded-md px-1.5 py-1 font-mono text-[11px] font-bold text-emerald-300 w-[86px] sm:w-32 min-w-0 focus:outline-none focus:border-emerald-400"
+              title={lang === 'en' ? 'Schematic Cell Name' : 'Şema Hücre Adı'}
+            />
+          </div>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              data-testid="mobile-sch-palette-btn"
+              onClick={() => {
+                setMobileMoreOpen(false);
+                setMobileDrawer((cur) => (cur === 'palette' ? 'none' : 'palette'));
+              }}
+              className={`px-2 py-1.5 rounded-lg border font-bold text-[11px] flex items-center gap-1 transition shrink-0 ${
+                mobileDrawer === 'palette'
+                  ? 'bg-emerald-600 text-white border-emerald-400 shadow'
+                  : 'bg-emerald-950/60 hover:bg-emerald-900/60 text-emerald-200 border-emerald-500/45'
+              }`}
+              title={lang === 'en' ? 'Components & Templates' : 'Elemanlar & Şablonlar'}
+            >
+              <Plus className="w-3.5 h-3.5 shrink-0" />
+              <span>{lang === 'en' ? 'Add' : 'Ekle'}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="mobile-sch-inspector-btn"
+              onClick={() => {
+                setMobileMoreOpen(false);
+                setMobileDrawer((cur) => (cur === 'inspector' ? 'none' : 'inspector'));
+              }}
+              className={`px-2 py-1.5 rounded-lg border font-bold text-[11px] flex items-center gap-1 transition shrink-0 relative ${
+                mobileDrawer === 'inspector'
+                  ? 'bg-sky-600 text-white border-sky-400 shadow'
+                  : 'bg-slate-800 hover:bg-slate-700 text-sky-200 border-slate-700'
+              }`}
+              title={
+                lang === 'en'
+                  ? 'Inspector, ERC, Live SPICE & Push to Layout'
+                  : 'Özellikler, ERC, Canlı SPICE & Layout’a Aktar'
+              }
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+              <span>{lang === 'en' ? 'SPICE' : 'SPICE'}</span>
+              {(selectedComp || hasUnsyncedLayoutChanges) && (
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    hasUnsyncedLayoutChanges ? 'bg-amber-300 animate-pulse' : 'bg-emerald-400'
+                  }`}
+                />
+              )}
+            </button>
+
+            <div className="relative">
+              <button
+                type="button"
+                data-testid="mobile-sch-more-btn"
+                onClick={() => {
+                  setMobileDrawer('none');
+                  setMobileMoreOpen((v) => !v);
+                }}
+                className={`p-1.5 rounded-lg border transition shrink-0 ${
+                  mobileMoreOpen
+                    ? 'bg-indigo-600 text-white border-indigo-400'
+                    : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border-slate-700'
+                }`}
+                title={lang === 'en' ? 'More Tools & Exports' : 'Diğer Araçlar & Dışa Aktar'}
+              >
+                <MoreHorizontal className="w-4 h-4" />
+              </button>
+
+              {mobileMoreOpen && (
+                <>
+                  <div
+                    className="fixed inset-0 z-40"
+                    onClick={() => setMobileMoreOpen(false)}
+                  />
+                  <div
+                    data-testid="mobile-sch-more-menu"
+                    className="absolute right-0 top-10 z-50 w-60 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl p-2 space-y-1.5"
+                  >
+                    {liveLvs && liveLvs.status !== 'empty' && (
+                      <div
+                        className={`px-2.5 py-1.5 rounded-lg border font-mono text-[11px] font-bold flex items-center justify-between ${
+                          liveLvs.status === 'pass'
+                            ? 'bg-emerald-500/15 border-emerald-500/45 text-emerald-300'
+                            : 'bg-rose-500/15 border-rose-500/45 text-rose-300'
+                        }`}
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <GitCompare className="w-3.5 h-3.5 shrink-0" />
+                          <span>LVS</span>
+                        </span>
+                        <span>
+                          {liveLvs.status === 'pass'
+                            ? 'Clean ✓'
+                            : `${liveLvs.issues.length} ${lang === 'en' ? 'diff' : 'fark'}`}
+                        </span>
+                      </div>
+                    )}
+
+                    {hasAnyLayoutDevices && (
+                      <button
+                        type="button"
+                        data-testid="sync-from-layout-btn"
+                        onClick={() => {
+                          setMobileMoreOpen(false);
+                          setShowLayoutSyncPrompt(true);
+                        }}
+                        className="w-full px-2.5 py-2 rounded-lg bg-teal-950/70 hover:bg-teal-900/70 border border-teal-500/45 text-teal-100 font-bold text-[11px] flex items-center justify-between gap-1.5"
+                      >
+                        <span className="flex items-center gap-1.5">
+                          <Sparkles className="w-3.5 h-3.5 text-teal-300 shrink-0" />
+                          <span>{lang === 'en' ? 'Sync From Layout' : 'Layout’tan Al'}</span>
+                        </span>
+                        {layoutDiff.totalAddedSymbolCount > 0 && (
+                          <span className="px-1.5 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[10px] font-extrabold font-mono">
+                            +{layoutDiff.totalAddedSymbolCount}
+                          </span>
+                        )}
+                      </button>
+                    )}
+
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        disabled={comps.length === 0}
+                        onClick={() => {
+                          setMobileMoreOpen(false);
+                          handleAutoTidy();
+                        }}
+                        className="px-2 py-1.5 rounded-lg bg-fuchsia-950/70 hover:bg-fuchsia-900/70 border border-fuchsia-500/45 text-fuchsia-200 font-bold text-[11px] flex items-center justify-center gap-1 disabled:opacity-35"
+                      >
+                        <Sparkles className="w-3 h-3 shrink-0" />
+                        <span>{lang === 'en' ? 'Auto-Tidy' : 'Oto-Düzen'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setRubberBandWires((r) => !r)}
+                        className={`px-2 py-1.5 rounded-lg border font-bold text-[11px] flex items-center justify-center gap-1 ${
+                          rubberBandWires
+                            ? 'bg-emerald-950/80 border-emerald-500/60 text-emerald-300'
+                            : 'bg-slate-800 border-slate-700 text-slate-300'
+                        }`}
+                      >
+                        <span>{rubberBandWires ? '⛓ Stretch' : '⛓ Detach'}</span>
+                      </button>
+                    </div>
+
+                    <div className="border-t border-slate-800 pt-1.5">
+                      <div className="text-[9.5px] font-bold uppercase tracking-wider text-slate-400 px-1 mb-1">
+                        {lang === 'en' ? 'Export Schematic' : 'Şemayı İndir'}
+                      </div>
+                      <div className="grid grid-cols-3 gap-1">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMobileMoreOpen(false);
+                            handleExportSvg();
+                          }}
+                          className="py-1.5 px-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-bold text-[10.5px] flex items-center justify-center gap-1"
+                        >
+                          <Download className="w-3 h-3 shrink-0" />
+                          <span>SVG</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMobileMoreOpen(false);
+                            handleExportPng();
+                          }}
+                          className="py-1.5 px-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-indigo-300 font-bold text-[10.5px] flex items-center justify-center gap-1"
+                        >
+                          <Download className="w-3 h-3 shrink-0" />
+                          <span>PNG</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMobileMoreOpen(false);
+                            handleExportCir();
+                          }}
+                          className="py-1.5 px-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-emerald-300 font-bold text-[10.5px] flex items-center justify-center gap-1"
+                        >
+                          <Download className="w-3 h-3 shrink-0" />
+                          <span>.cir</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+
+            <button
+              type="button"
+              data-testid="mobile-sch-close-btn"
+              onClick={handleRequestSwitchToLayout}
+              className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold text-[11px] flex items-center gap-1 whitespace-nowrap shrink-0 shadow transition"
+              title={
+                lang === 'en'
+                  ? 'Close Schematic Composer and switch back to Layout View'
+                  : 'Şema Editörünü kapat ve Layout görünümüne dön'
+              }
+            >
+              <Layers className="w-3.5 h-3.5 shrink-0" />
+              <span>Layout</span>
+              {hasUnsyncedChanges && (
+                <span className="w-1.5 h-1.5 rounded-full bg-amber-300 animate-pulse" />
+              )}
+            </button>
+          </div>
+        </header>
+      ) : (
       <header className="h-12 px-2.5 xl:px-4 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
         <div className="flex items-center gap-2 min-w-0 shrink">
           <div className="w-7 h-7 xl:w-8 xl:h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center shadow shrink-0">
@@ -3166,7 +3942,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
           </button>
           <button
             onClick={handleDeleteSelected}
-            disabled={selectedCompIds.length === 0 && !selectedWireId}
+            disabled={selectedCompIds.length === 0 && selectedWireIds.length === 0}
             className="p-1.5 rounded hover:bg-rose-900/60 disabled:opacity-30 text-rose-300"
             title="Delete (Del)"
           >
@@ -3338,11 +4114,43 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
           </button>
         </div>
       </header>
+      )}
 
-      {/* ==================== 3-PANE WORKSPACE ==================== */}
-      <div className="flex-1 flex min-h-0 overflow-hidden">
+      {/* ==================== 3-PANE WORKSPACE (RESPONSIVE DRAWERS ON MOBILE) ==================== */}
+      <div className="flex-1 flex min-h-0 overflow-hidden relative">
+        {/* Mobile Slide-Over Backdrop */}
+        {isCompactSchematic && mobileDrawer !== 'none' && (
+          <div
+            className="fixed inset-0 z-30 bg-black/60 backdrop-blur-[2px]"
+            onClick={() => setMobileDrawer('none')}
+          />
+        )}
+
         {/* LEFT PALETTE: COMPONENTS & TEMPLATES */}
-        <aside className="w-60 bg-slate-900 border-r border-slate-800 p-3 flex flex-col gap-3 overflow-y-auto shrink-0">
+        {(!isCompactSchematic || mobileDrawer === 'palette') && (
+        <aside
+          data-testid="schematic-left-palette"
+          className={
+            isCompactSchematic
+              ? 'fixed inset-y-0 left-0 z-40 w-[276px] max-w-[86vw] bg-slate-900 border-r border-slate-700 p-3 flex flex-col gap-3 overflow-y-auto shadow-2xl'
+              : 'w-60 bg-slate-900 border-r border-slate-800 p-3 flex flex-col gap-3 overflow-y-auto shrink-0'
+          }
+        >
+          {isCompactSchematic && (
+            <div className="flex items-center justify-between pb-2 border-b border-slate-800 shrink-0">
+              <span className="font-bold text-xs text-white flex items-center gap-1.5">
+                <Plus className="w-3.5 h-3.5 text-emerald-400" />
+                {lang === 'en' ? 'Add Component / Template' : 'Eleman / Şablon Ekle'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setMobileDrawer('none')}
+                className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
           {/* Active Devices */}
           <div className="space-y-1.5">
             <div className="text-[10px] font-bold uppercase tracking-wider text-emerald-400">
@@ -3462,7 +4270,10 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
               ))}
               {hasAnyLayoutDevices && (
                 <button
-                  onClick={() => setShowLayoutSyncPrompt(true)}
+                  onClick={() => {
+                    setMobileDrawer('none');
+                    setShowLayoutSyncPrompt(true);
+                  }}
                   className="w-full px-2.5 py-1.5 rounded-lg text-left font-bold text-[11px] bg-teal-950/60 hover:bg-teal-900/70 border border-teal-500/40 text-teal-200 flex items-center justify-between gap-1.5"
                 >
                   <span className="flex items-center gap-1.5 min-w-0 truncate">
@@ -3489,12 +4300,13 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             </div>
           </div>
         </aside>
+        )}
 
         {/* CENTER INFINITE DRAFTING CANVAS */}
-        <main className="flex-1 relative bg-[#030712] overflow-hidden">
+        <main className="flex-1 relative bg-[#030712] overflow-hidden min-w-0">
           <svg
             ref={svgRef}
-            className="w-full h-full block"
+            className="w-full h-full block touch-none"
             style={{
               cursor: isPanning
                 ? 'grabbing'
@@ -3506,6 +4318,10 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             onMouseMove={handleCanvasMouseMove}
             onMouseUp={handleCanvasMouseUp}
             onMouseLeave={handleCanvasMouseUp}
+            onTouchStart={handleCanvasTouchStart}
+            onTouchMove={handleCanvasTouchMove}
+            onTouchEnd={handleCanvasTouchEnd}
+            onTouchCancel={handleCanvasTouchEnd}
             onWheel={handleWheel}
             onContextMenu={(e) => e.preventDefault()}
           >
@@ -3553,7 +4369,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                   .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x} ${p.y}`)
                   .join(' ');
                 const netNm = analysis.wireNetMap.get(w.id) || '';
-                const isSel = selectedWireId === w.id;
+                const isSel = selectedWireIds.includes(w.id);
                 const isHi = highlightedNet === netNm;
                 const stroke = isSel
                   ? '#facc15'
@@ -3572,6 +4388,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                       fill="none"
                       stroke={stroke}
                       strokeWidth={isSel || isHi ? 3.5 : 2.3}
+                      data-export-stroke-width="2.3"
                       strokeLinejoin="round"
                       strokeLinecap="round"
                       className="pointer-events-none"
@@ -3613,6 +4430,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                               strokeOpacity={0.55}
                               strokeLinecap="round"
                               className="pointer-events-none"
+                              data-export-ignore="true"
                             />
                           )}
                           <line
@@ -3621,7 +4439,8 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                             x2={pb.x}
                             y2={pb.y}
                             stroke="transparent"
-                            strokeWidth={14}
+                            strokeWidth={isCompactSchematic ? 22 : 14}
+                            data-export-ignore="true"
                             className={segCursor}
                             onMouseEnter={() => {
                               if (tool === 'select') setHoveredWireSeg({ wireId: w.id, segIdx: sIdx });
@@ -3632,10 +4451,18 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                               );
                             }}
                             onMouseDown={(e) => {
+                              if (Date.now() - lastTouchTsRef.current < 450) return;
                               if (tool === 'wire') return;
                               e.stopPropagation();
                               const pt = screenToWorld(e.clientX, e.clientY);
-                              setSelectedWireId(w.id);
+                              if (e.shiftKey) {
+                                setSelectedWireIds((prev) =>
+                                  prev.includes(w.id) ? prev.filter((id) => id !== w.id) : [...prev, w.id]
+                                );
+                                setHighlightedNet(netNm);
+                                return;
+                              }
+                              setSelectedWireIds([w.id]);
                               setSelectedCompIds([]);
                               setHighlightedNet(netNm);
                               if (tool === 'select' && (isVert || isHoriz)) {
@@ -3650,6 +4477,46 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                                   initialComps: JSON.parse(JSON.stringify(comps)),
                                   initialWires: JSON.parse(JSON.stringify(wires)),
                                 });
+                              }
+                            }}
+                            onTouchStart={(e) => {
+                              if (e.touches.length !== 1 || tool === 'wire' || tool === 'place') return;
+                              lastTouchTsRef.current = Date.now();
+                              if (mobileMoreOpen) setMobileMoreOpen(false);
+                              e.stopPropagation();
+                              const t = e.touches[0];
+                              const pt = screenToWorld(t.clientX, t.clientY);
+                              setCursorWorld(pt);
+                              if (mobileMultiSelect) {
+                                setSelectedWireIds((prev) =>
+                                  prev.includes(w.id) ? prev.filter((id) => id !== w.id) : [...prev, w.id]
+                                );
+                                setHighlightedNet(netNm);
+                                touchGestureRef.current.mode = 'none';
+                                return;
+                              }
+                              setSelectedWireIds([w.id]);
+                              setSelectedCompIds([]);
+                              setHighlightedNet(netNm);
+                              if (tool === 'select' && (isVert || isHoriz)) {
+                                setWireDragState({
+                                  wireId: w.id,
+                                  segIdx: sIdx,
+                                  axis: isVert ? 'v' : 'h',
+                                  origCoord: isVert ? pa.x : pa.y,
+                                  curCoord: isVert ? pa.x : pa.y,
+                                  netName: netNm,
+                                  startWorld: pt,
+                                  initialComps: JSON.parse(JSON.stringify(comps)),
+                                  initialWires: JSON.parse(JSON.stringify(wires)),
+                                });
+                                touchGestureRef.current = {
+                                  ...touchGestureRef.current,
+                                  mode: 'wireSeg',
+                                  startX: t.clientX,
+                                  startY: t.clientY,
+                                  moved: false,
+                                };
                               }
                             }}
                           />
@@ -3836,8 +4703,34 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                   makeNewComp(placingKind, cursorWorld.x, cursorWorld.y, placeRot, placeFlipX),
                   true
                 )}
+
+              {/* Marquee Multi-Selection Box (Desktop Drag & Mobile Multi / Long-Press!) */}
+              {marqueeBox &&
+                (Math.abs(marqueeBox.x2 - marqueeBox.x1) > 4 ||
+                  Math.abs(marqueeBox.y2 - marqueeBox.y1) > 4) && (
+                  <rect
+                    x={Math.min(marqueeBox.x1, marqueeBox.x2)}
+                    y={Math.min(marqueeBox.y1, marqueeBox.y2)}
+                    width={Math.abs(marqueeBox.x2 - marqueeBox.x1)}
+                    height={Math.abs(marqueeBox.y2 - marqueeBox.y1)}
+                    fill="rgba(34, 211, 238, 0.14)"
+                    stroke="#22d3ee"
+                    strokeWidth={1.6 / Math.max(0.4, zoom)}
+                    strokeDasharray={`${5 / Math.max(0.4, zoom)} ${3 / Math.max(0.4, zoom)}`}
+                    className="pointer-events-none"
+                    data-export-ignore="true"
+                  />
+                )}
             </g>
           </svg>
+
+          {/* Figma/Miro-style Long-Press Marquee Activation Halo */}
+          {longPressRing && (
+            <div
+              className="pointer-events-none absolute z-30 w-12 h-12 -ml-6 -mt-6 rounded-full border-2 border-cyan-300 bg-cyan-400/20 animate-ping"
+              style={{ left: longPressRing.x, top: longPressRing.y }}
+            />
+          )}
 
           {/* Auto-Tidy Feedback Toast Pill */}
           {tidyNotice && (
@@ -3847,30 +4740,337 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             </div>
           )}
 
-          {/* Floating Mode & Shortcut HUD */}
-          <div className="absolute bottom-3 left-3 bg-slate-900/90 border border-slate-700/80 rounded-lg px-3 py-1.5 text-[10.5px] text-slate-300 backdrop-blur-sm flex items-center gap-3 pointer-events-none">
-            <span className="font-mono text-sky-400 font-bold">
-              ({cursorWorld.x}, {cursorWorld.y})
-            </span>
-            <span>|</span>
-            <span>
-              {tool === 'wire'
-                ? lang === 'en'
-                  ? 'Wire Mode: Click pin/wire to connect • Space: Flip H-V bend • Right-Click/Esc: Cancel'
-                  : 'Kablo Modu: Pine/kabloya tıklayın • Space: Dirsek yönü • Sağ-Tık/Esc: İptal'
-                : tool === 'place'
-                ? lang === 'en'
-                  ? 'Place Mode: Left-Click to stamp • R: Rotate 90° • H: Mirror • Esc: Done'
-                  : 'Yerleştirme: Sol-Tık ile koyun • R: Döndür • H: Aynala • Esc: Çık'
-                : lang === 'en'
-                ? 'Drag components • Click any blue pin to wire • R: Rotate • H: Mirror • Alt+Drag: Pan • Wheel: Zoom'
-                : 'Elemanları sürükleyin • Kablo için mavi pine tıklayın • R: Döndür • H: Aynala • Alt+Sürükle: Kaydır'}
-            </span>
-          </div>
+          {/* Floating Mode & Shortcut HUD (Desktop) / Compact Touch Dock & Selection Bar (Mobile) */}
+          {!isCompactSchematic ? (
+            <div className="absolute bottom-3 left-3 bg-slate-900/90 border border-slate-700/80 rounded-lg px-3 py-1.5 text-[10.5px] text-slate-300 backdrop-blur-sm flex items-center gap-3 pointer-events-none">
+              <span className="font-mono text-sky-400 font-bold">
+                ({cursorWorld.x}, {cursorWorld.y})
+              </span>
+              <span>|</span>
+              <span>
+                {tool === 'wire'
+                  ? lang === 'en'
+                    ? 'Wire Mode: Click pin/wire to connect • Space: Flip H-V bend • Right-Click/Esc: Cancel'
+                    : 'Kablo Modu: Pine/kabloya tıklayın • Space: Dirsek yönü • Sağ-Tık/Esc: İptal'
+                  : tool === 'place'
+                  ? lang === 'en'
+                    ? 'Place Mode: Left-Click to stamp • R: Rotate 90° • H: Mirror • Esc: Done'
+                    : 'Yerleştirme: Sol-Tık ile koyun • R: Döndür • H: Aynala • Esc: Çık'
+                  : lang === 'en'
+                  ? 'Drag components • Click any blue pin to wire • R: Rotate • H: Mirror • Alt+Drag: Pan • Wheel: Zoom'
+                  : 'Elemanları sürükleyin • Kablo için mavi pine tıklayın • R: Döndür • H: Aynala • Alt+Sürükle: Kaydır'}
+              </span>
+            </div>
+          ) : (
+            <div className="absolute bottom-2.5 inset-x-2 z-20 flex flex-col items-center gap-1.5 pointer-events-none">
+              {/* Contextual Mobile Action Strip: Placing / Wire Drafting / Selected Component / Selected Wire */}
+              {tool === 'place' && placingKind && (
+                <div className="pointer-events-auto flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-emerald-950/95 border border-emerald-400/60 shadow-xl backdrop-blur-md text-[11px] max-w-full overflow-x-auto">
+                  <span className="font-bold text-emerald-200 whitespace-nowrap">
+                    {lang === 'en' ? `Tap to place ${placingKind.toUpperCase()}` : `${placingKind.toUpperCase()} için dokun`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleRotateSelected}
+                    className="p-1.5 rounded-full bg-slate-800 text-slate-200 hover:text-white"
+                    title="Rotate 90°"
+                  >
+                    <RotateCw className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleFlipSelected}
+                    className="p-1.5 rounded-full bg-slate-800 text-slate-200 hover:text-white"
+                    title="Mirror"
+                  >
+                    <FlipHorizontal2 className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTool('select');
+                      setPlacingKind(null);
+                    }}
+                    className="px-2.5 py-1 rounded-full bg-emerald-500 text-slate-950 font-bold whitespace-nowrap"
+                  >
+                    {lang === 'en' ? 'Done' : 'Bitti'}
+                  </button>
+                </div>
+              )}
+
+              {tool === 'wire' && wireDraftPts.length > 0 && (
+                <div className="pointer-events-auto flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-amber-950/95 border border-amber-400/60 shadow-xl backdrop-blur-md text-[11px]">
+                  <span className="font-bold text-amber-200 whitespace-nowrap">
+                    {lang === 'en' ? 'Tap next pin' : 'Sonraki pine dokun'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setWireBend((b) => (b === 'hv' ? 'vh' : 'hv'))}
+                    className="px-2 py-1 rounded-full bg-slate-800 text-amber-200 font-bold whitespace-nowrap"
+                  >
+                    {wireBend === 'hv' ? 'H→V' : 'V→H'}
+                  </button>
+                  {wireDraftPts.length >= 2 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        commitChange(
+                          comps,
+                          normalizeSchematicWires(comps, [
+                            ...wires,
+                            { id: `w_${Date.now().toString(36)}`, points: wireDraftPts },
+                          ])
+                        );
+                        setWireDraftPts([]);
+                      }}
+                      className="px-2.5 py-1 rounded-full bg-emerald-500 text-slate-950 font-bold"
+                    >
+                      {lang === 'en' ? 'Finish' : 'Bitir'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setWireDraftPts([])}
+                    className="px-2 py-1 rounded-full bg-rose-600/80 text-white font-bold"
+                  >
+                    {lang === 'en' ? 'Cancel' : 'İptal'}
+                  </button>
+                </div>
+              )}
+
+              {tool === 'select' && (selectedCompIds.length > 0 || selectedWireIds.length > 0) && (
+                <div
+                  data-testid="mobile-sch-selection-bar"
+                  className="pointer-events-auto flex items-center gap-1 px-2 py-1 rounded-full bg-slate-900/95 border border-sky-500/50 shadow-2xl backdrop-blur-md text-[11px] max-w-full"
+                >
+                  <span className="px-1.5 font-mono font-bold text-sky-300 truncate max-w-[92px]">
+                    {selectedComp && selectedWireIds.length === 0
+                      ? selectedComp.name
+                      : selectedCompIds.length > 0 && selectedWireIds.length > 0
+                      ? `${selectedCompIds.length}+${selectedWireIds.length}w`
+                      : selectedCompIds.length > 1
+                      ? `${selectedCompIds.length} sel`
+                      : selectedWireIds.length > 1
+                      ? `${selectedWireIds.length} ${lang === 'en' ? 'wires' : 'kablo'}`
+                      : lang === 'en'
+                      ? 'Wire'
+                      : 'Kablo'}
+                  </span>
+                  {selectedCompIds.length > 0 && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleRotateSelected}
+                        className="p-1.5 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-200"
+                        title="Rotate 90°"
+                      >
+                        <RotateCw className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleFlipSelected}
+                        className="p-1.5 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-200"
+                        title="Mirror"
+                      >
+                        <FlipHorizontal2 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDuplicateSelected}
+                        className="p-1.5 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-200"
+                        title="Duplicate"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMobileDrawer('inspector')}
+                        className="px-2 py-1 rounded-full bg-sky-600/30 border border-sky-400/50 text-sky-200 font-bold whitespace-nowrap"
+                      >
+                        {lang === 'en' ? 'Edit' : 'Düzenle'}
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="mobile-sch-delete-btn"
+                    onClick={handleDeleteSelected}
+                    className="px-2 py-1 rounded-full bg-rose-600 hover:bg-rose-500 text-white font-bold flex items-center gap-1 shrink-0"
+                    title="Delete"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span className="hidden xs:inline">{lang === 'en' ? 'Del' : 'Sil'}</span>
+                  </button>
+                </div>
+              )}
+
+              {showTouchMultiUi && tool === 'select' && mobileMultiSelect && selectedCompIds.length === 0 && selectedWireIds.length === 0 && (
+                <div className="pointer-events-auto flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-cyan-950/95 border border-cyan-400/70 shadow-xl backdrop-blur-md text-[11px] text-cyan-100">
+                  <BoxSelect className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                  <span className="font-bold whitespace-nowrap">
+                    {lang === 'en' ? 'Drag box or tap items' : 'Kutu çiz veya dokun'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedCompIds(comps.map((c) => c.id));
+                      setSelectedWireIds(wires.map((w) => w.id));
+                    }}
+                    className="px-2 py-0.5 rounded-full bg-slate-800 text-cyan-200 font-bold"
+                  >
+                    {lang === 'en' ? 'All' : 'Tümü'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMobileMultiSelect(false)}
+                    className="px-2 py-0.5 rounded-full bg-cyan-400 text-slate-950 font-bold"
+                  >
+                    {lang === 'en' ? 'Done' : 'Bitti'}
+                  </button>
+                </div>
+              )}
+
+              {/* Primary Bottom Touch Tool Pill */}
+              <div
+                data-testid="mobile-sch-bottom-dock"
+                className="pointer-events-auto flex items-center gap-1 px-2 py-1 rounded-full bg-slate-900/95 border border-slate-700/80 shadow-2xl backdrop-blur-md"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTool('select');
+                    setPlacingKind(null);
+                    setWireDraftPts([]);
+                    setMobileMultiSelect(false);
+                  }}
+                  className={`px-2.5 py-1.5 rounded-full font-bold text-[11px] flex items-center gap-1 transition ${
+                    tool === 'select' && !mobileMultiSelect
+                      ? 'bg-sky-600 text-white shadow'
+                      : 'text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  <MousePointer2 className="w-3.5 h-3.5" />
+                  <span>{lang === 'en' ? 'Select' : 'Seç'}</span>
+                </button>
+                {showTouchMultiUi && (
+                  <button
+                    type="button"
+                    data-testid="mobile-sch-multi-btn"
+                    onClick={() => {
+                      setTool('select');
+                      setPlacingKind(null);
+                      setWireDraftPts([]);
+                      setMobileMultiSelect((v) => !v);
+                    }}
+                    className={`px-2 py-1.5 rounded-full font-bold text-[11px] flex items-center gap-1 transition ${
+                      tool === 'select' && mobileMultiSelect
+                        ? 'bg-cyan-400 text-slate-950 shadow shadow-cyan-500/40'
+                        : 'text-cyan-300 hover:bg-slate-800'
+                    }`}
+                    title={
+                      lang === 'en'
+                        ? 'Multi-Select: drag box or tap multiple symbols'
+                        : 'Çoklu Seçim: kutu çiz veya birden fazla elemana dokun'
+                    }
+                  >
+                    <BoxSelect className="w-3.5 h-3.5" />
+                    <span>{lang === 'en' ? 'Multi' : 'Çoklu'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTool('wire');
+                    setPlacingKind(null);
+                    setMobileMultiSelect(false);
+                  }}
+                  className={`px-2.5 py-1.5 rounded-full font-bold text-[11px] flex items-center gap-1 transition ${
+                    tool === 'wire'
+                      ? 'bg-amber-500 text-slate-950 shadow'
+                      : 'text-slate-300 hover:bg-slate-800'
+                  }`}
+                >
+                  <Waypoints className="w-3.5 h-3.5" />
+                  <span>{lang === 'en' ? 'Wire' : 'Kablo'}</span>
+                </button>
+
+                <div className="w-px h-4 bg-slate-700 mx-0.5" />
+
+                <button
+                  type="button"
+                  onClick={handleUndo}
+                  disabled={past.length === 0}
+                  className="p-1.5 rounded-full hover:bg-slate-800 disabled:opacity-30 text-sky-400"
+                  title="Undo"
+                >
+                  <Undo2 className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRedo}
+                  disabled={future.length === 0}
+                  className="p-1.5 rounded-full hover:bg-slate-800 disabled:opacity-30 text-sky-400"
+                  title="Redo"
+                >
+                  <Redo2 className="w-3.5 h-3.5" />
+                </button>
+
+                <div className="w-px h-4 bg-slate-700 mx-0.5" />
+
+                <button
+                  type="button"
+                  onClick={() => setZoom((z) => Math.max(0.12, Number((z - 0.15).toFixed(2))))}
+                  className="hidden sm:inline-flex p-1.5 rounded-full hover:bg-slate-800 text-slate-300"
+                  title="Zoom Out"
+                >
+                  <ZoomOut className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={fitView}
+                  className="px-2 py-1 rounded-full hover:bg-slate-800 text-slate-200 font-mono text-[10.5px] font-bold"
+                  title="Fit View"
+                >
+                  Fit
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoom((z) => Math.min(2.6, Number((z + 0.15).toFixed(2))))}
+                  className="hidden sm:inline-flex p-1.5 rounded-full hover:bg-slate-800 text-slate-300"
+                  title="Zoom In"
+                >
+                  <ZoomIn className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
         </main>
 
         {/* RIGHT INSPECTOR: PROPERTIES, ERC, NETS, LIVE SPICE & PUSH TO LAYOUT */}
-        <aside className="w-88 bg-slate-900 border-l border-slate-800 p-3.5 flex flex-col gap-3 overflow-y-auto shrink-0">
+        {(!isCompactSchematic || mobileDrawer === 'inspector') && (
+        <aside
+          data-testid="schematic-right-inspector"
+          className={
+            isCompactSchematic
+              ? 'fixed inset-y-0 right-0 z-40 w-[332px] max-w-[92vw] bg-slate-900 border-l border-slate-700 p-3.5 flex flex-col gap-3 overflow-y-auto shadow-2xl'
+              : 'w-88 bg-slate-900 border-l border-slate-800 p-3.5 flex flex-col gap-3 overflow-y-auto shrink-0'
+          }
+        >
+          {isCompactSchematic && (
+            <div className="flex items-center justify-between pb-2 border-b border-slate-800 shrink-0">
+              <span className="font-bold text-xs text-white flex items-center gap-1.5">
+                <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400" />
+                {lang === 'en' ? 'Inspector, ERC, SPICE & ECO' : 'Özellikler, ERC, SPICE & ECO'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setMobileDrawer('none')}
+                className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
           {/* 1. Selected Component Properties */}
           <div className="bg-slate-950/75 border border-slate-800 rounded-xl p-3 space-y-2">
             <div className="text-[10px] font-bold uppercase tracking-wider text-sky-400">
@@ -4352,6 +5552,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             </div>
           </div>
         </aside>
+        )}
       </div>
 
       {/* Non-Destructive ECO Layout -> Schematic Sync Confirmation Prompt */}

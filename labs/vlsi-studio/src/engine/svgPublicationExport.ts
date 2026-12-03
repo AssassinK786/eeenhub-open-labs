@@ -112,8 +112,30 @@ function rethemeSvgNodeToPrintBlackOnWhite(root: Element): void {
       continue;
     }
 
-    // Lines, paths, polylines: crisp black strokes
+    // Lines, paths, polylines: crisp black strokes (never leak interactive selection/hover thickening!)
     if (tag === 'line' || tag === 'path' || tag === 'polyline') {
+      const strokeOpacity = parseFloat(el.getAttribute('stroke-opacity') || '1');
+      const isHighlightStroke =
+        stroke === '#facc15' ||
+        stroke === '#fde047' ||
+        stroke === '#fef08a' ||
+        stroke === '#fbbf24';
+      // Strip translucent interactive hover/selection glow overlays
+      if (isHighlightStroke && strokeOpacity < 0.85) {
+        el.remove();
+        continue;
+      }
+      const exportStrokeW = el.getAttribute('data-export-stroke-width');
+      if (exportStrokeW) {
+        el.setAttribute('stroke-width', exportStrokeW);
+        el.removeAttribute('data-export-stroke-width');
+      } else if (isHighlightStroke) {
+        // Normalize interactive highlighted/selected wires back to clean uniform print thickness
+        const sw = parseFloat(el.getAttribute('stroke-width') || '2.3');
+        if (sw > 2.3) {
+          el.setAttribute('stroke-width', '2.3');
+        }
+      }
       if (stroke && stroke !== 'none' && stroke !== 'transparent') {
         el.setAttribute('stroke', '#0f172a');
       }
