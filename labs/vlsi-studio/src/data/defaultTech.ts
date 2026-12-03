@@ -466,6 +466,165 @@ export const SCMOS500_PRM_CONTENT = `* =========================================
 +CJ      = 7.3E-4         PB      = 0.85           MJ      = 0.48
 +CJSW    = 2.8E-10        PBSW    = 0.85           MJSW    = 0.32 )`;
 
+// ============================================================================
+// 8. FP5A 0.5um 5V research PDK (fp5_tt.prm — Apache-2.0, AssassinK786/fp5-pdk)
+// ============================================================================
+export const FP5_PRM_CONTENT = `* ====================================================================
+* fp5_tt.prm — FP5A free 0.5 um 5 V research PDK, typical (tt) corner
+* Source: https://github.com/AssassinK786/fp5-pdk  fp5A/libs.tech/ngspice/fp5_tt_cards.sp (v1.2, verbatim)
+* Copyright AssassinK786. Licensed under the Apache License, Version 2.0.
+* BSIM3v3.1 (ngspice LEVEL 8 = HSPICE 49) fitted to public MOSIS C5 lot data.
+* Research PDK: not a foundry deliverable, not fabricable as-is.
+* ====================================================================
+.MODEL fp5n NMOS (                                LEVEL   = 8
++VERSION = 3.1            TNOM    = 27             TOX     = 1.41e-08
++XJ      = 1.5E-7         NCH     = 1.7E17         VTH0    = 0.6490078
++K1      = 0.8791883      K2      = -0.0987192     K3      = 30.3743151
++K3B     = -8.9028418     W0      = 1E-8           NLX     = 1E-9
++DVT0W   = 0              DVT1W   = 0              DVT2W   = 0
++DVT0    = 0.7760383      DVT1    = 0.3617427      DVT2    = -0.4947423
++U0      = 448.0056882    UA      = 1E-13          UB      = 1.232756E-18
++UC      = 1.919293E-12   VSAT    = 1.853447E5     A0      = 0.6608042
++AGS     = 0.1481249      B0      = 2.156839E-6    B1      = 5E-6
++KETA    = -5.124492E-3   A1      = 2.16677E-6     A2      = 0.3
++RDSW    = 1038.18     PRWG    = 0.1064777      PRWB    = 0.0440597
++WR      = 1              WINT    = 2.288199E-7    LINT    = 4.63908e-08
++DWG     = -1.520128E-9
++DWB     = 4.808525E-8    VOFF    = 0              NFACTOR = 1.230707
++CIT     = 0              CDSC    = 2.4E-4         CDSCD   = 0
++CDSCB   = 0              ETA0    = 7.012161E-3    ETAB    = 4.092429E-4
++DSUB    = 0.2049812      PCLM    = 2.8412194      PDIBLC1 = 9.256485E-4
++PDIBLC2 = 2.355065E-3    PDIBLCB = -2.620257E-3   DROUT   = 0.0454337
++PSCBE1  = 6.464275E8     PSCBE2  = 2.427079E-4    PVAG    = 0
++DELTA   = 0.01           RSH     = 0           MOBMOD  = 1
++PRT     = 0              UTE     = -1.5           KT1     = -0.11
++KT1L    = 0              KT2     = 0.022          UA1     = 4.31E-9
++UB1     = -7.61E-18      UC1     = -5.6E-11       AT      = 3.3E4
++WL      = 0              WLN     = 1              WW      = 0
++WWN     = 1              WWL     = 0              LL      = 0
++LLN     = 1              LW      = 0              LWN     = 1
++LWL     = 0              CAPMOD  = 2              XPART   = 0.5
++CGDO    = 1.79E-10       CGSO    = 1.79E-10       CGBO    = 1E-9
++CJ      = 4.136412E-4    PB      = 0.8475328      MJ      = 0.4294826
++CJSW    = 3.231457E-10   PBSW    = 0.8            MJSW    = 0.1846141
++CJSWG   = 1.64E-10       PBSWG   = 0.8            MJSWG   = 0.1846141
++CF      = 0              PVTH0   = -0.0466277     PRDSW   = 500
++PK2     = -0.0737963     WKETA   = -0.0147458     LKETA   = -2.029778E-3    )
+.MODEL fp5p PMOS (                                LEVEL   = 8
++VERSION = 3.1            TNOM    = 27             TOX     = 1.41e-08
++XJ      = 1.5E-7         NCH     = 1.7E17         VTH0    = -0.9152268
++K1      = 0.553472       K2      = 7.871921E-3    K3      = 22.5354609
++K3B     = -1.1112458     W0      = 2.03458E-6     NLX     = 1.722913E-7
++DVT0W   = 0              DVT1W   = 0              DVT2W   = 0
++DVT0    = 1.2139827      DVT1    = 0.3310703      DVT2    = -0.0693525
++U0      = 201.3603195    UA      = 2.408572E-9    UB      = 1E-21
++UC      = -1E-10         VSAT    = 8.995975E4     A0      = 0.8936587
++AGS     = 0.0900735      B0      = 7.860659E-8    B1      = 3.278183E-9
++KETA    = -4.865785E-3   A1      = 2.887338E-4    A2      = 0.6177492
++RDSW    = 2352.16            PRWG    = -0.0301252     PRWB    = -0.0443005
++WR      = 1              WINT    = 2.76783E-7     LINT    = 6.84609e-08
++DWG     = 6.999518E-10
++DWB     = -8.293887E-9   VOFF    = -0.0727048     NFACTOR = 1.0504728
++CIT     = 0              CDSC    = 2.4E-4         CDSCD   = 0
++CDSCB   = 0              ETA0    = 3.502584E-4    ETAB    = -0.2
++DSUB    = 1              PCLM    = 2.3553185      PDIBLC1 = 0.0614112
++PDIBLC2 = 2.759101E-3    PDIBLCB = -0.0320372     DROUT   = 0.2875724
++PSCBE1  = 1E8            PSCBE2  = 3.337278E-9    PVAG    = 9.077394E-4
++DELTA   = 0.01           RSH     = 0          MOBMOD  = 1
++PRT     = 0              UTE     = -1.5           KT1     = -0.11
++KT1L    = 0              KT2     = 0.022          UA1     = 4.31E-9
++UB1     = -7.61E-18      UC1     = -5.6E-11       AT      = 3.3E4
++WL      = 0              WLN     = 1              WW      = 0
++WWN     = 1              WWL     = 0              LL      = 0
++LLN     = 1              LW      = 0              LWN     = 1
++LWL     = 0              CAPMOD  = 2              XPART   = 0.5
++CGDO    = 2.1E-10        CGSO    = 2.1E-10        CGBO    = 1E-9
++CJ      = 7.174866E-4    PB      = 0.9112434      MJ      = 0.4943334
++CJSW    = 2.179589E-10   PBSW    = 0.99           MJSW    = 0.2586376
++CJSWG   = 6.4E-11        PBSWG   = 0.99           MJSWG   = 0.2586376
++CF      = 0              PVTH0   = 5.98016E-3     PRDSW   = 14.8598424
++PK2     = 3.73981E-3     WKETA   = 0.0119588      LKETA   = -0.0101021      )`;
+
+// ============================================================================
+// 9. FB5 0.5um SiGe BiCMOS research PDK, CMOS subset (fb5_tt.prm — Apache-2.0)
+// ============================================================================
+export const FB5_PRM_CONTENT = `* ====================================================================
+* fb5_tt.prm — FB5 0.5 um SiGe BiCMOS research PDK, CMOS devices, tt corner
+* Source: https://github.com/AssassinK786/fb5-pdk  models/fb5_tt_cards.sp (verbatim)
+* Copyright AssassinK786. Licensed under the Apache License, Version 2.0.
+* BSIM3v3.1 (ngspice LEVEL 8 = HSPICE 49) fitted to public MOSIS IBM SIGE05 lot data.
+* SiGe HBT models (models/fb5_hbt*.lib) are not included: VLSI Studio has no BJT device.
+* Research PDK: not an IBM product, not endorsed by IBM, not fabricable.
+* ====================================================================
+.MODEL fb5n NMOS (                                LEVEL   = 8
++VERSION = 3.1            TNOM    = 27             TOX     = 9.2e-09
++XJ      = 1.5E-7         NCH     = 1.7E17         VTH0    = 0.5556315
++K1      = 0.865769       K2      = -0.0580417     K3      = -0.782236
++K3B     = 0.9898713      W0      = 1E-8           NLX     = 2.117799E-7
++DVT0W   = 0              DVT1W   = 0              DVT2W   = 0
++DVT0    = 0.6261938      DVT1    = 0.2502471      DVT2    = -0.235482
++U0      = 431.9377049    UA      = 1E-13          UB      = 1.481395E-18
++UC      = 3.101649E-11   VSAT    = 1.399533E5     A0      = 0.8552245
++AGS     = 0.0267926      B0      = -5.904962E-8   B1      = -1E-7
++KETA    = -9.763284E-3   A1      = 0              A2      = 0.761884
++RDSW    = 776.7365317    PRWG    = 7.798535E-15   PRWB    = -0.0589874
++WR      = 1              WINT    = 1.096124E-7    LINT    = 9.55341E-8
++DWG     = -6.103026E-9   DWB     = -6.0937E-11    VOFF    = -0.15
++NFACTOR = 2.5            CIT     = 0              CDSC    = 2.4E-4
++CDSCD   = 0              CDSCB   = 0              ETA0    = 0.1176851
++ETAB    = -0.0395387     DSUB    = 0.6866075      PCLM    = 0.6757643
++PDIBLC1 = 7.074225E-4    PDIBLC2 = 5.322194E-3    PDIBLCB = -0.0338804
++DROUT   = 0.0500404      PSCBE1  = 2.838035E8     PSCBE2  = 1.355446E-6
++PVAG    = 0.0278533      DELTA   = 0.01           RSH     = 4.3
++MOBMOD  = 1              PRT     = 0              UTE     = -1.5
++KT1     = -0.11          KT1L    = 0              KT2     = 0.022
++UA1     = 4.31E-9        UB1     = -7.61E-18      UC1     = -5.6E-11
++AT      = 3.3E4          WL      = 0              WLN     = 1
++WW      = 0              WWN     = 1              WWL     = 0
++LL      = 0              LLN     = 1              LW      = 0
++LWN     = 1              LWL     = 0              CAPMOD  = 2
++XPART   = 0.5            CGDO    = 3.64E-10       CGSO    = 3.64E-10
++CGBO    = 8E-9           CJ      = 8.700482E-4    PB      = 0.8
++MJ      = 0.3806649      CJSW    = 1E-12          PBSW    = 0.8
++MJSW    = 0.9100091      CJSWG   = 1.64E-10       PBSWG   = 0.8
++MJSWG   = 0.9100091      CF      = 0              PVTH0   = 5.370633E-3
++PRDSW   = -43.2446245    PK2     = -8.783863E-3   WKETA   = 2.270552E-3
++LKETA   = -0.018535       )
+.MODEL fb5p PMOS (                                LEVEL   = 8
++VERSION = 3.1            TNOM    = 27             TOX     = 9.2e-09
++XJ      = 1.5E-7         NCH     = 1.7E17         VTH0    = -0.5082065
++K1      = 0.8428316      K2      = -0.1           K3      = 0
++K3B     = 3.1591048      W0      = 1E-8           NLX     = 1E-9
++DVT0W   = 0              DVT1W   = 0              DVT2W   = 0
++DVT0    = 1.3079566      DVT1    = 0.4634001      DVT2    = -0.3
++U0      = 136.4163088    UA      = 1.744302E-9    UB      = 1E-21
++UC      = 1.65585E-11    VSAT    = 2E5            A0      = 0.5275486
++AGS     = 0.2026321      B0      = 2.109466E-6    B1      = 5E-6
++KETA    = -0.0180195     A1      = 4.724181E-5    A2      = 0.3869462
++RDSW    = 3E3            PRWG    = -0.074635      PRWB    = -0.0891685
++WR      = 1              WINT    = 1.028485E-7    LINT    = 1.118864E-7
++DWG     = -1.521946E-8   DWB     = 1.107491E-8    VOFF    = -0.0361606
++NFACTOR = 0.8753188      CIT     = 0              CDSC    = 2.4E-4
++CDSCD   = 0              CDSCB   = 0              ETA0    = 0.0299072
++ETAB    = -0.0661291     DSUB    = 1              PCLM    = 1.3341225
++PDIBLC1 = 0.0223303      PDIBLC2 = 4.041788E-3    PDIBLCB = -0.1
++DROUT   = 0.2094794      PSCBE1  = 1.417479E10    PSCBE2  = 1.305666E-9
++PVAG    = 0.0331204      DELTA   = 0.01           RSH     = 2.9
++MOBMOD  = 1              PRT     = 0              UTE     = -1.5
++KT1     = -0.11          KT1L    = 0              KT2     = 0.022
++UA1     = 4.31E-9        UB1     = -7.61E-18      UC1     = -5.6E-11
++AT      = 3.3E4          WL      = 0              WLN     = 1
++WW      = 0              WWN     = 1              WWL     = 0
++LL      = 0              LLN     = 1              LW      = 0
++LWN     = 1              LWL     = 0              CAPMOD  = 2
++XPART   = 0.5            CGDO    = 3.59E-10       CGSO    = 3.59E-10
++CGBO    = 8E-9           CJ      = 8.735808E-4    PB      = 0.7
++MJ      = 0.2177696      CJSW    = 1E-14          PBSW    = 0.7
++MJSW    = 0.9900099      CJSWG   = 6.4E-11        PBSWG   = 0.7
++MJSWG   = 0.9900099      CF      = 0              PVTH0   = 5.98016E-3
++PRDSW   = 14.8598424     PK2     = 3.73981E-3     WKETA   = 1.814211E-3
++LKETA   = -9.548374E-4    )`;
+
 const BASE_LAYERS: Record<LayerId, TechLayerDef> = {
   nwell: {
     id: 'nwell',
@@ -1584,6 +1743,166 @@ export const TECH_PRESETS: TechFile[] = [
         cjsw: '2.8E-10',
         cgso: '2.1E-10',
         cgdo: '2.1E-10',
+      },
+    },
+  },
+  // FP5A 0.5um (3M) — Open Research PDK (λ=0.30µm, 5.0V)
+  {
+    id: 'fp5a_pdk',
+    name: 'FP5A 0.5um (3M) — Open Research PDK (λ=0.30µm, 5.0V)',
+    processNode: 'FP5A 0.5 µm 5 V Open Research PDK (C5 class, 3 Metals, Apache-2.0)',
+    lambdaUm: 0.3,
+    maxMetalLayers: 3,
+    defaultVdd: 5.0,
+    prmFileName: 'fp5_tt.prm',
+    rawSpiceModels: FP5_PRM_CONTENT,
+    enDescription:
+      'FP5A free 0.5um 5V research PDK (github.com/AssassinK786/fp5-pdk, Apache-2.0): fp5n/fp5p BSIM3v3 tt models from public MOSIS C5 lot data, MOSIS SCMOS SUBM lambda rules (1λ=0.30µm, Lmin=2λ=0.6µm, VDD=5V), SCMOS GDS numbering. Not fabricable.',
+    description:
+      'FP5A açık 0.5µm 5V araştırma PDK (github.com/AssassinK786/fp5-pdk, Apache-2.0): halka açık MOSIS C5 verisinden fp5n/fp5p BSIM3v3 tt modelleri, MOSIS SCMOS SUBM lambda kuralları (1λ=0.30µm, Lmin=0.6µm, VDD=5V). Üretime uygun değildir.',
+    layers: buildCustomLayers({
+      nwell: { pdkLayerName: 'nwell', gdsLayer: 42, gdsDatatype: 0, minWidthLambda: 12, minSpacingLambda: 6 },
+      ndiff: { pdkLayerName: 'active+nselect', gdsLayer: 43, gdsDatatype: 0, minWidthLambda: 3, minSpacingLambda: 3, areaCapAfPerUm2: 414, perimCapAfPerUm: 323, sheetResOhmPerSq: 84 },
+      pdiff: { pdkLayerName: 'active+pselect', gdsLayer: 43, gdsDatatype: 0, minWidthLambda: 3, minSpacingLambda: 3, areaCapAfPerUm2: 717, perimCapAfPerUm: 218, sheetResOhmPerSq: 106 },
+      ntap: { pdkLayerName: 'active+nselect (tap)', gdsLayer: 43, gdsDatatype: 0 },
+      ptap: { pdkLayerName: 'active+pselect (tap)', gdsLayer: 43, gdsDatatype: 0 },
+      poly: { pdkLayerName: 'poly', gdsLayer: 46, gdsDatatype: 0, minWidthLambda: 2, minSpacingLambda: 3, areaCapAfPerUm2: 88, perimCapAfPerUm: 54, sheetResOhmPerSq: 22.4 },
+      contact: { pdkLayerName: 'active_contact', gdsLayer: 48, gdsDatatype: 0, minWidthLambda: 2, minSpacingLambda: 3 },
+      metal1: { pdkLayerName: 'metal1', gdsLayer: 49, gdsDatatype: 0, minWidthLambda: 3, minSpacingLambda: 3, areaCapAfPerUm2: 31, perimCapAfPerUm: 44, sheetResOhmPerSq: 0.09 },
+      via1: { pdkLayerName: 'via1', gdsLayer: 50, gdsDatatype: 0, minWidthLambda: 2, minSpacingLambda: 3 },
+      metal2: { pdkLayerName: 'metal2', gdsLayer: 51, gdsDatatype: 0, minWidthLambda: 3, minSpacingLambda: 3, areaCapAfPerUm2: 14, perimCapAfPerUm: 36, sheetResOhmPerSq: 0.09 },
+      via2: { pdkLayerName: 'via2', gdsLayer: 61, gdsDatatype: 0, minWidthLambda: 2, minSpacingLambda: 3 },
+      metal3: { pdkLayerName: 'metal3', gdsLayer: 62, gdsDatatype: 0, minWidthLambda: 5, minSpacingLambda: 3, areaCapAfPerUm2: 9, perimCapAfPerUm: 30, sheetResOhmPerSq: 0.05 },
+      res_high: { pdkLayerName: 'hires (hi-res implant)', gdsLayer: 34, gdsDatatype: 0, sheetResOhmPerSq: 1030 },
+      // poly1-poly2 cap (GDS 56) is not mapped to mim_cap: the foundry MIM.PLATES_MISSING rule expects metal plates.
+      passiv: { pdkLayerName: 'glass', gdsLayer: 52, gdsDatatype: 0 },
+    }),
+    drcRules: {
+      polyOverhangDiffLambda: 2,
+      diffOverhangPolyLambda: 3,
+      nwellEnclosurePdiffLambda: 6,
+      nwellSpacingNdiffLambda: 6,
+      contactMinSizeLambda: 2,
+      contactMaxSizeLambda: 2,
+      contactEnclosureDiffLambda: 1,
+      contactEnclosurePolyLambda: 1,
+      contactEnclosureMetal1Lambda: 1,
+      via1SizeLambda: 2,
+      via1EnclosureMetal1Lambda: 1,
+      via1EnclosureMetal2Lambda: 1,
+      ndiffToPdiffSpacingLambda: 12,
+      polyToDiffSpacingLambda: 1,
+    },
+    models: {
+      nmos: {
+        modelName: 'fp5n',
+        type: 'NMOS',
+        level: 49,
+        vto: 0.649,
+        kp: '110u',
+        gamma: 0.879,
+        phi: 0.84,
+        lambda: 0.03,
+        tox: '1.41E-8',
+        cj: '4.14E-4',
+        cjsw: '3.23E-10',
+        cgso: '1.79E-10',
+        cgdo: '1.79E-10',
+      },
+      pmos: {
+        modelName: 'fp5p',
+        type: 'PMOS',
+        level: 49,
+        vto: -0.915,
+        kp: '49u',
+        gamma: 0.553,
+        phi: 0.84,
+        lambda: 0.04,
+        tox: '1.41E-8',
+        cj: '7.17E-4',
+        cjsw: '2.18E-10',
+        cgso: '2.1E-10',
+        cgdo: '2.1E-10',
+      },
+    },
+  },
+  // FB5 0.5um SiGe BiCMOS (3M, CMOS subset) — Open Research PDK (λ=0.30µm, 3.3V)
+  {
+    id: 'fb5_pdk',
+    name: 'FB5 0.5um SiGe BiCMOS (3M, CMOS subset) — Open Research PDK (λ=0.30µm, 3.3V)',
+    processNode: 'FB5 0.5 µm SiGe BiCMOS Open Research PDK — CMOS devices (3 Metals shown, Apache-2.0)',
+    lambdaUm: 0.3,
+    maxMetalLayers: 3,
+    defaultVdd: 3.3,
+    prmFileName: 'fb5_tt.prm',
+    rawSpiceModels: FB5_PRM_CONTENT,
+    enDescription:
+      'FB5 0.5um SiGe BiCMOS research PDK (github.com/AssassinK786/fb5-pdk, Apache-2.0), CMOS subset: fb5n/fb5p BSIM3v3 tt models from public MOSIS IBM SIGE05 lot data, MOSIS SCMOS SUBM lambda rules (1λ=0.30µm, Lmin=0.6µm, VDD=3.3V). SiGe HBTs and metal4 are not represented. Not an IBM product; not fabricable.',
+    description:
+      'FB5 0.5µm SiGe BiCMOS araştırma PDK (github.com/AssassinK786/fb5-pdk, Apache-2.0), CMOS alt kümesi: halka açık MOSIS IBM SIGE05 verisinden fb5n/fb5p BSIM3v3 tt modelleri, MOSIS SCMOS SUBM lambda kuralları (1λ=0.30µm, Lmin=0.6µm, VDD=3.3V). SiGe HBT ve metal4 dahil değildir.',
+    layers: buildCustomLayers({
+      nwell: { pdkLayerName: 'nwell', gdsLayer: 42, gdsDatatype: 0, minWidthLambda: 12, minSpacingLambda: 6 },
+      ndiff: { pdkLayerName: 'active+nselect', gdsLayer: 43, gdsDatatype: 0, minWidthLambda: 3, minSpacingLambda: 3, areaCapAfPerUm2: 870, perimCapAfPerUm: 1, sheetResOhmPerSq: 20.2 },
+      pdiff: { pdkLayerName: 'active+pselect', gdsLayer: 43, gdsDatatype: 0, minWidthLambda: 3, minSpacingLambda: 3, areaCapAfPerUm2: 874, perimCapAfPerUm: 0.01, sheetResOhmPerSq: 75 },
+      ntap: { pdkLayerName: 'active+nselect (tap)', gdsLayer: 43, gdsDatatype: 0 },
+      ptap: { pdkLayerName: 'active+pselect (tap)', gdsLayer: 43, gdsDatatype: 0 },
+      poly: { pdkLayerName: 'poly', gdsLayer: 46, gdsDatatype: 0, minWidthLambda: 2, minSpacingLambda: 3, areaCapAfPerUm2: 95, perimCapAfPerUm: 54, sheetResOhmPerSq: 2.9 },
+      contact: { pdkLayerName: 'active_contact', gdsLayer: 48, gdsDatatype: 0, minWidthLambda: 2, minSpacingLambda: 3 },
+      metal1: { pdkLayerName: 'metal1', gdsLayer: 49, gdsDatatype: 0, minWidthLambda: 3, minSpacingLambda: 3, areaCapAfPerUm2: 31, perimCapAfPerUm: 44, sheetResOhmPerSq: 0.08 },
+      via1: { pdkLayerName: 'via1', gdsLayer: 50, gdsDatatype: 0, minWidthLambda: 2, minSpacingLambda: 3 },
+      metal2: { pdkLayerName: 'metal2', gdsLayer: 51, gdsDatatype: 0, minWidthLambda: 3, minSpacingLambda: 3, areaCapAfPerUm2: 14, perimCapAfPerUm: 36, sheetResOhmPerSq: 0.05 },
+      via2: { pdkLayerName: 'via2', gdsLayer: 61, gdsDatatype: 0, minWidthLambda: 2, minSpacingLambda: 3 },
+      metal3: { pdkLayerName: 'metal3', gdsLayer: 62, gdsDatatype: 0, minWidthLambda: 5, minSpacingLambda: 3, areaCapAfPerUm2: 9, perimCapAfPerUm: 30, sheetResOhmPerSq: 0.04 },
+      res_high: { pdkLayerName: 'hires (RI hi-res implant)', gdsLayer: 34, gdsDatatype: 0, sheetResOhmPerSq: 1593 },
+      mim_cap: { pdkLayerName: 'mim_top', gdsLayer: 88, gdsDatatype: 0, areaCapAfPerUm2: 1270, perimCapAfPerUm: 80 },
+      passiv: { pdkLayerName: 'glass', gdsLayer: 52, gdsDatatype: 0 },
+    }),
+    drcRules: {
+      polyOverhangDiffLambda: 2,
+      diffOverhangPolyLambda: 3,
+      nwellEnclosurePdiffLambda: 6,
+      nwellSpacingNdiffLambda: 6,
+      contactMinSizeLambda: 2,
+      contactMaxSizeLambda: 2,
+      contactEnclosureDiffLambda: 1,
+      contactEnclosurePolyLambda: 1,
+      contactEnclosureMetal1Lambda: 1,
+      via1SizeLambda: 2,
+      via1EnclosureMetal1Lambda: 1,
+      via1EnclosureMetal2Lambda: 1,
+      ndiffToPdiffSpacingLambda: 12,
+      polyToDiffSpacingLambda: 1,
+    },
+    models: {
+      nmos: {
+        modelName: 'fb5n',
+        type: 'NMOS',
+        level: 49,
+        vto: 0.556,
+        kp: '162u',
+        gamma: 0.866,
+        phi: 0.84,
+        lambda: 0.05,
+        tox: '9.2E-9',
+        cj: '8.70E-4',
+        cjsw: '1E-12',
+        cgso: '3.64E-10',
+        cgdo: '3.64E-10',
+      },
+      pmos: {
+        modelName: 'fb5p',
+        type: 'PMOS',
+        level: 49,
+        vto: -0.508,
+        kp: '51u',
+        gamma: 0.843,
+        phi: 0.84,
+        lambda: 0.06,
+        tox: '9.2E-9',
+        cj: '8.74E-4',
+        cjsw: '1E-14',
+        cgso: '3.59E-10',
+        cgdo: '3.59E-10',
       },
     },
   },
