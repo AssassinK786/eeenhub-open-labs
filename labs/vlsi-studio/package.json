@@ -12,7 +12,8 @@
     "test": "vitest run",
     "verify:workflows": "esbuild tests/circuitWorkflows.test.ts --bundle --platform=node --format=esm --jsx=automatic --outfile=node_modules/.cache/circuitWorkflows.test.mjs && node node_modules/.cache/circuitWorkflows.test.mjs",
     "verify:chaos": "esbuild tests/chaoticUserFuzzer.test.ts --bundle --platform=node --format=esm --jsx=automatic --outfile=node_modules/.cache/chaoticUserFuzzer.test.mjs && node node_modules/.cache/chaoticUserFuzzer.test.mjs",
-    "verify:all": "npm run verify:workflows && npm run verify:chaos"
+    "verify:openpdk": "esbuild tests/openPdkDecks.test.ts --bundle --platform=node --format=esm --jsx=automatic --outfile=node_modules/.cache/openPdkDecks.test.mjs && node node_modules/.cache/openPdkDecks.test.mjs",
+    "verify:all": "npm run verify:workflows && npm run verify:chaos && npm run verify:openpdk"
   },
   "dependencies": {
     "lucide-react": "^0.460.0",
