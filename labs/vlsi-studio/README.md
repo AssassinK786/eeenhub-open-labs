@@ -1,4 +1,4 @@
-# VLSI Studio (`v1.7.2`)
+# VLSI Studio (`v1.7.3`)
 
 Part of **[EEENHUB Open Web Labs](https://github.com/baykalsarioglu/eeenhub-open-labs)** — developed at the **Department of Electrical & Electronics Engineering, Istanbul Bilgi University** ([eeenhub.com/vlsi](https://eeenhub.com/vlsi/)).
 
@@ -9,12 +9,15 @@ Part of **[EEENHUB Open Web Labs](https://github.com/baykalsarioglu/eeenhub-open
 ```bash
 npm install
 npm run dev         # Start local dev server
-npm run verify:all  # Run 6,997 workflow, chaos, BSIM4 & adversarial SPICE physics checks
+npm run verify:all  # Run 7,043 workflow, chaos, BSIM4 & adversarial SPICE physics checks
 npm run build       # Typecheck & build static bundle into dist/
 ```
 
-## Key Highlights (`v1.7.2`)
+## Key Highlights (`v1.7.3`)
 
+- **Magnetic Smart Pin Assist, Whole-Net Metal Surface Snapping & Exact-Width Wire Continue (`v1.7.3`):** Live open-port beacons for SREF/AREF subcells, passive PCells, and bare MOSFET pins; magnetic routing snaps anywhere along wide metal rails and MIM capacitor plates with automatic PDK Zero-DRC Contact/Via staircases (`M1→Via1→Via2→M3/M4`), Intermediate-Layer Via Short Protection, Net-Aware Short-Circuit Guards, 1-click Placement/Drag Quick-Stitch proposals, exact-width `Wire Continue` priority on existing buses, mirrored passive Ratsnest orientation fidelity (`R1:IN`/`R1:OUT`), and a prominent 1-click **New Blank Circuit** control in the toolbar, `File` menu, and mobile drawer.
+- **Smart Prefixed Net Classification, Per-Pin Hi-Z Control & Fullscreen Pro Scope Stimulus Bench (`v1.7.3`):** Prefixed passive terminals (`R1:OUT`, `C1:OUT`, `*_OUT`) automatically classify as outputs (`[OUT]`), unknown labeled passive nodes stay Hi-Z, every driven source can be un-driven (`×` / `Off (Hi-Z)`) or re-attached via `+ Drive Pin…`, and the fullscreen **Pro Oscilloscope** now embeds live `Pulse` / `Step u(t)` / `Fall Step`, `T_stop` (up to `100 ns`), `Clock Period` (up to `20 ns`), `Edge tr/tf`, `Step Δt`, and per-pin `Driven Sources` controls.
+- **Procedural Lab Modes — Neon Grid (`⇧N`) & Storm & Leaves (`⇧R`) (`v1.7.3`):** Added two ultra-lightweight (`~3 KB` gzipped, 0 external assets) 60 FPS Canvas2D modes beside Da Vinci Codex in the unified **Modes** menu: **Neon Grid** (electric cyan & solar-orange laser-grid CMOS mask view + animated optical trace pulses) and combinable **Storm & Leaves** (gentle diagonal rain, surface ripples, occasional branching sky lightning & drifting autumn leaves).
 - **Real BSIM4.8.2 (`ngspice-46 + KLU`) Web-Worker Pro SPICE + Standalone `gm/Id` PDK Lab (`v1.7.2`):** Industry-standard `ngspice-46 + KLU` BSIM4.8.2 compact-model simulation running in a non-blocking, lazy-loaded Web Worker (`0 KB` on initial layout load; cached ~2.47 MB gzipped on first Sim tab open) across all 9 circuit modes (`.TRAN`, `.DC`, `.AC`, `.OP`, `S-Param`, `Z-Param`, `.NOISE`, `PVT`, `.MC`) + native uploaded open-PDK SPICE deck support, instant `Quick Preview` mode, and a standalone **PDK Device Lab (`gm/Id`, `gm·ro`, `fT`, `Id/W`)**.
 - **Calm 2-Row SPICE Inspector, Fullscreen Pro Oscilloscope & Universal Port Pickers (`v1.7.2`):** Plot-first 2-row SPICE header with Engine/Corner/Temp popover, direct Row-2 `CSV` & `.cir` exports, full-bleed Desktop & Mobile Pro Oscilloscope with live solving banner, `.AC` hover crosshair + dual `C1/C2` Bode delta/roll-off cursors (`dB/dec`), universal selectable Input/Output/Differential ports + custom pin drivers (`+ Drive Pin`), floating-polygon immunity, signed-`Vgs` deep-triode `.OP` classification, and an 8-suite **Adversarial SPICE Physics & Mutation Audit**.
 - **Unified Lab Modes — Zen Mode (`Z`), Shannon Switch View (1937, `Shift+S`) & 60 FPS Arcade Lab FX (`v1.7.0`):** Consolidated all interactive studio experiences into a single uncluttered **Modes** menu:

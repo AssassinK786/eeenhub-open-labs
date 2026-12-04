@@ -601,17 +601,17 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     [isAnalogCircuit, pinStimuli]
   );
 
-  // All active stimulus-driven pins (auto-classified inputs + any custom user-added non-rail pin!)
+  // All active stimulus-driven pins (auto-classified inputs + any custom user-added non-rail pin, excluding Hi-Z 'none'!)
   const activeDrivenNets = useMemo(() => {
     const validNonRail = new Set(
       simNets
         .filter((n) => !n.isGround && !n.isSupply && n.name !== '0')
         .map((n) => n.name)
     );
-    return Array.from(new Set([...classified.inputNets, ...customDrivenNets])).filter((nm) =>
-      validNonRail.has(nm)
+    return Array.from(new Set([...classified.inputNets, ...customDrivenNets])).filter(
+      (nm) => validNonRail.has(nm) && pinStimuli[nm]?.kind !== 'none'
     );
-  }, [classified.inputNets, customDrivenNets, simNets]);
+  }, [classified.inputNets, customDrivenNets, simNets, pinStimuli]);
 
   const firstSignalNet = useMemo(
     () =>
@@ -694,13 +694,13 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       1,
       Math.min(
         3,
-        classified.inputNets.filter(
+        activeDrivenNets.filter(
           (n) => (pinStimuli[n]?.kind ?? 'clock') === 'clock'
         ).length
       )
     );
     return Number((basePeriodNs * Math.pow(2, numClocked - 1) * 1.25).toFixed(2));
-  }, [hasAnyAnalogStim, analogDurationNs, digitalStopNs, basePeriodNs, classified.inputNets, pinStimuli]);
+  }, [hasAnyAnalogStim, analogDurationNs, digitalStopNs, basePeriodNs, activeDrivenNets, pinStimuli]);
 
   const effectiveStepPs = useMemo(() => {
     if (stepPsChoice === 'auto') {
@@ -843,6 +843,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       const next = { ...prev };
       const pins = drivenPool.includes(primaryIn) ? drivenPool : [primaryIn, ...drivenPool];
       pins.forEach((inNet) => {
+        // Respect any pin the user explicitly disabled (Hi-Z / None) unless it is the primary input being toggled
+        if (inNet !== primaryIn && prev[inNet]?.kind === 'none') return;
         if (inNet === primaryIn) {
           next[inNet] = {
             kind: mode,
@@ -858,8 +860,9 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       return next;
     });
     if (mode === 'unit_step' || mode === 'fall_step') {
-      setDigitalStopNs(1.2);
-      setStepPsChoice(2);
+      const isPassiveOnly = cur.mosfets.length === 0 && (cur.passives?.length ?? 0) > 0;
+      setDigitalStopNs((prev) => (prev && prev > 1.2 ? prev : isPassiveOnly ? 5.0 : 1.2));
+      setStepPsChoice(isPassiveOnly ? 'auto' : 2);
       setRiseTimePs(15);
     } else {
       setDigitalStopNs(null);
@@ -2925,12 +2928,12 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     );
   };
 
-  // Custom user-driven net add/remove helpers (lets engineers drive ANY arbitrary non-rail net in .TRAN & .OP!)
+  // Custom user-driven net add/remove helpers (lets engineers drive or un-drive ANY arbitrary non-rail net in .TRAN & .OP!)
   const addCustomDrivenNet = (netName: string) => {
     if (!netName) return;
     setCustomDrivenNets((prev) => (prev.includes(netName) ? prev : [...prev, netName]));
     setPinStimuli((prev) =>
-      prev[netName]
+      prev[netName] && prev[netName].kind !== 'none'
         ? prev
         : {
             ...prev,
@@ -2944,6 +2947,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   const removeCustomDrivenNet = (netName: string) => {
     setCustomDrivenNets((prev) => prev.filter((n) => n !== netName));
     setPinStimuli((prev) => {
+      if (classified.inputNets.includes(netName)) {
+        // Explicitly mark auto-classified input as Hi-Z ('none') so neither TS nor ngspice drives it!
+        return { ...prev, [netName]: { kind: 'none' } };
+      }
       if (!(netName in prev)) return prev;
       const next = { ...prev };
       delete next[netName];
@@ -4531,8 +4538,14 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                             )}
                           </div>
                           <div className="space-y-1.5 max-h-60 overflow-y-auto pr-0.5">
+                            {activeDrivenNets.length === 0 && (
+                              <div className="text-[10px] text-slate-400 italic px-2 py-1.5 rounded-lg bg-slate-900/60 border border-dashed border-slate-800">
+                                {lang === 'en'
+                                  ? 'No driven sources (all pins Hi-Z). Use "+ Drive Pin…" to attach a source.'
+                                  : 'Sürülen kaynak yok (tüm pinler Hi-Z). Kaynak bağlamak için "+ Pin Sür…" kullanın.'}
+                              </div>
+                            )}
                             {activeDrivenNets.map((inName) => {
-                              const isCustomDriven = customDrivenNets.includes(inName) && !classified.inputNets.includes(inName);
                               const isFbLocked =
                                 unityGainFeedback && analogPreset.invFeedbackInput === inName;
                               const cfg: PinStimulusConfig = pinStimuli[inName] ?? { kind: 'clock' };
@@ -4546,11 +4559,16 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                                       <span className="font-mono font-bold text-white text-[11px] truncate">
                                         {cfg.kind === 'idc' ? `I(${inName})` : `V(${inName})`}
                                       </span>
-                                      {isCustomDriven && (
+                                      {!isFbLocked && (
                                         <button
                                           type="button"
+                                          data-testid={`tran-undrive-${inName}`}
                                           onClick={() => removeCustomDrivenNet(inName)}
-                                          title={lang === 'en' ? 'Remove source from pin' : 'Kaynağı pinden kaldır'}
+                                          title={
+                                            lang === 'en'
+                                              ? 'Remove source (set pin Hi-Z / probe only)'
+                                              : 'Kaynağı kaldır (Hi-Z / sadece prob)'
+                                          }
                                           className="p-0.5 rounded text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
                                         >
                                           <X className="w-3 h-3" />
@@ -4566,6 +4584,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                                         value={cfg.kind}
                                         onChange={(e) => {
                                           const nextKind = e.target.value as StimulusKind;
+                                          if (nextKind === 'none') {
+                                            removeCustomDrivenNet(inName);
+                                            return;
+                                          }
                                           updatePinStimulus(inName, {
                                             kind: nextKind,
                                             ...(nextKind === 'sine'
@@ -4588,6 +4610,18 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                                         }}
                                         className="bg-slate-800 border border-slate-700 rounded px-1.5 py-0.5 text-[10.5px] text-sky-300 font-mono"
                                       >
+                                        <option value="clock">
+                                          {lang === 'en' ? 'PULSE (0→VDD)' : 'DARBE (0→VDD)'}
+                                        </option>
+                                        <option value="unit_step">
+                                          {lang === 'en' ? 'UNIT STEP u(t) (0→VDD)' : 'BİRİM BASAMAK u(t) (0→VDD)'}
+                                        </option>
+                                        <option value="fall_step">
+                                          {lang === 'en' ? 'FALL STEP (VDD→0)' : 'DÜŞEN BASAMAK (VDD→0)'}
+                                        </option>
+                                        <option value="invert_clock">
+                                          {lang === 'en' ? 'INV PULSE (VDD→0)' : 'TERS DARBE'}
+                                        </option>
                                         <option value="sine">
                                           {lang === 'en' ? 'SIN (Analog Sine)' : 'SİNÜS (Analog)'}
                                         </option>
@@ -4597,20 +4631,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                                         <option value="idc">
                                           {lang === 'en' ? 'IDC (Current µA)' : 'IDC (Akım Kaynağı µA)'}
                                         </option>
-                                        <option value="unit_step">
-                                          {lang === 'en' ? 'UNIT STEP u(t) (0→VDD)' : 'BİRİM BASAMAK u(t) (0→VDD)'}
-                                        </option>
-                                        <option value="fall_step">
-                                          {lang === 'en' ? 'FALL STEP (VDD→0)' : 'DÜŞEN BASAMAK (VDD→0)'}
-                                        </option>
-                                        <option value="clock">
-                                          {lang === 'en' ? 'PULSE (0→VDD)' : 'DARBE (0→VDD)'}
-                                        </option>
-                                        <option value="invert_clock">
-                                          {lang === 'en' ? 'INV PULSE (VDD→0)' : 'TERS DARBE'}
-                                        </option>
                                         <option value="high">VDC = {vddVoltage}V (1)</option>
                                         <option value="low">VDC = 0.0V (0)</option>
+                                        <option value="none">
+                                          {lang === 'en' ? 'None (Off / Hi-Z Probe)' : 'Kapalı (Hi-Z / Sadece Prob)'}
+                                        </option>
                                       </select>
                                     )}
                                   </div>
@@ -4769,15 +4794,15 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                           <span className="text-slate-400 block font-sans text-[9.5px]">T_stop (ns)</span>
                           <input
                             type="number"
-                            step={hasAnyAnalogStim ? 10 : 0.2}
+                            step={hasAnyAnalogStim ? 10 : 0.5}
                             min={hasAnyAnalogStim ? 10 : 0.2}
-                            max={hasAnyAnalogStim ? 500 : 20}
+                            max={hasAnyAnalogStim ? 500 : 100}
                             value={hasAnyAnalogStim ? analogDurationNs : durationNs}
                             onChange={(e) => {
                               const v = parseFloat(e.target.value);
                               if (!Number.isFinite(v) || v <= 0) return;
                               if (hasAnyAnalogStim) setAnalogDurationNs(Math.max(10, Math.min(500, v)));
-                              else setDigitalStopNs(Math.max(0.2, Math.min(20, v)));
+                              else setDigitalStopNs(Math.max(0.2, Math.min(100, v)));
                             }}
                             className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-sky-300 font-bold"
                           />
@@ -4864,10 +4889,16 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                           <input
                             type="range"
                             min={0.5}
-                            max={8.0}
+                            max={20.0}
                             step={0.5}
                             value={basePeriodNs}
-                            onChange={(e) => setBasePeriodNs(parseFloat(e.target.value))}
+                            onChange={(e) => {
+                              const nextP = parseFloat(e.target.value);
+                              setBasePeriodNs(nextP);
+                              if (digitalStopNs !== null && nextP * 1.25 > digitalStopNs) {
+                                setDigitalStopNs(null);
+                              }
+                            }}
                             className="w-full accent-sky-500"
                           />
                         </div>
@@ -6942,10 +6973,162 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         );
 
         const renderControlsSection = () => (
-          <div className="space-y-3 bg-slate-950/90 p-3 rounded-xl border border-slate-800">
+          <div
+            data-testid="scope-controls-section"
+            className="space-y-3 bg-slate-950/90 p-3 rounded-xl border border-slate-800"
+          >
             <div className="font-bold text-amber-400 uppercase text-[10px]">
-              {lang === 'en' ? 'Bench Parameters & Bias' : 'Simülasyon ve Kutuplama'}
+              {lang === 'en' ? 'Stimulus, Timing & Bench Setup' : 'Kaynak, Zamanlama ve Yük'}
             </div>
+
+            {/* 1-Click Waveform Mode Selector right inside Pro Scope */}
+            {(analogPreset.kind === 'ota_5t' || analogPreset.kind === 'miller_opamp') &&
+            analogPreset.invFeedbackInput ? (
+              <div className="flex items-center gap-1 bg-slate-900 p-0.5 rounded-lg border border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => handleToggleUnityGainFeedback(false)}
+                  className={`flex-1 py-1 px-2 rounded text-[10px] font-bold transition cursor-pointer ${
+                    !unityGainFeedback
+                      ? 'bg-fuchsia-600 text-white shadow'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {lang === 'en' ? 'Open-Loop' : 'Açık Çevrim'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleToggleUnityGainFeedback(true)}
+                  className={`flex-1 py-1 px-2 rounded text-[10px] font-bold transition cursor-pointer ${
+                    unityGainFeedback
+                      ? 'bg-emerald-600 text-white shadow'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {lang === 'en' ? 'Unity-Gain' : 'Birim Kazanç'}
+                </button>
+              </div>
+            ) : !hasAnyAnalogStim ? (
+              <div className="grid grid-cols-3 gap-1 bg-slate-900 p-0.5 rounded-lg border border-slate-800 text-[10px] font-bold">
+                <button
+                  type="button"
+                  data-testid="scope-preset-pulse"
+                  onClick={() => applyDigitalStimPreset('clock')}
+                  className={`py-1 rounded transition cursor-pointer ${
+                    activeDigitalPresetKind === 'clock'
+                      ? 'bg-sky-600 text-white shadow'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {lang === 'en' ? 'Pulse' : 'Darbe'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="scope-preset-step"
+                  onClick={() => applyDigitalStimPreset('unit_step')}
+                  className={`py-1 rounded transition cursor-pointer ${
+                    activeDigitalPresetKind === 'unit_step'
+                      ? 'bg-emerald-600 text-white shadow'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {lang === 'en' ? 'Step u(t)' : 'Basamak u(t)'}
+                </button>
+                <button
+                  type="button"
+                  data-testid="scope-preset-fall"
+                  onClick={() => applyDigitalStimPreset('fall_step')}
+                  className={`py-1 rounded transition cursor-pointer ${
+                    activeDigitalPresetKind === 'fall_step'
+                      ? 'bg-amber-600 text-white shadow'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  {lang === 'en' ? 'Fall Step' : 'Düşen'}
+                </button>
+              </div>
+            ) : null}
+
+            {/* Timing Window (T_stop), Edge Time & Step Size right inside Pro Scope! */}
+            <div className="grid grid-cols-3 gap-1.5 text-[10px] font-mono">
+              <label className="space-y-0.5">
+                <span className="text-slate-400 block font-sans text-[9.5px]">T_stop (ns)</span>
+                <input
+                  type="number"
+                  data-testid="scope-tstop-input"
+                  step={hasAnyAnalogStim ? 10 : 0.5}
+                  min={hasAnyAnalogStim ? 10 : 0.2}
+                  max={hasAnyAnalogStim ? 500 : 100}
+                  value={hasAnyAnalogStim ? analogDurationNs : durationNs}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (!Number.isFinite(v) || v <= 0) return;
+                    if (hasAnyAnalogStim) setAnalogDurationNs(Math.max(10, Math.min(500, v)));
+                    else setDigitalStopNs(Math.max(0.2, Math.min(100, v)));
+                  }}
+                  className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-sky-300 font-bold"
+                />
+              </label>
+              <label className="space-y-0.5">
+                <span className="text-slate-400 block font-sans text-[9.5px]">Edge tr/tf</span>
+                <select
+                  value={riseTimePs}
+                  onChange={(e) => setRiseTimePs(Number(e.target.value))}
+                  className="w-full bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-amber-300 font-bold"
+                >
+                  <option value={5}>5 ps</option>
+                  <option value={10}>10 ps</option>
+                  <option value={15}>15 ps</option>
+                  <option value={20}>20 ps</option>
+                  <option value={40}>40 ps</option>
+                  <option value={60}>60 ps</option>
+                  <option value={100}>100 ps</option>
+                  <option value={200}>200 ps</option>
+                </select>
+              </label>
+              <label className="space-y-0.5">
+                <span className="text-slate-400 block font-sans text-[9.5px]">Step Δt</span>
+                <select
+                  value={String(stepPsChoice)}
+                  onChange={(e) =>
+                    setStepPsChoice(e.target.value === 'auto' ? 'auto' : Number(e.target.value))
+                  }
+                  className="w-full bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-emerald-300 font-bold"
+                >
+                  <option value="auto">Auto</option>
+                  <option value="1">1 ps</option>
+                  <option value="2">2 ps</option>
+                  <option value="5">5 ps</option>
+                  <option value="10">10 ps</option>
+                  <option value="25">25 ps</option>
+                </select>
+              </label>
+            </div>
+
+            {!hasAnyAnalogStim && (
+              <div>
+                <div className="flex justify-between text-[11px] mb-1">
+                  <span>{lang === 'en' ? 'Clock Period:' : 'Saat Periyodu:'}</span>
+                  <b className="font-mono text-sky-300">{basePeriodNs} ns</b>
+                </div>
+                <input
+                  type="range"
+                  data-testid="scope-period-slider"
+                  min={0.5}
+                  max={20.0}
+                  step={0.5}
+                  value={basePeriodNs}
+                  onChange={(e) => {
+                    const nextP = parseFloat(e.target.value);
+                    setBasePeriodNs(nextP);
+                    if (digitalStopNs !== null && nextP * 1.25 > digitalStopNs) {
+                      setDigitalStopNs(null);
+                    }
+                  }}
+                  className="w-full accent-sky-500 cursor-pointer"
+                />
+              </div>
+            )}
 
             <div>
               <div className="flex justify-between text-[11px] mb-1">
@@ -6963,21 +7146,206 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
               />
             </div>
 
-            {!hasAnyAnalogStim && (
-              <div>
-                <div className="flex justify-between text-[11px] mb-1">
-                  <span>{lang === 'en' ? 'Clock Period:' : 'Saat Periyodu:'}</span>
-                  <b className="font-mono text-sky-300">{basePeriodNs} ns</b>
+            {/* Driven Pin Sources right inside Pro Scope (add/remove/change any pin stimulus!) */}
+            {allProbeCandidates.some((p) => p.role !== 'PWR') && (
+              <div className="space-y-1.5 pt-2 border-t border-slate-800">
+                <div className="flex items-center justify-between gap-1.5">
+                  <span className="text-[10px] font-bold uppercase text-sky-300">
+                    {lang === 'en' ? 'Driven Sources' : 'Giriş Kaynakları'}
+                  </span>
+                  {allProbeCandidates.some(
+                    (p) => p.role !== 'PWR' && !activeDrivenNets.includes(p.name)
+                  ) && (
+                    <select
+                      value=""
+                      data-testid="scope-add-drive-pin"
+                      onChange={(e) => {
+                        if (e.target.value) addCustomDrivenNet(e.target.value);
+                      }}
+                      className="bg-slate-900 border border-emerald-500/45 rounded px-1.5 py-0.5 text-[10px] font-mono font-bold text-emerald-300 cursor-pointer"
+                    >
+                      <option value="">{lang === 'en' ? '+ Drive Pin…' : '+ Pin Sür…'}</option>
+                      {allProbeCandidates
+                        .filter((p) => p.role !== 'PWR' && !activeDrivenNets.includes(p.name))
+                        .map((p) => (
+                          <option key={p.name} value={p.name}>
+                            + {p.name} [{p.role}]
+                          </option>
+                        ))}
+                    </select>
+                  )}
                 </div>
-                <input
-                  type="range"
-                  min={0.5}
-                  max={8.0}
-                  step={0.5}
-                  value={basePeriodNs}
-                  onChange={(e) => setBasePeriodNs(parseFloat(e.target.value))}
-                  className="w-full accent-sky-500 cursor-pointer"
-                />
+                <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
+                  {activeDrivenNets.length === 0 && (
+                    <div className="text-[10px] text-slate-400 italic px-2 py-1 rounded bg-slate-900/60 border border-dashed border-slate-800">
+                      {lang === 'en' ? 'No active sources (Hi-Z)' : 'Aktif kaynak yok (Hi-Z)'}
+                    </div>
+                  )}
+                  {activeDrivenNets.map((inName) => {
+                    const isFbLocked =
+                      unityGainFeedback && analogPreset.invFeedbackInput === inName;
+                    const cfg: PinStimulusConfig = pinStimuli[inName] ?? { kind: 'clock' };
+                    return (
+                      <div
+                        key={inName}
+                        className="bg-slate-900/90 px-2 py-1.5 rounded-lg border border-slate-800 space-y-1"
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <div className="flex items-center gap-1 min-w-0">
+                            <span className="font-mono font-bold text-white text-[10.5px] truncate">
+                              {cfg.kind === 'idc' ? `I(${inName})` : `V(${inName})`}
+                            </span>
+                            {!isFbLocked && (
+                              <button
+                                type="button"
+                                onClick={() => removeCustomDrivenNet(inName)}
+                                title={lang === 'en' ? 'Remove source (Hi-Z)' : 'Kaynağı kaldır (Hi-Z)'}
+                                className="p-0.5 rounded text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                          {isFbLocked ? (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/40 text-emerald-300 font-mono text-[9.5px] font-bold">
+                              ⇄ FB
+                            </span>
+                          ) : (
+                            <select
+                              data-testid={`scope-pin-stim-${inName}`}
+                              value={cfg.kind}
+                              onChange={(e) => {
+                                const nextKind = e.target.value as StimulusKind;
+                                if (nextKind === 'none') {
+                                  removeCustomDrivenNet(inName);
+                                  return;
+                                }
+                                updatePinStimulus(inName, {
+                                  kind: nextKind,
+                                  ...(nextKind === 'sine'
+                                    ? {
+                                        dcV: cfg.dcV ?? Number((simVdd * 0.5).toFixed(2)),
+                                        ampMv: cfg.ampMv ?? 20,
+                                        freqMHz: cfg.freqMHz ?? 10,
+                                      }
+                                    : {}),
+                                  ...(nextKind === 'dc'
+                                    ? { dcV: cfg.dcV ?? Number((simVdd * 0.5).toFixed(2)) }
+                                    : {}),
+                                  ...(nextKind === 'idc'
+                                    ? { currentUa: cfg.currentUa ?? 40 }
+                                    : {}),
+                                });
+                                if (nextKind === 'sine') setAutoScaleY(true);
+                              }}
+                              className="bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-[10px] text-sky-300 font-mono max-w-[138px]"
+                            >
+                              <option value="clock">{lang === 'en' ? 'PULSE' : 'DARBE'}</option>
+                              <option value="unit_step">{lang === 'en' ? 'Step u(t)' : 'Basamak u(t)'}</option>
+                              <option value="fall_step">{lang === 'en' ? 'Fall Step' : 'Düşen'}</option>
+                              <option value="invert_clock">{lang === 'en' ? 'INV PULSE' : 'TERS DARBE'}</option>
+                              <option value="sine">{lang === 'en' ? 'SIN (Sine)' : 'SİNÜS'}</option>
+                              <option value="dc">DC (V)</option>
+                              <option value="idc">IDC (µA)</option>
+                              <option value="high">VDC = {simVdd}V</option>
+                              <option value="low">VDC = 0V</option>
+                              <option value="none">{lang === 'en' ? 'Off (Hi-Z)' : 'Kapalı (Hi-Z)'}</option>
+                            </select>
+                          )}
+                        </div>
+                        {!isFbLocked && (cfg.kind === 'unit_step' || cfg.kind === 'fall_step') && (
+                          <div className="flex items-center gap-1.5 text-[9.5px] font-mono">
+                            <span className="text-slate-400">delay</span>
+                            <input
+                              type="range"
+                              min={0.05}
+                              max={Math.max(0.5, Number((durationNs * 0.7).toFixed(2)))}
+                              step={0.05}
+                              value={cfg.stepDelayNs ?? 0.2}
+                              onChange={(e) =>
+                                updatePinStimulus(inName, { stepDelayNs: parseFloat(e.target.value) })
+                              }
+                              className="flex-1 accent-emerald-500 cursor-pointer"
+                            />
+                            <span className="text-emerald-300 font-bold w-10 text-right">
+                              {(cfg.stepDelayNs ?? 0.2).toFixed(2)}ns
+                            </span>
+                          </div>
+                        )}
+                        {!isFbLocked && cfg.kind === 'sine' && (
+                          <div className="grid grid-cols-3 gap-1 text-[9.5px] font-mono">
+                            <label>
+                              <span className="text-slate-400 block">Vdc</span>
+                              <input
+                                type="number"
+                                step={0.05}
+                                min={0}
+                                max={simVdd}
+                                value={cfg.dcV ?? Number((simVdd * 0.5).toFixed(2))}
+                                onChange={(e) =>
+                                  updatePinStimulus(inName, {
+                                    dcV: Math.max(0, Math.min(simVdd, parseFloat(e.target.value) || 0)),
+                                  })
+                                }
+                                className="w-full bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-amber-300"
+                              />
+                            </label>
+                            <label>
+                              <span className="text-slate-400 block">mV</span>
+                              <input
+                                type="number"
+                                step={1}
+                                min={0.5}
+                                max={Math.round(simVdd * 500)}
+                                value={cfg.ampMv ?? 20}
+                                onChange={(e) =>
+                                  updatePinStimulus(inName, {
+                                    ampMv: Math.max(0.2, parseFloat(e.target.value) || 1),
+                                  })
+                                }
+                                className="w-full bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-fuchsia-300"
+                              />
+                            </label>
+                            <label>
+                              <span className="text-slate-400 block">MHz</span>
+                              <input
+                                type="number"
+                                step={1}
+                                min={0.5}
+                                max={500}
+                                value={cfg.freqMHz ?? 10}
+                                onChange={(e) =>
+                                  updatePinStimulus(inName, {
+                                    freqMHz: Math.max(0.2, parseFloat(e.target.value) || 1),
+                                  })
+                                }
+                                className="w-full bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-emerald-300"
+                              />
+                            </label>
+                          </div>
+                        )}
+                        {!isFbLocked && cfg.kind === 'dc' && (
+                          <div className="flex items-center gap-1.5 text-[9.5px] font-mono">
+                            <input
+                              type="range"
+                              min={0}
+                              max={simVdd}
+                              step={0.01}
+                              value={cfg.dcV ?? simVdd * 0.5}
+                              onChange={(e) =>
+                                updatePinStimulus(inName, { dcV: parseFloat(e.target.value) })
+                              }
+                              className="flex-1 accent-amber-500 cursor-pointer"
+                            />
+                            <span className="text-amber-300 font-bold w-11 text-right">
+                              {(cfg.dcV ?? simVdd * 0.5).toFixed(2)}V
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             )}
 

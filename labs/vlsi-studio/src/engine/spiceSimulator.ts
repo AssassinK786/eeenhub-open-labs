@@ -113,6 +113,7 @@ export interface AnalogMnaOptions {
 }
 
 export type StimulusKind =
+  | 'none'
   | 'clock'
   | 'invert_clock'
   | 'unit_step'
@@ -413,8 +414,14 @@ export function classifyCircuitNets(
   ]);
   const knownInternalAnalogNames = new Set(['TAIL', 'V1', 'VMID', 'VG', 'VTAIL', 'NTAIL']);
 
+  const stripPortPrefix = (raw: string): string =>
+    raw.trim().toUpperCase().replace(/#\d+$/, '').replace(/^.*[.:]/, '');
+
+  const labeledUnknowns: string[] = [];
+
   for (const n of nets) {
     const upper = n.name.toUpperCase();
+    const base = stripPortPrefix(upper);
     if (
       n.isGround ||
       upper === '0' ||
@@ -432,32 +439,60 @@ export function classifyCircuitNets(
     ) {
       continue;
     }
-    if (knownOutNames.has(upper) || upper.startsWith('OUT') || upper.startsWith('VOUT')) {
+    if (
+      knownOutNames.has(upper) ||
+      knownOutNames.has(base) ||
+      upper.startsWith('OUT') ||
+      upper.startsWith('VOUT') ||
+      base.startsWith('OUT') ||
+      base.startsWith('VOUT') ||
+      base.endsWith('_OUT')
+    ) {
       outputNets.push(n.name);
-    } else if (knownInternalAnalogNames.has(upper)) {
+    } else if (
+      knownInternalAnalogNames.has(upper) ||
+      knownInternalAnalogNames.has(base)
+    ) {
       internalNets.push(n.name);
     } else if (
       knownInNames.has(upper) ||
+      knownInNames.has(base) ||
       upper.startsWith('IN') ||
+      base.startsWith('IN') ||
+      base.endsWith('_IN') ||
       (n.isLabeled && gateConnected.has(n.name) && !sdConnected.has(n.name))
     ) {
       inputNets.push(n.name);
     } else if (n.isLabeled && sdConnected.has(n.name)) {
       outputNets.push(n.name);
     } else if (n.isLabeled) {
-      inputNets.push(n.name);
+      // Do NOT blindly drive every unknown labeled passive node (e.g. R1:MID, C1:A, NODE1) as a voltage source!
+      // Keep them un-driven in internalNets (user can probe freely or explicitly add a source via "+ Drive Pin").
+      labeledUnknowns.push(n.name);
+      internalNets.push(n.name);
     } else {
       internalNets.push(n.name);
     }
   }
 
-  // Prioritize VOUT / OUT / IOUT at index 0 of outputNets for cleanest default display
+  // Friendly fallback ONLY if a passive/custom circuit has ZERO recognized inputs (e.g. custom pins P1 & P2):
+  // promote at most ONE labeled non-output node as the default stimulus pin so we never collide multiple sources.
+  if (inputNets.length === 0 && labeledUnknowns.length > 0 && mosfets.length === 0) {
+    const firstUnknown = labeledUnknowns[0];
+    inputNets.push(firstUnknown);
+    const rmIdx = internalNets.indexOf(firstUnknown);
+    if (rmIdx >= 0) internalNets.splice(rmIdx, 1);
+  }
+
+  // Prioritize VOUT / OUT / R1:OUT / IOUT at index 0 of outputNets for cleanest default display
   outputNets.sort((a, b) => {
     const score = (s: string) => {
       const u = s.toUpperCase();
+      const base = stripPortPrefix(u);
       if (u === 'VOUT' || u === 'OUT') return 0;
-      if (u === 'IOUT' || u === 'Y' || u === 'Y0' || u === 'Q') return 1;
-      return 2;
+      if (base === 'VOUT' || base === 'OUT') return 1;
+      if (u === 'IOUT' || u === 'Y' || u === 'Y0' || u === 'Q' || base === 'Y' || base === 'Q') return 2;
+      return 3;
     };
     return score(a) - score(b);
   });
@@ -720,7 +755,7 @@ export function computeTotalNodeCapacitancesFf(
   const nodeCapsFf: Record<string, number> = {};
   for (const n of nets) {
     // Minimum 0.8 fF floor to guarantee physical numerical stability
-    nodeCapsFf[n.name] = Math.max(0.8, n.totalCapFf);
+    nodeCapsFf[n.name] = Math.max(0.8, Number.isFinite(n.totalCapFf) ? n.totalCapFf : 0.8);
   }
 
   for (const outName of outputNetNames) {
@@ -1649,6 +1684,7 @@ function createTransientRunner(
     const cfg: PinStimulusConfig = explicit
       ? explicit
       : { kind: inputModes[inName] ?? 'clock' };
+    if (cfg.kind === 'none') return;
     resolvedStimuli[inName] = cfg;
     if (cfg.kind === 'idc') {
       currentSources.push({

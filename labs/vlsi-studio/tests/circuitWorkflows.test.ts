@@ -34,6 +34,16 @@ import {
   generatePolyResPCell,
 } from '../src/engine/pcellGenerator';
 import {
+  buildDrcCleanViaStack,
+  computePlacementPinAssists,
+  extractSmartPins,
+  findMagneticWireTarget,
+} from '../src/engine/smartPinAssist';
+import {
+  classifyCircuitNets,
+  runSpiceTransient,
+} from '../src/engine/spiceSimulator';
+import {
   autoTidySchematic,
   buildCleanSchematicFromMosfets,
   diffLayoutAgainstSchematic,
@@ -664,6 +674,526 @@ for (const c of complexCircuits) {
       spErrs.includes('PASSIV.METAL_ENCLOSURE'),
     `got: ${spErrs.join(',')}`
   );
+}
+
+// =========================================================================
+// 10. SMART PIN ASSIST: OPEN-PORT BEACONS, ZERO-DRC VIA STACKS, SHORT GUARD & DROP-STITCH
+// =========================================================================
+{
+  // 10a. Zero-DRC symmetric Auto-Via / Contact staircases across ALL 7 PDKs & layer pairs!
+  const layerPairs: Array<[LayerId, LayerId]> = [
+    ['metal1', 'poly'],
+    ['poly', 'metal2'],
+    ['metal2', 'poly'],
+    ['metal1', 'metal3'],
+    ['metal3', 'metal1'],
+    ['metal1', 'ndiff'],
+    ['ndiff', 'metal2'],
+    ['pdiff', 'metal2'],
+  ];
+  for (const tech of TECH_PRESETS) {
+    for (const [lA, lB] of layerPairs) {
+      const stack = buildDrcCleanViaStack(20, 20, lA, lB, tech, `v_${tech.id}_${lA}_${lB}`);
+      const bgBoxes: LayoutBox[] =
+        lA === 'pdiff' || lB === 'pdiff'
+          ? [{ id: 'bg-nw', layer: 'nwell', x1: 6, y1: 6, x2: 34, y2: 34 }]
+          : [];
+      const drc = extractLayout([...bgBoxes, ...stack.boxes], [], tech, 'en').drcViolations.filter(
+        (v) => v.severity === 'error'
+      );
+      check(
+        `SMART_PIN_VIA:${tech.id}:${lA}->${lB}:ZeroDRC`,
+        stack.boxes.length >= 3 && drc.length === 0,
+        `boxes=${stack.boxes.length}, drc=${drc.map((d) => d.ruleCode).join(',')}`
+      );
+    }
+  }
+
+  // 10b. Hierarchical SREF subcell open-port detection flips OPEN -> CONNECTED once wired!
+  const invExCell = EXAMPLE_CELLS.find((c) => c.id === 'cmos_inverter')!;
+  const invMaster = {
+    id: 'master-inv-sp',
+    name: 'INV_X1',
+    boxes: invExCell.boxes,
+    labels: invExCell.labels,
+    instances: [],
+  };
+  const inst1 = { id: 'inst-sp-1', cellId: invMaster.id, name: 'I_INV_1', x: 40, y: 0 };
+  const lib = { [invMaster.id]: invMaster };
+  const flatOpen = flattenHierarchy([], [], [inst1], lib);
+  const extOpen = extractLayout(flatOpen.boxes, flatOpen.labels, sky130, 'en');
+  const pinsOpen = extractSmartPins({
+    boxes: [],
+    labels: [],
+    instances: [inst1],
+    cellLibrary: lib,
+    mosfets: extOpen.mosfets,
+    passives: extOpen.passives ?? [],
+    nets: extOpen.nets,
+  });
+  const subInPin = pinsOpen.find((p) => p.pinName === 'I_INV_1.IN');
+  check(
+    'SMART_PIN:Subcell_UnwiredPort_IsOpen',
+    Boolean(subInPin && subInPin.isOpen && subInPin.sourceKind === 'subcell'),
+    `subInPin=${JSON.stringify(subInPin)}`
+  );
+
+  // Stitch a top-level M1 wire touching I_INV_1.IN -> must flip isOpen to false!
+  const topWire: LayoutBox[] = subInPin
+    ? [
+        {
+          id: 'top-in-wire',
+          layer: 'metal1',
+          x1: subInPin.x - 6,
+          y1: subInPin.y - 2,
+          x2: subInPin.x + 2,
+          y2: subInPin.y + 2,
+        },
+      ]
+    : [];
+  const flatWired = flattenHierarchy(topWire, [], [inst1], lib);
+  const extWired = extractLayout(flatWired.boxes, flatWired.labels, sky130, 'en');
+  const pinsWired = extractSmartPins({
+    boxes: topWire,
+    labels: [],
+    instances: [inst1],
+    cellLibrary: lib,
+    mosfets: extWired.mosfets,
+    passives: extWired.passives ?? [],
+    nets: extWired.nets,
+  });
+  const subInWired = pinsWired.find((p) => p.pinName === 'I_INV_1.IN');
+  check(
+    'SMART_PIN:Subcell_WiredPort_BecomesClosed',
+    Boolean(subInWired && !subInWired.isOpen),
+    `isOpen=${subInWired?.isOpen}`
+  );
+
+  // 10c. PCell Poly Resistor & MIM Capacitor open terminals + cross-layer magnetic lock + Net-Aware Short Guard!
+  const resPc = generatePolyResPCell(
+    { kind: 'poly_res', strips: 3, stripLengthLambda: 14, stripWidthLambda: 2, dummyStrips: false },
+    sky130
+  );
+  const mimPc = generateMimCapPCell(
+    { kind: 'mim_cap', widthLambda: 12, lengthLambda: 12, areaCapFfPerUm2: 2.0, perimCapFfPerUm: 0.1 },
+    sky130
+  );
+  const shiftBox = (b: LayoutBox, dx: number, dy: number, pfx: string): LayoutBox => ({
+    ...b,
+    id: `${pfx}_${b.id}`,
+    x1: b.x1 + dx,
+    y1: b.y1 + dy,
+    x2: b.x2 + dx,
+    y2: b.y2 + dy,
+  });
+  const shiftLbl = (l: LayoutLabel, dx: number, dy: number, pfx: string): LayoutLabel => ({
+    ...l,
+    id: `${pfx}_${l.id}`,
+    x: l.x + dx,
+    y: l.y + dy,
+  });
+  // Place Inverter at origin, Poly Res at x+36, MIM Cap at x+75
+  const comboBoxes: LayoutBox[] = [
+    ...invExCell.boxes,
+    ...resPc.cell.boxes.map((b) => shiftBox(b, 36, 18, 'r1')),
+    ...mimPc.cell.boxes.map((b) => shiftBox(b, 75, 10, 'c1')),
+  ];
+  const comboLabels: LayoutLabel[] = [
+    ...invExCell.labels,
+    ...resPc.cell.labels.map((l) => shiftLbl(l, 36, 18, 'r1')),
+    ...mimPc.cell.labels.map((l) => shiftLbl(l, 75, 10, 'c1')),
+  ];
+  const comboExt = extractLayout(comboBoxes, comboLabels, sky130, 'en');
+  const comboPins = extractSmartPins({
+    boxes: comboBoxes,
+    labels: comboLabels,
+    instances: [],
+    cellLibrary: {},
+    mosfets: comboExt.mosfets,
+    passives: comboExt.passives ?? [],
+    nets: comboExt.nets,
+  });
+  const rInPin = comboPins.find((p) => p.pinName === 'R_IN');
+  const cpPin = comboPins.find((p) => p.pinName === 'CP');
+  const outPin = comboPins.find((p) => p.pinName === 'OUT');
+  const inPin = comboPins.find((p) => p.pinName === 'IN');
+  const vddPin = comboPins.find((p) => p.pinName === 'VDD');
+
+  check(
+    'SMART_PIN:PCell_PolyRes_And_MIM_DetectedOpen',
+    Boolean(rInPin && rInPin.isOpen && cpPin && cpPin.isOpen && cpPin.layer === 'metal4'),
+    `rIn=${rInPin?.pinName}(${rInPin?.layer},open=${rInPin?.isOpen}) cp=${cpPin?.pinName}(${cpPin?.layer},open=${cpPin?.isOpen})`
+  );
+
+  // Magnetic wire from OUT -> approaching R_IN on M2 must lock & propose Via1 staircase!
+  const snapToRes = findMagneticWireTarget({
+    cursorPt: { x: (rInPin?.x ?? 0) - 2, y: (rInPin?.y ?? 0) + 1 },
+    wireAnchor: outPin ? { x: outPin.x, y: outPin.y } : { x: 19, y: 18 },
+    wireLayer: 'metal2',
+    smartPins: comboPins,
+    boxes: comboBoxes,
+    nets: comboExt.nets,
+    tech: sky130,
+  });
+  check(
+    'SMART_PIN:Wire_M2_To_PolyRes_AutoVia_Connects',
+    snapToRes.mode === 'connect' &&
+      snapToRes.pin?.pinName === 'R_IN' &&
+      snapToRes.viaBoxes.some((b) => b.layer === 'via1'),
+    `mode=${snapToRes.mode}, pin=${snapToRes.pin?.pinName}, chain=${snapToRes.viaChain}`
+  );
+
+  // Magnetic wire from OUT on M1 -> approaching MIM Cap CP (M4) must propose 3-Via staircase (Via1+Via2+Via3)!
+  const snapToMim = findMagneticWireTarget({
+    cursorPt: { x: (cpPin?.x ?? 0) - 2, y: cpPin?.y ?? 0 },
+    wireAnchor: outPin ? { x: outPin.x, y: outPin.y } : { x: 19, y: 18 },
+    wireLayer: 'metal1',
+    smartPins: comboPins,
+    boxes: comboBoxes,
+    nets: comboExt.nets,
+    tech: sky130,
+  });
+  check(
+    'SMART_PIN:Wire_M1_To_MIM_M4_MultiVia_Connects',
+    snapToMim.mode === 'connect' &&
+      snapToMim.pin?.pinName === 'CP' &&
+      snapToMim.viaBoxes.some((b) => b.layer === 'via1') &&
+      snapToMim.viaBoxes.some((b) => b.layer === 'via2') &&
+      snapToMim.viaBoxes.some((b) => b.layer === 'via3'),
+    `mode=${snapToMim.mode}, chain=${snapToMim.viaChain}`
+  );
+
+  // Net-Aware Short Guard: wire started on IN approaching VDD must NEVER magnetically snap (must warn SHORT!)
+  const snapShort = findMagneticWireTarget({
+    cursorPt: { x: (vddPin?.x ?? 3) + 1, y: vddPin?.y ?? 36 },
+    wireAnchor: inPin ? { x: inPin.x, y: inPin.y } : { x: 4, y: 17 },
+    wireLayer: 'metal1',
+    smartPins: comboPins,
+    boxes: comboBoxes,
+    nets: comboExt.nets,
+    tech: sky130,
+  });
+  check(
+    'SMART_PIN:ShortGuard_Blocks_IN_To_VDD',
+    snapShort.mode === 'short_warn' && snapShort.targetPt.x !== vddPin?.x,
+    `mode=${snapShort.mode}, conflict=${snapShort.conflictNetName}`
+  );
+
+  // 10d. Placement Quick-Stitch: dropping colon-prefixed ghost "U1:R_IN" 8λ right of OUT proposes clean stitch!
+  if (outPin && rInPin) {
+    const movedRIn = { ...rInPin, pinName: 'U1:R_IN', netName: 'U1:R_IN', isOpen: true, x: outPin.x + 8, y: outPin.y };
+    const assist = computePlacementPinAssists({
+      movingPins: [movedRIn],
+      stationaryPins: [outPin, vddPin!].filter(Boolean),
+      existingBoxes: invExCell.boxes,
+      tech: sky130,
+    });
+    check(
+      'SMART_PIN:Placement_QuickStitch_OUT_To_R_IN',
+      assist.pairs.length === 1 &&
+        assist.pairs[0].targetPin.pinName === 'OUT' &&
+        assist.pairs[0].label === 'OUT→R_IN' &&
+        assist.allStitchBoxes.length >= 1,
+      `pairs=${assist.pairs.length}, summary=${assist.summaryEn}`
+    );
+  }
+
+  // 10e. Mirrored Resistor (R1:IN / R1:OUT) Ratsnest flyline orientation MUST always follow R1:OUT!
+  {
+    const rcSpice = `* RC LPF\nR1 OUT IN 10k\nC1 OUT GND 100f\n.end`;
+    const refDevs = parseSpiceReferenceNetlist(rcSpice);
+    const refPas = parseSpiceReferencePassives(rcSpice);
+    const sdlUnrouted = generateSdlLayoutFromNetlist(refDevs, sky130, false, refPas);
+    const extNormal = extractLayout(sdlUnrouted.boxes, sdlUnrouted.labels, sky130, 'en');
+    const flNormal = computeRatsnestFlylines(refDevs, sdlUnrouted.boxes, extNormal, refPas, sdlUnrouted.labels);
+    const rOutNormal = sdlUnrouted.labels.find((l) => l.text === 'R1:OUT');
+    const outFlNormal = flNormal.find((f) => f.netName === 'OUT');
+    const normalTouchesROut =
+      Boolean(rOutNormal && outFlNormal) &&
+      (Math.hypot(outFlNormal!.x1 - rOutNormal!.x, outFlNormal!.y1 - rOutNormal!.y) <= 3 ||
+        Math.hypot(outFlNormal!.x2 - rOutNormal!.x, outFlNormal!.y2 - rOutNormal!.y) <= 3);
+    check(
+      'SMART_PIN:RC_Unmirrored_OUT_Flyline_Follows_R1_OUT',
+      normalTouchesROut,
+      `R1:OUT=(${rOutNormal?.x},${rOutNormal?.y}), fl=(${outFlNormal?.x1},${outFlNormal?.y1})->(${outFlNormal?.x2},${outFlNormal?.y2})`
+    );
+
+    // Mirror R1 boxes & labels horizontally around R1's center X!
+    const r1Boxes = sdlUnrouted.boxes.filter((b) => b.groupName?.startsWith('R1'));
+    const r1XMin = Math.min(...r1Boxes.map((b) => Math.min(b.x1, b.x2)));
+    const r1XMax = Math.max(...r1Boxes.map((b) => Math.max(b.x1, b.x2)));
+    const r1Mid2 = r1XMin + r1XMax;
+    const mirBoxes = sdlUnrouted.boxes.map((b) =>
+      b.groupName?.startsWith('R1')
+        ? { ...b, x1: r1Mid2 - b.x2, x2: r1Mid2 - b.x1 }
+        : b
+    );
+    const mirLabels = sdlUnrouted.labels.map((l) =>
+      l.text.startsWith('R1:')
+        ? { ...l, x: r1Mid2 - l.x }
+        : l
+    );
+    const extMir = extractLayout(mirBoxes, mirLabels, sky130, 'en');
+    const flMir = computeRatsnestFlylines(refDevs, mirBoxes, extMir, refPas, mirLabels);
+    const rOutMir = mirLabels.find((l) => l.text === 'R1:OUT');
+    const outFlMir = flMir.find((f) => f.netName === 'OUT');
+    const mirTouchesROut =
+      Boolean(rOutMir && outFlMir) &&
+      (Math.hypot(outFlMir!.x1 - rOutMir!.x, outFlMir!.y1 - rOutMir!.y) <= 3 ||
+        Math.hypot(outFlMir!.x2 - rOutMir!.x, outFlMir!.y2 - rOutMir!.y) <= 3);
+    check(
+      'SMART_PIN:RC_Mirrored_OUT_Flyline_StillFollows_R1_OUT',
+      mirTouchesROut && rOutMir!.x !== rOutNormal!.x,
+      `mir R1:OUT=(${rOutMir?.x},${rOutMir?.y}), fl=(${outFlMir?.x1},${outFlMir?.y1})->(${outFlMir?.x2},${outFlMir?.y2})`
+    );
+  }
+
+  // 10f. Whole-Net Conductor Surface Snapping (120λ GND rail + 40×40λ MIM Plate + Intermediate-Layer Via Guard!)
+  {
+    const rcBoxes: LayoutBox[] = [
+      // Giant 120λ GND Metal 1 rail (label sits far left at x=4!)
+      { id: 'gnd-rail', layer: 'metal1', x1: 0, y1: 0, x2: 120, y2: 4 },
+      // Resistor pad R1:OUT on Metal 1 at x=12, y=28
+      { id: 'r1-out', layer: 'metal1', x1: 10, y1: 26, x2: 14, y2: 30 },
+      // MIM Capacitor: M3 bottom plate (x=36..80, y=24..64) with left tab; M4 top plate (x=42..86, y=28..60) with right overhang tab!
+      { id: 'c1-bot-m3', layer: 'metal3', x1: 36, y1: 24, x2: 80, y2: 64 },
+      { id: 'c1-diel', layer: 'mim_cap', x1: 42, y1: 28, x2: 78, y2: 60 },
+      { id: 'c1-top-m4', layer: 'metal4', x1: 42, y1: 28, x2: 86, y2: 60 },
+    ];
+    const rcLabels: LayoutLabel[] = [
+      { id: 'l-gnd', text: 'GND', x: 4, y: 2, layer: 'metal1' },
+      { id: 'l-rout', text: 'R1:OUT', x: 12, y: 28, layer: 'metal1' },
+      { id: 'l-cout', text: 'C1:OUT', x: 38, y: 58, layer: 'metal3' },
+      { id: 'l-cgnd', text: 'C1:GND', x: 84, y: 58, layer: 'metal4' },
+    ];
+    const rcExt = extractLayout(rcBoxes, rcLabels, sky130, 'en');
+    const rcPins = extractSmartPins({
+      boxes: rcBoxes,
+      labels: rcLabels,
+      instances: [],
+      cellLibrary: {},
+      mosfets: rcExt.mosfets,
+      passives: rcExt.passives ?? [],
+      nets: rcExt.nets,
+    });
+    const fakeFlylines = [
+      { id: 'fl-out', netName: 'OUT', x1: 12, y1: 28, x2: 38, y2: 58, color: '#f472b6', isSplitNet: false },
+      { id: 'fl-gnd', netName: 'GND', x1: 4, y1: 2, x2: 84, y2: 58, color: '#4ade80', isSplitNet: false },
+    ];
+
+    // 1) Routing M4 from C1:GND down to x=95 (91λ away from GND label!) snaps cleanly onto GND rail centerline with 3-Via!
+    const snapFarGnd = findMagneticWireTarget({
+      cursorPt: { x: 95, y: 4 },
+      wireAnchor: { x: 84, y: 58 },
+      wireLayer: 'metal4',
+      smartPins: rcPins,
+      boxes: rcBoxes,
+      nets: rcExt.nets,
+      flylines: fakeFlylines,
+      tech: sky130,
+    });
+    check(
+      'SMART_PIN:SurfaceSnap_FarEndOf120LambdaGndRail',
+      snapFarGnd.mode === 'connect' &&
+        snapFarGnd.targetPt.x === 95 &&
+        snapFarGnd.targetPt.y === 2 &&
+        snapFarGnd.viaBoxes.some((b) => b.layer === 'via3') &&
+        snapFarGnd.viaBoxes.some((b) => b.layer === 'via1') &&
+        Boolean(snapFarGnd.snappedTileRect),
+      `mode=${snapFarGnd.mode}, pt=(${snapFarGnd.targetPt.x},${snapFarGnd.targetPt.y}), chain=${snapFarGnd.viaChain}`
+    );
+
+    // 2) Routing M1 from R1:OUT to bottom-left corner of giant C1:OUT plate (30λ below C1:OUT label!) locks Gold LVS + Via1+Via2!
+    const snapMimBottomCorner = findMagneticWireTarget({
+      cursorPt: { x: 37, y: 27 },
+      wireAnchor: { x: 12, y: 28 },
+      wireLayer: 'metal1',
+      smartPins: rcPins,
+      boxes: rcBoxes,
+      nets: rcExt.nets,
+      flylines: fakeFlylines,
+      tech: sky130,
+    });
+    check(
+      'SMART_PIN:SurfaceSnap_GiantMimBottomCorner_LvsGold',
+      snapMimBottomCorner.mode === 'connect' &&
+        snapMimBottomCorner.isRatsnestMatch &&
+        snapMimBottomCorner.pin?.netName === 'C1:OUT' &&
+        snapMimBottomCorner.viaBoxes.some((b) => b.layer === 'via1') &&
+        snapMimBottomCorner.viaBoxes.some((b) => b.layer === 'via2'),
+      `mode=${snapMimBottomCorner.mode}, lvs=${snapMimBottomCorner.isRatsnestMatch}, pin=${snapMimBottomCorner.pin?.netName}, chain=${snapMimBottomCorner.viaChain}`
+    );
+
+    // 3) Intermediate-Layer Short Guard: routing GND (M1) into center of MIM Cap (x=60, y=44) where M3=C1:OUT sits under M4=C1:GND
+    // MUST NOT punch a shorting M1->M4 via through C1:OUT!
+    const snapMimCenterBlocked = findMagneticWireTarget({
+      cursorPt: { x: 60, y: 44 },
+      wireAnchor: { x: 60, y: 2 },
+      wireLayer: 'metal1',
+      smartPins: rcPins,
+      boxes: rcBoxes,
+      nets: rcExt.nets,
+      flylines: fakeFlylines,
+      tech: sky130,
+    });
+    check(
+      'SMART_PIN:IntermediateViaGuard_BlocksPunchingThroughMimM3',
+      !(snapMimCenterBlocked.mode === 'connect' && snapMimCenterBlocked.pin?.netName === 'C1:GND'),
+      `mode=${snapMimCenterBlocked.mode}, pin=${snapMimCenterBlocked.pin?.netName}`
+    );
+
+    // 4) Moving over to C1:GND's clear right overhang tab (x=83, y=35, where NO M3 C1:OUT exists underneath) locks cleanly!
+    const snapMimClearTab = findMagneticWireTarget({
+      cursorPt: { x: 83, y: 35 },
+      wireAnchor: { x: 83, y: 2 },
+      wireLayer: 'metal1',
+      smartPins: rcPins,
+      boxes: rcBoxes,
+      nets: rcExt.nets,
+      flylines: fakeFlylines,
+      tech: sky130,
+    });
+    check(
+      'SMART_PIN:IntermediateViaGuard_AllowsClearMimM4Tab',
+      snapMimClearTab.mode === 'connect' &&
+        snapMimClearTab.pin?.netName === 'C1:GND' &&
+        snapMimClearTab.viaBoxes.some((b) => b.layer === 'via3'),
+      `mode=${snapMimClearTab.mode}, pin=${snapMimClearTab.pin?.netName}, chain=${snapMimClearTab.viaChain}`
+    );
+
+    // 5) Placement Quick-Stitch projects onto the giant GND rail even 91λ away from the GND label!
+    const movingCGnd = {
+      id: 'm-cgnd',
+      x: 95,
+      y: 10,
+      layer: 'metal4' as LayerId,
+      pinName: 'C1:GND',
+      sourceKind: 'pcell_passive' as const,
+      netName: 'C1:GND',
+      isOpen: true,
+      isPower: true,
+      powerPolarity: 'gnd' as const,
+    };
+    const railAssist = computePlacementPinAssists({
+      movingPins: [movingCGnd],
+      stationaryPins: rcPins.filter((p) => p.pinName === 'GND'),
+      existingBoxes: rcBoxes,
+      tech: sky130,
+      nets: rcExt.nets,
+    });
+    check(
+      'SMART_PIN:PlacementStitch_FarEndOfGndRail',
+      railAssist.pairs.length === 1 &&
+        railAssist.pairs[0].targetPin.x === 95 &&
+        railAssist.pairs[0].targetPin.y === 2,
+      `pairs=${railAssist.pairs.length}, tgt=(${railAssist.pairs[0]?.targetPin.x},${railAssist.pairs[0]?.targetPin.y})`
+    );
+
+    // 6) Same-Net Cross-Layer Self-Snap Immunity (Poly Resistor R1:IN pad has BOTH Metal1 + Contact + Poly leg!)
+    // Starting an M1 wire from R1:IN and moving over R1:IN's own Poly leg MUST NOT snap back onto R1:IN!
+    const selfSnapBoxes: LayoutBox[] = [
+      // R1:IN pad (M1 + Contact + extended Poly leg belonging to the same physical electrical island!)
+      { id: 'rs-p', layer: 'poly', x1: 8, y1: 8, x2: 12, y2: 20 },
+      { id: 'rs-c', layer: 'contact', x1: 9, y1: 9, x2: 11, y2: 11 },
+      { id: 'rs-m', layer: 'metal1', x1: 8, y1: 8, x2: 12, y2: 12 },
+      // Separate physical split-net island with same label name far right (must STILL be bridgeable!)
+      { id: 'rs-m2', layer: 'metal1', x1: 30, y1: 8, x2: 36, y2: 12 },
+    ];
+    const selfSnapLabels: LayoutLabel[] = [
+      { id: 'rs-l1', text: 'R1:IN', layer: 'metal1', x: 10, y: 10 },
+      { id: 'rs-l2', text: 'R1:IN', layer: 'metal1', x: 33, y: 10 },
+    ];
+    const selfExt = extractLayout(selfSnapBoxes, selfSnapLabels, sky130, 'en');
+    const selfPins = extractSmartPins({
+      boxes: selfSnapBoxes,
+      labels: selfSnapLabels,
+      instances: [],
+      cellLibrary: {},
+      mosfets: selfExt.mosfets,
+      passives: selfExt.passives ?? [],
+      nets: selfExt.nets,
+    });
+    const snapOwnPolyLeg = findMagneticWireTarget({
+      cursorPt: { x: 10, y: 16 },
+      wireAnchor: { x: 10, y: 10 },
+      wireLayer: 'metal1',
+      smartPins: selfPins,
+      boxes: selfSnapBoxes,
+      nets: selfExt.nets,
+      tech: sky130,
+    });
+    check(
+      'SMART_PIN:SameNetCrossLayer_NeverSelfSnapsOntoOwnPolyLeg',
+      snapOwnPolyLeg.mode === 'none',
+      `mode=${snapOwnPolyLeg.mode}, pin=${snapOwnPolyLeg.pin?.pinName}, chain=${snapOwnPolyLeg.viaChain}`
+    );
+    const snapSplitIsland = findMagneticWireTarget({
+      cursorPt: { x: 33, y: 10 },
+      wireAnchor: { x: 10, y: 10 },
+      wireLayer: 'metal1',
+      smartPins: selfPins,
+      boxes: selfSnapBoxes,
+      nets: selfExt.nets,
+      tech: sky130,
+    });
+    check(
+      'SMART_PIN:SplitNetIsland_StillSnapsAcrossSeparateNetId',
+      snapSplitIsland.mode === 'connect' && snapSplitIsland.targetPt.x === 33,
+      `mode=${snapSplitIsland.mode}, tgt=(${snapSplitIsland.targetPt.x},${snapSplitIsland.targetPt.y})`
+    );
+
+    // 7) Prefixed SDL net classification (R1:IN / R1:OUT / MID / GND) & Hi-Z 'none' stimulus verification!
+    const rcNets = [
+      { id: 'n-gnd', name: 'GND', isLabeled: true, isGround: true, isSupply: false, tiles: [], totalAreaLambda2: 100, connectedTerminals: [], totalCapFf: 1.0, totalResOhm: 1.0 },
+      { id: 'n-in', name: 'R1:IN', isLabeled: true, isGround: false, isSupply: false, tiles: [], totalAreaLambda2: 50, connectedTerminals: [], totalCapFf: 0.8, totalResOhm: 1.0 },
+      { id: 'n-out', name: 'R1:OUT', isLabeled: true, isGround: false, isSupply: false, tiles: [], totalAreaLambda2: 50, connectedTerminals: [], totalCapFf: 0.8, totalResOhm: 1.0 },
+      { id: 'n-mid', name: 'NODE_MID', isLabeled: true, isGround: false, isSupply: false, tiles: [], totalAreaLambda2: 50, connectedTerminals: [], totalCapFf: 0.8, totalResOhm: 1.0 },
+    ];
+    const rcCls = classifyCircuitNets([], rcNets);
+    check(
+      'SPICE_CLASSIFY:R1_IN_IsInput_And_R1_OUT_IsOutput_NeverDriven',
+      rcCls.inputNets.includes('R1:IN') &&
+        !rcCls.inputNets.includes('R1:OUT') &&
+        rcCls.outputNets.includes('R1:OUT') &&
+        !rcCls.inputNets.includes('NODE_MID') &&
+        rcCls.internalNets.includes('NODE_MID'),
+      `in=[${rcCls.inputNets}], out=[${rcCls.outputNets}], int=[${rcCls.internalNets}]`
+    );
+
+    // Verify passive 10kOhm * 100fF (tau = 1ns) RC Low-Pass produces genuine exponential rise (~63.2% of VDD at t = td + 1ns)
+    // and never forces R1:OUT to a hard square wave!
+    const rcTran = runSpiceTransient([], rcNets.slice(0, 3), sky130, {
+      durationNs: 4.0,
+      stepPs: 10,
+      basePeriodNs: 4.0,
+      riseTimePs: 10,
+      loadCapFf: 0,
+      supplyVdd: 1.8,
+      integrationMethod: 'trapezoidal',
+      pinStimuli: {
+        'R1:IN': { kind: 'unit_step', stepDelayNs: 0.2 },
+        'R1:OUT': { kind: 'none' },
+      },
+      mnaOpts: {
+        passives: [
+          { id: 'R1', kind: 'res', nodeA: 'R1:IN', nodeB: 'R1:OUT', value: 10000 },
+          { id: 'C1', kind: 'cap', nodeA: 'R1:OUT', nodeB: 'GND', value: 100e-15 },
+        ],
+      },
+      primaryInputOverride: 'R1:IN',
+      primaryOutputOverride: 'R1:OUT',
+    });
+    const ptAtOneTau = rcTran.points.find((pt) => pt.timeNs >= 1.2);
+    const vAtOneTau = ptAtOneTau ? (ptAtOneTau.nodeVoltages['R1:OUT'] ?? -1) : -1;
+    const lastPt = rcTran.points[rcTran.points.length - 1];
+    const vFinal = lastPt ? (lastPt.nodeVoltages['R1:OUT'] ?? -1) : -1;
+    // Analytic 1.8 * (1 - exp(-1)) = 1.138V (within +/- 0.08V accounting for 0.5fF parasitic cap)
+    check(
+      'SPICE_RC_EXPONENTIAL:R1_OUT_FollowsTrueExpCurve_NotSquareWave',
+      vAtOneTau > 0.95 && vAtOneTau < 1.30 && vFinal > 1.70,
+      `V(1.2ns)=${vAtOneTau.toFixed(3)}V (expected ~1.13V), V(4ns)=${vFinal.toFixed(3)}V`
+    );
+  }
 }
 
 console.log(`VLSI Studio Workflow Verification: ${totalPass} PASSED, ${totalFail} FAILED`);

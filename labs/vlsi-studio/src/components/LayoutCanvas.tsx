@@ -21,6 +21,16 @@ import {
   getDaVinciLayerStyle,
   strokeQuillSegment,
 } from '../engine/daVinciCodex';
+import {
+  createAtmosphereOverlayState,
+  drawNeonGridBackground,
+  drawNeonGridFrameHud,
+  fillNeonGridMaskBox,
+  getNeonGridLayerStyle,
+  renderAtmosphereOverlay,
+  stepAtmosphereOverlay,
+  syncNeonPulsesFromBoxes,
+} from '../engine/atmosphereModes';
 import type { CanvasSurfaceColors } from '../data/themes';
 import type { DcOpResult } from '../engine/spiceSimulator';
 import {
@@ -47,12 +57,15 @@ import {
   Grid2x2,
   Group,
   Layers,
+  Magnet,
   RotateCw,
   Route,
   Sparkles,
   Tag,
   Trash2,
   Ungroup,
+  X,
+  Zap,
 } from 'lucide-react';
 import {
   AlignMode,
@@ -78,6 +91,18 @@ import {
   TechFile,
 } from '../types/vlsi';
 import { RatsnestFlyline } from '../engine/lvsEngine';
+import {
+  buildDrcCleanViaStack,
+  computePlacementPinAssists,
+  extractSmartPins,
+  findMagneticWireTarget,
+  getPowerPolarity,
+  getShortLayerTag,
+  isRoutablePinLayer,
+  type MagneticWireSnapResult,
+  type PlacementPinAssistResult,
+  type SmartPin,
+} from '../engine/smartPinAssist';
 import { parseSupplyRailVoltage, type SimResult } from '../engine/quickSim';
 import { SignoffReport } from '../engine/signoffEngine';
 import {
@@ -702,6 +727,10 @@ interface LayoutCanvasProps {
   shannonMode?: boolean;
   /** Da Vinci Codex Mode ("Codex Silicii") — Florentine parchment, mineral glazes & quill ink */
   daVinciMode?: boolean;
+  /** Neon Grid Mode — Cyber-holographic electric laser-grid silicon canvas & trace pulses */
+  neonGridMode?: boolean;
+  /** Storm & Leaves Mode — Gentle rain, surface ripples, occasional lightning & drifting leaves */
+  stormMode?: boolean;
   /** Optional custom lab / university / author name for Da Vinci folio colophon */
   daVinciLabName?: string;
   /** Optional custom course / note subtitle for Da Vinci folio colophon */
@@ -795,6 +824,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   zenMode = false,
   shannonMode = false,
   daVinciMode = false,
+  neonGridMode = false,
+  stormMode = false,
   daVinciLabName = '',
   daVinciSubtitle = '',
   showDcOpOverlay = false,
@@ -1032,13 +1063,76 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     y2: number;
   } | null>(null);
 
-  // Interactive Multi-Layer Wire Routing + Auto-Via + Interactive Continue-Wire State
+  // Interactive Multi-Layer Wire Routing + Auto-Via + Interactive Continue-Wire + Smart Pin Assist State
   const [wireAnchor, setWireAnchor] = useState<{ x: number; y: number } | null>(null);
   const [wireStartFlush, setWireStartFlush] = useState<boolean>(false);
+  const [wireStartViaBoxes, setWireStartViaBoxes] = useState<LayoutBox[]>([]);
   const [wireBendMode, setWireBendMode] = useState<'hv' | 'vh'>('hv');
   const [wireWidthOverride, setWireWidthOverride] = useState<number | null>(null);
   const [wireAutoPick, setWireAutoPick] = useState<boolean>(true);
+  const [smartPinAssist, setSmartPinAssist] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem('vlsi-studio-smart-pin-assist-v1');
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [altBypassHeld, setAltBypassHeld] = useState<boolean>(false);
+  const [pendingDropStitch, setPendingDropStitch] = useState<PlacementPinAssistResult | null>(null);
+  const dropStitchTimerRef = useRef<number | null>(null);
   const prevActiveToolRef = useRef<EditorTool>(activeTool);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('vlsi-studio-smart-pin-assist-v1', smartPinAssist ? '1' : '0');
+    } catch {
+      // ignore storage errors
+    }
+  }, [smartPinAssist]);
+
+  // Track Alt key globally for instant zero-friction freehand magnet bypass
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') setAltBypassHeld(true);
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') setAltBypassHeld(false);
+    };
+    const onBlur = () => setAltBypassHeld(false);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, []);
+
+  const offerDropStitch = useCallback((assist: PlacementPinAssistResult | null) => {
+    if (dropStitchTimerRef.current !== null) {
+      window.clearTimeout(dropStitchTimerRef.current);
+      dropStitchTimerRef.current = null;
+    }
+    if (!assist || assist.pairs.length === 0) {
+      setPendingDropStitch(null);
+      return;
+    }
+    setPendingDropStitch(assist);
+    dropStitchTimerRef.current = window.setTimeout(() => {
+      setPendingDropStitch(null);
+      dropStitchTimerRef.current = null;
+    }, 9000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (dropStitchTimerRef.current !== null) {
+        window.clearTimeout(dropStitchTimerRef.current);
+      }
+    };
+  }, []);
 
   const availableRoutableLayers = useMemo(() => {
     const activeSet = new Set(getActiveLayersForTech(tech));
@@ -1063,6 +1157,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       for (const b of boxes) {
         if (!visibleLayers[b.layer]) continue;
         if (!CONTINUABLE_LAYERS.includes(b.layer)) continue;
+        // Never treat calibrated Poly resistor bodies or wide MIM capacitor plates as wires to continue at full width
+        if (b.isResistorBody || b.passiveMeta?.topology === 'mim') continue;
         const x1 = Math.min(b.x1, b.x2);
         const x2 = Math.max(b.x1, b.x2);
         const y1 = Math.min(b.y1, b.y2);
@@ -1677,6 +1773,159 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     [activeEditWorldTransform]
   );
 
+  // Unified Smart Pin Registry: subcell SREF/AREF open ports, passive PCells (Poly Res/MIM/MOM), labels & raw MOSFETs!
+  const smartPins = useMemo(
+    () =>
+      extractSmartPins({
+        boxes,
+        labels,
+        instances,
+        cellLibrary,
+        mosfets,
+        passives,
+        nets,
+        flylines,
+        worldToLocal: editStack.length > 0 ? worldPtToLocal : undefined,
+      }),
+    [boxes, labels, instances, cellLibrary, mosfets, passives, nets, flylines, editStack.length, worldPtToLocal]
+  );
+
+  const activeWireMagnet: MagneticWireSnapResult = useMemo(() => {
+    if (activeTool !== 'wire' || !smartPinAssist || altBypassHeld || placingCell) {
+      return {
+        mode: 'none',
+        pin: null,
+        targetPt: hoverPoint,
+        viaBoxes: [],
+        viaChain: '',
+        isRatsnestMatch: false,
+        sourceNetName: null,
+      };
+    }
+    return findMagneticWireTarget({
+      cursorPt: hoverPoint,
+      wireAnchor,
+      wireLayer,
+      smartPins,
+      boxes,
+      nets,
+      flylines,
+      tech,
+      worldToLocal: editStack.length > 0 ? worldPtToLocal : undefined,
+    });
+  }, [
+    activeTool,
+    smartPinAssist,
+    altBypassHeld,
+    placingCell,
+    hoverPoint,
+    wireAnchor,
+    wireLayer,
+    smartPins,
+    boxes,
+    nets,
+    flylines,
+    tech,
+    editStack.length,
+    worldPtToLocal,
+  ]);
+
+  const buildGhostCellSmartPins = useCallback(
+    (ghostLabels: LayoutLabel[], ownerId: string): SmartPin[] =>
+      ghostLabels.map((gl, idx) => {
+        const pol = getPowerPolarity(gl.text);
+        return {
+          id: `ghost-pin-${ownerId}-${idx}`,
+          x: Math.round(gl.x),
+          y: Math.round(gl.y),
+          layer: isRoutablePinLayer(gl.layer) ? gl.layer : 'metal1',
+          pinName: gl.text,
+          sourceKind: 'subcell',
+          ownerId,
+          netName: gl.text,
+          isOpen: true,
+          isPower: Boolean(pol),
+          powerPolarity: pol,
+        };
+      }),
+    []
+  );
+
+  const commitPendingDropStitch = useCallback(() => {
+    if (!pendingDropStitch || pendingDropStitch.allStitchBoxes.length === 0) return;
+    const stamp = Date.now().toString(36);
+    const freshBoxes = pendingDropStitch.allStitchBoxes.map((b, i) => ({
+      ...b,
+      id: `stitch-${stamp}-${i}`,
+    }));
+    onCommitBoxesMove(boxes, [...boxes, ...freshBoxes]);
+    showToast(
+      lang === 'en'
+        ? `Stitched: ${pendingDropStitch.summaryEn}`
+        : `Bağlandı: ${pendingDropStitch.summaryTr}`
+    );
+    offerDropStitch(null);
+  }, [pendingDropStitch, boxes, onCommitBoxesMove, showToast, lang, offerDropStitch]);
+
+  const commitMagneticWireEnd = useCallback(
+    (snap: MagneticWireSnapResult): boolean => {
+      if (!wireAnchor || snap.mode !== 'connect' || !snap.pin) return false;
+      const targetPt = snap.targetPt;
+      const stamp = Date.now().toString(36);
+      const segBoxes =
+        targetPt.x === wireAnchor.x && targetPt.y === wireAnchor.y
+          ? []
+          : buildManhattanWireBoxes(
+              wireAnchor,
+              targetPt,
+              wireLayer,
+              wireWidthLambda,
+              wireBendMode,
+              `wire-${stamp}`,
+              wireStartFlush
+            );
+      const endVia =
+        wireLayer !== snap.pin.layer
+          ? buildDrcCleanViaStack(
+              targetPt.x,
+              targetPt.y,
+              wireLayer,
+              snap.pin.layer,
+              tech,
+              `autovia-${stamp}`,
+              boxes
+            )
+          : { boxes: [], viaLabels: [], stepChain: '', fromLayer: wireLayer, toLayer: snap.pin.layer };
+      const added = [...wireStartViaBoxes, ...segBoxes, ...endVia.boxes];
+      if (added.length > 0) {
+        onCommitBoxesMove(boxes, [...boxes, ...added]);
+      }
+      setWireAnchor(null);
+      setWireStartFlush(false);
+      setWireStartViaBoxes([]);
+      const viaTxt = endVia.stepChain ? ` (${endVia.stepChain})` : ` (${getShortLayerTag(snap.pin.layer)})`;
+      showToast(
+        lang === 'en'
+          ? `Connected ${snap.pin.pinName}${viaTxt}`
+          : `Bağlandı: ${snap.pin.pinName}${viaTxt}`
+      );
+      return true;
+    },
+    [
+      wireAnchor,
+      wireLayer,
+      wireWidthLambda,
+      wireBendMode,
+      wireStartFlush,
+      wireStartViaBoxes,
+      tech,
+      boxes,
+      onCommitBoxesMove,
+      showToast,
+      lang,
+    ]
+  );
+
   // Shared fast rectilinear union builder: merges overlapping/adjacent tiles into minimal
   // non-overlapping fill rectangles + exposed outer perimeter edges ONLY (ZERO internal grid seams!).
   const buildMonolithicUnion = useCallback(
@@ -2090,9 +2339,10 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     }
   }, [fitRequestKey, canvasSize.w, canvasSize.h, fitViewToLayout]);
 
-  // Experimental Removable Granular Arcade FX Engine on dedicated transparent overlay <canvas>:
+  // Experimental Removable Granular Arcade FX + Atmosphere Overlay Engine on dedicated transparent overlay <canvas>:
   // Zero React re-renders & zero main-canvas redraws -> 60 FPS even on huge 5,000+ shape SoCs!
   const arcadeFxRef = useRef(createArcadeFxState());
+  const atmoFxRef = useRef(createAtmosphereOverlayState());
   const [arcadeWakeSeq, setArcadeWakeSeq] = useState<number>(0);
   const arcadeCameraRef = useRef({
     panX: pan.x,
@@ -2101,6 +2351,9 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     w: canvasSize.w,
     h: canvasSize.h,
     settings: arcadeSettings,
+    neonGridMode,
+    stormMode,
+    isLightCanvas: daVinciMode || (canvasColors?.isLightPaper ?? false),
   });
   arcadeCameraRef.current.panX = pan.x;
   arcadeCameraRef.current.panY = pan.y;
@@ -2108,6 +2361,10 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   arcadeCameraRef.current.w = canvasSize.w;
   arcadeCameraRef.current.h = canvasSize.h;
   arcadeCameraRef.current.settings = arcadeSettings;
+  arcadeCameraRef.current.neonGridMode = neonGridMode && !daVinciMode;
+  arcadeCameraRef.current.stormMode = stormMode;
+  arcadeCameraRef.current.isLightCanvas =
+    daVinciMode || (!neonGridMode && (canvasColors?.isLightPaper ?? false));
 
   const drawArcadeOverlayFrame = useCallback(() => {
     const overlay = arcadeCanvasRef.current;
@@ -2123,6 +2380,20 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     const ctx = overlay.getContext('2d');
     if (!ctx) return;
     ctx.clearRect(0, 0, targetW, targetH);
+    if (cam.neonGridMode || cam.stormMode) {
+      renderAtmosphereOverlay(
+        ctx,
+        atmoFxRef.current,
+        cam.neonGridMode,
+        cam.stormMode,
+        cam.isLightCanvas,
+        cam.panX,
+        cam.panY,
+        cam.zoom,
+        targetW,
+        targetH
+      );
+    }
     if (!cam.settings.enabled) return;
     renderArcadeFx(
       ctx,
@@ -2193,17 +2464,33 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     drawArcadeOverlayFrame,
   ]);
 
+  // Sync Neon Grid optical trace pulses when Neon Grid mode is active & geometry changes
+  useEffect(() => {
+    if (neonGridMode && !daVinciMode) {
+      syncNeonPulsesFromBoxes(atmoFxRef.current, boxes);
+    } else if (!stormMode) {
+      atmoFxRef.current = createAtmosphereOverlayState();
+    }
+    drawArcadeOverlayFrame();
+  }, [neonGridMode, stormMode, daVinciMode, boxes, drawArcadeOverlayFrame]);
+
   // Keep overlay locked to pan/zoom/resize in the same paint frame (zero camera lag!)
   useLayoutEffect(() => {
-    if (!arcadeSettings.enabled) return;
-    if (!isArcadeFxActive(arcadeFxRef.current, arcadeSettings)) return;
+    const hasAtmo = (neonGridMode && !daVinciMode) || stormMode;
+    if (!hasAtmo && (!arcadeSettings.enabled || !isArcadeFxActive(arcadeFxRef.current, arcadeSettings))) {
+      return;
+    }
     drawArcadeOverlayFrame();
-  }, [pan, zoom, canvasSize, arcadeSettings, drawArcadeOverlayFrame]);
+  }, [pan, zoom, canvasSize, arcadeSettings, neonGridMode, stormMode, daVinciMode, drawArcadeOverlayFrame]);
 
   // Dedicated overlay rAF loop: ZERO React state updates, pauses on tab hidden, auto-sleeps at 0% CPU
   useEffect(() => {
-    if (!arcadeSettings.enabled) return;
-    if (!isArcadeFxActive(arcadeFxRef.current, arcadeSettings)) return;
+    const hasAtmo = (neonGridMode && !daVinciMode) || stormMode;
+    const hasArcade = arcadeSettings.enabled && isArcadeFxActive(arcadeFxRef.current, arcadeSettings);
+    if (!hasAtmo && !hasArcade) {
+      drawArcadeOverlayFrame();
+      return;
+    }
 
     let rafId = 0;
     let lastTime = performance.now();
@@ -2231,10 +2518,15 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         maxY: cam.panY / z + padLambda,
       };
 
-      stepArcadeFx(arcadeFxRef.current, cam.settings, dt, viewBounds, z);
+      if (cam.neonGridMode || cam.stormMode) {
+        stepAtmosphereOverlay(atmoFxRef.current, cam.neonGridMode, cam.stormMode, dt, w, h);
+      }
+      if (cam.settings.enabled) {
+        stepArcadeFx(arcadeFxRef.current, cam.settings, dt, viewBounds, z);
+      }
       drawArcadeOverlayFrame();
 
-      if (isArcadeFxActive(arcadeFxRef.current, cam.settings)) {
+      if (cam.neonGridMode || cam.stormMode || isArcadeFxActive(arcadeFxRef.current, cam.settings)) {
         scheduleNext();
       }
     };
@@ -2248,7 +2540,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         }
       } else {
         lastTime = performance.now();
-        if (isArcadeFxActive(arcadeFxRef.current, arcadeCameraRef.current.settings) && !rafId) {
+        const cam = arcadeCameraRef.current;
+        if (
+          (cam.neonGridMode || cam.stormMode || isArcadeFxActive(arcadeFxRef.current, cam.settings)) &&
+          !rafId
+        ) {
           scheduleNext();
         }
       }
@@ -2262,7 +2558,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       document.removeEventListener('visibilitychange', onVisibilityChange);
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [arcadeSettings, arcadeWakeSeq, drawArcadeOverlayFrame]);
+  }, [arcadeSettings, arcadeWakeSeq, neonGridMode, stormMode, daVinciMode, drawArcadeOverlayFrame]);
 
   const handleSelectIntersectingSameLayer = useCallback(() => {
     if (selectedBoxIds.length === 0) return;
@@ -3003,8 +3299,32 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         }
       }
 
-      // Active Wire Routing shortcuts (Space / '/' flip bend, '[' / ']' width, PageUp / PageDown / '+' / '-' Auto-Via!)
+      // Floating Quick-Stitch Chip shortcuts (Enter commits all clean stitches in 1 step; Esc dismisses quietly)
+      if (pendingDropStitch && !wireAnchor && !placingCell) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          commitPendingDropStitch();
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          offerDropStitch(null);
+          return;
+        }
+      }
+
+      // Active Wire Routing shortcuts (Tab: Magnetic Auto-Connect, Space / '/' flip bend, '[' / ']' width, PageUp / PageDown Auto-Via!)
       if (activeTool === 'wire') {
+        if (
+          e.key === 'Tab' &&
+          wireAnchor &&
+          activeWireMagnet.mode === 'connect' &&
+          activeWireMagnet.pin
+        ) {
+          e.preventDefault();
+          commitMagneticWireEnd(activeWireMagnet);
+          return;
+        }
         if (e.key === ' ' || e.key === '/') {
           e.preventDefault();
           setWireBendMode((m) => (m === 'hv' ? 'vh' : 'hv'));
@@ -3037,6 +3357,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         if ((e.key === 'Escape' || e.key === 'Enter') && wireAnchor) {
           e.preventDefault();
           setWireAnchor(null);
+          setWireStartViaBoxes([]);
           return;
         }
       }
@@ -3382,11 +3703,14 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     const cMajor = canvasColors?.majorGrid ?? '#1e293b';
     const cAxis = canvasColors?.axis ?? '#334155';
     const cGridText = canvasColors?.gridText ?? '#64748b';
-    const isLightPaper = daVinciMode || (canvasColors?.isLightPaper ?? false);
+    const isNeonGrid = neonGridMode && !daVinciMode;
+    const isLightPaper = daVinciMode || (!isNeonGrid && (canvasColors?.isLightPaper ?? false));
 
     if (daVinciMode) {
       drawDaVinciParchmentAndGrid(ctx, width, height, pan, zoom, showGridNumbers);
       drawDaVinciConstructionGeometry(ctx, boxes, tech, lambdaToScreen, zoom);
+    } else if (isNeonGrid) {
+      drawNeonGridBackground(ctx, width, height, pan, zoom, showGridNumbers);
     } else {
       ctx.fillStyle = cBg;
       ctx.fillRect(0, 0, width, height);
@@ -3534,6 +3858,18 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
               ctx.strokeRect(p1.sx, p1.sy, sw, sh);
               ctx.setLineDash([]);
             }
+          } else if (isNeonGrid) {
+            if (shannonMode) ctx.globalAlpha *= 0.25;
+            fillNeonGridMaskBox(ctx, p1.sx, p1.sy, sw, sh, lid, lDef.color);
+            const ngSt = getNeonGridLayerStyle(lid, lDef.color);
+            if (ngSt.dashed) ctx.setLineDash([5, 4]);
+            ctx.strokeStyle = ngSt.glow;
+            ctx.lineWidth = 3.2;
+            ctx.strokeRect(p1.sx, p1.sy, sw, sh);
+            ctx.strokeStyle = ngSt.core;
+            ctx.lineWidth = 1.1;
+            ctx.strokeRect(p1.sx, p1.sy, sw, sh);
+            ctx.setLineDash([]);
           } else {
             ctx.globalAlpha = shannonMode ? lDef.opacity * 0.28 : lDef.opacity;
             ctx.fillStyle = fillStyle;
@@ -3595,6 +3931,17 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             );
             continue;
           }
+          if (isNeonGrid) {
+            fillNeonGridMaskBox(ctx, p1.sx, p1.sy, w, h, lid, lDef.color);
+            const ngSt = getNeonGridLayerStyle(lid, lDef.color);
+            ctx.strokeStyle = ngSt.glow;
+            ctx.lineWidth = 3.5;
+            ctx.strokeRect(p1.sx, p1.sy, w, h);
+            ctx.strokeStyle = ngSt.core;
+            ctx.lineWidth = 1.25;
+            ctx.strokeRect(p1.sx, p1.sy, w, h);
+            continue;
+          }
 
           const invertContact = isLightPaper && lDef.pattern === 'contact-cut';
           ctx.fillStyle = invertContact ? '#1e293bdd' : lDef.color + 'cc';
@@ -3636,6 +3983,20 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
               lDef.color
             );
           }
+        } else if (isNeonGrid) {
+          for (const nb of normBoxes) {
+            const p1 = lambdaToScreen(nb.x1, nb.y2);
+            const p2 = lambdaToScreen(nb.x2, nb.y1);
+            fillNeonGridMaskBox(
+              ctx,
+              p1.sx,
+              p1.sy,
+              p2.sx - p1.sx,
+              p2.sy - p1.sy,
+              lid,
+              lDef.color
+            );
+          }
         } else {
           ctx.fillStyle = patternsCache.get(lid) || lDef.color;
           for (const nb of normBoxes) {
@@ -3647,10 +4008,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
 
         // 2. Stroke outer perimeter edges (hide internal seam edges where merged same-layer boxes cleanly abut)
         const dvStyle = daVinciMode ? getDaVinciLayerStyle(lid, lDef.color) : null;
+        const ngStyle = isNeonGrid ? getNeonGridLayerStyle(lid, lDef.color) : null;
         if (!daVinciMode) {
-          ctx.strokeStyle = lDef.borderColor;
+          ctx.strokeStyle = ngStyle ? ngStyle.core : lDef.borderColor;
           ctx.lineWidth = lid === 'nwell' ? 1.5 : 1.2;
-          if (lid === 'nwell') {
+          if (lid === 'nwell' || ngStyle?.dashed) {
             ctx.setLineDash([6, 4]);
           }
           ctx.beginPath();
@@ -3721,7 +4083,17 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           }
         }
         if (!daVinciMode) {
-          ctx.stroke();
+          if (ngStyle) {
+            // Double-pass zero-shadowBlur neon bloom + razor-bright luminous core!
+            ctx.strokeStyle = ngStyle.glow;
+            ctx.lineWidth = 4.4;
+            ctx.stroke();
+            ctx.strokeStyle = ngStyle.core;
+            ctx.lineWidth = 1.35;
+            ctx.stroke();
+          } else {
+            ctx.stroke();
+          }
           ctx.setLineDash([]);
         }
       }
@@ -5208,58 +5580,217 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       ctx.restore();
     }
 
-    // Interactive Continue-Wire Hover Highlight (before starting a wire!)
-    if (activeTool === 'wire' && !wireAnchor && wireAutoPick) {
-      const hoverContinue = findContinuableBoxAt(hoverPoint, activeLayer);
-      if (hoverContinue) {
-        const info = computeContinueFromBox(hoverContinue, hoverPoint, tech);
-        const bx1 = Math.min(hoverContinue.x1, hoverContinue.x2);
-        const bx2 = Math.max(hoverContinue.x1, hoverContinue.x2);
-        const by1 = Math.min(hoverContinue.y1, hoverContinue.y2);
-        const by2 = Math.max(hoverContinue.y1, hoverContinue.y2);
-        const p1 = lambdaToScreen(bx1, by2);
-        const p2 = lambdaToScreen(bx2, by1);
-        const aPt = lambdaToScreen(info.anchor.x, info.anchor.y);
+    // Unified Smart Pin Open-Port Beacons (Progressive Disclosure: awake during Wire, Place, Drag, or close hover!)
+    if (smartPinAssist && !daVinciMode && smartPins.length > 0) {
+      const showAllOpenBeacons =
+        activeTool === 'wire' || Boolean(placingCell) || Boolean(moveStartLambda);
+      ctx.save();
+      for (const pin of smartPins) {
+        const dist = Math.hypot(pin.x - hoverPoint.x, pin.y - hoverPoint.y);
+        const isLockedPin =
+          activeTool === 'wire' &&
+          activeWireMagnet.mode === 'connect' &&
+          activeWireMagnet.pin?.id === pin.id;
+        const isShortPin =
+          activeTool === 'wire' &&
+          activeWireMagnet.mode === 'short_warn' &&
+          activeWireMagnet.pin?.id === pin.id;
 
-        ctx.save();
-        ctx.strokeStyle = '#34d399';
-        ctx.lineWidth = 2.2;
-        ctx.setLineDash([5, 3]);
-        ctx.strokeRect(p1.sx - 1, p1.sy - 1, p2.sx - p1.sx + 2, p2.sy - p1.sy + 2);
-        ctx.setLineDash([]);
+        if (!pin.isOpen && !isLockedPin && !isShortPin) {
+          if (activeTool !== 'wire' || dist > 7.5) continue;
+        }
+        if (pin.isOpen && !showAllOpenBeacons && dist > 9) continue;
 
-        // Glowing flush centerline anchor dot
-        ctx.fillStyle = '#34d399';
-        ctx.strokeStyle = '#ffffff';
-        ctx.lineWidth = 1.6;
+        const sp = lambdaToScreen(pin.x, pin.y);
+        if (sp.sx < -40 || sp.sx > width + 40 || sp.sy < -40 || sp.sy > height + 40) continue;
+
+        const baseColor = isShortPin
+          ? '#f43f5e'
+          : isLockedPin
+          ? activeWireMagnet.isRatsnestMatch
+            ? '#facc15'
+            : '#34d399'
+          : pin.sourceKind === 'subcell'
+          ? '#fbbf24'
+          : '#2dd4bf';
+
+        // Outer soft halo + crisp hollow target ring
         ctx.beginPath();
-        ctx.arc(aPt.sx, aPt.sy, 5, 0, Math.PI * 2);
+        ctx.arc(sp.sx, sp.sy, isLockedPin || isShortPin ? 9.5 : 6, 0, Math.PI * 2);
+        ctx.fillStyle = isShortPin
+          ? 'rgba(244, 63, 94, 0.22)'
+          : isLockedPin
+          ? 'rgba(52, 211, 153, 0.26)'
+          : pin.sourceKind === 'subcell'
+          ? 'rgba(251, 191, 36, 0.16)'
+          : 'rgba(45, 212, 191, 0.16)';
         ctx.fill();
+        ctx.strokeStyle = baseColor;
+        ctx.lineWidth = isLockedPin || isShortPin ? 2.4 : 1.6;
         ctx.stroke();
 
-        // Compact Continue cursor badge
-        const badge =
-          lang === 'en'
-            ? `Click to continue ${info.layer.toUpperCase()} (W=${info.width}λ)`
-            : `Devam et: ${info.layer.toUpperCase()} (W=${info.width}λ)`;
-        ctx.font = 'bold 11px monospace';
-        const tw = ctx.measureText(badge).width;
-        ctx.fillStyle = 'rgba(2, 44, 34, 0.94)';
-        ctx.strokeStyle = '#34d399';
-        ctx.lineWidth = 1.2;
+        // Center precision dot
         ctx.beginPath();
-        ctx.roundRect(aPt.sx + 10, aPt.sy - 24, tw + 12, 20, 5);
+        ctx.arc(sp.sx, sp.sy, isLockedPin ? 3 : 2, 0, Math.PI * 2);
+        ctx.fillStyle = isLockedPin ? '#ffffff' : baseColor;
         ctx.fill();
-        ctx.stroke();
-        ctx.fillStyle = '#a7f3d0';
-        ctx.fillText(badge, aPt.sx + 16, aPt.sy - 10);
-        ctx.restore();
+
+        // Compact micro-pill for open ports when near cursor or zoomed in (skip when cursor has the main lock badge)
+        if (!isLockedPin && !isShortPin && pin.isOpen && (dist <= 13 || (showAllOpenBeacons && zoom >= 12))) {
+          const tag = `${pin.pinName} · ${getShortLayerTag(pin.layer)}`;
+          ctx.font = 'bold 9.5px monospace';
+          const tw = ctx.measureText(tag).width;
+          const bw = tw + 8;
+          const bx = Math.max(8, Math.min(width - bw - 8, sp.sx + 9));
+          const by = Math.max(8, Math.min(height - 20, sp.sy - 18));
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+          ctx.strokeStyle = baseColor;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.roundRect(bx, by, bw, 15, 4);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = pin.sourceKind === 'subcell' ? '#fde68a' : '#99f6e4';
+          ctx.fillText(tag, bx + 4, by + 10.5);
+        }
       }
+      ctx.restore();
     }
 
-    // Active Interactive Manhattan Wire Preview (with Flush Target Snap, Live Resistance & Auto-Via Hint!)
+    // Pre-Start Wire Routing Priority (before first click in Wire mode):
+    //   1. Exact open device/subcell pin center (R1:IN, R1:OUT, C1:OUT, I_INV_0.IN, M1.G) -> Magnetic Pin Start
+    //   2. Top-level wire/bus/rail box (when Continue: ON) -> Exact-Width Wire Continue!
+    //   3. Fallback to Whole-Net Surface Magnet (e.g. SREF subcell rails, MIM capacitor plates, or Continue: OFF)
+    const hoverContinue =
+      activeTool === 'wire' && !wireAnchor && wireAutoPick
+        ? findContinuableBoxAt(hoverPoint, activeLayer)
+        : null;
+    const isExactOpenPinPreStart =
+      activeTool === 'wire' &&
+      !wireAnchor &&
+      activeWireMagnet.mode === 'connect' &&
+      activeWireMagnet.pin !== null &&
+      !activeWireMagnet.snappedTileRect &&
+      activeWireMagnet.pin.isOpen &&
+      !(activeWireMagnet.pin.sourceKind === 'label' && !activeWireMagnet.pin.ownerId) &&
+      Math.hypot(
+        activeWireMagnet.pin.x - hoverPoint.x,
+        activeWireMagnet.pin.y - hoverPoint.y
+      ) <= 3.5;
+    const hasPreStartPinLock =
+      activeTool === 'wire' &&
+      !wireAnchor &&
+      activeWireMagnet.mode === 'connect' &&
+      activeWireMagnet.pin !== null &&
+      (isExactOpenPinPreStart || !hoverContinue);
+
+    if (hasPreStartPinLock && activeWireMagnet.pin) {
+      const lp = activeWireMagnet.pin;
+      const aPt = lambdaToScreen(lp.x, lp.y);
+      ctx.save();
+      if (activeWireMagnet.snappedTileRect) {
+        const tr = activeWireMagnet.snappedTileRect;
+        const p1 = lambdaToScreen(tr.x1, tr.y2);
+        const p2 = lambdaToScreen(tr.x2, tr.y1);
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.85)';
+        ctx.fillStyle = 'rgba(52, 211, 153, 0.10)';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 3]);
+        ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+        ctx.strokeRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+        ctx.setLineDash([]);
+        // Landing ring right at the projected point on the wide rail/plate
+        ctx.beginPath();
+        ctx.arc(aPt.sx, aPt.sy, 7.5, 0, Math.PI * 2);
+        ctx.strokeStyle = '#34d399';
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(aPt.sx, aPt.sy, 2.6, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+      }
+      const lTag = getShortLayerTag(lp.layer);
+      const badge =
+        lang === 'en'
+          ? `⚡ ${lp.pinName} (${lTag}) · Click to route`
+          : `⚡ ${lp.pinName} (${lTag}) · Tıkla & bağla`;
+      ctx.font = 'bold 11px monospace';
+      const tw = ctx.measureText(badge).width;
+      const bw = tw + 12;
+      const bx = Math.max(8, Math.min(width - bw - 8, aPt.sx + 12));
+      const by = Math.max(8, Math.min(height - 26, aPt.sy - 24));
+      ctx.fillStyle = 'rgba(2, 44, 34, 0.95)';
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, 21, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#a7f3d0';
+      ctx.fillText(badge, bx + 6, by + 14);
+      ctx.restore();
+    }
+
+    // Interactive Continue-Wire Hover Highlight (exact width W, flush centerline & orientation!)
+    if (activeTool === 'wire' && !wireAnchor && hoverContinue && !hasPreStartPinLock) {
+      const info = computeContinueFromBox(hoverContinue, hoverPoint, tech);
+      const bx1 = Math.min(hoverContinue.x1, hoverContinue.x2);
+      const bx2 = Math.max(hoverContinue.x1, hoverContinue.x2);
+      const by1 = Math.min(hoverContinue.y1, hoverContinue.y2);
+      const by2 = Math.max(hoverContinue.y1, hoverContinue.y2);
+      const p1 = lambdaToScreen(bx1, by2);
+      const p2 = lambdaToScreen(bx2, by1);
+      const aPt = lambdaToScreen(info.anchor.x, info.anchor.y);
+
+      ctx.save();
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = 2.2;
+      ctx.setLineDash([5, 3]);
+      ctx.strokeRect(p1.sx - 1, p1.sy - 1, p2.sx - p1.sx + 2, p2.sy - p1.sy + 2);
+      ctx.setLineDash([]);
+
+      // Glowing flush centerline anchor dot
+      ctx.fillStyle = '#34d399';
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(aPt.sx, aPt.sy, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Compact Continue cursor badge (clamped cleanly inside viewport!)
+      const badge =
+        lang === 'en'
+          ? `Click to continue ${info.layer.toUpperCase()} (W=${info.width}λ)`
+          : `Devam et: ${info.layer.toUpperCase()} (W=${info.width}λ)`;
+      ctx.font = 'bold 11px monospace';
+      const tw = ctx.measureText(badge).width;
+      const bw = tw + 12;
+      const bx = Math.max(8, Math.min(width - bw - 8, aPt.sx + 10));
+      const by = Math.max(8, Math.min(height - 26, aPt.sy - 24));
+      ctx.fillStyle = 'rgba(2, 44, 34, 0.94)';
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, 20, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = '#a7f3d0';
+      ctx.fillText(badge, bx + 6, by + 14);
+      ctx.restore();
+    }
+
+    // Active Interactive Manhattan Wire Preview (with Magnetic Pin Auto-Via Ghost, Short Guard & Live Resistance!)
     if (activeTool === 'wire' && wireAnchor) {
-      const { snappedPt: wireEndPt, targetBox: wireSnapBox } = snapWireTargetPoint(hoverPoint);
+      const isMagnetLock =
+        activeWireMagnet.mode === 'connect' && activeWireMagnet.pin !== null;
+      const isShortWarn =
+        activeWireMagnet.mode === 'short_warn' && activeWireMagnet.pin !== null;
+      const fallbackSnap = snapWireTargetPoint(hoverPoint);
+      const wireEndPt = isMagnetLock ? activeWireMagnet.targetPt : fallbackSnap.snappedPt;
+      const wireSnapBox = isMagnetLock ? null : fallbackSnap.targetBox;
+
       const previewSegs = buildManhattanWireBoxes(
         wireAnchor,
         wireEndPt,
@@ -5271,14 +5802,80 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       );
       const lDef = tech.layers[wireLayer];
       ctx.save();
+
+      // Render starting auto-contact ghost if started on raw NDiff/PDiff pin
+      for (const sv of wireStartViaBoxes) {
+        const p1 = lambdaToScreen(sv.x1, sv.y2);
+        const p2 = lambdaToScreen(sv.x2, sv.y1);
+        const isCut = sv.layer === 'contact' || sv.layer.startsWith('via');
+        ctx.fillStyle = isCut ? 'rgba(250, 204, 21, 0.65)' : (getLayerDefSafe(tech, sv.layer)?.color || '#38bdf8') + '77';
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.4;
+        ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+        ctx.strokeRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+      }
+
       for (const sb of previewSegs) {
         const p1 = lambdaToScreen(sb.x1, sb.y2);
         const p2 = lambdaToScreen(sb.x2, sb.y1);
-        ctx.fillStyle = (lDef?.color || '#38bdf8') + '88';
-        ctx.strokeStyle = '#ffffff';
+        ctx.fillStyle = isShortWarn
+          ? 'rgba(244, 63, 94, 0.55)'
+          : (lDef?.color || '#38bdf8') + '88';
+        ctx.strokeStyle = isShortWarn
+          ? '#fda4af'
+          : isMagnetLock
+          ? activeWireMagnet.isRatsnestMatch
+            ? '#fde047'
+            : '#6ee7b7'
+          : '#ffffff';
         ctx.lineWidth = 2;
+        if (isMagnetLock) ctx.setLineDash([6, 3]);
         ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
         ctx.strokeRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+        ctx.setLineDash([]);
+      }
+
+      // Highlight the entire target metal conductor surface when landing anywhere on a wide rail/plate!
+      if (isMagnetLock && activeWireMagnet.snappedTileRect) {
+        const tr = activeWireMagnet.snappedTileRect;
+        const p1 = lambdaToScreen(tr.x1, tr.y2);
+        const p2 = lambdaToScreen(tr.x2, tr.y1);
+        const hiStroke = activeWireMagnet.isRatsnestMatch ? '#facc15' : '#34d399';
+        const hiFill = activeWireMagnet.isRatsnestMatch
+          ? 'rgba(250, 204, 21, 0.14)'
+          : 'rgba(52, 211, 153, 0.12)';
+        ctx.fillStyle = hiFill;
+        ctx.strokeStyle = hiStroke;
+        ctx.lineWidth = 2.2;
+        ctx.setLineDash([6, 3]);
+        ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+        ctx.strokeRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+        ctx.setLineDash([]);
+      }
+
+      // Render Ghost Auto-Via / Contact Staircase right on the target pin when layers differ!
+      if (isMagnetLock && activeWireMagnet.viaBoxes.length > 0) {
+        for (const vb of activeWireMagnet.viaBoxes) {
+          const p1 = lambdaToScreen(vb.x1, vb.y2);
+          const p2 = lambdaToScreen(vb.x2, vb.y1);
+          const isCut = vb.layer === 'contact' || vb.layer.startsWith('via');
+          const vDef = getLayerDefSafe(tech, vb.layer);
+          ctx.fillStyle = isCut
+            ? 'rgba(250, 204, 21, 0.72)'
+            : (vDef?.color || '#34d399') + '66';
+          ctx.strokeStyle = isCut ? '#fef08a' : '#a7f3d0';
+          ctx.lineWidth = isCut ? 1.8 : 1.4;
+          ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+          ctx.strokeRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+          if (isCut) {
+            ctx.beginPath();
+            ctx.moveTo(p1.sx, p1.sy);
+            ctx.lineTo(p2.sx, p2.sy);
+            ctx.moveTo(p2.sx, p1.sy);
+            ctx.lineTo(p1.sx, p2.sy);
+            ctx.stroke();
+          }
+        }
       }
 
       // Start & end markers
@@ -5288,6 +5885,19 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       ctx.beginPath();
       ctx.arc(sPt.sx, sPt.sy, 4.5, 0, Math.PI * 2);
       ctx.fill();
+
+      // Target magnetic landing reticle when locked onto a wide metal conductor surface
+      if (isMagnetLock && activeWireMagnet.snappedTileRect) {
+        ctx.strokeStyle = activeWireMagnet.isRatsnestMatch ? '#facc15' : '#34d399';
+        ctx.lineWidth = 2.4;
+        ctx.beginPath();
+        ctx.arc(ePt.sx, ePt.sy, 8.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(ePt.sx, ePt.sy, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
 
       // Target flush-snap ring when locked onto an existing same-layer shape
       if (wireSnapBox) {
@@ -5304,18 +5914,56 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       const squares = manhattanLen / Math.max(1, wireWidthLambda);
       const rOhm = (squares * (lDef?.sheetResOhmPerSq || 0.1)).toFixed(2);
       const snapTxt = wireSnapBox ? ' • SNAP ✓' : '';
-      const wireTag = `${wireLayer.toUpperCase()} W=${wireWidthLambda}λ • L=${manhattanLen}λ (${lenUm}µm) • R≈${rOhm}Ω${snapTxt} • [Space: Flip | PgUp/Dn: Via | Enter: Done]`;
+
+      let wireTag: string;
+      let pillBg = 'rgba(15, 23, 42, 0.95)';
+      let pillBorder = wireSnapBox ? '#34d399' : lDef?.borderColor || '#38bdf8';
+      let pillText = wireSnapBox ? '#a7f3d0' : '#e0f2fe';
+
+      if (isMagnetLock && activeWireMagnet.pin) {
+        const p = activeWireMagnet.pin;
+        const viaNote = activeWireMagnet.viaChain
+          ? ` (${activeWireMagnet.viaChain})`
+          : ` (${getShortLayerTag(p.layer)})`;
+        const verb = activeWireMagnet.isRatsnestMatch
+          ? lang === 'en'
+            ? '★ LVS Connect'
+            : '★ LVS Bağla'
+          : lang === 'en'
+          ? '⚡ Connect'
+          : '⚡ Bağla';
+        wireTag = `${verb}: ${p.pinName}${viaNote} • ${lang === 'en' ? 'Click / Tab' : 'Tık / Tab'}`;
+        pillBg = activeWireMagnet.isRatsnestMatch
+          ? 'rgba(66, 32, 6, 0.96)'
+          : 'rgba(2, 44, 34, 0.96)';
+        pillBorder = activeWireMagnet.isRatsnestMatch ? '#facc15' : '#34d399';
+        pillText = activeWireMagnet.isRatsnestMatch ? '#fef08a' : '#a7f3d0';
+      } else if (isShortWarn && activeWireMagnet.pin) {
+        wireTag =
+          lang === 'en'
+            ? `⚠ SHORT: ${activeWireMagnet.sourceNetName || 'NET'} ↔ ${activeWireMagnet.conflictNetName || activeWireMagnet.pin.pinName} (Alt: override)`
+            : `⚠ KISA DEVRE: ${activeWireMagnet.sourceNetName || 'AĞ'} ↔ ${activeWireMagnet.conflictNetName || activeWireMagnet.pin.pinName} (Alt: serbest)`;
+        pillBg = 'rgba(76, 5, 25, 0.96)';
+        pillBorder = '#f43f5e';
+        pillText = '#fecdd3';
+      } else {
+        wireTag = `${wireLayer.toUpperCase()} W=${wireWidthLambda}λ • L=${manhattanLen}λ (${lenUm}µm) • R≈${rOhm}Ω${snapTxt} • [Space: Flip | PgUp/Dn: Via | Enter: Done]`;
+      }
+
       ctx.font = 'bold 11.5px monospace';
       const tw = ctx.measureText(wireTag).width;
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
-      ctx.strokeStyle = wireSnapBox ? '#34d399' : lDef?.borderColor || '#38bdf8';
-      ctx.lineWidth = 1.4;
+      const bw = tw + 12;
+      const bx = Math.max(8, Math.min(width - bw - 8, ePt.sx + 12));
+      const by = Math.max(8, Math.min(height - 28, ePt.sy - 26));
+      ctx.fillStyle = pillBg;
+      ctx.strokeStyle = pillBorder;
+      ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.roundRect(ePt.sx + 10, ePt.sy - 26, tw + 12, 22, 5);
+      ctx.roundRect(bx, by, bw, 22, 5);
       ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = wireSnapBox ? '#a7f3d0' : '#e0f2fe';
-      ctx.fillText(wireTag, ePt.sx + 16, ePt.sy - 11);
+      ctx.fillStyle = pillText;
+      ctx.fillText(wireTag, bx + 6, by + 15);
       ctx.restore();
     }
 
@@ -5900,10 +6548,25 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         }
       );
 
-      // Compute live smart alignment guides for the ghost cell against existing boxes!
+      // Compute live smart alignment guides & Pin Quick-Stitch preview for the ghost cell!
       const combinedForGuides = [...boxes, ...ghost.boxes];
       const ghostIds = ghost.boxes.map((b) => b.id);
       activeGuides = computeSmartGuides(combinedForGuides, ghostIds, visibleLayers);
+      let ghostPinAssist: PlacementPinAssistResult | null = null;
+      if (smartPinAssist && !altBypassHeld && ghost.labels.length > 0 && smartPins.length > 0) {
+        const ghostPins = buildGhostCellSmartPins(ghost.labels, 'placing-ghost');
+        ghostPinAssist = computePlacementPinAssists({
+          movingPins: ghostPins,
+          stationaryPins: smartPins,
+          existingBoxes: boxes,
+          tech,
+          nets,
+          worldToLocal: editStack.length > 0 ? worldPtToLocal : undefined,
+        });
+        if (ghostPinAssist.alignmentGuides.length > 0) {
+          activeGuides = [...activeGuides, ...ghostPinAssist.alignmentGuides];
+        }
+      }
 
       ctx.save();
       ctx.globalAlpha = 0.65;
@@ -5918,13 +6581,32 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         ctx.strokeRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
       }
 
+      // Live dashed emerald stitch bridges for nearby compatible ports BEFORE dropping!
+      if (ghostPinAssist && ghostPinAssist.pairs.length > 0) {
+        ctx.globalAlpha = 0.92;
+        for (const pair of ghostPinAssist.pairs) {
+          for (const sb of [...pair.wireBoxes, ...pair.viaBoxes]) {
+            const p1 = lambdaToScreen(sb.x1, sb.y2);
+            const p2 = lambdaToScreen(sb.x2, sb.y1);
+            const isCut = sb.layer === 'contact' || sb.layer.startsWith('via');
+            ctx.fillStyle = isCut ? 'rgba(250, 204, 21, 0.7)' : 'rgba(52, 211, 153, 0.42)';
+            ctx.strokeStyle = isCut ? '#fef08a' : '#34d399';
+            ctx.lineWidth = 1.6;
+            ctx.setLineDash([4, 3]);
+            ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+            ctx.strokeRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+            ctx.setLineDash([]);
+          }
+        }
+      }
+
       // Outer ghost bounding box & label
       const gBounds = computeBoxesBounds(ghost.boxes);
       if (gBounds) {
         const p1 = lambdaToScreen(gBounds.x1, gBounds.y2);
         const p2 = lambdaToScreen(gBounds.x2, gBounds.y1);
         ctx.globalAlpha = 1;
-        ctx.strokeStyle = '#22d3ee';
+        ctx.strokeStyle = ghostPinAssist && ghostPinAssist.pairs.length > 0 ? '#34d399' : '#22d3ee';
         ctx.lineWidth = 2.2;
         ctx.setLineDash([6, 4]);
         ctx.strokeRect(
@@ -5935,17 +6617,26 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         );
         ctx.setLineDash([]);
 
-        const gTag = `${ghost.instanceName} (${ghost.widthLambda}λ×${ghost.heightLambda}λ) @ (${hoverPoint.x}λ, ${hoverPoint.y}λ)`;
+        const stitchHint =
+          ghostPinAssist && ghostPinAssist.pairs.length > 0
+            ? ` • ⚡ ${lang === 'en' ? ghostPinAssist.summaryEn : ghostPinAssist.summaryTr}`
+            : '';
+        const gTag = `${ghost.instanceName} (${ghost.widthLambda}λ×${ghost.heightLambda}λ) @ (${hoverPoint.x}λ, ${hoverPoint.y}λ)${stitchHint}`;
         ctx.font = 'bold 11.5px monospace';
         const tw = ctx.measureText(gTag).width;
-        ctx.fillStyle = 'rgba(8, 47, 73, 0.95)';
-        ctx.strokeStyle = '#22d3ee';
+        ctx.fillStyle =
+          ghostPinAssist && ghostPinAssist.pairs.length > 0
+            ? 'rgba(2, 44, 34, 0.95)'
+            : 'rgba(8, 47, 73, 0.95)';
+        ctx.strokeStyle =
+          ghostPinAssist && ghostPinAssist.pairs.length > 0 ? '#34d399' : '#22d3ee';
         ctx.lineWidth = 1.4;
         ctx.beginPath();
         ctx.roundRect(p1.sx - 2, p1.sy - 24, tw + 12, 19, 4);
         ctx.fill();
         ctx.stroke();
-        ctx.fillStyle = '#a5f3fc';
+        ctx.fillStyle =
+          ghostPinAssist && ghostPinAssist.pairs.length > 0 ? '#a7f3d0' : '#a5f3fc';
         ctx.fillText(gTag, p1.sx + 4, p1.sy - 11);
       }
 
@@ -5956,6 +6647,93 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         const lp = lambdaToScreen(gl.x, gl.y);
         ctx.fillStyle = '#e0f2fe';
         ctx.fillText(gl.text, lp.sx + 4, lp.sy + 3);
+      }
+      ctx.restore();
+    }
+
+    // Live Drag-Move Pin Alignment & Preview Stitch Bridges (while dragging an existing Subcell/PCell!)
+    if (
+      smartPinAssist &&
+      !altBypassHeld &&
+      !placingCell &&
+      moveStartLambda &&
+      dragPreviewDelta &&
+      (dragPreviewDelta.dx !== 0 || dragPreviewDelta.dy !== 0) &&
+      smartPins.length > 0
+    ) {
+      const { dx, dy } = dragPreviewDelta;
+      const moveBoxSet =
+        dragMoveTargetRef.current.boxIds.size > 0
+          ? dragMoveTargetRef.current.boxIds
+          : new Set(selectedBoxIds);
+      const moveInstSet =
+        dragMoveTargetRef.current.instIds.size > 0
+          ? dragMoveTargetRef.current.instIds
+          : new Set(selectedInstanceIds);
+      const movedGroupIds = new Set<string>();
+      for (const b of moveInitialBoxes) {
+        if (moveBoxSet.has(b.id) && b.groupId) movedGroupIds.add(b.groupId);
+      }
+      const isMovingPin = (p: SmartPin): boolean => {
+        if (p.ownerId && (moveInstSet.has(p.ownerId) || movedGroupIds.has(p.ownerId))) {
+          return true;
+        }
+        return moveInitialLabels.some(
+          (l) =>
+            moveAssocLabelIds.has(l.id) &&
+            Math.abs(l.x - p.x) <= 1 &&
+            Math.abs(l.y - p.y) <= 1
+        );
+      };
+      const movedPins = smartPins
+        .filter(isMovingPin)
+        .map((p) => ({ ...p, x: p.x + dx, y: p.y + dy }));
+      const stationaryPins = smartPins.filter((p) => !isMovingPin(p));
+      if (movedPins.length > 0 && stationaryPins.length > 0) {
+        const dragAssist = computePlacementPinAssists({
+          movingPins: movedPins,
+          stationaryPins,
+          existingBoxes: boxes,
+          tech,
+          nets,
+          worldToLocal: editStack.length > 0 ? worldPtToLocal : undefined,
+        });
+        if (dragAssist.alignmentGuides.length > 0) {
+          activeGuides = [...activeGuides, ...dragAssist.alignmentGuides];
+        }
+        if (dragAssist.allStitchBoxes.length > 0) {
+          ctx.save();
+          for (const sb of dragAssist.allStitchBoxes) {
+            const p1 = lambdaToScreen(sb.x1, sb.y2);
+            const p2 = lambdaToScreen(sb.x2, sb.y1);
+            const isCut = sb.layer === 'contact' || sb.layer.startsWith('via');
+            ctx.fillStyle = isCut ? 'rgba(250, 204, 21, 0.72)' : 'rgba(52, 211, 153, 0.44)';
+            ctx.strokeStyle = isCut ? '#fef08a' : '#34d399';
+            ctx.lineWidth = 1.8;
+            ctx.setLineDash([4, 3]);
+            ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+            ctx.strokeRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+            ctx.setLineDash([]);
+          }
+          ctx.restore();
+        }
+      }
+    }
+
+    // Live Ghost Preview of Pending Quick-Stitch (after dropping a PCell/Subcell near compatible ports!)
+    if (pendingDropStitch && pendingDropStitch.allStitchBoxes.length > 0 && !placingCell) {
+      ctx.save();
+      for (const sb of pendingDropStitch.allStitchBoxes) {
+        const p1 = lambdaToScreen(sb.x1, sb.y2);
+        const p2 = lambdaToScreen(sb.x2, sb.y1);
+        const isCut = sb.layer === 'contact' || sb.layer.startsWith('via');
+        ctx.fillStyle = isCut ? 'rgba(250, 204, 21, 0.72)' : 'rgba(52, 211, 153, 0.48)';
+        ctx.strokeStyle = isCut ? '#fef08a' : '#34d399';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([5, 3]);
+        ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+        ctx.strokeRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+        ctx.setLineDash([]);
       }
       ctx.restore();
     }
@@ -6000,6 +6778,16 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         daVinciLabName,
         daVinciSubtitle
       );
+    } else if (isNeonGrid) {
+      drawNeonGridFrameHud(
+        ctx,
+        width,
+        height,
+        cellName,
+        mosfets.length,
+        nets.length,
+        isCompactMobile
+      );
     }
   }, [
     lang,
@@ -6020,6 +6808,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     showTransistorOverlay,
     shannonMode,
     daVinciMode,
+    neonGridMode,
+    stormMode,
     daVinciLabName,
     daVinciSubtitle,
     showDcOpOverlay,
@@ -6045,10 +6835,17 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     anchorPoint,
     wireAnchor,
     wireStartFlush,
+    wireStartViaBoxes,
     wireLayer,
     wireWidthLambda,
     wireBendMode,
     wireAutoPick,
+    smartPinAssist,
+    altBypassHeld,
+    smartPins,
+    activeWireMagnet,
+    pendingDropStitch,
+    buildGhostCellSmartPins,
     findContinuableBoxAt,
     snapWireTargetPoint,
     flylines,
@@ -6200,6 +6997,33 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
 
     // 0. If placing a subcircuit from the Cell Library / Import, stamp it at pt!
     if (placingCell) {
+      const ghostForStitch =
+        smartPinAssist && !altBypassHeld && smartPins.length > 0
+          ? buildSubcircuitInstanceAt(
+              placingCell,
+              pt.x,
+              pt.y,
+              placeTransform,
+              boxes,
+              {
+                asGroup: placingOptions.asGroup,
+                labelMode: placingOptions.labelMode,
+                isPreview: true,
+              }
+            )
+          : null;
+      const dropAssist =
+        ghostForStitch && ghostForStitch.labels.length > 0
+          ? computePlacementPinAssists({
+              movingPins: buildGhostCellSmartPins(ghostForStitch.labels, 'just-placed'),
+              stationaryPins: smartPins,
+              existingBoxes: [...boxes, ...ghostForStitch.boxes],
+              tech,
+              nets,
+              worldToLocal: editStack.length > 0 ? worldPtToLocal : undefined,
+            })
+          : null;
+
       if (placingOptions.asGroup && onPlaceHierarchicalSubcell) {
         onPlaceHierarchicalSubcell(
           placingCell,
@@ -6208,6 +7032,9 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           placeTransform,
           placingOptions.labelMode
         );
+        if (dropAssist && dropAssist.pairs.length > 0) {
+          offerDropStitch(dropAssist);
+        }
         showToast(
           lang === 'en'
             ? `Instantiated live SREF ${placingCell.name} at (${pt.x}λ, ${pt.y}λ) — Double-click to Edit-in-Place!`
@@ -6235,6 +7062,9 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       const nextLabels = [...labels, ...placed.labels];
       onCommitBoxesMove(boxes, nextBoxes, labels, nextLabels);
       setSelectedBoxIds(placed.boxes.map((b) => b.id));
+      if (dropAssist && dropAssist.pairs.length > 0) {
+        offerDropStitch(dropAssist);
+      }
       showToast(
         lang === 'en'
           ? `Placed ${placed.instanceName} at (${pt.x}λ, ${pt.y}λ)`
@@ -6328,27 +7158,114 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       }
     }
 
-    // Interactive Multi-Layer Wire Routing Tool (Click-to-Continue + Manhattan chain + Auto-Via!)
+    // Interactive Multi-Layer Wire Routing Tool (Smart Pin Magnet + Auto-Via/Contact + Click-to-Continue!)
     if (activeTool === 'wire') {
+      if (pendingDropStitch) offerDropStitch(null);
       if (!wireAnchor) {
-        if (wireAutoPick) {
-          const hitBox = findContinuableBoxAt(pt, activeLayer);
-          if (hitBox) {
-            startContinuingBox(hitBox, pt);
-            setHoverPoint(pt);
-            return;
+        const startSnap =
+          smartPinAssist && !e.altKey && !altBypassHeld
+            ? findMagneticWireTarget({
+                cursorPt: pt,
+                wireAnchor: null,
+                wireLayer,
+                smartPins,
+                boxes,
+                nets,
+                flylines,
+                tech,
+                worldToLocal: editStack.length > 0 ? worldPtToLocal : undefined,
+              })
+            : null;
+        const hitContinueBox = wireAutoPick ? findContinuableBoxAt(pt, activeLayer) : null;
+        const isExactOpenPin = Boolean(
+          startSnap &&
+            startSnap.mode === 'connect' &&
+            startSnap.pin &&
+            !startSnap.snappedTileRect &&
+            startSnap.pin.isOpen &&
+            !(startSnap.pin.sourceKind === 'label' && !startSnap.pin.ownerId) &&
+            Math.hypot(startSnap.pin.x - pt.x, startSnap.pin.y - pt.y) <= 3.5
+        );
+
+        const beginMagneticPinStart = (sp: SmartPin) => {
+          const anchorPt = { x: sp.x, y: sp.y };
+          if (sp.layer === 'ndiff' || sp.layer === 'pdiff' || sp.layer === 'ntap' || sp.layer === 'ptap') {
+            // Auto-step up from raw diffusion pad to Metal 1 with DRC-clean Contact!
+            const startVia = buildDrcCleanViaStack(
+              sp.x,
+              sp.y,
+              sp.layer,
+              'metal1',
+              tech,
+              `startvia-${Date.now().toString(36)}`,
+              boxes
+            );
+            setWireStartViaBoxes(startVia.boxes);
+            onActiveLayerChange?.('metal1');
+          } else {
+            setWireStartViaBoxes([]);
+            if (availableRoutableLayers.includes(sp.layer) && sp.layer !== wireLayer) {
+              onActiveLayerChange?.(sp.layer);
+            }
           }
+          setWireAnchor(anchorPt);
+          setWireStartFlush(false);
+          // Record the ACTUAL mouse-down point `pt` (NOT the snapped `anchorPt`) so mouse-up
+          // after a simple click NEVER misinterprets the magnetic snap offset as a drag-to-wire!
+          setMouseDownPoint(pt);
+          setHoverPoint(pt);
+        };
+
+        // Priority 1: Exact open device/subcell pin center (R1:IN, R1:OUT, C1:OUT, I_INV_0.IN, M1.G)
+        if (isExactOpenPin && startSnap?.pin) {
+          beginMagneticPinStart(startSnap.pin);
+          return;
         }
+        // Priority 2: Exact-Width Wire Continue on any top-level wire/bus/rail box!
+        if (hitContinueBox) {
+          setWireStartViaBoxes([]);
+          startContinuingBox(hitContinueBox, pt);
+          setMouseDownPoint(pt);
+          setHoverPoint(pt);
+          return;
+        }
+        // Priority 3: Whole-Net Surface Magnet start (e.g. SREF subcell rails, MIM plates, or Continue: OFF)
+        if (startSnap && startSnap.mode === 'connect' && startSnap.pin) {
+          beginMagneticPinStart(startSnap.pin);
+          return;
+        }
+        setWireStartViaBoxes([]);
         setWireAnchor(pt);
         setWireStartFlush(wireWidthLambda > 8);
         setMouseDownPoint(pt);
         setHoverPoint(pt);
         return;
       }
+
+      // Active wire click: if magnetically locked onto a compatible pin, stitch + Auto-Via & finish cleanly!
+      if (smartPinAssist && !e.altKey && !altBypassHeld) {
+        const endSnap = findMagneticWireTarget({
+          cursorPt: pt,
+          wireAnchor,
+          wireLayer,
+          smartPins,
+          boxes,
+          nets,
+          flylines,
+          tech,
+          worldToLocal: editStack.length > 0 ? worldPtToLocal : undefined,
+        });
+        if (endSnap.mode === 'connect' && endSnap.pin) {
+          commitMagneticWireEnd(endSnap);
+          return;
+        }
+      }
+
       const { snappedPt } = snapWireTargetPoint(pt);
       if (snappedPt.x === wireAnchor.x && snappedPt.y === wireAnchor.y) {
         setWireAnchor(null);
         setWireStartFlush(false);
+        setWireStartViaBoxes([]);
         return;
       }
       const segBoxes = buildManhattanWireBoxes(
@@ -6360,11 +7277,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         `wire-${Date.now().toString(36)}`,
         wireStartFlush
       );
-      if (segBoxes.length > 0) {
-        onCommitBoxesMove(boxes, [...boxes, ...segBoxes]);
+      const added = [...wireStartViaBoxes, ...segBoxes];
+      if (added.length > 0) {
+        onCommitBoxesMove(boxes, [...boxes, ...added]);
       }
       setWireAnchor(snappedPt);
       setWireStartFlush(false);
+      setWireStartViaBoxes([]);
       return;
     }
 
@@ -7161,6 +8080,41 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           }
         }
         emitArcadeDropPuff(landedRects);
+        // Smart Pin Quick-Stitch check after dropping moved subcell(s) or PCell group(s) near compatible ports!
+        if (smartPinAssist && !altBypassHeld && smartPins.length > 0) {
+          const movedGroupIds = new Set<string>();
+          for (const b of moveInitialBoxes) {
+            if (moveBoxSet.has(b.id) && b.groupId) movedGroupIds.add(b.groupId);
+          }
+          const isMovingPin = (p: SmartPin): boolean => {
+            if (p.ownerId && (moveInstSet.has(p.ownerId) || movedGroupIds.has(p.ownerId))) {
+              return true;
+            }
+            return moveInitialLabels.some(
+              (l) =>
+                moveAssocLabelIds.has(l.id) &&
+                Math.abs(l.x - p.x) <= 1 &&
+                Math.abs(l.y - p.y) <= 1
+            );
+          };
+          const movedPins = smartPins
+            .filter(isMovingPin)
+            .map((p) => ({ ...p, x: p.x + dx, y: p.y + dy }));
+          const stationaryPins = smartPins.filter((p) => !isMovingPin(p));
+          if (movedPins.length > 0 && stationaryPins.length > 0) {
+            const dropAssist = computePlacementPinAssists({
+              movingPins: movedPins,
+              stationaryPins,
+              existingBoxes: finalBoxes,
+              tech,
+              nets,
+              worldToLocal: editStack.length > 0 ? worldPtToLocal : undefined,
+            });
+            if (dropAssist.pairs.length > 0) {
+              offerDropStitch(dropAssist);
+            }
+          }
+        }
         setDragPreviewDelta(null);
       } else {
         setDragPreviewDelta(null);
@@ -7275,10 +8229,10 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       }
     }
 
-    // In Wire mode, if user held & dragged from start point (stylus/mouse/touch drag-to-wire), commit on release!
+    // In Wire mode, if user genuinely held & dragged >= 2λ from start point (stylus/mouse drag-to-wire), commit on release!
     if (e.button === 0 && activeTool === 'wire' && wireAnchor && mouseDownPoint) {
       const pt = screenToLambda(e.clientX, e.clientY, true);
-      if (Math.abs(pt.x - mouseDownPoint.x) >= 1 || Math.abs(pt.y - mouseDownPoint.y) >= 1) {
+      if (Math.hypot(pt.x - mouseDownPoint.x, pt.y - mouseDownPoint.y) >= 2) {
         commitTouchWireEnd(e.clientX, e.clientY);
       }
       setMouseDownPoint(null);
@@ -7446,6 +8400,24 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   const commitTouchWireEnd = (clientX: number, clientY: number) => {
     if (activeTool !== 'wire' || !wireAnchor) return;
     const pt = screenToLambda(clientX, clientY, true);
+    if (smartPinAssist && !altBypassHeld) {
+      const endSnap = findMagneticWireTarget({
+        cursorPt: pt,
+        wireAnchor,
+        wireLayer,
+        smartPins,
+        boxes,
+        nets,
+        flylines,
+        tech,
+        worldToLocal: editStack.length > 0 ? worldPtToLocal : undefined,
+      });
+      if (endSnap.mode === 'connect' && endSnap.pin) {
+        commitMagneticWireEnd(endSnap);
+        setHoverPoint(endSnap.targetPt);
+        return;
+      }
+    }
     const { snappedPt } = snapWireTargetPoint(pt);
     if (snappedPt.x === wireAnchor.x && snappedPt.y === wireAnchor.y) {
       return;
@@ -7459,12 +8431,14 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       `wire-${Date.now().toString(36)}`,
       wireStartFlush
     );
-    if (segBoxes.length > 0) {
-      onCommitBoxesMove(boxes, [...boxes, ...segBoxes]);
+    const added = [...wireStartViaBoxes, ...segBoxes];
+    if (added.length > 0) {
+      onCommitBoxesMove(boxes, [...boxes, ...added]);
     }
     setWireAnchor(snappedPt);
     setHoverPoint(snappedPt);
     setWireStartFlush(false);
+    setWireStartViaBoxes([]);
   };
   const commitTouchWireEndRef = useRef(commitTouchWireEnd);
   commitTouchWireEndRef.current = commitTouchWireEnd;
@@ -8174,17 +9148,83 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                     : `Devam: ${wireAutoPick ? 'AÇIK' : 'KAPALI'}`}
                 </button>
               )}
+              <button
+                onClick={() => setSmartPinAssist((v) => !v)}
+                data-testid="smart-pin-magnet-toggle"
+                className={`flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded border font-semibold whitespace-nowrap shrink-0 transition ${
+                  altBypassHeld
+                    ? 'bg-amber-500/20 border-amber-400/70 text-amber-200'
+                    : smartPinAssist
+                    ? 'bg-teal-500/20 border-teal-400/70 text-teal-200'
+                    : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
+                }`}
+                title={
+                  lang === 'en'
+                    ? 'Smart Pin Magnet & Auto-Via: highlights open PCell/Subcell ports, snaps wires with DRC-clean Contact/Via stacks, and guards against net shorts (Hold Alt to bypass temporarily)'
+                    : 'Akıllı Pin Mıknatısı & Oto-Via: açık PCell/Subcell portlarını gösterir, DRC uyumlu Contact/Via yığınıyla otomatik bağlar ve kısa devreleri önler (Geçici kapatmak için Alt basılı tutun)'
+                }
+              >
+                <Magnet className="w-3 h-3 shrink-0" />
+                <span>
+                  {altBypassHeld
+                    ? lang === 'en'
+                      ? 'Alt: Free'
+                      : 'Alt: Serbest'
+                    : isCompactMobile
+                    ? smartPinAssist
+                      ? 'Pin'
+                      : 'Off'
+                    : lang === 'en'
+                    ? `Magnet: ${smartPinAssist ? 'ON' : 'OFF'}`
+                    : `Mıknatıs: ${smartPinAssist ? 'AÇIK' : 'KAPALI'}`}
+                </span>
+              </button>
               {wireAnchor && (
                 <button
                   onClick={() => {
                     setWireAnchor(null);
                     setWireStartFlush(false);
+                    setWireStartViaBoxes([]);
                   }}
                   className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white font-bold whitespace-nowrap shrink-0"
                 >
                   {isCompactMobile ? '✓' : lang === 'en' ? 'Done' : 'Bitir'}
                 </button>
               )}
+            </div>
+          )}
+
+          {/* Non-Blocking Floating Quick-Stitch Chip (appears briefly when a dropped PCell/Subcell aligns near open ports!) */}
+          {pendingDropStitch && pendingDropStitch.pairs.length > 0 && !placingCell && (
+            <div
+              data-testid="smart-pin-stitch-chip"
+              className="pointer-events-auto flex items-center gap-2 bg-emerald-950/95 border border-emerald-400/80 rounded-xl px-2.5 py-1.5 shadow-2xl text-[11.5px] text-emerald-100 backdrop-blur-md"
+            >
+              <Zap className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
+              <span className="font-semibold whitespace-nowrap">
+                {lang === 'en' ? pendingDropStitch.summaryEn : pendingDropStitch.summaryTr}
+              </span>
+              <button
+                type="button"
+                data-testid="smart-pin-stitch-confirm"
+                onClick={commitPendingDropStitch}
+                className="flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-[11px] shadow transition whitespace-nowrap"
+              >
+                <span>{lang === 'en' ? 'Connect' : 'Bağla'}</span>
+                {!isCompactMobile && (
+                  <kbd className="px-1 py-0 rounded bg-emerald-950/25 text-[9.5px] font-mono">
+                    Enter
+                  </kbd>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => offerDropStitch(null)}
+                className="p-0.5 rounded hover:bg-emerald-900/80 text-emerald-300/80 hover:text-white transition"
+                aria-label={lang === 'en' ? 'Dismiss stitch suggestion' : 'Öneriyi kapat'}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
           )}
 

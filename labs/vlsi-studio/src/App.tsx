@@ -128,6 +128,7 @@ import {
 } from './engine/lvsEngine';
 import {
   Box,
+  CloudLightning,
   Compass,
   Copy,
   Download,
@@ -149,6 +150,7 @@ import {
   Zap,
   Layers,
   FileCode2,
+  FilePlus2,
   Cpu,
   Activity,
   HelpCircle,
@@ -1654,6 +1656,10 @@ export function App() {
   const [shannonAutoPlay, setShannonAutoPlay] = useState(false);
   /** Da Vinci Codex Mode ("Codex Silicii") — Florentine parchment, mineral glazes & quill ink */
   const [isDaVinciMode, setIsDaVinciMode] = useState(false);
+  /** Neon Grid Mode — Cyber-holographic electric laser-grid CMOS canvas & trace pulses */
+  const [isNeonGridMode, setIsNeonGridMode] = useState(false);
+  /** Storm & Leaves Mode — Gentle rain, surface ripples, occasional lightning & drifting leaves */
+  const [isStormMode, setIsStormMode] = useState(false);
   /** Live SPICE DC Operating Point Back-Annotation overlay on Layout Canvas */
   const [annotateOpOnLayout, setAnnotateOpOnLayout] = useState(false);
   const [latestOpResult, setLatestOpResult] = useState<DcOpResult | null>(null);
@@ -2010,7 +2016,25 @@ export function App() {
     if (k === 'd' && e.shiftKey) {
       e.preventDefault();
       dismissModesTip();
-      setIsDaVinciMode((v) => !v);
+      setIsDaVinciMode((v) => {
+        if (!v) setIsNeonGridMode(false);
+        return !v;
+      });
+      return;
+    }
+    if (k === 'n' && e.shiftKey) {
+      e.preventDefault();
+      dismissModesTip();
+      setIsNeonGridMode((v) => {
+        if (!v) setIsDaVinciMode(false);
+        return !v;
+      });
+      return;
+    }
+    if (k === 'r' && e.shiftKey) {
+      e.preventDefault();
+      dismissModesTip();
+      setIsStormMode((v) => !v);
       return;
     }
     if ((k === 'd' && !e.shiftKey) || k === 'b') { setActiveTool('draw'); return; }
@@ -2323,6 +2347,16 @@ export function App() {
   const handleLoadExample = (exampleId: string) => {
     if (exampleId === currentExampleId) return;
     setPendingExampleSwitchId(exampleId);
+  };
+
+  const handleNewBlankCircuit = () => {
+    const hasContent =
+      boxes.length > 0 || labels.length > 0 || instances.length > 0;
+    if (!hasContent) {
+      applyLoadExample('empty_cell');
+      return;
+    }
+    setPendingExampleSwitchId('empty_cell');
   };
 
   const commitTextbookAction = (action: VlsiTextbookAction) => {
@@ -2816,6 +2850,23 @@ export function App() {
                 </optgroup>
               ))}
             </select>
+            <button
+              type="button"
+              data-testid="toolbar-new-blank-btn"
+              onClick={handleNewBlankCircuit}
+              title={
+                lang === 'en'
+                  ? 'New Blank Circuit — start from an empty canvas'
+                  : 'Yeni Boş Devre — boş tuvalden yeni proje başlat'
+              }
+              aria-label={lang === 'en' ? 'New Blank Circuit' : 'Yeni Boş Devre'}
+              className="flex items-center gap-1 bg-slate-800 hover:bg-emerald-600/25 border border-slate-700 hover:border-emerald-500/60 rounded-lg px-1.5 py-1 text-[11px] font-semibold text-emerald-300 hover:text-emerald-200 transition shrink-0"
+            >
+              <FilePlus2 className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden 2xl:inline">
+                {lang === 'en' ? 'New' : 'Yeni'}
+              </span>
+            </button>
           </div>
         </div>
 
@@ -3243,6 +3294,30 @@ export function App() {
               {isFileMenuOpen && (
                 <div className="absolute right-0 top-9 w-60 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl py-1.5 text-xs z-50 origin-top-right vlsi-popover-in">
                   <button
+                    type="button"
+                    data-testid="file-new-blank-btn"
+                    onClick={() => {
+                      setIsFileMenuOpen(false);
+                      handleNewBlankCircuit();
+                    }}
+                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center gap-2.5 text-emerald-200"
+                  >
+                    <FilePlus2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <div>
+                      <div className="font-semibold">
+                        {lang === 'en' ? 'New Blank Circuit' : 'Yeni Boş Devre'}
+                      </div>
+                      <div className="text-[10px] text-slate-400">
+                        {lang === 'en'
+                          ? 'Start fresh on an empty canvas'
+                          : 'Boş tuvalden sıfırdan başla'}
+                      </div>
+                    </div>
+                  </button>
+
+                  <div className="my-1 border-t border-slate-800" />
+
+                  <button
                     onClick={() => {
                       setIsFileMenuOpen(false);
                       fileInputRef.current?.click();
@@ -3577,10 +3652,15 @@ export function App() {
             </button>
           )}
 
-          {/* Unified Lab Modes Menu (Zen · Shannon · Da Vinci · Arcade) + One-Time Discovery Callout */}
+          {/* Unified Lab Modes Menu (Zen · Shannon · Da Vinci · Neon Grid · Storm · Arcade) + One-Time Discovery Callout */}
           <div className="relative shrink-0">
             {(() => {
-              const hasActiveMode = isShannonMode || isDaVinciMode || arcadeSettings.enabled;
+              const hasActiveMode =
+                isShannonMode ||
+                isDaVinciMode ||
+                isNeonGridMode ||
+                isStormMode ||
+                arcadeSettings.enabled;
               const isTipHighlighted =
                 showModesTip &&
                 !isZenMode &&
@@ -3599,20 +3679,24 @@ export function App() {
                   }}
                   className={`flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold shrink-0 transition ${
                     isModesMenuOpen || hasActiveMode
-                      ? 'bg-gradient-to-r from-indigo-600/25 via-amber-500/20 to-fuchsia-600/25 border-fuchsia-400/75 text-white ring-1 ring-fuchsia-400/45 shadow-[0_0_16px_rgba(192,132,252,0.32)]'
+                      ? 'bg-gradient-to-r from-indigo-600/25 via-cyan-500/20 to-fuchsia-600/25 border-cyan-400/75 text-white ring-1 ring-cyan-400/45 shadow-[0_0_16px_rgba(34,211,238,0.32)]'
                       : isTipHighlighted
                       ? 'bg-indigo-600/35 border-indigo-400 text-indigo-100 ring-2 ring-indigo-400/70 shadow-[0_0_16px_rgba(129,140,248,0.45)]'
                       : 'bg-slate-800/90 hover:bg-slate-700/90 border-slate-700 hover:border-indigo-400/60 text-slate-200 hover:text-white'
                   }`}
                   title={
                     lang === 'en'
-                      ? 'Lab Modes — Zen Canvas (Z), Shannon Switch View (Shift+S), Da Vinci Codex (Shift+D), and Arcade Lab FX'
-                      : 'Stüdyo Modları — Zen Tuvali (Z), Shannon Anahtar (Shift+S), Da Vinci Codex (Shift+D) ve Arcade Lab Efektleri'
+                      ? 'Lab Modes — Zen (Z), Shannon (Shift+S), Da Vinci (Shift+D), Neon Grid (Shift+N), Storm & Leaves (Shift+R), Arcade FX'
+                      : 'Stüdyo Modları — Zen (Z), Shannon (Shift+S), Da Vinci (Shift+D), Neon Izgara (Shift+N), Yağmur & Fırtına (Shift+R), Arcade FX'
                   }
                 >
                   <Sparkles
                     className={`w-3.5 h-3.5 ${
-                      arcadeSettings.enabled
+                      isNeonGridMode
+                        ? 'text-cyan-300'
+                        : isStormMode
+                        ? 'text-sky-300'
+                        : arcadeSettings.enabled
                         ? 'text-fuchsia-300'
                         : isDaVinciMode
                         ? 'text-amber-200'
@@ -3621,37 +3705,7 @@ export function App() {
                         : 'text-indigo-300'
                     }`}
                   />
-                  <span className="hidden 2xl:inline">{lang === 'en' ? 'Modes' : 'Modlar'}</span>
-                  <span className="flex items-center gap-0.5" aria-hidden="true">
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full transition ${
-                        isZenMode
-                          ? 'bg-indigo-400 shadow-[0_0_6px_#818cf8]'
-                          : 'bg-indigo-400/40'
-                      }`}
-                    />
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full transition ${
-                        isShannonMode
-                          ? 'bg-amber-400 shadow-[0_0_6px_#fbbf24]'
-                          : 'bg-amber-400/40'
-                      }`}
-                    />
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full transition ${
-                        isDaVinciMode
-                          ? 'bg-orange-300 shadow-[0_0_6px_#fdba74]'
-                          : 'bg-orange-300/35'
-                      }`}
-                    />
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full transition ${
-                        arcadeSettings.enabled
-                          ? 'bg-fuchsia-400 shadow-[0_0_6px_#e879f9]'
-                          : 'bg-fuchsia-400/40'
-                      }`}
-                    />
-                  </span>
+                  <span className="hidden xl:inline">{lang === 'en' ? 'Modes' : 'Modlar'}</span>
                   <ChevronDown
                     className={`w-3 h-3 text-slate-400 transition-transform ${
                       isModesMenuOpen ? 'rotate-180 text-white' : ''
@@ -3990,7 +4044,17 @@ export function App() {
                     key={lid}
                     onClick={() => {
                       setActiveLayer(lid);
-                      if (activeTool !== 'draw' && activeTool !== 'label') {
+                      if (
+                        activeTool !== 'draw' &&
+                        activeTool !== 'label' &&
+                        !(
+                          activeTool === 'wire' &&
+                          (lid === 'poly' ||
+                            lid === 'ndiff' ||
+                            lid === 'pdiff' ||
+                            lid.startsWith('metal'))
+                        )
+                      ) {
                         setActiveTool('draw');
                       }
                     }}
@@ -4691,6 +4755,8 @@ export function App() {
             zenMode={isZenMode}
             shannonMode={isShannonMode}
             daVinciMode={isDaVinciMode}
+            neonGridMode={isNeonGridMode}
+            stormMode={isStormMode}
             daVinciLabName={daVinciLabName}
             daVinciSubtitle={daVinciSubtitle}
             showDcOpOverlay={annotateOpOnLayout}
@@ -4712,6 +4778,8 @@ export function App() {
               (!isMobileViewport && isZenMode) ||
               isShannonMode ||
               isDaVinciMode ||
+              isNeonGridMode ||
+              isStormMode ||
               arcadeSettings.enabled;
             return (
               <>
@@ -4760,6 +4828,8 @@ export function App() {
                             if (!isMobileViewport) setIsZenMode(false);
                             setIsShannonMode(false);
                             setIsDaVinciMode(false);
+                            setIsNeonGridMode(false);
+                            setIsStormMode(false);
                             setArcadeSettings((prev) => ({ ...prev, enabled: false }));
                             setShowArcadeFxDetails(false);
                             setIsModesMenuOpen(false);
@@ -4914,7 +4984,10 @@ export function App() {
                         data-testid="modes-davinci-toggle"
                         onClick={() => {
                           dismissModesTip();
-                          setIsDaVinciMode((v) => !v);
+                          setIsDaVinciMode((v) => {
+                            if (!v) setIsNeonGridMode(false);
+                            return !v;
+                          });
                         }}
                         className="w-full flex items-center justify-between gap-2.5 p-2 text-left transition cursor-pointer"
                       >
@@ -5047,6 +5120,107 @@ export function App() {
                         </div>
                       )}
                     </div>
+
+                    {/* Neon Grid Mode — Cyber-Holographic Electric Laser-Grid Canvas + Optical Trace Pulses */}
+                    <button
+                      type="button"
+                      data-testid="modes-neongrid-toggle"
+                      onClick={() => {
+                        dismissModesTip();
+                        setIsNeonGridMode((v) => {
+                          if (!v) setIsDaVinciMode(false);
+                          return !v;
+                        });
+                      }}
+                      className={`w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border text-left transition cursor-pointer ${
+                        isNeonGridMode
+                          ? 'bg-cyan-500/16 border-cyan-400/70'
+                          : 'bg-slate-950/70 border-slate-800 hover:border-cyan-400/45 hover:bg-slate-800/60'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div
+                          className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                            isNeonGridMode
+                              ? 'bg-cyan-400 text-slate-950 shadow-[0_0_12px_rgba(0,240,255,0.5)]'
+                              : 'bg-cyan-500/15 text-cyan-300'
+                          }`}
+                        >
+                          <Zap className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-slate-100 leading-tight">
+                            <span>{lang === 'en' ? 'Neon Grid' : 'Neon Izgara'}</span>
+                            {!isMobileViewport && (
+                              <span className="px-1 py-0.2 rounded bg-slate-800 text-[9px] font-mono text-cyan-300">
+                                ⇧N
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-slate-400 truncate">
+                            {lang === 'en'
+                              ? 'Electric laser-grid & trace light pulses'
+                              : 'Elektrik lazer ızgara & hat ışıkları'}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        className={`w-8 h-4.5 rounded-full p-0.5 flex items-center transition shrink-0 ${
+                          isNeonGridMode ? 'bg-cyan-400 justify-end' : 'bg-slate-700 justify-start'
+                        }`}
+                      >
+                        <span className="w-3.5 h-3.5 rounded-full bg-white shadow" />
+                      </span>
+                    </button>
+
+                    {/* Storm & Leaves Ambient Mode — Gentle Rain, Occasional Sky Lightning & Drifting Autumn Leaves */}
+                    <button
+                      type="button"
+                      data-testid="modes-storm-toggle"
+                      onClick={() => {
+                        dismissModesTip();
+                        setIsStormMode((v) => !v);
+                      }}
+                      className={`w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border text-left transition cursor-pointer ${
+                        isStormMode
+                          ? 'bg-sky-500/16 border-sky-400/70'
+                          : 'bg-slate-950/70 border-slate-800 hover:border-sky-400/45 hover:bg-slate-800/60'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div
+                          className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                            isStormMode
+                              ? 'bg-sky-400 text-slate-950 shadow'
+                              : 'bg-sky-500/15 text-sky-300'
+                          }`}
+                        >
+                          <CloudLightning className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-slate-100 leading-tight">
+                            <span>{lang === 'en' ? 'Storm & Leaves' : 'Yağmur & Fırtına'}</span>
+                            {!isMobileViewport && (
+                              <span className="px-1 py-0.2 rounded bg-slate-800 text-[9px] font-mono text-sky-300">
+                                ⇧R
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-slate-400 truncate">
+                            {lang === 'en'
+                              ? 'Gentle rain, lightning & drifting leaves'
+                              : 'Hafif yağmur, şimşek & uçuşan yapraklar'}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        className={`w-8 h-4.5 rounded-full p-0.5 flex items-center transition shrink-0 ${
+                          isStormMode ? 'bg-sky-400 justify-end' : 'bg-slate-700 justify-start'
+                        }`}
+                      >
+                        <span className="w-3.5 h-3.5 rounded-full bg-white shadow" />
+                      </span>
+                    </button>
 
                     {/* Arcade Lab FX + Compact 2×3 Pill Grid (zero scroll even on landscape phones!) */}
                     <div
@@ -5600,6 +5774,15 @@ export function App() {
                     </option>
                   ))}
                 </select>
+                <button
+                  type="button"
+                  onClick={handleNewBlankCircuit}
+                  title={lang === 'en' ? 'New Blank Circuit' : 'Yeni Boş Devre'}
+                  aria-label={lang === 'en' ? 'New Blank Circuit' : 'Yeni Boş Devre'}
+                  className="p-1.5 rounded-full text-emerald-300 hover:text-white hover:bg-slate-800/90 transition shrink-0"
+                >
+                  <FilePlus2 className="w-3.5 h-3.5" />
+                </button>
                 <div className="w-px h-3.5 bg-slate-700/80 shrink-0" />
                 <button
                   type="button"
@@ -5818,11 +6001,16 @@ export function App() {
                   }}
                   title={
                     lang === 'en'
-                      ? 'Lab Modes — Zen, Shannon Switch View, Da Vinci Codex & Arcade Lab FX'
-                      : 'Stüdyo Modları — Zen, Shannon Anahtar, Da Vinci Codex ve Arcade Lab Efektleri'
+                      ? 'Lab Modes — Zen, Shannon, Da Vinci, Neon Grid, Storm & Leaves, Arcade FX'
+                      : 'Stüdyo Modları — Zen, Shannon, Da Vinci, Neon Izgara, Yağmur & Fırtına, Arcade FX'
                   }
                   className={`flex items-center gap-1 px-2 py-1.5 sm:px-2 sm:py-1 rounded-full transition ${
-                    isModesMenuOpen || isShannonMode || isDaVinciMode || arcadeSettings.enabled
+                    isModesMenuOpen ||
+                    isShannonMode ||
+                    isDaVinciMode ||
+                    isNeonGridMode ||
+                    isStormMode ||
+                    arcadeSettings.enabled
                       ? 'bg-fuchsia-500/22 text-white ring-1 ring-fuchsia-400/65 shadow'
                       : isMobileViewport && showModesTip && !isWelcomeOpen && !isAnyModalOpen
                       ? 'bg-indigo-600/40 text-white ring-2 ring-indigo-400/80 shadow-[0_0_16px_rgba(129,140,248,0.55)] animate-pulse'
@@ -5831,7 +6019,11 @@ export function App() {
                 >
                   <Sparkles
                     className={`w-4 h-4 sm:w-3.5 sm:h-3.5 ${
-                      arcadeSettings.enabled
+                      isNeonGridMode
+                        ? 'text-cyan-300'
+                        : isStormMode
+                        ? 'text-sky-300'
+                        : arcadeSettings.enabled
                         ? 'text-fuchsia-300'
                         : isDaVinciMode
                         ? 'text-amber-200'
@@ -5842,28 +6034,6 @@ export function App() {
                   />
                   <span className="hidden sm:inline text-[10.5px] font-semibold">
                     {lang === 'en' ? 'Modes' : 'Modlar'}
-                  </span>
-                  <span className="flex items-center gap-0.5" aria-hidden="true">
-                    {!isMobileViewport && (
-                      <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 shadow-[0_0_5px_#818cf8]" />
-                    )}
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full ${
-                        isShannonMode ? 'bg-amber-400 shadow-[0_0_5px_#fbbf24]' : 'bg-amber-400/35'
-                      }`}
-                    />
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full ${
-                        isDaVinciMode ? 'bg-orange-300 shadow-[0_0_5px_#fdba74]' : 'bg-orange-300/35'
-                      }`}
-                    />
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full ${
-                        arcadeSettings.enabled
-                          ? 'bg-fuchsia-400 shadow-[0_0_5px_#e879f9]'
-                          : 'bg-fuchsia-400/35'
-                      }`}
-                    />
                   </span>
                 </button>
                 <button
@@ -6267,6 +6437,17 @@ export function App() {
 
                 {/* File, Export & Preferences */}
                 <div className="pt-2 border-t border-slate-800 grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMobileMenuOpen(false);
+                      handleNewBlankCircuit();
+                    }}
+                    className="col-span-2 flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-xl bg-emerald-600/20 border border-emerald-500/45 text-emerald-200 font-bold"
+                  >
+                    <FilePlus2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>{lang === 'en' ? 'New Blank Circuit' : 'Yeni Boş Devre'}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -8211,18 +8392,23 @@ export function App() {
                   <b>Polysilicon (5)</b>.
                 </p>
                 <p>
-                  <b>3. Contacts, Vias &amp; Multi-Metal Routing (M1–M6):</b>
-                  <br />• Connect Diffusion or Polysilicon to <b>Metal 1 (7)</b>{' '}
-                  using a 2λ×2λ <b>Contact Cut (6)</b>. Connect upper metal layers
-                  (<b>Metal 1</b> through <b>Metal 6</b>) using the corresponding{' '}
-                  <b>Via 1 – Via 5</b> cuts.
+                  <b>3. Smart Wire Routing, Auto-Via &amp; Multi-Metal Stack (M1–M6):</b>
+                  <br />• Press <b>W</b> for interactive <b>Wire</b> routing: click an
+                  existing bus to continue at its exact width (<b>Wire Continue</b>),
+                  or route onto any open subcell/PCell pin or wide metal surface —{' '}
+                  <b>Smart Pin Magnet</b> automatically inserts Zero-DRC{' '}
+                  <b>Contact / Via 1–5</b> staircases (<b>Tab</b> to accept, hold{' '}
+                  <b>Alt</b> to bypass, <b>PgUp / PgDn</b> for manual vias,{' '}
+                  <b>Shift+Scroll</b> or <b>[ / ]</b> for width).
                 </p>
                 <p>
-                  <b>4. Ports, Bulk Ties &amp; SPICE Simulation:</b>
+                  <b>4. Ports, Bulk Ties &amp; Pro SPICE / Oscilloscope:</b>
                   <br />• Bias the N-Well to <b>VDD</b> with <b>N-Tap (3)</b> +{' '}
                   <b>Contact (6)</b>, and P-Substrate to <b>GND</b> with{' '}
-                  <b>P-Tap (4)</b> + <b>Contact (6)</b>. Export <b>.cir (SPICE)</b>{' '}
-                  or <b>.spice (ngspice)</b> from the right panel.
+                  <b>P-Tap (4)</b> + <b>Contact (6)</b>. Open <b>Sim → Scope</b> to
+                  drive or un-drive (<b>Hi-Z</b>) any pin, switch{' '}
+                  <b>Pulse / Step u(t) / SIN / DC</b>, and tune <b>T_stop</b> &amp;{' '}
+                  <b>Period</b> live, or export <b>.cir / .spice / CSV</b>.
                 </p>
               </div>
             ) : (
@@ -8254,19 +8440,24 @@ export function App() {
                   <b>Polysilicon (5)</b> geçirin.
                 </p>
                 <p>
-                  <b>3. Kontak, Via ve Çok Katmanlı Metal Bağlantıları (M1–M6):</b>
-                  <br />• Difüzyon veya Polysilicon bölgelerini{' '}
-                  <b>Metal 1 (7)</b> hattına bağlamak için 2λ×2λ boyutunda{' '}
-                  <b>Contact (6)</b> kutusu yerleştirin. Üst metal katmanlarını (
-                  <b>Metal 1 – Metal 6</b>) birbirine bağlamak için ilgili{' '}
-                  <b>Via 1 – Via 5</b> geçişlerini kullanın.
+                  <b>3. Akıllı Hat Çizimi, Auto-Via &amp; Çok Katmanlı Metal (M1–M6):</b>
+                  <br />• <b>W</b> ile <b>Hat (Wire)</b> aracında mevcut bir baraya
+                  tıklayıp aynı genişlikle devam edebilir (<b>Wire Continue</b>),
+                  açık pinlere veya geniş metal yüzeylere yaklaştığınızda{' '}
+                  <b>Akıllı Pin Mıknatısı</b> ile sıfır-DRC{' '}
+                  <b>Contact / Via 1–5</b> merdivenini otomatik ekleyebilirsiniz (
+                  <b>Tab</b>: kabul, <b>Alt</b>: serbest çizim,{' '}
+                  <b>PgUp / PgDn</b>: manuel via, <b>Shift+Tekerlek</b>: genişlik).
                 </p>
                 <p>
-                  <b>4. Portlar, Gövde (Bulk) ve SPICE Simülasyonu:</b>
+                  <b>4. Portlar, Gövde (Bulk) ve Pro SPICE / Osiloskop:</b>
                   <br />• N-Well kuyusunu VDD&apos;ye bağlamak için{' '}
                   <b>N-Tap (3)</b> + <b>Contact (6)</b>; substratı GND&apos;ye
-                  bağlamak için <b>P-Tap (4)</b> + <b>Contact (6)</b> koyun. Sağ
-                  panelden <b>.cir (SPICE)</b> veya <b>.spice</b> olarak indirin.
+                  bağlamak için <b>P-Tap (4)</b> + <b>Contact (6)</b> koyun.{' '}
+                  <b>Sim → Scope</b> ekranından her pini sürüp kapatabilir (
+                  <b>Hi-Z</b>), <b>Darbe / Basamak u(t) / SIN / DC</b>,{' '}
+                  <b>T_stop</b> ve <b>Periyot</b> ayarlarını canlı değiştirip{' '}
+                  <b>.cir / .spice / CSV</b> indirebilirsiniz.
                 </p>
               </div>
             )}

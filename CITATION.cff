@@ -7,7 +7,7 @@ authors:
     given-names: "Baykal"
     affiliation: "Department of Electrical & Electronics Engineering, Istanbul Bilgi University"
     email: "baykal.sarioglu@bilgi.edu.tr"
-version: "2026.6"
+version: "2026.7"
 date-released: "2026-12-04"
 license: Apache-2.0
 url: "https://eeenhub.com/"
@@ -16,9 +16,12 @@ abstract: >
   EEENHUB Open Web Labs is a collection of zero-install, 100% client-side
   educational engineering studios developed at the Department of Electrical &
   Electronics Engineering, Istanbul Bilgi University. The suite includes
-  VLSI Studio v1.7.2 (CMOS IC layout with built-in ngspice-46 + KLU BSIM4.8.2
+  VLSI Studio v1.7.3 (CMOS IC layout with Magnetic Smart Pin Assist, whole-net
+  metal surface Auto-Via routing with intermediate-layer short protection,
+  exact-width Wire Continue, built-in ngspice-46 + KLU BSIM4.8.2
   Web-Worker Pro SPICE across all 9 analog/RF/digital modes, standalone gm/Id
-  PDK Device Lab, fullscreen Pro Oscilloscope with .AC dual cursors, unified Lab
+  PDK Device Lab, fullscreen Pro Oscilloscope with live stimulus/Hi-Z pin
+  controls and .AC dual cursors, unified Lab
   Modes featuring
   flicker-free Silicon Atelier Zen Mode, interactive 1937 Shannon Switch View,
   and 60 FPS Arcade Lab FX with closed-gate-obeying Charge Critters and local

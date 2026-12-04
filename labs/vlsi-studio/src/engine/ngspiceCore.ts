@@ -1860,7 +1860,11 @@ export async function runNgspiceTransient(
     (forceFallbackBsim4) => {
       const stimulusPinList = Array.from(
         new Set([...classified.inputNets, ...Object.keys(config.pinStimuli || {})])
-      ).filter((nm) => nets.some((n) => n.name === nm));
+      ).filter(
+        (nm) =>
+          nets.some((n) => n.name === nm) &&
+          config.pinStimuli?.[nm]?.kind !== 'none'
+      );
 
       const body = buildNgspiceCircuitBody({
         mosfets,
@@ -1891,7 +1895,7 @@ export async function runNgspiceTransient(
         const stim: PinStimulusConfig = config.pinStimuli?.[inNet] ?? {
           kind: config.inputModes?.[inNet] ?? 'clock',
         };
-        if (stim.kind === 'idc') return; // already emitted via mnaOpts.currentSources
+        if (stim.kind === 'none' || stim.kind === 'idc') return; // Hi-Z un-driven or already emitted via mnaOpts.currentSources
 
         const name = `V_STIM_${sIdx++}`;
         if (stim.kind === 'high') {

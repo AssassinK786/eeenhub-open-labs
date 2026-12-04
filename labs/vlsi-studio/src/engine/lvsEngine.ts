@@ -1031,6 +1031,13 @@ function matchCircuitGraph(
   const matchedRefPasIndices = new Set<number>();
   const matchedPassives: LvsMatchedPassive[] = [];
 
+  const stripDeviceHintNet = (raw: string): string => {
+    const trimmed = raw.trim();
+    const idx = Math.max(trimmed.lastIndexOf(':'), trimmed.lastIndexOf('.'));
+    const suffix = idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+    return normalizeLvsNetName(suffix);
+  };
+
   const evalPassiveOrientation = (rp: RefPassive, lp: ExtractedPassive) => {
     const rA = mapRefNet(rp.nodeA);
     const rB = mapRefNet(rp.nodeB);
@@ -1038,7 +1045,20 @@ function matchCircuitGraph(
     const lB = normalizeLvsNetName(lp.netB);
     const scoreNormal = (rA === lA ? 1 : 0) + (rB === lB ? 1 : 0);
     const scoreSwapped = (rA === lB ? 1 : 0) + (rB === lA ? 1 : 0);
-    const swappedPins = scoreSwapped > scoreNormal;
+
+    // When neither terminal is physically wired yet (unrouted SDL hints like R1:IN / R1:OUT),
+    // break orientation ties by matching the hint suffix so mirroring/rotating R1 keeps flylines glued to R1:OUT!
+    let swappedPins = scoreSwapped > scoreNormal;
+    if (scoreSwapped === scoreNormal) {
+      const hA = stripDeviceHintNet(lp.netA);
+      const hB = stripDeviceHintNet(lp.netB);
+      const hintNormal = (rA === hA ? 1 : 0) + (rB === hB ? 1 : 0);
+      const hintSwapped = (rA === hB ? 1 : 0) + (rB === hA ? 1 : 0);
+      if (hintSwapped !== hintNormal) {
+        swappedPins = hintSwapped > hintNormal;
+      }
+    }
+
     const exact = pasMatch(rA, rB, lA, lB);
     return {
       exact,
@@ -2891,13 +2911,27 @@ export function computeRatsnestFlylines(
     const { ref: rd, layout: lm } = mp;
     const { gPt, sPt, dPt } = resolvePhysicalMosfetPins(lm.primaryMosfet, extraction);
 
+    const stripHint = (raw: string): string => {
+      const t = raw.trim();
+      const idx = Math.max(t.lastIndexOf(':'), t.lastIndexOf('.'));
+      return normalizeLvsNetName(idx >= 0 ? t.slice(idx + 1) : t);
+    };
+    const rS = mapRefNet(rd.sourceNet);
+    const rD = mapRefNet(rd.drainNet);
     const normScore =
-      (mapRefNet(rd.sourceNet) === lm.sourceNet ? 1 : 0) +
-      (mapRefNet(rd.drainNet) === lm.drainNet ? 1 : 0);
+      (rS === lm.sourceNet ? 1 : 0) +
+      (rD === lm.drainNet ? 1 : 0);
     const swapScore =
-      (mapRefNet(rd.sourceNet) === lm.drainNet ? 1 : 0) +
-      (mapRefNet(rd.drainNet) === lm.sourceNet ? 1 : 0);
-    const swapSd = swapScore > normScore;
+      (rS === lm.drainNet ? 1 : 0) +
+      (rD === lm.sourceNet ? 1 : 0);
+    let swapSd = swapScore > normScore;
+    if (swapScore === normScore) {
+      const hS = stripHint(lm.sourceNet);
+      const hD = stripHint(lm.drainNet);
+      const hintNorm = (rS === hS ? 1 : 0) + (rD === hD ? 1 : 0);
+      const hintSwap = (rS === hD ? 1 : 0) + (rD === hS ? 1 : 0);
+      if (hintSwap !== hintNorm) swapSd = hintSwap > hintNorm;
+    }
 
     pushPin(rd.gateNet, {
       x: gPt.x,

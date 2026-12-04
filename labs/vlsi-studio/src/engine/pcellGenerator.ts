@@ -1505,16 +1505,21 @@ export function generateMimCapPCell(
     perimCapFfPerUm: params.perimCapFfPerUm,
   };
 
+  const botMinSp = Math.max(3, tech.layers[botMetal]?.minSpacingLambda || 3);
+  const tabPadHalf = Math.max(2, Math.ceil((tech.drcRules.via1SizeLambda || 2) / 2) + 1);
+
   // Bottom Plate (extends left by 4λ for clean bottom-plate terminal tab)
-  b.add(botMetal, -4, 0, w + 2 * enc, l + 2 * enc, false, { ...mimBaseMeta, role: 'bot' });
-  b.label(botMetal, -2, Math.round((l + 2 * enc) / 2), 'CM');
+  b.add(botMetal, -2 * tabPadHalf, 0, w + 2 * enc, l + 2 * enc, false, { ...mimBaseMeta, role: 'bot' });
+  b.label(botMetal, -tabPadHalf, Math.round((l + 2 * enc) / 2), 'CM');
 
   // Authentic Foundry MIM High-K Dielectric / CAPM Mask between bottom & top plates!
   b.add('mim_cap', enc, enc, enc + w, enc + l);
 
-  // Top MIM Plate (centered inside bottom plate, extends right by 4λ for top-plate terminal tab)
-  b.add(topMetal, enc, enc, enc + w + 4, enc + l, false, { ...mimBaseMeta, role: 'top' });
-  b.label(topMetal, enc + w + 2, Math.round((l + 2 * enc) / 2), 'CP');
+  // Top MIM Plate (centered inside bottom plate, extends right past botMetal by botMinSp + 2*tabPadHalf
+  // so a stacked via landing on CP clears the underlying bottom plate with 0 short & 0 DRC!)
+  const cpX = w + 2 * enc + botMinSp + tabPadHalf;
+  b.add(topMetal, enc, enc, cpX + tabPadHalf, enc + l, false, { ...mimBaseMeta, role: 'top' });
+  b.label(topMetal, cpX, Math.round((l + 2 * enc) / 2), 'CP');
 
   return b.finalize(
     `pcell-mim-${w}x${l}`,

@@ -28,9 +28,60 @@ export interface ReleaseEntry {
 
 export const RELEASE_NOTES: ReleaseEntry[] = [
   {
-    version: '1.7.2',
+    version: '1.7.3',
     dateEn: 'Latest Release',
     dateTr: 'Son Sürüm',
+    headlineEn:
+      'Magnetic Smart Pin & Whole-Net Surface Routing with Auto-Via, Exact-Width Wire Continue, 1-Click New Blank Circuit & Fullscreen Pro Scope Stimulus Bench',
+    headlineTr:
+      'Manyetik Akıllı Pin & Tüm-Net Metal Yüzey Yönlendirme (Auto-Via), Aynı-Genişlik Wire Continue, Tek Tık Yeni Boş Devre & Pro Scope Kaynak Kontrolü',
+    highlights: [
+      {
+        tagEn: 'Smart Routing',
+        tagTr: 'Akıllı Çizim',
+        titleEn: 'Magnetic Smart Pin Assist, Whole-Net Metal Surface Snapping & Zero-DRC Auto-Via Staircases',
+        titleTr: 'Manyetik Akıllı Pin Asistanı, Tüm-Net Metal Yüzey Kilidi & Sıfır-DRC Otomatik Via Merdiveni',
+        detailEn:
+          'Wire routing now illuminates open SREF/AREF subcell ports, passive PCell terminals, and bare MOSFET pins, and snaps anywhere along a compatible net’s wide metal rails or MIM capacitor plates — automatically generating PDK-exact Zero-DRC Contact/Via staircases (M1→Via1→Via2→M3/M4), guarding intermediate metal layers against punching through underlying nets, preventing unintended net shorts, offering 1-click Quick-Stitch on placement/drag, and preserving exact-width Wire Continue on existing buses (Tab to accept, Alt to freehand bypass, Magnet: ON/OFF toggle).',
+        detailTr:
+          'Hat çizimi artık açık SREF/AREF alt-hücre portlarını, pasif PCell uçlarını ve çıplak MOSFET pinlerini vurgular; uyumlu bir netin geniş metal barasının veya MIM kapasitör plakasının herhangi bir noktasına manyetik olarak kilitlenip PDK uyumlu Sıfır-DRC Contact/Via merdiveni (M1→Via1→Via2→M3/M4) otomatik ekler. Ara katman kısa-devre koruması, yanlış net kısa-devre kalkanı, yerleştirme/sürükleme anında tek tık Quick-Stitch önerisi ve mevcut baralarda aynı genişlikte Wire Continue önceliği birlikte çalışır (Tab: kabul, Alt: serbest çizim, Magnet: AÇIK/KAPALI).',
+      },
+      {
+        tagEn: 'Pro Scope & SPICE',
+        tagTr: 'Pro Scope & SPICE',
+        titleEn: 'Smart Prefixed Port Classification, Per-Pin Hi-Z (Off) Control & Fullscreen Pro Scope Stimulus Bench',
+        titleTr: 'Akıllı Ön-Ekli Port Sınıflandırma, Pin Bazlı Hi-Z (Kapalı) Kontrolü & Tam Ekran Pro Scope Kaynak Paneli',
+        detailEn:
+          'Fixed prefixed passive node classification so terminals like R1:OUT and C1:OUT are automatically recognized as outputs [OUT] instead of forced driven inputs, keeping unknown labeled passive nodes cleanly Hi-Z. Added 1-click × / None (Hi-Z Probe) un-drive on every pin, and brought full Stimulus, Timing & Bench controls (Pulse / Step u(t) / Fall Step, T_stop up to 100ns, Clock Period up to 20ns, Edge tr/tf, Step Δt, and per-pin Driven Sources with SIN/DC/IDC/Hi-Z) directly inside the fullscreen Pro Scope modal.',
+        detailTr:
+          'R1:OUT ve C1:OUT gibi cihaz ön-ekli pasif düğümler artık zorla giriş kaynağı yapılmak yerine otomatik [OUT] çıkış olarak tanınır; bilinmeyen etiketli pasif düğümler Hi-Z kalır. Her sürülen pine tek tık × / Kapalı (Hi-Z / Sadece Prob) seçeneği ve tam ekran Pro Scope sağ paneline eksiksiz Kaynak, Zamanlama ve Yük kontrolleri (Darbe / Basamak u(t) / Düşen Basamak, T_stop 100ns, Saat Periyodu 20ns, Kenar tr/tf, Adım Δt ve pin bazlı SIN/DC/IDC/Hi-Z sürücüleri) eklendi.',
+      },
+      {
+        tagEn: 'Lab Modes',
+        tagTr: 'Stüdyo Modları',
+        titleEn: 'New Procedural Canvas Modes: Neon Grid (⇧N) & Storm & Leaves (⇧R) — Zero Bloat (~3 KB gzip)',
+        titleTr: 'Yeni Prosedürel Stüdyo Modları: Neon Izgara (⇧N) & Yağmur ve Fırtına (⇧R) — Sıfır Şişme (~3 KB)',
+        detailEn:
+          'Added two ultra-lightweight 100% procedural Canvas2D modes right beside Da Vinci Codex in the unified Modes menu: Neon Grid (Shift+N) transforms any CMOS layout into an electric cyan & solar-orange holographic laser-grid with animated optical trace pulses, while Storm & Leaves (Shift+R) layers gentle slanted rain, surface ripples, occasional branching sky lightning, and wind-swept autumn leaves freely over any mode at 60 FPS (0 external assets, 0% CPU when off/hidden).',
+        detailTr:
+          'Modlar menüsünde Da Vinci Codex’in hemen altına sıfır harici görsel/ses içeren iki ultra-hafif prosedürel Canvas2D modu eklendi: Neon Izgara (Shift+N) canlı CMOS tasarımını elektrik camgöbeği ve turuncu holografik lazer ızgarasına ve hat üstü ışık darbelerine dönüştürür; Yağmur & Fırtına (Shift+R) ise hafif eğik yağmur, su halkaları, arada çakan gökyüzü şimşekleri ve rüzgârla uçuşan yaprakları dilediğiniz modun üzerine 60 FPS’de (kapalıyken %0 CPU) ekler.',
+      },
+      {
+        tagEn: 'Workflow & LVS',
+        tagTr: 'İş Akışı & LVS',
+        titleEn: '1-Click New Blank Circuit, Mirrored Passive Ratsnest Fix & 7,043 Verified Physics/Geometry Tests',
+        titleTr: 'Tek Tık Yeni Boş Devre, Aynalanmış Pasif Ratsnest Düzeltmesi & 7.043 Doğrulanmış Test',
+        detailEn:
+          'Added a prominent 1-click New Blank Circuit button directly beside the circuit switcher, at the top of the File menu, and in the mobile drawer (with safe overwrite confirmation). Fixed mirrored/rotated passive Ratsnest flylines (R1:IN / R1:OUT) so guide lines always follow the true terminal after flipping, and expanded automated verification to 7,043 passing checks across all 4 suites.',
+        detailTr:
+          'Üst sol devre seçicisinin hemen yanına, Dosya menüsünün en başına ve mobil menüye güvenli onaylı tek tık Yeni Boş Devre butonu eklendi. Aynalanmış veya döndürülmüş direnç/kapasitörlerde (R1:IN / R1:OUT) Ratsnest rehber çizgisinin doğru ucu takip etmesi düzeltildi ve 4 paketteki otomatik test sayısı 7.043’e çıkarıldı.',
+      },
+    ],
+  },
+  {
+    version: '1.7.2',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
     headlineEn:
       'True BSIM4.8.2 (ngspice-46 + KLU) Pro SPICE Default, Standalone gm/Id PDK Lab, Redesigned 2-Row Engineer SPICE Workspace & Fullscreen Pro Oscilloscope',
     headlineTr:
