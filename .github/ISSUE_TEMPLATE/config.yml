@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Launch Official Hosted Labs (eeenhub.com)
+    url: https://eeenhub.com/
+    about: Try VLSI Studio, EM Studio, and FEM Studio directly in your browser with zero install.

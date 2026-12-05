@@ -274,10 +274,11 @@ If you use **VLSI Studio**, **EM Studio**, or **FEM Studio** in your university 
 
 ## Fork Freely & Zero-Overhead Release Model
 
-We will continue developing and publishing new official milestones right here and at **[eeenhub.com](https://eeenhub.com/)**. However, to keep our focus on teaching, research, and building new labs rather than repository administration:
+We will continue developing and publishing new official milestones right here and at **[eeenhub.com](https://eeenhub.com/)**. However, to keep our focus on teaching, research, and building new labs rather than external PR administration:
 
-- **This repository is published as a read-only release mirror — we do not review or merge external Pull Requests** (see [`CONTRIBUTING.md`](CONTRIBUTING.md)).
-- **Take the code and build freely!** You are completely welcome to fork this repo, experiment, adapt it for your courses, or collaborate with domain experts to turn it into a specialized professional tool in your own repository under **Apache-2.0**.
+- **External Pull Requests are automatically closed:** This repository is published as an academic release mirror — we do not review or merge external Pull Requests (see [`CONTRIBUTING.md`](CONTRIBUTING.md)).
+- **Bug reports & suggestions:** Feel free to share feedback or report bugs via **[GitHub Issues](../../issues)** (reviewed on a best-effort academic schedule).
+- **Take the code and build freely!** You are completely welcome to fork this repo, add custom PDKs or extensions, adapt it for your courses, or collaborate with domain experts to turn it into a specialized professional tool in your own repository under **Apache-2.0**.
 
 ---
 
