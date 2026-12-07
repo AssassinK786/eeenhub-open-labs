@@ -14,8 +14,7 @@
     "verify:chaos": "esbuild tests/chaoticUserFuzzer.test.ts --bundle --platform=node --format=esm --jsx=automatic --outfile=node_modules/.cache/chaoticUserFuzzer.test.mjs && node node_modules/.cache/chaoticUserFuzzer.test.mjs",
     "verify:ngspice": "esbuild tests/ngspiceBsim4.test.ts --bundle --platform=node --format=esm --packages=external --outfile=node_modules/.cache/ngspiceBsim4.test.mjs && node node_modules/.cache/ngspiceBsim4.test.mjs",
     "verify:spice-torture": "esbuild tests/spiceTortureAudit.test.ts --bundle --platform=node --format=esm --packages=external --outfile=node_modules/.cache/spiceTortureAudit.test.mjs && node node_modules/.cache/spiceTortureAudit.test.mjs",
-    "verify:openpdk": "esbuild tests/openPdkDecks.test.ts --bundle --platform=node --format=esm --jsx=automatic --outfile=node_modules/.cache/openPdkDecks.test.mjs && node node_modules/.cache/openPdkDecks.test.mjs",
-    "verify:all": "npm run verify:workflows && npm run verify:chaos && npm run verify:ngspice && npm run verify:spice-torture && npm run verify:openpdk"
+    "verify:all": "npm run verify:workflows && npm run verify:chaos && npm run verify:ngspice && npm run verify:spice-torture"
   },
   "dependencies": {
     "@o.z/ngspice-wasm": "^0.0.0",

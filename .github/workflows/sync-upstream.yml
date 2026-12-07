@@ -1,0 +1,78 @@
+name: Sync upstream
+
+# Daily (and on demand): merge new commits from baykalsarioglu/eeenhub-open-labs
+# into this fork's main, run the full checks, and push only if they pass.
+# A merge conflict or a failing check fails the run (GitHub emails the owner)
+# and main is left unchanged.
+on:
+  schedule:
+    - cron: "30 3 * * *"   # 09:00 IST
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          # A token with the `workflow` scope is needed only when upstream changes
+          # files under .github/workflows; otherwise the default token is enough.
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Fetch upstream
+        id: check
+        run: |
+          git remote add upstream https://github.com/baykalsarioglu/eeenhub-open-labs.git
+          git fetch upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date with upstream."
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            git log --oneline HEAD..upstream/main
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Merge upstream
+        if: steps.check.outputs.new == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898283+github-actions[bot]@users.noreply.github.com"
+          if ! git merge --no-edit upstream/main; then
+            conflicts=$(git diff --name-only --diff-filter=U)
+            if [ "$conflicts" = ".github/workflows/auto-close-prs.yml" ]; then
+              # Upstream edited the workflow this fork deleted: keep it deleted.
+              git rm -q .github/workflows/auto-close-prs.yml
+              git commit -q --no-edit
+            else
+              echo "::error::Merge conflict with upstream. Resolve by hand: git fetch upstream && git merge upstream/main"
+              echo "$conflicts"
+              exit 1
+            fi
+          fi
+          # Upstream's auto-close workflow is not used in this fork.
+          if [ -f .github/workflows/auto-close-prs.yml ]; then
+            git rm -q .github/workflows/auto-close-prs.yml
+            git commit -q -m "Fork: keep upstream's auto-close-prs workflow disabled"
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.check.outputs.new == 'true'
+        with:
+          node-version: 22
+
+      - name: Verify
+        if: steps.check.outputs.new == 'true'
+        run: bash .github/fork/verify.sh
+
+      - name: Push
+        if: steps.check.outputs.new == 'true'
+        run: git push origin HEAD:main
