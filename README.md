@@ -6,7 +6,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![EEENHUB Portal](https://img.shields.io/badge/EEENHUB_Portal-eeenhub.com-8b1e2d)](https://eeenhub.com/)
-[![VLSI Studio v1.7.3](https://img.shields.io/badge/VLSI_Studio-v1.7.3_Live-0284c7)](https://eeenhub.com/vlsi/)
+[![VLSI Studio v1.8.0](https://img.shields.io/badge/VLSI_Studio-v1.8.0_Live-0284c7)](https://eeenhub.com/vlsi/)
 [![EM Studio v1.3.0](https://img.shields.io/badge/EM_Studio-v1.3.0_Live-e11d48)](https://eeenhub.com/em/)
 [![FEM Studio v1.0.0](https://img.shields.io/badge/FEM_Studio-v1.0.0_Live-7c3aed)](https://eeenhub.com/fem/)
 [![100% Client-Side](https://img.shields.io/badge/Runtime-100%25_Client--Side_Browser-10b981)](SECURITY.md)
@@ -71,17 +71,24 @@ Created by **Assoc. Prof. Baykal Sarıoğlu** · **[eeenhub.com](https://eeenhub
 
 | Lab | Version | Live Browser Demo | Source Directory | Core Capabilities |
 | :--- | :---: | :---: | :--- | :--- |
-| **VLSI Studio** | `v1.7.3` | [**Launch ↗**](https://eeenhub.com/vlsi/) | [`labs/vlsi-studio/`](labs/vlsi-studio/) | CMOS IC Layout + **Magnetic Smart Pin Assist & Whole-Net Metal Surface Auto-Via Routing (Intermediate-Layer Short Guard + Exact-Width Wire Continue + 1-Click Quick-Stitch)**, **Built-In `ngspice-46 + KLU · BSIM4.8.2` Web-Worker Pro SPICE (all 9 modes + uploaded Open-PDK decks + Standalone `gm/Id` PDK Lab)**, **Fullscreen Pro Oscilloscope with Live Stimulus/Timing/Hi-Z Pin Bench & `.AC` Dual `C1/C2` Cursors**, **Unified Lab Modes (Zen Mode `Z`, Shannon Switch View 1937 `Shift+S`, 60 FPS Arcade Lab FX)**, **Mobile-First 100dvh Touch Layout & SPICE**, **True 3D Triple-Well Deep N-Well / HV Oxide / MIM / SalBlock Voxels & Inter-Layer Foundry DRC**, **3× HiDPI PNG/SVG Exports**, Multi-Select Schematic Wire Deletion (`Ctrl+A`/Marquee/`Del`) & Stub-Free Wire Sliding, 3-Tier Pro Open-PDK Architecture (400+ Layers), 12 Layer-Safe Dark & Light Themes, Hierarchical Edit-in-Place, Bidirectional MOS/R/C ECO, Unified LVS ↔ Ratsnest Flylines, Lossless GDSII, 3D Packaging, 8-Ch VLSI 101 Textbook (7,043 checks) |
+| **VLSI Studio** | `v1.8.0` | [**Launch ↗**](https://eeenhub.com/vlsi/) | [`labs/vlsi-studio/`](labs/vlsi-studio/) | CMOS IC Layout + **3D Silicon Walk Jetpack Explorer (Live Voltage Flip & Spark Flow)**, **Replay SPICE on Silicon (`ngspice-46 BSIM4.8.2` Exact Branch Currents & Channel Pinch-Off, 0.01% KCL Parity)**, **Cleanroom Fab Time-Machine, 2D FFT 193nm DUV Litho + Auto-OPC & FIB-SEM Die Microscope**, **Enterable Hierarchical Block Schematics & Live Parametric PCells (1st-Click LVS-Clean Sync ECO)**, **Foundry Same-Well Latch-Up & Floating N-Well Halos, Multi-Layer M1–M6 CMP Dummy Fill & Bilingual `(?)` Physics Rule Guides**, **Internet `.cir`/`.subckt` Importer + Always-Visible `.AC` Bias + Mouse Zoom Oscilloscope**, Zero-Dead-Knob `.TRAN`/`.DC` Step Engine, Magnetic Smart Pin Auto-Via Routing, 9-Mode BSIM4 Pro SPICE + `gm/Id` PDK Lab, Unified Lab Modes (Zen / Shannon 1937 / Neon / Storm / Arcade), 12 Themes, GDSII, 3D Packaging & 8-Ch VLSI 101 Textbook (10,033 checks across 10 suites) |
 | **EM Studio** | `v1.3.0` | [**Launch ↗**](https://eeenhub.com/em/) | [`labs/em-studio/`](labs/em-studio/) | Hardware WebGL2 GPU 2D TMz/TEz & Web-Worker 3D Maxwell FDTD (CPML), **PCB Cross-Coupling / Crosstalk Workbench** (KiCad/EasyEDA Gerber RS-274X, Kirschning–Jansen + 1D Telegrapher FDTD mV `NEXT`/`FEXT` Oscilloscope, 2D Cross-Section E-Field Lines, 4-Port S-Params, 2L vs 4L Compare), 4 Real-FDTD Design Labs, 24/24 Shape/Port/Probe Anatomy Guides, Draggable Ports/Probes, 50 Ω VNA ($S_{11}/S_{21}$ + Smith Chart + `.s1p`/`.s2p`), 8-Ch EM 101 Textbook (20/20 Vitest benchmarks) |
 | **FEM Studio** | `v1.0.0` | [**Launch ↗**](https://eeenhub.com/fem/) | [`labs/fem-studio/`](labs/fem-studio/) | Unstructured Bowyer–Watson Delaunay P1/P2 (6-node LST) 2D Multiphysics FEM (6 Modules: Electrostatics, Magnetostatics, Thermal, Coupled $\sigma(T)$ Joule Heating, Structural, Modal Eigenfrequency), Zienkiewicz–Zhu Adaptive Refinement, True 3D Volumetric `H8-IM` MEMS & `.STL`/`.OBJ` Lab (Micromirror, Cantilever, Heatsink), WebGL2 GPU, 16 Curated Labs, ParaView `.vtk` Export, 8-Ch FEM 101 Textbook (20/20 Vitest benchmarks) |
 
 ---
 
-## 1. VLSI Studio (`v1.7.3`)
+## 1. VLSI Studio (`v1.8.0`)
 
 > **Live Demo:** **[eeenhub.com/vlsi](https://eeenhub.com/vlsi/)** · **Source:** [`labs/vlsi-studio/`](labs/vlsi-studio/)
 
 A browser-based CMOS IC layout, schematic, verification, and RF/analog simulation studio built from first principles:
+
+- **3D Silicon Walk Explorer, Replay SPICE on Silicon, Virtual Fab / 193nm Litho+OPC / FIB-SEM, Hierarchical Block Schematics, Live PCells & Foundry Sign-Off Guides (`v1.8.0`):**
+  - **3D Silicon Walk (`Shift+F`):** First/third-person & ISO 45° Twin-Ion Jetpack explorer directly on your live 3D CMOS die — click glowing port beacons to flip pin voltages (`0V ↔ VDD`) with electric shockwave rings and golden current sparks racing across active metal traces.
+  - **Replay SPICE on Silicon:** Animate real `ngspice-46 + KLU · BSIM4.8.2` branch currents (`0.01%` KCL parity), Manhattan metal electron flow, MOSFET channel pinch-off, and capacitor E-fields directly over the 2D mask synchronized with the `.TRAN` oscilloscope.
+  - **Virtual Cleanroom Fab (`Shift+P`), 2D FFT 193nm Litho + Auto-OPC & FIB-SEM Photo Studio:** Watch your layout fabricated step-by-step across the active Open-PDK stack, simulate 2D partially-coherent Abbe diffraction with live serif/hammerhead Auto-OPC, and inspect realistic brightfield/darkfield optical & `54,000×` FIB-SEM micrographs.
+  - **Hierarchical Block Schematics, Live Parametric PCells & Internet SPICE Importer:** Double-click enterable schematic subcell blocks (master edit propagation, Fork Master, SREF → Block reconstruction); tweak placed PCells (MOSFET, Diff Pair, Interdigitated Current Mirror, Guard Ring, Poly Res, MIM/MOM Cap) live in place with instance-scoped pins (`:SRC`/`:IREF`/`:IOUT`) and 1st-click LVS-clean `Sync ECO`; import real `.cir`/`.sp`/`.subckt` decks with automatic DC bias extraction, mouse-wheel/drag-box oscilloscope zoom, and zero-dead-knob 4-arg `.TRAN`/`.DC` step fidelity.
+  - **Foundry Same-Well Latch-Up, Layout/Sch ERC, Multi-Layer M1–M6 CMP Dummy Fill & `(?)` Physics Guides:** True same-N-Well contacted N-Tap & Deep-N-Well Latch-Up detection with live rose canvas halos, per-layer (`+ Fill M1/M2/…`) & 1-click Auto-Fill Low Layers CMP dummy metal tiling, unmistakable `PASS`/`WARN`/`FAIL` badges, and bilingual `(?)` plain-language physics guides explaining what each rule checks, why silicon fails, and how to fix it (`10,033` automated verification checks across 10 suites).
 
 - **Magnetic Smart Pin Assist, Whole-Net Metal Surface Auto-Via, Fullscreen Pro Scope Stimulus Bench & Procedural Neon Grid / Storm Modes (`v1.7.3`):** Live open-port beacons for SREF/AREF subcells, passive PCells, and bare MOSFET pins; whole-net metal surface magnetic snapping lets you land anywhere along wide metal rails or MIM capacitor plates with automatic PDK-exact Zero-DRC Contact/Via staircases, Intermediate-Layer Via Short Protection, Net-Aware Short-Circuit Guards, 1-click Placement/Drag Quick-Stitch proposals, exact-width `Wire Continue` priority on existing buses, mirrored passive Ratsnest orientation fidelity (`R1:IN`/`R1:OUT`), 1-click **New Blank Circuit** controls, smart prefixed output classification (`R1:OUT`/`C1:OUT` → `[OUT]`, unknown passive nodes Hi-Z), per-pin `Off (Hi-Z)` un-drive, full Stimulus/Timing/Driven-Source controls directly inside the fullscreen Pro Oscilloscope, and two ultra-lightweight (`~3 KB` gzipped, 0 external assets) 60 FPS procedural Canvas2D Lab Modes (**Neon Grid `⇧N`** holographic laser-grid + optical trace pulses, and combinable **Storm & Leaves `⇧R`** gentle rain, occasional lightning & drifting leaves) (`7,043` automated verification checks).
 - **Built-In `ngspice-46 + KLU · BSIM4.8.2` Pro SPICE Engine & Standalone `gm/Id` PDK Lab (`v1.7.2`):** Upgraded the default simulator to real **`ngspice-46 + KLU` running BSIM4.8.2** compact models inside a lazy-loaded, non-blocking Web Worker (`0 KB` on initial layout load; ~2.47 MB gzipped on first Sim click & cached thereafter) across all 9 circuit modes (`.TRAN`, `.DC`, `.AC`, `.OP`, `S-Param`, `Z-Param`, `.NOISE`, `PVT`, `.MC`) with native support for uploaded open-PDK SPICE decks, 1-click `Quick Preview` mode, and a standalone **PDK Device Lab (`gm/Id`, `gm·ro`, `fT`, `Id/W`)** across Sky130A, GF180MCU, IHP SG13G2 & FreePDK45.
@@ -204,12 +211,12 @@ A browser-based unstructured-mesh 2D Multiphysics & 3D Volumetric MEMS Finite El
 
 Each lab inside `labs/` is a completely self-contained **React + TypeScript + Vite** static web app (requires Node.js 18+):
 
-### Run VLSI Studio (`v1.7.0`) locally
+### Run VLSI Studio (`v1.8.0`) locally
 ```bash
 cd labs/vlsi-studio
 npm install
 npm run dev
-npm run verify:all  # Run 6,492 workflow & chaotic user regression checks
+npm run verify:all  # Run 10,033 workflow, chaos, tapeout, BSIM4 & sensitivity checks (10 suites)
 ```
 
 ### Run EM Studio (`v1.3.0`) locally
@@ -247,7 +254,7 @@ eeenhub-open-labs/
 ├── SECURITY.md             # 100% client-side privacy & zero-telemetry statement
 ├── docs/screenshots/       # Santralİstanbul campus & VLSI / EM / FEM preview plates
 └── labs/
-    ├── vlsi-studio/        # VLSI Studio v1.7.0 (Unified Lab Modes: Zen / Shannon 1937 / Arcade FX, Mobile-First 100dvh, 3D Triple-Well & Foundry DRC, 3× PNG/SVG, 400+ Layer Open-PDK, 12 Themes, MOS/R/C ECO, Pro SPICE, RF/Noise)
+    ├── vlsi-studio/        # VLSI Studio v1.8.0 (3D Silicon Walk, Replay SPICE on Silicon, Fab/DUV Litho+OPC/FIB-SEM, Hierarchical Blocks & Live PCells, Foundry Latch-Up/M1-M6 Dummy Fill & (?) Guides, BSIM4 Pro SPICE, 10,033 checks)
     ├── em-studio/          # EM Studio v1.3.0 (WebGL2 2D & Worker 3D FDTD, PCB Crosstalk / Gerber SI, 4 Design Labs, VNA)
     └── fem-studio/         # FEM Studio v1.0.0 (2D P1/P2 Multiphysics FEM & 3D H8-IM MEMS / .STL/.OBJ Lab)
 ```

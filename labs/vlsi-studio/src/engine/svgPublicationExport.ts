@@ -1,4 +1,10 @@
-import { SchematicComp, SchematicWire, getWorldPins } from './schematicAutoLayout';
+import {
+  SchematicComp,
+  SchematicWire,
+  computeSchematicLabelWidth,
+  computeSubcellSymbolGeometry,
+  getWorldPins,
+} from './schematicAutoLayout';
 import { LayoutBox, LayoutLabel, TechFile } from '../types/vlsi';
 import { computeBoxesBounds, normalizeBoxCoords } from './layoutEditUtils';
 
@@ -220,13 +226,38 @@ export function buildComposerPublicationSvg(
   let maxY = -Infinity;
 
   for (const c of comps) {
-    // Include generous margin for MOSFET W/L labels (up to 110px left/right) and symbol height
-    const padL = c.kind === 'pmos' || c.kind === 'nmos' ? (c.flipX ? 115 : 55) : 70;
-    const padR = c.kind === 'pmos' || c.kind === 'nmos' ? (c.flipX ? 55 : 115) : 75;
+    // Include generous margin for MOSFET W/L labels, subcell blocks, AND dynamic-width hierarchical net/port labels!
+    const dynLblHalf =
+      c.kind === 'net_label' || c.kind === 'port_in' || c.kind === 'port_out'
+        ? Math.max(70, Math.ceil(computeSchematicLabelWidth(c.name) / 2) + 32)
+        : 0;
+    const subGeom =
+      c.kind === 'subcell'
+        ? computeSubcellSymbolGeometry(
+            c.symbolPins ?? [],
+            c.subcellName ?? c.name,
+            c.symbolStyle ?? 'ic_block'
+          )
+        : null;
+    const padL = subGeom
+      ? subGeom.halfW + 36
+      : c.kind === 'pmos' || c.kind === 'nmos'
+      ? c.flipX
+        ? 115
+        : 55
+      : Math.max(70, dynLblHalf);
+    const padR = subGeom
+      ? subGeom.halfW + 36
+      : c.kind === 'pmos' || c.kind === 'nmos'
+      ? c.flipX
+        ? 55
+        : 115
+      : Math.max(75, dynLblHalf);
+    const padY = subGeom ? subGeom.halfH + 40 : 60;
     minX = Math.min(minX, c.x - padL);
     maxX = Math.max(maxX, c.x + padR);
-    minY = Math.min(minY, c.y - 60);
-    maxY = Math.max(maxY, c.y + 60);
+    minY = Math.min(minY, c.y - padY);
+    maxY = Math.max(maxY, c.y + padY);
     for (const wp of getWorldPins(c)) {
       minX = Math.min(minX, wp.x - 16);
       maxX = Math.max(maxX, wp.x + 16);

@@ -10,6 +10,7 @@ import {
   Eye,
   FileCode2,
   Gauge,
+  HelpCircle,
   Loader2,
   Maximize2,
   PanelRightClose,
@@ -48,6 +49,7 @@ import {
   detectAnalogTestbenchPreset,
   extractCoupledPexReport,
   generateSpiceTruthTable,
+  parsePwlSpec,
   runMonteCarloMismatch,
   runPvtCornerAnalysis,
   runSpiceAcBodeAnalysis,
@@ -59,9 +61,24 @@ import {
   runSpiceNoiseAnalysis,
   runSpiceRfNetworkAnalysis,
 } from '../engine/rfNoiseEngine';
-import { NoiseSimView, SParamView, ZParamView } from './RfNoiseSimViews';
+import { FreqSweepBar, NoiseSimView, SParamView, ZParamView } from './RfNoiseSimViews';
 import { GmIdLabView } from './GmIdLabView';
+import { PinStimulusEditor } from './PinStimulusEditor';
+import { SpiceSimGuideModal } from './SpiceSimGuideModal';
+import { InteractivePlotSurface } from './InteractivePlotSurface';
 import { Bsim4Corner } from '../engine/bsim4Models';
+import { ImportedSpiceSources } from '../engine/lvsEngine';
+import {
+  FULL_SCOPE_VIEW,
+  ScopeViewWindow,
+  applyYViewRange,
+  formatShortFreqTick,
+  generateLogFreqTicks,
+  getScopePanFracX,
+  getScopeZoomFactorX,
+  isScopeZoomed,
+  setScopeZoomX,
+} from '../engine/scopeViewport';
 import {
   NgspiceAcBodeResult,
   NgspiceDcSweepResult,
@@ -71,7 +88,7 @@ import {
   NgspiceRfNetworkResult,
   NgspiceTranResult,
 } from '../engine/ngspiceCore';
-import { ngspiceClient, NgspiceStatusEvent } from '../engine/ngspiceClient';
+import { isNgspiceAbortedError, ngspiceClient, NgspiceStatusEvent } from '../engine/ngspiceClient';
 
 export type SpiceAnalysisMode =
   | 'tran'
@@ -101,11 +118,36 @@ interface SpiceSimTabProps {
   highlightedMosfetId: string | null;
   onSelectNet: (netId: string | null) => void;
   onSelectMosfet: (mosfetId: string | null) => void;
-  requestedModeSignal?: { mode: SpiceAnalysisMode; nonce: number } | null;
+  requestedModeSignal?: { mode: SpiceAnalysisMode; nonce: number; autoSync?: boolean } | null;
+  /** Optional SPICE bias/AC/current sources parsed from an uploaded or pasted .cir/.sp deck */
+  importedSpiceSourcesSignal?: { sources: ImportedSpiceSources; nonce: number } | null;
+  /** Exact live layout/PDK/VDD circuit signature so ANY geometry edit immediately invalidates Replay & marks layout dirty */
+  circuitSignature?: string;
+  /** True while 3D Explorer / 3D Silicon Stack / heavy full-screen modal is open — stops/suspends background simulations */
+  suspendSimulations?: boolean;
   /** Live DC OP Back-Annotation overlay toggle on Layout Canvas */
   annotateOpOnLayout?: boolean;
   onToggleAnnotateOpOnLayout?: () => void;
   onLatestOpResult?: (op: DcOpResult | null) => void;
+  /** Live Replay SPICE on Silicon synchronization hooks */
+  isSiliconReplayActive?: boolean;
+  siliconReplayTimeNs?: number | null;
+  onStartSiliconReplay?: (payload: {
+    tran: TranSimResult;
+    engineLabel: string;
+    vdd: number;
+    circuitSignature: string;
+  }) => void;
+  onStopSiliconReplay?: () => void;
+  onSeekSiliconReplayTimeNs?: (timeNs: number) => void;
+  onLatestTranResult?: (
+    payload: {
+      tran: TranSimResult;
+      engineLabel: string;
+      vdd: number;
+      circuitSignature: string;
+    } | null
+  ) => void;
 }
 
 const TRACE_COLORS = [
@@ -127,6 +169,7 @@ interface SimCircuitSnapshot {
   vddVoltage: number;
   simInputMap: Record<string, boolean>;
   cellName: string;
+  circuitSignature: string;
   fingerprint: string;
   rev: number;
 }
@@ -212,9 +255,18 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   onSelectNet,
   onSelectMosfet,
   requestedModeSignal,
+  importedSpiceSourcesSignal = null,
+  circuitSignature = '',
+  suspendSimulations = false,
   annotateOpOnLayout = false,
   onToggleAnnotateOpOnLayout,
   onLatestOpResult,
+  isSiliconReplayActive = false,
+  siliconReplayTimeNs = null,
+  onStartSiliconReplay,
+  onStopSiliconReplay,
+  onSeekSiliconReplayTimeNs,
+  onLatestTranResult,
 }) => {
   const [analysisMode, setAnalysisMode] = useState<SpiceAnalysisMode>('tran');
   const [simEngine, setSimEngine] = useState<SpiceEngineMode>('ngspice');
@@ -230,7 +282,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   const [showEnginePopover, setShowEnginePopover] = useState<boolean>(false);
   const [openSourcesDrawer, setOpenSourcesDrawer] = useState<boolean>(false);
   const [openSetupDrawer, setOpenSetupDrawer] = useState<boolean>(false);
-  const [openAcBiasDrawer, setOpenAcBiasDrawer] = useState<boolean>(false);
+  const [openAcBiasDrawer, setOpenAcBiasDrawer] = useState<boolean>(true);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const enginePopoverRef = useRef<HTMLDivElement | null>(null);
   const [ngOpResult, setNgOpResult] = useState<DcOpResult | null>(null);
@@ -242,18 +294,42 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   const [ngMcResult, setNgMcResult] = useState<NgspiceMonteCarloResult | null>(null);
   const [ngRfResult, setNgRfResult] = useState<NgspiceRfNetworkResult | null>(null);
 
-  // Pro Full-Screen Waveform Oscilloscope state (PC + Mobile)
-  const [scopeZoom, setScopeZoom] = useState<number>(1);
-  const [scopePanFrac, setScopePanFrac] = useState<number>(0);
+  // Interactive Oscilloscope Zoom/Pan Viewport Windows (Mouse Wheel, Drag Box-Zoom, Pan & Touch Pinch across ALL plots!)
+  const [tranView, setTranView] = useState<ScopeViewWindow>(FULL_SCOPE_VIEW);
+  const [dcView, setDcView] = useState<ScopeViewWindow>(FULL_SCOPE_VIEW);
+  const [acView, setAcView] = useState<ScopeViewWindow>(FULL_SCOPE_VIEW);
+  const scopeZoom = getScopeZoomFactorX(tranView);
+  const scopePanFrac = getScopePanFracX(tranView);
   const [showScopeInspector, setShowScopeInspector] = useState<boolean>(true);
   const [mobileScopeTab, setMobileScopeTab] = useState<'measures' | 'controls' | 'probes'>('measures');
 
+  const suspendSimulationsRef = useRef(suspendSimulations);
+  suspendSimulationsRef.current = suspendSimulations;
+  const activeFastTranSignalRef = useRef<{ cancelled: boolean } | null>(null);
+  const simAbortGenRef = useRef<number>(0);
+
   useEffect(() => ngspiceClient.subscribeStatus(setNgWorkerStatus), []);
+
+  // Immediately stop/cancel any running JS or ngspice-46 Web Worker simulation when entering 3D Explorer or heavy full-screen modals
+  useEffect(() => {
+    if (!suspendSimulations) return;
+    simAbortGenRef.current += 1;
+    if (activeFastTranSignalRef.current) {
+      activeFastTranSignalRef.current.cancelled = true;
+      activeFastTranSignalRef.current = null;
+    }
+    ngspiceClient.abortPendingRuns('Background SPICE simulation paused for 3D / full-screen view');
+    setNgRunning(false);
+    setIsSimulatingTran(false);
+    setTranProgress(null);
+  }, [suspendSimulations]);
 
   // Warm up ngspice-46 WASM worker as soon as SPICE tab mounts in default BSIM4 mode
   useEffect(() => {
+    if (suspendSimulationsRef.current) return;
     if (simEngine === 'ngspice' && ngWorkerStatus.state === 'idle') {
       void ngspiceClient.warmup().catch((err: unknown) => {
+        if (isNgspiceAbortedError(err)) return;
         setNgError(err instanceof Error ? err.message : String(err));
       });
     }
@@ -288,8 +364,9 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   const handleSelectEngine = useCallback((next: SpiceEngineMode) => {
     setSimEngine(next);
     setNgError(null);
-    if (next === 'ngspice') {
+    if (next === 'ngspice' && !suspendSimulationsRef.current) {
       void ngspiceClient.warmup().catch((err: unknown) => {
+        if (isNgspiceAbortedError(err)) return;
         setNgError(err instanceof Error ? err.message : String(err));
       });
     }
@@ -307,6 +384,24 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   const [acCursor2Frac, setAcCursor2Frac] = useState<number>(0.65);
   const [hoverIndexAc, setHoverIndexAc] = useState<number | null>(null);
   const [mcRuns, setMcRuns] = useState<number>(100);
+
+  // Discreet corner Beginner/Pro Simulation Guide Modal state
+  const [showSimGuide, setShowSimGuide] = useState<boolean>(false);
+
+  // Pro Sweep Controls (.TRAN T_start, .DC V_start/V_stop/V_step, .AC / RF / .NOISE freq bands!)
+  const [tranStartNs, setTranStartNs] = useState<number>(0);
+  const [dcVStart, setDcVStart] = useState<number | null>(null);
+  const [dcVStop, setDcVStop] = useState<number | null>(null);
+  const [dcVStepMv, setDcVStepMv] = useState<number>(20);
+  const [acFStartHz, setAcFStartHz] = useState<number>(10);
+  const [acFStopHz, setAcFStopHz] = useState<number>(1e10);
+  const [acPtsPerDec, setAcPtsPerDec] = useState<number>(14);
+  const [rfFStartHz, setRfFStartHz] = useState<number>(1e6);
+  const [rfFStopHz, setRfFStopHz] = useState<number>(1e11);
+  const [rfPtsPerDec, setRfPtsPerDec] = useState<number>(14);
+  const [noiseFStartHz, setNoiseFStartHz] = useState<number>(10);
+  const [noiseFStopHz, setNoiseFStopHz] = useState<number>(1e9);
+  const [noisePtsPerDec, setNoisePtsPerDec] = useState<number>(10);
 
   // RF 2-Port S/Z-Parameter & Adjoint-MNA .NOISE Controls
   const [rfZ0Ohm, setRfZ0Ohm] = useState<number>(50);
@@ -361,8 +456,9 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
   // ---- ON-DEMAND SIMULATION SNAPSHOT (Zero auto-re-sim lag during layout edits!) ----
   const liveFingerprint = useMemo(
-    () => computeCircuitFingerprint(mosfets, nets, passives, tech, vddVoltage),
-    [mosfets, nets, passives, tech, vddVoltage]
+    () =>
+      `${circuitSignature}::${computeCircuitFingerprint(mosfets, nets, passives, tech, vddVoltage)}`,
+    [circuitSignature, mosfets, nets, passives, tech, vddVoltage]
   );
 
   const [simSnapshot, setSimSnapshot] = useState<SimCircuitSnapshot>(() => ({
@@ -373,6 +469,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     vddVoltage,
     simInputMap,
     cellName,
+    circuitSignature,
     fingerprint: liveFingerprint,
     rev: 0,
   }));
@@ -386,6 +483,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     vddVoltage,
     simInputMap,
     cellName,
+    circuitSignature,
     fingerprint: liveFingerprint,
   });
   latestLiveRef.current = {
@@ -396,6 +494,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     vddVoltage,
     simInputMap,
     cellName,
+    circuitSignature,
     fingerprint: liveFingerprint,
   };
 
@@ -413,21 +512,30 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       vddVoltage: cur.vddVoltage,
       simInputMap: cur.simInputMap,
       cellName: cur.cellName,
+      circuitSignature: cur.circuitSignature,
       fingerprint: cur.fingerprint,
       rev: prev.rev + 1,
     }));
     setTranRunNonce((n) => n + 1);
   }, []);
 
-  // Auto-sync snapshot ONLY when loading a completely different cell or via Textbook Launch signal (never on box moves/edits!)
-  const prevAutoSyncRef = useRef({ cellName, reqNonce: requestedModeSignal?.nonce ?? 0 });
+  // Auto-sync snapshot ONLY when loading a completely different cell, explicit autoSync signal, or new imported SPICE deck!
+  const prevAutoSyncRef = useRef({
+    cellName,
+    reqNonce: requestedModeSignal?.nonce ?? 0,
+    impNonce: importedSpiceSourcesSignal?.nonce ?? 0,
+  });
   useEffect(() => {
     const reqNonce = requestedModeSignal?.nonce ?? 0;
-    if (
-      cellName !== prevAutoSyncRef.current.cellName ||
-      reqNonce !== prevAutoSyncRef.current.reqNonce
-    ) {
-      prevAutoSyncRef.current = { cellName, reqNonce };
+    const impNonce = importedSpiceSourcesSignal?.nonce ?? 0;
+    const cellChanged = cellName !== prevAutoSyncRef.current.cellName;
+    const reqChanged = reqNonce !== prevAutoSyncRef.current.reqNonce;
+    const impChanged = impNonce !== prevAutoSyncRef.current.impNonce && impNonce > 0;
+    if (cellChanged || reqChanged || impChanged) {
+      prevAutoSyncRef.current = { cellName, reqNonce, impNonce };
+      if (!cellChanged && !impChanged && requestedModeSignal?.autoSync === false) {
+        return;
+      }
       const cur = latestLiveRef.current;
       setSimSnapshot((prev) => ({
         mosfets: cur.mosfets,
@@ -437,11 +545,12 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         vddVoltage: cur.vddVoltage,
         simInputMap: cur.simInputMap,
         cellName: cur.cellName,
+        circuitSignature: cur.circuitSignature,
         fingerprint: cur.fingerprint,
         rev: prev.rev + 1,
       }));
     }
-  }, [cellName, requestedModeSignal?.nonce]);
+  }, [cellName, requestedModeSignal?.nonce, requestedModeSignal?.autoSync, importedSpiceSourcesSignal?.nonce]);
 
   // Interactive logic input toggle inside .OP / .DC updates both parent and current snapshot immediately
   const handleToggleSimInput = useCallback(
@@ -485,8 +594,14 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   const isAnalogCircuit = analogPreset.kind !== 'digital';
 
   // Reset testbench defaults & active probes cleanly whenever cell or topology changes
+  const lastAppliedImportedNonceRef = useRef<number>(0);
+  const skipNextPresetResetRef = useRef<boolean>(false);
   const presetSignature = `${simCellName}|${analogPreset.kind}|${analogPreset.primaryIn}|${analogPreset.primaryOut}`;
   useEffect(() => {
+    if (skipNextPresetResetRef.current) {
+      skipNextPresetResetRef.current = false;
+      return;
+    }
     setPinStimuli(analogPreset.defaultStimuli);
     setProbedNets(analogPreset.defaultProbes);
     setAnalogDurationNs(analogPreset.defaultDurationNs);
@@ -508,12 +623,94 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     setHoverIndexAc(null);
     setShowProbePicker(false);
     setProbeSearch('');
+    setTranView(FULL_SCOPE_VIEW);
+    setDcView(FULL_SCOPE_VIEW);
+    setAcView(FULL_SCOPE_VIEW);
+    // Allow imported SPICE bias effect right below to re-apply cleanly after any preset reset (including React StrictMode double-mount!)
+    lastAppliedImportedNonceRef.current = 0;
     if (analogPreset.kind === 'miller_opamp' || analogPreset.kind === 'ota_5t') {
       setLoadCapFf(50);
+    } else if (simMosfets.length === 0 && simPassives.length > 0) {
+      // Pure passive R/C network: default external C_L to 0 fF so the user's drawn capacitor sets exact f_c / tau!
+      setLoadCapFf(0);
     } else {
       setLoadCapFf(10);
     }
   }, [presetSignature]);
+
+  // Auto-apply V/I DC biases, AC excitation & .ac frequency directives imported from a SPICE .cir/.sp file!
+  useEffect(() => {
+    if (!importedSpiceSourcesSignal) return;
+    if (importedSpiceSourcesSignal.nonce === lastAppliedImportedNonceRef.current) return;
+    const { sources } = importedSpiceSourcesSignal;
+    if (!sources.hasAnySources && !sources.acSweep) return;
+    lastAppliedImportedNonceRef.current = importedSpiceSourcesSignal.nonce;
+
+    // Resolve case-insensitively against actual extracted layout net names
+    const netByUpper = new Map<string, string>();
+    for (const n of simNets) {
+      if (!n.isGround && !n.isSupply && n.name !== '0') {
+        netByUpper.set(n.name.trim().toUpperCase(), n.name);
+      }
+    }
+    const resolveNet = (raw: string): string | null =>
+      netByUpper.get(raw.trim().toUpperCase()) ?? null;
+
+    const nextStim: Record<string, PinStimulusConfig> = {};
+    const extraDriven: string[] = [];
+
+    for (const [rawPin, dcV] of Object.entries(sources.dcBiases)) {
+      const matched = resolveNet(rawPin);
+      if (!matched) continue;
+      const sine = sources.sineSources[rawPin];
+      nextStim[matched] = sine
+        ? {
+            kind: 'sine',
+            dcV: sine.dcV,
+            ampMv: sine.ampMv,
+            freqMHz: sine.freqMHz,
+            phaseDeg: sine.phaseDeg,
+          }
+        : { kind: 'dc', dcV };
+      extraDriven.push(matched);
+    }
+    for (const cb of sources.currentBiases) {
+      const matched = resolveNet(cb.node);
+      if (!matched) continue;
+      nextStim[matched] = {
+        kind: 'idc',
+        currentUa: cb.currentUa,
+        idcDirection: cb.direction,
+      };
+      extraDriven.push(matched);
+    }
+
+    if (Object.keys(nextStim).length > 0) {
+      setPinStimuli((prev) => ({ ...prev, ...nextStim }));
+    }
+    if (extraDriven.length > 0) {
+      setCustomDrivenNets((prev) => Array.from(new Set([...prev, ...extraDriven])));
+      setAutoScaleY(true);
+    }
+    if (sources.acInput) {
+      const mIn = resolveNet(sources.acInput);
+      if (mIn) {
+        setSelectedAcInput(mIn);
+        setSelectedSweepInput(mIn);
+        setSelectedTranInput(mIn);
+      }
+    }
+    if (sources.acRefInput) {
+      const mRef = resolveNet(sources.acRefInput);
+      if (mRef) setSelectedAcRefInput(mRef);
+    }
+    if (sources.acSweep) {
+      setAcFStartHz(sources.acSweep.fStartHz);
+      setAcFStopHz(sources.acSweep.fStopHz);
+      setAcPtsPerDec(sources.acSweep.ptsPerDec);
+    }
+    setOpenAcBiasDrawer(true);
+  }, [importedSpiceSourcesSignal, simNets]);
 
   // Build active Full-MNA analog options (Miller RZ/CC, Current Mirror load, Unity-Gain Feedback, IDC sources)
   const activeMnaOpts = useMemo<AnalogMnaOptions>(() => {
@@ -559,7 +756,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         : [];
     const currentSources = Object.entries(pinStimuli)
       .filter(([, cfg]) => cfg.kind === 'idc')
-      .map(([node, cfg]) => ({ node, currentAmps: Math.max(0, cfg.currentUa ?? 40) * 1e-6 }));
+      .map(([node, cfg]) => ({
+        node,
+        currentAmps: Math.max(0, cfg.currentUa ?? 40) * 1e-6,
+        direction: cfg.idcDirection ?? 'from_vdd',
+      }));
     const feedbackPair =
       unityGainFeedback && analogPreset.invFeedbackInput && analogPreset.primaryOut
         ? { outNode: analogPreset.primaryOut, fbInNode: analogPreset.invFeedbackInput }
@@ -676,43 +877,68 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     return analogPreset.primaryOut || classified.outputNets[0] || firstSignalNet;
   }, [selectedTranOutput, analogPreset.primaryOut, classified.outputNets, firstSignalNet, simNets]);
 
-  // Compute total duration (analog sine duration vs digital step/clock stop time)
+  // Compute total duration (analog sine duration vs digital step/clock/PWL stop time)
   const durationNs = useMemo(() => {
     if (hasAnyAnalogStim) {
-      return Math.max(10, analogDurationNs);
+      return Math.max(0.5, analogDurationNs);
     }
-    if (digitalStopNs !== null && Number.isFinite(digitalStopNs) && digitalStopNs >= 0.2) {
-      return Number(digitalStopNs.toFixed(2));
+    if (digitalStopNs !== null && Number.isFinite(digitalStopNs) && digitalStopNs >= 0.1) {
+      return Number(digitalStopNs.toFixed(3));
     }
-    const anyStep = Object.values(pinStimuli).some(
-      (s) => s.kind === 'unit_step' || s.kind === 'fall_step'
-    );
-    if (anyStep) {
-      return 1.2;
+    let maxPwlT = 0;
+    let maxCustomPer = 0;
+    let maxStepDelay = 0;
+    let anyStep = false;
+    for (const n of activeDrivenNets) {
+      const s = pinStimuli[n];
+      if (!s) continue;
+      if (s.kind === 'pwl') {
+        const pts = parsePwlSpec(s.pwlSpec, simVdd);
+        const lastT = pts[pts.length - 1]?.tNs ?? 0;
+        if (lastT > maxPwlT) maxPwlT = lastT;
+      }
+      if ((s.kind === 'clock' || s.kind === 'invert_clock') && s.periodNs && s.periodNs > maxCustomPer) {
+        maxCustomPer = s.periodNs;
+      }
+      if (s.kind === 'unit_step' || s.kind === 'fall_step') {
+        anyStep = true;
+        const td = s.stepDelayNs ?? s.delayNs ?? 0.2;
+        if (td > maxStepDelay) maxStepDelay = td;
+      }
+    }
+    if (maxPwlT > 0) {
+      return Number(Math.max(1.2, maxPwlT * 1.15).toFixed(2));
+    }
+    if (anyStep && maxCustomPer === 0) {
+      return Number(Math.max(1.2, maxStepDelay + 1.0).toFixed(2));
     }
     const numClocked = Math.max(
       1,
       Math.min(
         3,
         activeDrivenNets.filter(
-          (n) => (pinStimuli[n]?.kind ?? 'clock') === 'clock'
+          (n) => (pinStimuli[n]?.kind ?? 'clock') === 'clock' || pinStimuli[n]?.kind === 'invert_clock'
         ).length
       )
     );
-    return Number((basePeriodNs * Math.pow(2, numClocked - 1) * 1.25).toFixed(2));
-  }, [hasAnyAnalogStim, analogDurationNs, digitalStopNs, basePeriodNs, activeDrivenNets, pinStimuli]);
+    const effPer = Math.max(basePeriodNs * Math.pow(2, numClocked - 1), maxCustomPer);
+    return Number((effPer * 1.25).toFixed(2));
+  }, [hasAnyAnalogStim, analogDurationNs, digitalStopNs, basePeriodNs, activeDrivenNets, pinStimuli, simVdd]);
 
   const effectiveStepPs = useMemo(() => {
+    const tStartSafe = Math.max(0, Math.min(durationNs * 0.9, tranStartNs));
+    const windowNs = Math.max(0.01, durationNs - tStartSafe);
     if (stepPsChoice === 'auto') {
-      return Math.max(2, Math.round((durationNs * 1000) / 520));
+      return Math.max(2, Math.round((windowNs * 1000) / 520));
     }
-    // Keep within 2400-step cap gracefully if user picks a huge T_stop with 1ps dt
-    return Math.max(stepPsChoice, Number(((durationNs * 1000) / 2400).toFixed(2)));
-  }, [stepPsChoice, durationNs]);
+    // Keep within 2500-step cap gracefully if user picks a huge T_stop with tiny dt
+    return Math.max(stepPsChoice, Number(((windowNs * 1000) / 2500).toFixed(2)));
+  }, [stepPsChoice, durationNs, tranStartNs]);
 
   const tranConfigObj = useMemo(
     () => ({
       durationNs,
+      tStartNs: Math.max(0, Math.min(durationNs * 0.9, tranStartNs)),
       stepPs: effectiveStepPs,
       basePeriodNs,
       riseTimePs,
@@ -720,16 +946,13 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       supplyVdd: simVdd,
       integrationMethod,
       pinStimuli,
-      mnaOpts: {
-        passives: activeMnaOpts.passives,
-        externalVddLoads: activeMnaOpts.externalVddLoads,
-        feedbackPair: activeMnaOpts.feedbackPair,
-      },
+      mnaOpts: activeMnaOpts,
       primaryInputOverride: activeTranInput,
       primaryOutputOverride: activeTranOutput,
     }),
     [
       durationNs,
+      tranStartNs,
       effectiveStepPs,
       basePeriodNs,
       riseTimePs,
@@ -745,17 +968,26 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
   // 1. Run Full-MNA Transient (.TRAN) Simulation strictly when .TRAN (or Scope Lab) is active — chunked async with live % progress!
   const [fastTranResult, setFastTranResult] = useState<TranSimResult>(EMPTY_TRAN_RESULT);
+  /** Exact circuitSignature that produced the current tranResult — guarantees .DC/.AC Run never validates a stale .TRAN! */
+  const [tranResultCircuitSig, setTranResultCircuitSig] = useState<string>('');
 
   useEffect(() => {
     if (simEngine === 'ngspice') return;
     if (analysisMode !== 'tran' && !isFullModalOpen) return;
+    if (suspendSimulationsRef.current) return;
+    const runCircuitSig = simSnapshot.circuitSignature;
     if (!hasSimDevices) {
       setFastTranResult(EMPTY_TRAN_RESULT);
+      setTranResultCircuitSig('');
       setIsSimulatingTran(false);
       setTranProgress(null);
       return;
     }
     const signal = { cancelled: false };
+    const abortGen = simAbortGenRef.current;
+    activeFastTranSignalRef.current = signal;
+    setFastTranResult(EMPTY_TRAN_RESULT);
+    setTranResultCircuitSig('');
     setIsSimulatingTran(true);
     setTranProgress({
       pct: 5,
@@ -771,29 +1003,41 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       simTech,
       tranConfigObj,
       (prog) => {
-        if (!signal.cancelled) setTranProgress(prog);
+        if (!signal.cancelled && abortGen === simAbortGenRef.current) setTranProgress(prog);
       },
       signal
     ).then((res) => {
-      if (signal.cancelled) return;
+      if (signal.cancelled || abortGen !== simAbortGenRef.current) return;
       setFastTranResult(res);
+      setTranResultCircuitSig(res.points.length > 1 ? runCircuitSig : '');
       setIsSimulatingTran(false);
     });
 
     return () => {
       signal.cancelled = true;
+      if (activeFastTranSignalRef.current === signal) {
+        activeFastTranSignalRef.current = null;
+      }
     };
-  }, [simEngine, analysisMode, isFullModalOpen, simMosfets, simNets, simTech, tranConfigObj, tranRunNonce, simRev]);
+  }, [simEngine, analysisMode, isFullModalOpen, simMosfets, simNets, simTech, simSnapshot.circuitSignature, tranConfigObj, tranRunNonce, simRev]);
 
   // 1B. NGSPICE-46 + KLU + BSIM4.8.2 Transient Worker Runner
   useEffect(() => {
     if (simEngine !== 'ngspice') return;
     if (analysisMode !== 'tran' && !isFullModalOpen) return;
+    if (suspendSimulationsRef.current) return;
+    const runCircuitSig = simSnapshot.circuitSignature;
     if (!hasSimDevices) {
       setNgTranResult(null);
+      setTranResultCircuitSig('');
+      setNgRunning(false);
+      setIsSimulatingTran(false);
       return;
     }
     let cancelled = false;
+    const abortGen = simAbortGenRef.current;
+    setNgTranResult(null);
+    setTranResultCircuitSig('');
     setNgRunning(true);
     setIsSimulatingTran(true);
     setNgError(null);
@@ -808,13 +1052,21 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         tempC: ngTempC,
       })
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || abortGen !== simAbortGenRef.current) return;
         setNgTranResult(res);
+        setTranResultCircuitSig(res.points.length > 1 ? runCircuitSig : '');
         setNgRunning(false);
         setIsSimulatingTran(false);
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (cancelled || abortGen !== simAbortGenRef.current) return;
+        if (isNgspiceAbortedError(err)) {
+          setNgRunning(false);
+          setIsSimulatingTran(false);
+          return;
+        }
+        setNgTranResult(null);
+        setTranResultCircuitSig('');
         setNgError(err instanceof Error ? err.message : String(err));
         setNgRunning(false);
         setIsSimulatingTran(false);
@@ -822,10 +1074,49 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [simEngine, analysisMode, isFullModalOpen, simMosfets, simNets, simPassives, simTech, tranConfigObj, ngCorner, ngTempC, tranRunNonce, simRev]);
+  }, [simEngine, analysisMode, isFullModalOpen, simMosfets, simNets, simPassives, simTech, simSnapshot.circuitSignature, tranConfigObj, ngCorner, ngTempC, tranRunNonce, simRev]);
 
   const tranResult: TranSimResult =
-    simEngine === 'ngspice' && ngTranResult ? ngTranResult : fastTranResult;
+    simEngine === 'ngspice'
+      ? (ngTranResult ?? EMPTY_TRAN_RESULT)
+      : fastTranResult;
+
+  const activeTranEngineLabel =
+    simEngine === 'ngspice' && ngTranResult
+      ? ngTranResult.engineLabel || 'ngspice-46 BSIM4'
+      : 'SPICE Trapezoidal MNA';
+
+  const hasValidFreshTran =
+    !isLayoutDirty &&
+    !suspendSimulations &&
+    !isSimulatingTran &&
+    !(simEngine === 'ngspice' && (ngRunning || Boolean(ngError))) &&
+    hasLiveDevices &&
+    hasSimDevices &&
+    tranResult.points.length > 1 &&
+    tranResultCircuitSig === circuitSignature;
+
+  // Publish latest .TRAN waveform snapshot upward ONLY when it freshly matches the exact live circuit!
+  useEffect(() => {
+    if (!onLatestTranResult) return;
+    if (hasValidFreshTran) {
+      onLatestTranResult({
+        tran: tranResult,
+        engineLabel: activeTranEngineLabel,
+        vdd: simVdd,
+        circuitSignature: simSnapshot.circuitSignature,
+      });
+    } else {
+      onLatestTranResult(null);
+    }
+  }, [
+    hasValidFreshTran,
+    tranResult,
+    activeTranEngineLabel,
+    simVdd,
+    simSnapshot.circuitSignature,
+    onLatestTranResult,
+  ]);
 
   // Quick 1-click Digital Stimulus Mode helper (Pulse Clock / Unit Step u(t) / Fall Step)
   const applyDigitalStimPreset = (mode: 'clock' | 'unit_step' | 'fall_step') => {
@@ -870,6 +1161,9 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       setRiseTimePs(20);
     }
     setAutoScaleY(false);
+    if (cur.fingerprint !== simSnapshot.fingerprint) {
+      skipNextPresetResetRef.current = true;
+    }
     handleRunSimulation();
   };
 
@@ -881,6 +1175,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   }, [activeTranInput, activeDrivenNets, pinStimuli]);
 
   // 2. Run Full-MNA DC Sweep (.DC) Simulation strictly when .DC or Scope Lab is active
+  const effectiveDcStartV = dcVStart !== null ? dcVStart : 0;
+  const effectiveDcStopV = dcVStop !== null ? dcVStop : simVdd;
+  const effectiveDcStepV = Math.max(0.001, dcVStepMv * 1e-3);
+
   const fastDcSweepResult = useMemo(() => {
     if (simEngine === 'ngspice') return EMPTY_DC_SWEEP;
     if ((analysisMode !== 'dc' && !isFullModalOpen) || !hasSimDevices) {
@@ -896,7 +1194,12 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       80,
       hasAnyAnalogStim ? analogFixedBias : undefined,
       activeDcOutput,
-      activeMnaOpts
+      activeMnaOpts,
+      {
+        vStartV: effectiveDcStartV,
+        vStopV: effectiveDcStopV,
+        vStepV: effectiveDcStepV,
+      }
     );
   }, [
     simEngine,
@@ -912,13 +1215,18 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     analogFixedBias,
     activeDcOutput,
     activeMnaOpts,
+    effectiveDcStartV,
+    effectiveDcStopV,
+    effectiveDcStepV,
     simRev,
   ]);
 
   useEffect(() => {
     if (simEngine !== 'ngspice') return;
+    if (suspendSimulationsRef.current) return;
     if ((analysisMode !== 'dc' && !isFullModalOpen) || !hasSimDevices) return;
     let cancelled = false;
+    const abortGen = simAbortGenRef.current;
     setNgRunning(true);
     setNgError(null);
     const fixed: Record<string, number> = {};
@@ -942,17 +1250,24 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         fixedInputs: fixed,
         vddVoltage: simVdd,
         steps: 80,
+        vStartV: effectiveDcStartV,
+        vStopV: effectiveDcStopV,
+        vStepV: effectiveDcStepV,
         mnaOpts: activeMnaOpts,
         corner: ngCorner,
         tempC: ngTempC,
       })
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || abortGen !== simAbortGenRef.current) return;
         setNgDcResult(res);
         setNgRunning(false);
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (cancelled || abortGen !== simAbortGenRef.current) return;
+        if (isNgspiceAbortedError(err)) {
+          setNgRunning(false);
+          return;
+        }
         setNgError(err instanceof Error ? err.message : String(err));
         setNgRunning(false);
       });
@@ -975,6 +1290,9 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     analogFixedBias,
     simInputs,
     simVdd,
+    effectiveDcStartV,
+    effectiveDcStopV,
+    effectiveDcStepV,
     activeMnaOpts,
     ngCorner,
     ngTempC,
@@ -1027,8 +1345,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
   useEffect(() => {
     if (simEngine !== 'ngspice') return;
+    if (suspendSimulationsRef.current) return;
     if (analysisMode !== 'mc' || simMosfets.length === 0) return;
     let cancelled = false;
+    const abortGen = simAbortGenRef.current;
     setNgRunning(true);
     setNgError(null);
     const fixed: Record<string, number> = {};
@@ -1060,12 +1380,16 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         tempC: ngTempC,
       })
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || abortGen !== simAbortGenRef.current) return;
         setNgMcResult(res);
         setNgRunning(false);
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (cancelled || abortGen !== simAbortGenRef.current) return;
+        if (isNgspiceAbortedError(err)) {
+          setNgRunning(false);
+          return;
+        }
         setNgError(err instanceof Error ? err.message : String(err));
         setNgRunning(false);
       });
@@ -1152,8 +1476,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
   useEffect(() => {
     if (simEngine !== 'ngspice') return;
+    if (suspendSimulationsRef.current) return;
     if (!needsOpResult || !hasSimDevices) return;
     let cancelled = false;
+    const abortGen = simAbortGenRef.current;
     setNgRunning(true);
     setNgError(null);
     ngspiceClient
@@ -1171,12 +1497,16 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         tempC: ngTempC,
       })
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || abortGen !== simAbortGenRef.current) return;
         setNgOpResult(res);
         setNgRunning(false);
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (cancelled || abortGen !== simAbortGenRef.current) return;
+        if (isNgspiceAbortedError(err)) {
+          setNgRunning(false);
+          return;
+        }
         setNgError(err instanceof Error ? err.message : String(err));
         setNgRunning(false);
       });
@@ -1229,7 +1559,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       hasAnyAnalogStim ? analogFixedBias : undefined,
       activeAcOutput,
       activeMnaOpts,
-      isAcDiffMode ? activeAcRefInput : undefined
+      isAcDiffMode ? activeAcRefInput : undefined,
+      { fStartHz: acFStartHz, fStopHz: acFStopHz, ptsPerDec: acPtsPerDec }
     );
   }, [
     simEngine,
@@ -1244,6 +1575,9 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     simInputs,
     simVdd,
     loadCapFf,
+    acFStartHz,
+    acFStopHz,
+    acPtsPerDec,
     hasAnyAnalogStim,
     analogFixedBias,
     activeMnaOpts,
@@ -1252,8 +1586,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
   useEffect(() => {
     if (simEngine !== 'ngspice') return;
+    if (suspendSimulationsRef.current) return;
     if (analysisMode !== 'ac' || !hasSimDevices) return;
     let cancelled = false;
+    const abortGen = simAbortGenRef.current;
     setNgRunning(true);
     setNgError(null);
     const acFixed: Record<string, number> = {};
@@ -1283,18 +1619,25 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         fixedInputs: acFixed,
         vddVoltage: simVdd,
         loadCapFf,
+        fStartHz: acFStartHz,
+        fStopHz: acFStopHz,
+        ptsPerDec: acPtsPerDec,
         mnaOpts: activeMnaOpts,
         corner: ngCorner,
         tempC: ngTempC,
       })
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || abortGen !== simAbortGenRef.current) return;
         setNgAcResult(res);
         setNgOpResult(res.opResult);
         setNgRunning(false);
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (cancelled || abortGen !== simAbortGenRef.current) return;
+        if (isNgspiceAbortedError(err)) {
+          setNgRunning(false);
+          return;
+        }
         setNgError(err instanceof Error ? err.message : String(err));
         setNgRunning(false);
       });
@@ -1319,6 +1662,9 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     analogFixedBias,
     simVdd,
     loadCapFf,
+    acFStartHz,
+    acFStopHz,
+    acPtsPerDec,
     activeMnaOpts,
     ngCorner,
     ngTempC,
@@ -1328,9 +1674,13 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   const acBodeResult =
     simEngine === 'ngspice' && ngAcResult ? ngAcResult : fastAcBodeResult;
 
-  // Broadcast latest OP result to parent so Layout Canvas can render Live DC OP Back-Annotation badges!
+  // Broadcast latest OP result to parent ONLY when it freshly matches the live circuit!
   useEffect(() => {
     if (!onLatestOpResult) return;
+    if (isLayoutDirty || !hasLiveDevices) {
+      onLatestOpResult(null);
+      return;
+    }
     const latest =
       simEngine === 'ngspice'
         ? ngOpResult ?? ngAcResult?.opResult ?? null
@@ -1338,7 +1688,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         ? fastOpResult
         : null;
     onLatestOpResult(latest);
-  }, [onLatestOpResult, simEngine, ngOpResult, ngAcResult, fastOpResult]);
+  }, [onLatestOpResult, isLayoutDirty, hasLiveDevices, simEngine, ngOpResult, ngAcResult, fastOpResult]);
 
   // 5. Run 5-Corner PVT Sign-Off Sweep (TT / FF / SS / SF / FS) — Fast TS or Native ngspice-46 BSIM4!
   const fastPvtResults = useMemo(() => {
@@ -1379,8 +1729,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
   useEffect(() => {
     if (simEngine !== 'ngspice') return;
+    if (suspendSimulationsRef.current) return;
     if (analysisMode !== 'pvt' || simMosfets.length === 0) return;
     let cancelled = false;
+    const abortGen = simAbortGenRef.current;
     setNgRunning(true);
     setNgError(null);
     const fixed: Record<string, number> = {};
@@ -1409,12 +1761,16 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         mnaOpts: activeMnaOpts,
       })
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || abortGen !== simAbortGenRef.current) return;
         setNgPvtResult(res);
         setNgRunning(false);
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (cancelled || abortGen !== simAbortGenRef.current) return;
+        if (isNgspiceAbortedError(err)) {
+          setNgRunning(false);
+          return;
+        }
         setNgError(err instanceof Error ? err.message : String(err));
         setNgRunning(false);
       });
@@ -1464,7 +1820,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       rfIncludeLoadCap,
       72,
       hasAnyAnalogStim ? analogFixedBias : undefined,
-      activeMnaOpts
+      activeMnaOpts,
+      { fStartHz: rfFStartHz, fStopHz: rfFStopHz, ptsPerDec: rfPtsPerDec }
     );
   }, [
     simEngine,
@@ -1480,6 +1837,9 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     rfZ0Ohm,
     loadCapFf,
     rfIncludeLoadCap,
+    rfFStartHz,
+    rfFStopHz,
+    rfPtsPerDec,
     hasAnyAnalogStim,
     analogFixedBias,
     activeMnaOpts,
@@ -1488,8 +1848,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
   useEffect(() => {
     if (simEngine !== 'ngspice') return;
+    if (suspendSimulationsRef.current) return;
     if ((analysisMode !== 'sparam' && analysisMode !== 'zparam') || !hasSimDevices) return;
     let cancelled = false;
+    const abortGen = simAbortGenRef.current;
     setNgRunning(true);
     setNgError(null);
     const rfFixed: Record<string, number> = {};
@@ -1517,17 +1879,24 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         z0Ohm: rfZ0Ohm,
         loadCapFf,
         includeLoadCap: rfIncludeLoadCap,
+        fStartHz: rfFStartHz,
+        fStopHz: rfFStopHz,
+        ptsPerDec: rfPtsPerDec,
         mnaOpts: activeMnaOpts,
         corner: ngCorner,
         tempC: ngTempC,
       })
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || abortGen !== simAbortGenRef.current) return;
         setNgRfResult(res);
         setNgRunning(false);
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (cancelled || abortGen !== simAbortGenRef.current) return;
+        if (isNgspiceAbortedError(err)) {
+          setNgRunning(false);
+          return;
+        }
         setNgError(err instanceof Error ? err.message : String(err));
         setNgRunning(false);
       });
@@ -1553,6 +1922,9 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     rfZ0Ohm,
     loadCapFf,
     rfIncludeLoadCap,
+    rfFStartHz,
+    rfFStopHz,
+    rfPtsPerDec,
     activeMnaOpts,
     ngCorner,
     ngTempC,
@@ -1579,7 +1951,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       loadCapFf,
       72,
       hasAnyAnalogStim ? analogFixedBias : undefined,
-      activeMnaOpts
+      activeMnaOpts,
+      { fStartHz: noiseFStartHz, fStopHz: noiseFStopHz, ptsPerDec: noisePtsPerDec }
     );
   }, [
     simEngine,
@@ -1594,6 +1967,9 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     noiseSourceResOhm,
     noiseTempC,
     loadCapFf,
+    noiseFStartHz,
+    noiseFStopHz,
+    noisePtsPerDec,
     hasAnyAnalogStim,
     analogFixedBias,
     activeMnaOpts,
@@ -1602,8 +1978,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
   useEffect(() => {
     if (simEngine !== 'ngspice') return;
+    if (suspendSimulationsRef.current) return;
     if (analysisMode !== 'noise' || !hasSimDevices) return;
     let cancelled = false;
+    const abortGen = simAbortGenRef.current;
     setNgRunning(true);
     setNgError(null);
     const noiseFixed: Record<string, number> = {};
@@ -1631,16 +2009,23 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         sourceResOhm: noiseSourceResOhm,
         tempC: noiseTempC,
         loadCapFf,
+        fStartHz: noiseFStartHz,
+        fStopHz: noiseFStopHz,
+        ptsPerDec: noisePtsPerDec,
         mnaOpts: activeMnaOpts,
         corner: ngCorner,
       })
       .then((res) => {
-        if (cancelled) return;
+        if (cancelled || abortGen !== simAbortGenRef.current) return;
         setNgNoiseResult(res);
         setNgRunning(false);
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (cancelled || abortGen !== simAbortGenRef.current) return;
+        if (isNgspiceAbortedError(err)) {
+          setNgRunning(false);
+          return;
+        }
         setNgError(err instanceof Error ? err.message : String(err));
         setNgRunning(false);
       });
@@ -1665,6 +2050,9 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     noiseSourceResOhm,
     noiseTempC,
     loadCapFf,
+    noiseFStartHz,
+    noiseFStopHz,
+    noisePtsPerDec,
     activeMnaOpts,
     ngCorner,
     simRev,
@@ -1989,8 +2377,9 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   };
 
   useEffect(() => {
-    setScopeZoom(1);
-    setScopePanFrac(0);
+    setTranView(FULL_SCOPE_VIEW);
+    setDcView(FULL_SCOPE_VIEW);
+    setAcView(FULL_SCOPE_VIEW);
   }, [presetSignature]);
 
   useEffect(() => {
@@ -2027,16 +2416,18 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       );
     }
 
-    const totalMaxTime = Math.max(0.1, allPts[allPts.length - 1].timeNs);
-    const activeZoom = isLarge ? Math.max(1, scopeZoom) : 1;
-    const winSpan = totalMaxTime / activeZoom;
-    const winStart = activeZoom > 1 ? scopePanFrac * (totalMaxTime - winSpan) : 0;
-    const winEnd = winStart + winSpan;
+    const totalMinTime = allPts[0].timeNs;
+    const totalMaxTime = Math.max(totalMinTime + 0.1, allPts[allPts.length - 1].timeNs);
+    const totalTimeSpan = Math.max(1e-6, totalMaxTime - totalMinTime);
+    const winStart = totalMinTime + tranView.x0 * totalTimeSpan;
+    const winEnd = totalMinTime + tranView.x1 * totalTimeSpan;
+    const winSpan = Math.max(1e-6, winEnd - winStart);
+    const isTranZoomed = isScopeZoomed(tranView);
 
     // Slice visible window (keeping 1 boundary point on either side so edge strokes reach borders cleanly)
     let startIdx = 0;
     let endIdx = allPts.length - 1;
-    if (activeZoom > 1) {
+    if (isTranZoomed) {
       while (startIdx < allPts.length - 2 && allPts[startIdx + 1].timeNs < winStart) startIdx++;
       while (endIdx > startIdx + 1 && allPts[endIdx - 1].timeNs > winEnd) endIdx--;
     }
@@ -2055,13 +2446,35 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     );
 
     const xOf = (tNs: number) =>
-      padL + (Math.max(0, Math.min(1, (tNs - winStart) / Math.max(1e-6, winSpan)))) * plotW;
+      padL + ((tNs - winStart) / Math.max(1e-6, winSpan)) * plotW;
+
+    const tranClipId = isLarge ? 'clip-scope-tran-large' : 'clip-scope-tran-inline';
+    const formatTranRange = (fx0: number, fx1: number) => {
+      const tA = winStart + fx0 * winSpan;
+      const tB = winStart + fx1 * winSpan;
+      const dec = winSpan < 1 ? 3 : 2;
+      return `${tA.toFixed(dec)}ns → ${tB.toFixed(dec)}ns`;
+    };
 
     const gridFracs = isLarge
       ? [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1]
       : [0, 0.25, 0.5, 0.75, 1];
     const axisFont = isLarge ? 11 : 9.5;
     const subFont = isLarge ? 9.5 : 7.8;
+
+    const pickTranIdxFromFrac = (frac: number) => {
+      const targetT = winStart + frac * winSpan;
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < pts.length; i++) {
+        const d = Math.abs(pts[i].timeNs - targetT);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      return bestIdx;
+    };
 
     const activeHoverIdx =
       hoverIndexTran !== null && hoverIndexTran < pts.length
@@ -2081,6 +2494,22 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
       return (
         <div className="space-y-1.5">
+          <InteractivePlotSurface
+            lang={lang}
+            view={tranView}
+            onChangeView={setTranView}
+            plotFracs={{
+              left: padL / width,
+              right: padR / width,
+              top: padT / height,
+              bottom: padB / height,
+            }}
+            allowYZoom={false}
+            suppressLeftBoxZoom={isSiliconReplayActive}
+            formatRangeLabel={formatTranRange}
+            isLarge={isLarge}
+            testId={isLarge ? 'scope-tran-surface' : 'inline-tran-surface'}
+          >
           <svg
             viewBox={`0 0 ${width} ${height}`}
             className="w-full bg-slate-950 border border-slate-800 rounded-xl select-none cursor-crosshair shadow-inner touch-pan-y"
@@ -2092,27 +2521,44 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                 0,
                 Math.min(1, (relX - padL) / Math.max(1, plotW))
               );
-              const idx = Math.round(frac * (pts.length - 1));
+              const idx = pickTranIdxFromFrac(frac);
               setHoverIndexTran(idx);
+              if (isSiliconReplayActive && onSeekSiliconReplayTimeNs && e.buttons === 1) {
+                onSeekSiliconReplayTimeNs(winStart + frac * winSpan);
+              }
+            }}
+            onClick={(e) => {
+              if (!isSiliconReplayActive || !onSeekSiliconReplayTimeNs) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * width;
+              const frac = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, plotW)));
+              onSeekSiliconReplayTimeNs(winStart + frac * winSpan);
             }}
             onTouchStart={(e) => {
+              if (e.touches.length !== 1) return;
               const t = e.touches[0];
               if (!t) return;
               const rect = e.currentTarget.getBoundingClientRect();
               const relX = ((t.clientX - rect.left) / Math.max(1, rect.width)) * width;
               const frac = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, plotW)));
-              setHoverIndexTran(Math.round(frac * (pts.length - 1)));
+              setHoverIndexTran(pickTranIdxFromFrac(frac));
             }}
             onTouchMove={(e) => {
+              if (e.touches.length !== 1 || isTranZoomed) return;
               const t = e.touches[0];
               if (!t) return;
               const rect = e.currentTarget.getBoundingClientRect();
               const relX = ((t.clientX - rect.left) / Math.max(1, rect.width)) * width;
               const frac = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, plotW)));
-              setHoverIndexTran(Math.round(frac * (pts.length - 1)));
+              setHoverIndexTran(pickTranIdxFromFrac(frac));
             }}
             onMouseLeave={() => setHoverIndexTran(null)}
           >
+            <defs>
+              <clipPath id={tranClipId}>
+                <rect x={padL} y={padT} width={plotW} height={height - padT - padB} />
+              </clipPath>
+            </defs>
             {/* Vertical Time Grid Lines */}
             {gridFracs.map((f, gi) => {
               const gx = padL + f * plotW;
@@ -2267,7 +2713,21 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     fill="none"
                     stroke={sig.color}
                     strokeWidth={isLarge ? 2.4 : 2}
+                    clipPath={`url(#${tranClipId})`}
                   />
+                  {pts.length <= 65 && (
+                    <g clipPath={`url(#${tranClipId})`}>
+                      {pts.map((pt, pIdx) => (
+                        <circle
+                          key={pIdx}
+                          cx={xOf(pt.timeNs)}
+                          cy={yOfV(pt.nodeVoltages[sig.name] ?? 0)}
+                          r={isLarge ? 2.6 : 2.0}
+                          fill={sig.color}
+                        />
+                      ))}
+                    </g>
+                  )}
 
                   {/* Live value pill at right of lane */}
                   <text
@@ -2352,6 +2812,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     fill="none"
                     stroke="#f43f5e"
                     strokeWidth={isLarge ? 2 : 1.6}
+                    clipPath={`url(#${tranClipId})`}
                   />
                   <text
                     x={padL + plotW - 8}
@@ -2380,6 +2841,46 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                 strokeDasharray="2 2"
               />
             )}
+
+            {/* Synchronized SPICE-on-Silicon Live Amber Playhead */}
+            {isSiliconReplayActive && siliconReplayTimeNs !== null && (() => {
+              const rx = xOf(siliconReplayTimeNs);
+              const tTag =
+                siliconReplayTimeNs < 1
+                  ? `${(siliconReplayTimeNs * 1000).toFixed(0)}ps`
+                  : `${siliconReplayTimeNs.toFixed(2)}ns`;
+              return (
+                <g data-testid="tran-silicon-playhead">
+                  <line
+                    x1={rx}
+                    y1={padT}
+                    x2={rx}
+                    y2={height - padB}
+                    stroke="#fbbf24"
+                    strokeWidth={2.2}
+                  />
+                  <rect
+                    x={Math.max(padL, Math.min(width - padR - 46, rx - 23))}
+                    y={Math.max(1, padT - 14)}
+                    width={46}
+                    height={13}
+                    rx={3.5}
+                    fill="#f59e0b"
+                  />
+                  <text
+                    x={Math.max(padL + 23, Math.min(width - padR - 23, rx))}
+                    y={Math.max(10.5, padT - 4.5)}
+                    textAnchor="middle"
+                    fill="#020617"
+                    fontSize={8.5}
+                    fontWeight="bold"
+                    fontFamily="monospace"
+                  >
+                    ⚡{tTag}
+                  </text>
+                </g>
+              );
+            })()}
 
             {/* Pro Dual Measurement Cursors C1 (Cyan) & C2 (Amber) */}
             {showTranCursors && allPts.length > 1 && (() => {
@@ -2411,17 +2912,18 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
               );
             })()}
           </svg>
+          </InteractivePlotSurface>
         </div>
       );
     }
 
-    // OVERLAY MODE: All voltages superimposed on [-14% .. +114% VDD] axis to preserve Miller overshoot/undershoot!
+    // OVERLAY MODE: All voltages superimposed on [-14% .. +114% VDD] axis (supports 2D X+Y mouse zoom!)
     const mainH = isLarge ? 360 : 170;
     const iddH = isLarge ? 96 : 50;
     const gap = isLarge ? 14 : 12;
     const height = padT + mainH + gap + iddH + padB;
-    let ovMin = -0.14 * Math.max(0.1, simVdd);
-    let ovMax = 1.14 * Math.max(0.1, simVdd);
+    let baseOvMin = -0.14 * Math.max(0.1, simVdd);
+    let baseOvMax = 1.14 * Math.max(0.1, simVdd);
     if (autoScaleY && visibleSignals.length > 0) {
       let lo = Infinity;
       let hi = -Infinity;
@@ -2434,17 +2936,34 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       }
       if (Number.isFinite(lo) && Number.isFinite(hi)) {
         const pad = Math.max(0.005, (hi - lo) * 0.15);
-        ovMin = lo - pad;
-        ovMax = hi + pad;
+        baseOvMin = lo - pad;
+        baseOvMax = hi + pad;
       }
     }
+    const [ovMin, ovMax] = applyYViewRange(baseOvMin, baseOvMax, tranView);
     const yOfV = (v: number) =>
       padT +
       mainH -
-      ((Math.max(ovMin, Math.min(ovMax, v)) - ovMin) / Math.max(0.01, ovMax - ovMin)) *
+      ((v - ovMin) / Math.max(1e-5, ovMax - ovMin)) *
         mainH;
 
     return (
+      <InteractivePlotSurface
+        lang={lang}
+        view={tranView}
+        onChangeView={setTranView}
+        plotFracs={{
+          left: padL / width,
+          right: padR / width,
+          top: padT / height,
+          bottom: (gap + iddH + padB) / height,
+        }}
+        allowYZoom
+        suppressLeftBoxZoom={isSiliconReplayActive}
+        formatRangeLabel={formatTranRange}
+        isLarge={isLarge}
+        testId={isLarge ? 'scope-tran-surface' : 'inline-tran-surface'}
+      >
       <svg
         viewBox={`0 0 ${width} ${height}`}
         className="w-full bg-slate-950 border border-slate-800 rounded-xl select-none cursor-crosshair shadow-inner touch-pan-y"
@@ -2456,27 +2975,47 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             0,
             Math.min(1, (relX - padL) / Math.max(1, plotW))
           );
-          const idx = Math.round(frac * (pts.length - 1));
+          const idx = pickTranIdxFromFrac(frac);
           setHoverIndexTran(idx);
+          if (isSiliconReplayActive && onSeekSiliconReplayTimeNs && e.buttons === 1) {
+            onSeekSiliconReplayTimeNs(winStart + frac * winSpan);
+          }
+        }}
+        onClick={(e) => {
+          if (!isSiliconReplayActive || !onSeekSiliconReplayTimeNs) return;
+          const rect = e.currentTarget.getBoundingClientRect();
+          const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * width;
+          const frac = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, plotW)));
+          onSeekSiliconReplayTimeNs(winStart + frac * winSpan);
         }}
         onTouchStart={(e) => {
+          if (e.touches.length !== 1) return;
           const t = e.touches[0];
           if (!t) return;
           const rect = e.currentTarget.getBoundingClientRect();
           const relX = ((t.clientX - rect.left) / Math.max(1, rect.width)) * width;
           const frac = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, plotW)));
-          setHoverIndexTran(Math.round(frac * (pts.length - 1)));
+          setHoverIndexTran(pickTranIdxFromFrac(frac));
         }}
         onTouchMove={(e) => {
+          if (e.touches.length !== 1 || isTranZoomed) return;
           const t = e.touches[0];
           if (!t) return;
           const rect = e.currentTarget.getBoundingClientRect();
           const relX = ((t.clientX - rect.left) / Math.max(1, rect.width)) * width;
           const frac = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, plotW)));
-          setHoverIndexTran(Math.round(frac * (pts.length - 1)));
+          setHoverIndexTran(pickTranIdxFromFrac(frac));
         }}
         onMouseLeave={() => setHoverIndexTran(null)}
       >
+        <defs>
+          <clipPath id={`${tranClipId}-ov`}>
+            <rect x={padL} y={padT} width={plotW} height={mainH} />
+          </clipPath>
+          <clipPath id={`${tranClipId}-idd`}>
+            <rect x={padL} y={padT + mainH + gap} width={plotW} height={iddH} />
+          </clipPath>
+        </defs>
         <rect
           x={padL}
           y={padT}
@@ -2487,9 +3026,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
           rx={4}
         />
 
-        {/* Horizontal Voltage Grid */}
-        {[0, 0.5, 1].map((f, idx) => {
-          const vy = yOfV(f * simVdd);
+        {/* Horizontal Voltage Grid (dynamic for Y-zoom!) */}
+        {[0, 0.25, 0.5, 0.75, 1].map((f, idx) => {
+          const valV = ovMin + f * (ovMax - ovMin);
+          const vy = yOfV(valV);
           return (
             <g key={idx}>
               <line
@@ -2508,7 +3048,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                 fontSize={9}
                 fontFamily="monospace"
               >
-                {(f * simVdd).toFixed(1)}V
+                {valV.toFixed(ovMax - ovMin < 0.3 ? 3 : 2)}V
               </text>
             </g>
           );
@@ -2553,13 +3093,28 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             })
             .join(' ');
           return (
-            <path
-              key={sig.name}
-              d={pathD}
-              fill="none"
-              stroke={sig.color}
-              strokeWidth={2.2}
-            />
+            <g key={sig.name}>
+              <path
+                d={pathD}
+                fill="none"
+                stroke={sig.color}
+                strokeWidth={2.2}
+                clipPath={`url(#${tranClipId}-ov)`}
+              />
+              {pts.length <= 65 && (
+                <g clipPath={`url(#${tranClipId}-ov)`}>
+                  {pts.map((pt, pIdx) => (
+                    <circle
+                      key={pIdx}
+                      cx={xOf(pt.timeNs)}
+                      cy={yOfV(pt.nodeVoltages[sig.name] ?? 0)}
+                      r={isLarge ? 2.6 : 2.1}
+                      fill={sig.color}
+                    />
+                  ))}
+                </g>
+              )}
+            </g>
           );
         })}
 
@@ -2605,6 +3160,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                 fill="none"
                 stroke="#f43f5e"
                 strokeWidth={1.8}
+                clipPath={`url(#${tranClipId}-idd)`}
               />
             </g>
           );
@@ -2621,6 +3177,46 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             strokeDasharray="2 2"
           />
         )}
+
+        {/* Synchronized SPICE-on-Silicon Live Amber Playhead (Overlay Mode) */}
+        {isSiliconReplayActive && siliconReplayTimeNs !== null && (() => {
+          const rx = xOf(siliconReplayTimeNs);
+          const tTag =
+            siliconReplayTimeNs < 1
+              ? `${(siliconReplayTimeNs * 1000).toFixed(0)}ps`
+              : `${siliconReplayTimeNs.toFixed(2)}ns`;
+          return (
+            <g data-testid="tran-silicon-playhead-overlay">
+              <line
+                x1={rx}
+                y1={padT}
+                x2={rx}
+                y2={height - padB}
+                stroke="#fbbf24"
+                strokeWidth={2.2}
+              />
+              <rect
+                x={Math.max(padL, Math.min(width - padR - 46, rx - 23))}
+                y={Math.max(1, padT - 14)}
+                width={46}
+                height={13}
+                rx={3.5}
+                fill="#f59e0b"
+              />
+              <text
+                x={Math.max(padL + 23, Math.min(width - padR - 23, rx))}
+                y={Math.max(10.5, padT - 4.5)}
+                textAnchor="middle"
+                fill="#020617"
+                fontSize={8.5}
+                fontWeight="bold"
+                fontFamily="monospace"
+              >
+                ⚡{tTag}
+              </text>
+            </g>
+          );
+        })()}
 
         {/* Pro Dual Measurement Cursors C1 (Cyan) & C2 (Amber) in Overlay Mode too! */}
         {showTranCursors && allPts.length > 1 && (() => {
@@ -2652,13 +3248,435 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
           );
         })()}
       </svg>
+      </InteractivePlotSurface>
     );
   };
 
-  // Interactive SVG Chart for DC Voltage Transfer Characteristic (.DC VTC & Crowbar I_DD)
+  // Universal list of all biasable DC operating-point pins for .AC / .NOISE / .S-PARAM / .OP
+  // (NEVER hidden on unknown/imported SPICE circuits! Includes active AC ports, driven inputs,
+  //  explicit DC/IDC pins, and any bias-named / pure-gate nets automatically!)
+  const acBiasPinList = useMemo(() => {
+    const validNonRail = new Set(
+      simNets
+        .filter((n) => !n.isGround && !n.isSupply && n.name !== '0')
+        .map((n) => n.name)
+    );
+    const out: string[] = [];
+    const add = (nm?: string) => {
+      if (!nm || !validNonRail.has(nm) || out.includes(nm)) return;
+      out.push(nm);
+    };
+    add(activeAcInput);
+    if (isAcDiffMode) add(activeAcRefInput);
+    for (const nm of activeDrivenNets) add(nm);
+    for (const [nm, cfg] of Object.entries(pinStimuli)) {
+      if (cfg.kind === 'dc' || cfg.kind === 'sine' || cfg.kind === 'idc' || cfg.kind === 'high' || cfg.kind === 'low') {
+        add(nm);
+      }
+    }
+    // Also surface any net whose name screams analog bias (VBIAS, VB1, VCASC, VCM, IBIAS, IREF)
+    // unless the user explicitly marked it Hi-Z ('none')!
+    for (const n of simNets) {
+      if (!validNonRail.has(n.name)) continue;
+      if (pinStimuli[n.name]?.kind === 'none') continue;
+      if (/^(v?bias\d*|vb\d*|vcasc\d*|vcm\d*|vref\d*|ibias\d*|iref\d*)$/i.test(n.name.trim())) {
+        add(n.name);
+      }
+    }
+    return out;
+  }, [simNets, activeAcInput, isAcDiffMode, activeAcRefInput, activeDrivenNets, pinStimuli]);
+
+  // 1-Click Smart Auto-Bias for .AC / .OP / RF: populates explicit DC bias voltages for ALL bias pins!
+  // Uses exact sweet-spot VM for single-ended inverters/CS amps, VDD/2 for diff inputs, and smart Vgs for NMOS/PMOS bias gates!
+  const handleAutoBiasAc = useCallback(() => {
+    const nextPatch: Record<string, PinStimulusConfig> = {};
+    const addDriven: string[] = [];
+    const halfVdd = Number((simVdd * 0.5).toFixed(2));
+    const singleEndedSweetSpot =
+      !isAcDiffMode &&
+      acBodeResult?.metrics.biasVinV !== undefined &&
+      acBodeResult.metrics.biasVinV > 0.08 &&
+      acBodeResult.metrics.biasVinV < simVdd - 0.08
+        ? Number(acBodeResult.metrics.biasVinV.toFixed(3))
+        : halfVdd;
+
+    for (const pin of acBiasPinList) {
+      if (pinStimuli[pin]?.kind === 'idc') continue; // preserve user current source
+      addDriven.push(pin);
+      if (pin === activeAcInput) {
+        nextPatch[pin] = {
+          ...(pinStimuli[pin] || {}),
+          kind: pinStimuli[pin]?.kind === 'sine' ? 'sine' : 'dc',
+          dcV: isAcDiffMode ? halfVdd : singleEndedSweetSpot,
+        };
+      } else if (isAcDiffMode && pin === activeAcRefInput) {
+        nextPatch[pin] = {
+          ...(pinStimuli[pin] || {}),
+          kind: pinStimuli[pin]?.kind === 'sine' ? 'sine' : 'dc',
+          dcV: halfVdd,
+        };
+      } else {
+        // Inspect whether this bias pin drives predominantly PMOS gates or NMOS gates
+        const pGateCount = simMosfets.filter((m) => m.type === 'pmos' && m.gateNet === pin).length;
+        const nGateCount = simMosfets.filter((m) => m.type === 'nmos' && m.gateNet === pin).length;
+        const smartV =
+          pGateCount > 0 && nGateCount === 0
+            ? Number(Math.max(0.25, simVdd - 0.65).toFixed(2))
+            : nGateCount > 0 && pGateCount === 0
+            ? Number(Math.min(simVdd - 0.25, 0.65).toFixed(2))
+            : halfVdd;
+        nextPatch[pin] = {
+          ...(pinStimuli[pin] || {}),
+          kind: 'dc',
+          dcV: smartV,
+        };
+      }
+    }
+    if (Object.keys(nextPatch).length > 0) {
+      setPinStimuli((prev) => ({ ...prev, ...nextPatch }));
+      setCustomDrivenNets((prev) => Array.from(new Set([...prev, ...addDriven])));
+    }
+  }, [acBiasPinList, pinStimuli, activeAcInput, isAcDiffMode, activeAcRefInput, simVdd, simMosfets, acBodeResult]);
+
+  // Universal Always-Visible DC Bias & Operating Point Sources Workbench (used in inline .AC, RF/Noise & Pro Scope!)
+  const renderUniversalAcBiasPanel = (testPrefix: string, alwaysExpanded = false) => {
+    const bsimSpec = simEngine === 'ngspice' ? ngAcResult?.specCard ?? null : null;
+    const latestOp = simEngine === 'ngspice' ? ngAcResult?.opResult ?? ngOpResult : fastOpResult;
+    const outDcV = latestOp?.nodeVoltages?.[activeAcOutput];
+    const satOk = bsimSpec ? bsimSpec.satCount === bsimSpec.totalMos && bsimSpec.totalMos > 0 : null;
+    const addableNodes = allProbeCandidates.filter(
+      (p) => p.role !== 'PWR' && !acBiasPinList.includes(p.name)
+    );
+    const isExpanded = alwaysExpanded || openAcBiasDrawer;
+
+    return (
+      <div
+        data-testid={`${testPrefix}-dc-bias-panel`}
+        className="bg-slate-950/90 border border-amber-500/35 rounded-xl overflow-hidden"
+      >
+        <div className="px-2.5 py-2 flex items-center justify-between flex-wrap gap-1.5 bg-amber-950/20">
+          <button
+            type="button"
+            data-testid={`${testPrefix}-drawer-bias`}
+            onClick={() => {
+              if (!alwaysExpanded) setOpenAcBiasDrawer((v) => !v);
+            }}
+            className={`flex items-center gap-1.5 text-left min-w-0 ${alwaysExpanded ? 'cursor-default' : 'cursor-pointer'}`}
+          >
+            {!alwaysExpanded &&
+              (isExpanded ? (
+                <ChevronDown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              ))}
+            <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span className="text-[10.5px] font-bold text-amber-200 whitespace-nowrap">
+              {testPrefix === 'scope-ac'
+                ? lang === 'en'
+                  ? 'DC Bias (OP)'
+                  : 'DC Bias (OP)'
+                : lang === 'en'
+                ? 'DC Bias & Sources (OP)'
+                : 'DC Kutuplama (Bias) & Kaynaklar'}
+            </span>
+          </button>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {bsimSpec && bsimSpec.totalMos > 0 && (
+              <span
+                className={`px-1.5 py-0.5 rounded font-mono text-[9px] font-bold border ${
+                  satOk
+                    ? 'bg-emerald-500/15 border-emerald-400/45 text-emerald-300'
+                    : 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                }`}
+                title={
+                  lang === 'en'
+                    ? 'Transistors in Saturation at current DC operating point'
+                    : 'Mevcut DC çalışma noktasında Doyum (SAT) bölgesindeki transistörler'
+                }
+              >
+                SAT {bsimSpec.satCount}/{bsimSpec.totalMos}
+                {outDcV !== undefined && Number.isFinite(outDcV) ? ` · Vo=${outDcV.toFixed(2)}V` : ''}
+              </span>
+            )}
+            <button
+              type="button"
+              data-testid={`${testPrefix}-auto-bias-btn`}
+              onClick={handleAutoBiasAc}
+              className="px-2 py-0.5 rounded-md bg-amber-500/20 hover:bg-amber-500/35 border border-amber-400/55 text-amber-200 font-bold text-[9.5px] flex items-center gap-1 transition cursor-pointer"
+              title={
+                lang === 'en'
+                  ? 'Auto-populate smart DC operating-point bias voltages on all input & bias pins'
+                  : 'Tüm giriş ve bias pinlerine akıllı DC çalışma noktası voltajlarını tek tıkla doldur'
+              }
+            >
+              <Sparkles className="w-2.5 h-2.5 shrink-0" />
+              <span>{lang === 'en' ? 'Auto-Bias' : 'Oto-Bias'}</span>
+            </button>
+          </div>
+        </div>
+
+        {isExpanded && (
+          <div className="px-2.5 pb-2.5 pt-2 border-t border-slate-800/80 space-y-2">
+            {acBiasPinList.length === 0 ? (
+              <div className="text-[10px] text-slate-400 italic">
+                {lang === 'en'
+                  ? 'Select a node below to apply a DC voltage (VDC) or current (IDC) bias.'
+                  : 'DC voltaj (VDC) veya akım (IDC) kutuplaması eklemek için aşağıdan düğüm seçin.'}
+              </div>
+            ) : (
+              <div className="space-y-1.5">
+                {acBiasPinList.map((pinName) => {
+                  const cfg = pinStimuli[pinName];
+                  const isIdc = cfg?.kind === 'idc';
+                  const idcDir = cfg?.idcDirection ?? 'from_vdd';
+                  const isAcPos = pinName === activeAcInput;
+                  const isAcNeg = isAcDiffMode && pinName === activeAcRefInput;
+                  const explicitDc = pinName in analogFixedBias ? analogFixedBias[pinName] : null;
+                  const displayDcV =
+                    explicitDc !== null
+                      ? explicitDc
+                      : isAcPos && acBodeResult
+                      ? acBodeResult.metrics.biasVinV
+                      : Number((simVdd * 0.5).toFixed(2));
+                  const displayUa = cfg?.currentUa ?? 20;
+
+                  const cycleBiasType = () => {
+                    if (!isIdc) {
+                      updatePinStimulus(pinName, { kind: 'idc', currentUa: displayUa, idcDirection: 'to_gnd' });
+                      setCustomDrivenNets((prev) => (prev.includes(pinName) ? prev : [...prev, pinName]));
+                    } else if (idcDir === 'to_gnd') {
+                      updatePinStimulus(pinName, { kind: 'idc', currentUa: displayUa, idcDirection: 'from_vdd' });
+                    } else {
+                      updatePinStimulus(pinName, {
+                        kind: isAcPos || isAcNeg ? 'sine' : 'dc',
+                        dcV: Number((simVdd * 0.5).toFixed(2)),
+                      });
+                    }
+                  };
+
+                  return (
+                    <div
+                      key={pinName}
+                      data-testid={`${testPrefix}-bias-row-${pinName}`}
+                      className="flex items-center gap-1.5 text-[10px] bg-slate-900/75 border border-slate-800/90 rounded-lg px-2 py-1"
+                    >
+                      <div className="flex items-center gap-1 w-20 shrink-0 min-w-0">
+                        <span className="font-mono font-bold text-slate-100 truncate" title={pinName}>
+                          {pinName}
+                        </span>
+                        {isAcPos && (
+                          <span className="px-1 rounded bg-fuchsia-500/25 border border-fuchsia-400/50 text-[8.5px] font-mono font-extrabold text-fuchsia-200 shrink-0">
+                            AC+
+                          </span>
+                        )}
+                        {isAcNeg && (
+                          <span className="px-1 rounded bg-cyan-500/25 border border-cyan-400/50 text-[8.5px] font-mono font-extrabold text-cyan-200 shrink-0">
+                            AC−
+                          </span>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        data-testid={`${testPrefix}-bias-type-${pinName}`}
+                        onClick={cycleBiasType}
+                        className={`px-1.5 py-0.5 rounded font-mono text-[9px] font-bold border shrink-0 transition cursor-pointer ${
+                          isIdc
+                            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                            : 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+                        }`}
+                        title={
+                          lang === 'en'
+                            ? 'Click to toggle VDC (Volts) ↔ IDC↓ (Sink to GND µA) ↔ IDC↑ (Inject from VDD µA)'
+                            : 'VDC (Volt) ↔ IDC↓ (GND’ye Akım µA) ↔ IDC↑ (VDD’den Akım µA) arası değiştir'
+                        }
+                      >
+                        {isIdc ? (idcDir === 'to_gnd' ? 'IDC↓' : 'IDC↑') : 'VDC'}
+                      </button>
+
+                      {isIdc ? (
+                        <>
+                          <input
+                            type="range"
+                            min={0}
+                            max={200}
+                            step={1}
+                            value={Math.min(200, displayUa)}
+                            aria-label={`DC Current Bias ${pinName}`}
+                            onChange={(e) => {
+                              const nextUa = Number(e.target.value);
+                              if (Number.isFinite(nextUa)) {
+                                updatePinStimulus(pinName, {
+                                  kind: 'idc',
+                                  currentUa: Math.max(0, nextUa),
+                                  idcDirection: idcDir,
+                                });
+                                setCustomDrivenNets((prev) => (prev.includes(pinName) ? prev : [...prev, pinName]));
+                              }
+                            }}
+                            className="flex-1 min-w-[44px] accent-emerald-400 cursor-pointer"
+                          />
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            <input
+                              type="number"
+                              data-testid={`${testPrefix}-bias-input-${pinName}`}
+                              min={0}
+                              max={5000}
+                              step={1}
+                              value={displayUa}
+                              onChange={(e) => {
+                                const v = Number(e.target.value);
+                                if (Number.isFinite(v) && v >= 0) {
+                                  updatePinStimulus(pinName, {
+                                    kind: 'idc',
+                                    currentUa: v,
+                                    idcDirection: idcDir,
+                                  });
+                                  setCustomDrivenNets((prev) => (prev.includes(pinName) ? prev : [...prev, pinName]));
+                                }
+                              }}
+                              className="w-14 bg-slate-950 border border-slate-700 focus:border-emerald-400 rounded px-1 py-0.5 font-mono text-[10px] font-bold text-emerald-200 text-right focus:outline-none"
+                            />
+                            <span className="text-[9px] font-mono text-slate-400">µA</span>
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <input
+                            type="range"
+                            min={0}
+                            max={simVdd}
+                            step={0.01}
+                            value={Math.max(0, Math.min(simVdd, displayDcV))}
+                            aria-label={`AC DC Bias ${pinName}`}
+                            onChange={(e) => {
+                              const nextV = Number(e.target.value);
+                              if (Number.isFinite(nextV)) {
+                                updatePinStimulus(pinName, {
+                                  kind: pinStimuli[pinName]?.kind === 'sine' ? 'sine' : 'dc',
+                                  dcV: Number(Math.max(0, Math.min(simVdd, nextV)).toFixed(3)),
+                                });
+                                setCustomDrivenNets((prev) => (prev.includes(pinName) ? prev : [...prev, pinName]));
+                              }
+                            }}
+                            className="flex-1 min-w-[44px] accent-amber-400 cursor-pointer"
+                          />
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            <input
+                              type="number"
+                              data-testid={`${testPrefix}-bias-input-${pinName}`}
+                              min={0}
+                              max={Math.max(5, simVdd)}
+                              step={0.01}
+                              value={Number(displayDcV.toFixed(3))}
+                              onChange={(e) => {
+                                const v = Number(e.target.value);
+                                if (Number.isFinite(v)) {
+                                  updatePinStimulus(pinName, {
+                                    kind: pinStimuli[pinName]?.kind === 'sine' ? 'sine' : 'dc',
+                                    dcV: Number(Math.max(0, Math.min(Math.max(5, simVdd), v)).toFixed(4)),
+                                  });
+                                  setCustomDrivenNets((prev) => (prev.includes(pinName) ? prev : [...prev, pinName]));
+                                }
+                              }}
+                              className="w-14 bg-slate-950 border border-slate-700 focus:border-amber-400 rounded px-1 py-0.5 font-mono text-[10px] font-bold text-amber-200 text-right focus:outline-none"
+                            />
+                            <span className="text-[9px] font-mono text-slate-400">V</span>
+                          </div>
+                        </>
+                      )}
+
+                      {!isAcPos && !isAcNeg && (
+                        <button
+                          type="button"
+                          onClick={() => removeCustomDrivenNet(pinName)}
+                          className="p-0.5 rounded text-slate-500 hover:text-rose-300 hover:bg-rose-950/50 transition cursor-pointer shrink-0"
+                          title={lang === 'en' ? 'Release pin to Hi-Z (remove DC bias)' : 'Pini serbest bırak (Hi-Z)'}
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Add Bias Source to ANY non-rail node in 1 click! */}
+            {addableNodes.length > 0 && (
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <span className="text-[9.5px] text-slate-400">
+                  {lang === 'en' ? 'Add DC / Current Bias to any node:' : 'Herhangi bir düğüme DC / Akım Bias ekle:'}
+                </span>
+                <select
+                  value=""
+                  data-testid={`${testPrefix}-add-bias-pin`}
+                  onChange={(e) => {
+                    const nm = e.target.value;
+                    if (!nm) return;
+                    setCustomDrivenNets((prev) => (prev.includes(nm) ? prev : [...prev, nm]));
+                    updatePinStimulus(nm, {
+                      kind: 'dc',
+                      dcV: Number((simVdd * 0.5).toFixed(2)),
+                    });
+                  }}
+                  className="bg-slate-900 border border-amber-500/45 rounded px-1.5 py-0.5 text-[10px] font-mono font-bold text-amber-200 cursor-pointer"
+                >
+                  <option value="">{lang === 'en' ? '+ Add Bias Pin…' : '+ Bias Pini Ekle…'}</option>
+                  {addableNodes.map((p) => (
+                    <option key={p.name} value={p.name}>
+                      + {p.name} [{p.role}]
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {analogPreset.kind === 'miller_opamp' && (
+              <div className="grid grid-cols-2 gap-2 pt-1.5 border-t border-slate-800/80">
+                <label className="space-y-0.5">
+                  <div className="flex justify-between text-[10px]">
+                    <span className="text-slate-300">Miller C_C:</span>
+                    <b className="font-mono text-sky-300">{millerCcFf} fF</b>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={400}
+                    step={20}
+                    value={millerCcFf}
+                    onChange={(e) => setMillerCcFf(parseInt(e.target.value, 10))}
+                    className="w-full accent-sky-500"
+                  />
+                </label>
+                <label className="space-y-0.5">
+                  <div className="flex justify-between text-[10px]">
+                    <span className="text-slate-300">Nulling R_Z:</span>
+                    <b className="font-mono text-amber-300">{(millerRzOhm / 1000).toFixed(1)} kΩ</b>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={5000}
+                    step={250}
+                    value={millerRzOhm}
+                    onChange={(e) => setMillerRzOhm(parseInt(e.target.value, 10))}
+                    className="w-full accent-amber-500"
+                  />
+                </label>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  // Interactive SVG Chart for DC Voltage Transfer Characteristic (.DC VTC & Crowbar I_DD — with Mouse Wheel, Box-Zoom & Pan!)
   const renderDcSweepChart = (isLarge = false) => {
-    const pts = dcSweepResult.points;
-    if (pts.length === 0) return null;
+    const allPts = dcSweepResult.points;
+    if (allPts.length === 0) return null;
 
     const width = isLarge ? 1160 : 395;
     const vtcH = isLarge ? 350 : 175;
@@ -2671,12 +3689,22 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     const plotW = width - padL - padR;
     const height = padT + vtcH + gap + iddH + padB;
 
+    const fullXMin = Math.min(allPts[0].vIn, allPts[allPts.length - 1].vIn);
+    const fullXMax = Math.max(allPts[0].vIn, allPts[allPts.length - 1].vIn);
+    const fullXSpan = Math.max(0.01, fullXMax - fullXMin);
+    const dcXMin = fullXMin + dcView.x0 * fullXSpan;
+    const dcXMax = fullXMin + dcView.x1 * fullXSpan;
+    const dcXSpan = Math.max(1e-4, dcXMax - dcXMin);
+    const [dcYMin, dcYMax] = applyYViewRange(0, Math.max(0.1, simVdd), dcView);
+    const dcYSpan = Math.max(1e-4, dcYMax - dcYMin);
+
+    const pts = allPts;
     const xOf = (vIn: number) =>
-      padL + (vIn / Math.max(0.1, simVdd)) * plotW;
+      padL + ((vIn - dcXMin) / dcXSpan) * plotW;
     const yOfV = (vOut: number) =>
       padT +
       vtcH -
-      (Math.max(0, Math.min(simVdd, vOut)) / Math.max(0.1, simVdd)) *
+      ((vOut - dcYMin) / dcYSpan) *
         vtcH;
 
     const maxIdd = Math.max(10, ...pts.map((p) => p.iddUa));
@@ -2702,46 +3730,78 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       })
       .join(' ');
 
+    const pickDcIdxFromClientX = (clientX: number, rect: DOMRect) => {
+      const relX = ((clientX - rect.left) / Math.max(1, rect.width)) * width;
+      const frac = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, plotW)));
+      const targetV = dcXMin + frac * dcXSpan;
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < pts.length; i++) {
+        const d = Math.abs(pts[i].vIn - targetV);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+      return bestIdx;
+    };
+
     const activeIdx =
       hoverIndexDc !== null && hoverIndexDc < pts.length
         ? hoverIndexDc
         : Math.floor(pts.length / 2);
     const hoverPt = pts[activeIdx];
     const hoverVout = hoverPt.nodeVoltages[outName] ?? 0;
+    const dcClipVtc = isLarge ? 'clip-scope-dc-vtc-lg' : 'clip-scope-dc-vtc-sm';
+    const dcClipIdd = isLarge ? 'clip-scope-dc-idd-lg' : 'clip-scope-dc-idd-sm';
 
     return (
       <div className="space-y-1.5">
+        <InteractivePlotSurface
+          lang={lang}
+          view={dcView}
+          onChangeView={setDcView}
+          plotFracs={{
+            left: padL / width,
+            right: padR / width,
+            top: padT / height,
+            bottom: (gap + iddH + padB) / height,
+          }}
+          allowYZoom
+          formatRangeLabel={(fx0, fx1) =>
+            `${(dcXMin + fx0 * dcXSpan).toFixed(3)}V → ${(dcXMin + fx1 * dcXSpan).toFixed(3)}V`
+          }
+          isLarge={isLarge}
+          testId={isLarge ? 'scope-dc-surface' : 'inline-dc-surface'}
+        >
         <svg
           viewBox={`0 0 ${width} ${height}`}
           className="w-full bg-slate-950 border border-slate-800 rounded-xl select-none cursor-crosshair shadow-inner touch-pan-y"
           onMouseMove={(e) => {
-            const rect = e.currentTarget.getBoundingClientRect();
-            const relX =
-              ((e.clientX - rect.left) / Math.max(1, rect.width)) * width;
-            const frac = Math.max(
-              0,
-              Math.min(1, (relX - padL) / Math.max(1, plotW))
-            );
-            setHoverIndexDc(Math.round(frac * (pts.length - 1)));
+            setHoverIndexDc(pickDcIdxFromClientX(e.clientX, e.currentTarget.getBoundingClientRect()));
           }}
           onTouchStart={(e) => {
+            if (e.touches.length !== 1) return;
             const t = e.touches[0];
             if (!t) return;
-            const rect = e.currentTarget.getBoundingClientRect();
-            const relX = ((t.clientX - rect.left) / Math.max(1, rect.width)) * width;
-            const frac = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, plotW)));
-            setHoverIndexDc(Math.round(frac * (pts.length - 1)));
+            setHoverIndexDc(pickDcIdxFromClientX(t.clientX, e.currentTarget.getBoundingClientRect()));
           }}
           onTouchMove={(e) => {
+            if (e.touches.length !== 1 || isScopeZoomed(dcView)) return;
             const t = e.touches[0];
             if (!t) return;
-            const rect = e.currentTarget.getBoundingClientRect();
-            const relX = ((t.clientX - rect.left) / Math.max(1, rect.width)) * width;
-            const frac = Math.max(0, Math.min(1, (relX - padL) / Math.max(1, plotW)));
-            setHoverIndexDc(Math.round(frac * (pts.length - 1)));
+            setHoverIndexDc(pickDcIdxFromClientX(t.clientX, e.currentTarget.getBoundingClientRect()));
           }}
           onMouseLeave={() => setHoverIndexDc(null)}
         >
+          <defs>
+            <clipPath id={dcClipVtc}>
+              <rect x={padL} y={padT} width={plotW} height={vtcH} />
+            </clipPath>
+            <clipPath id={dcClipIdd}>
+              <rect x={padL} y={topIddY} width={plotW} height={iddH} />
+            </clipPath>
+          </defs>
           {/* Main VTC Plot Box */}
           <rect
             x={padL}
@@ -2757,7 +3817,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
           {[0, 0.25, 0.5, 0.75, 1].map((f, i) => {
             const gx = padL + f * plotW;
             const gy = padT + (1 - f) * vtcH;
-            const vVal = (f * simVdd).toFixed(2);
+            const yVal = (dcYMin + f * dcYSpan).toFixed(dcYSpan < 0.5 ? 3 : 2);
+            const xVal = (dcXMin + f * dcXSpan).toFixed(dcXSpan < 0.5 ? 3 : 2);
             return (
               <g key={i}>
                 <line
@@ -2784,7 +3845,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   fontSize={9}
                   fontFamily="monospace"
                 >
-                  {vVal}V
+                  {yVal}V
                 </text>
                 <text
                   x={gx}
@@ -2794,18 +3855,19 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   fontSize={9}
                   fontFamily="monospace"
                 >
-                  {vVal}V
+                  {xVal}V
                 </text>
               </g>
             );
           })}
 
+          <g clipPath={`url(#${dcClipVtc})`}>
           {/* Diagonal Unity Line Vout = Vin */}
           <line
-            x1={padL}
-            y1={padT + vtcH}
-            x2={padL + plotW}
-            y2={padT}
+            x1={xOf(Math.max(fullXMin, 0))}
+            y1={yOfV(Math.max(fullXMin, 0))}
+            x2={xOf(Math.min(fullXMax, simVdd))}
+            y2={yOfV(Math.min(fullXMax, simVdd))}
             stroke="#475569"
             strokeWidth={1.2}
             strokeDasharray="4 4"
@@ -2838,6 +3900,16 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             stroke="#38bdf8"
             strokeWidth={2.6}
           />
+          {pts.length <= 65 &&
+            pts.map((pt, pIdx) => (
+              <circle
+                key={pIdx}
+                cx={xOf(pt.vIn)}
+                cy={yOfV(pt.nodeVoltages[dcSweepResult.primaryOutput] ?? 0)}
+                r={isLarge ? 2.8 : 2.2}
+                fill="#38bdf8"
+              />
+            ))}
 
           {/* Switching Threshold Point VM (Vout = Vin) */}
           <circle
@@ -2858,6 +3930,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
           >
             VM={dcSweepResult.metrics.vm}V
           </text>
+          </g>
 
           {/* Bottom Subplot: Short-Circuit Supply Current I_DD(Vin) */}
           <rect
@@ -2885,27 +3958,34 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             fill="none"
             stroke="#f43f5e"
             strokeWidth={2}
+            clipPath={`url(#${dcClipIdd})`}
           />
 
           {/* Active Hover Cursor */}
-          <line
-            x1={xOf(hoverPt.vIn)}
-            y1={padT}
-            x2={xOf(hoverPt.vIn)}
-            y2={botIddY}
-            stroke="#e2e8f0"
-            strokeWidth={1}
-            strokeDasharray="2 2"
-          />
-          <circle
-            cx={xOf(hoverPt.vIn)}
-            cy={yOfV(hoverVout)}
-            r={4}
-            fill="#38bdf8"
-            stroke="#ffffff"
-            strokeWidth={1.2}
-          />
+          {hoverPt.vIn >= dcXMin && hoverPt.vIn <= dcXMax && (
+            <>
+              <line
+                x1={xOf(hoverPt.vIn)}
+                y1={padT}
+                x2={xOf(hoverPt.vIn)}
+                y2={botIddY}
+                stroke="#e2e8f0"
+                strokeWidth={1}
+                strokeDasharray="2 2"
+              />
+              <circle
+                cx={xOf(hoverPt.vIn)}
+                cy={yOfV(hoverVout)}
+                r={4}
+                fill="#38bdf8"
+                stroke="#ffffff"
+                strokeWidth={1.2}
+                clipPath={`url(#${dcClipVtc})`}
+              />
+            </>
+          )}
         </svg>
+        </InteractivePlotSurface>
 
         {/* Live Cursor Readout Bar */}
         <div className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[11px]">
@@ -2983,21 +4063,24 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     const phH = isLarge ? 148 : 74;
     const plotW = svgW - padL - padR;
 
-    const logMin = Math.log10(Math.max(1e-6, pts[0]?.freqHz || 10));
-    const logMax = Math.log10(Math.max(100, pts[pts.length - 1]?.freqHz || 1e10));
-    const logSpan = Math.max(1, logMax - logMin);
+    const fullLogMin = Math.log10(Math.max(1e-6, pts[0]?.freqHz || 10));
+    const fullLogMax = Math.log10(Math.max(100, pts[pts.length - 1]?.freqHz || 1e10));
+    const fullLogSpan = Math.max(1, fullLogMax - fullLogMin);
+    const logMin = fullLogMin + acView.x0 * fullLogSpan;
+    const logMax = fullLogMin + acView.x1 * fullLogSpan;
+    const logSpan = Math.max(0.01, logMax - logMin);
     const xOfHz = (fHz: number) =>
       padL + ((Math.log10(Math.max(1e-6, fHz)) - logMin) / logSpan) * plotW;
 
     const allMags = pts.flatMap((p) =>
       showPreLayoutBode ? [p.postMagDb, p.preMagDb] : [p.postMagDb]
     );
-    const maxDb = Math.ceil(Math.max(20, ...allMags) / 10) * 10;
-    const minDb = Math.floor(Math.min(-40, ...allMags) / 10) * 10;
+    const baseMaxDb = Math.ceil(Math.max(20, ...allMags) / 10) * 10;
+    const baseMinDb = Math.floor(Math.min(-40, ...allMags) / 10) * 10;
+    const [minDb, maxDb] = applyYViewRange(baseMinDb, baseMaxDb, acView);
     const yMag = (db: number) =>
       padT +
-      ((maxDb - Math.max(minDb, Math.min(maxDb, db))) /
-        Math.max(10, maxDb - minDb)) *
+      ((maxDb - db) / Math.max(1, maxDb - minDb)) *
         magH;
 
     const allPh = pts.flatMap((p) =>
@@ -3024,17 +4107,13 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       .map((p, i) => `${i === 0 ? 'M' : 'L'}${xOfHz(p.freqHz).toFixed(1)},${yPh(p.prePhaseDeg).toFixed(1)}`)
       .join(' ');
 
-    const minExp = Math.ceil(logMin);
-    const maxExp = Math.floor(logMax);
-    const decExps: number[] = [];
-    for (let e = minExp; e <= maxExp; e++) decExps.push(e);
-
-    const fmtDecTick = (exp: number) => {
-      if (exp >= 9) return `${Math.pow(10, exp - 9)}G`;
-      if (exp >= 6) return `${Math.pow(10, exp - 6)}M`;
-      if (exp >= 3) return `${Math.pow(10, exp - 3)}k`;
-      return `${Math.pow(10, exp)}`;
-    };
+    const freqTicksHz = generateLogFreqTicks(
+      Math.pow(10, logMin),
+      Math.pow(10, logMax),
+      isLarge ? 10 : 6
+    );
+    const acClipMag = isLarge ? 'clip-scope-ac-mag-lg' : 'clip-scope-ac-mag-sm';
+    const acClipPh = isLarge ? 'clip-scope-ac-ph-lg' : 'clip-scope-ac-ph-sm';
 
     const pickIdxFromClientX = (clientX: number, rect: DOMRect) => {
       const relX = ((clientX - rect.left) / Math.max(1, rect.width)) * svgW;
@@ -3073,12 +4152,29 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
     const magTicks = isLarge
       ? Array.from({ length: 6 }, (_, i) => minDb + ((maxDb - minDb) * i) / 5)
-      : [maxDb, 0, minDb];
+      : [maxDb, (maxDb + minDb) / 2, minDb];
     const phTicks = isLarge ? [phMax, 90, 0, -90, phMin] : [phMax, 0, phMin];
 
     return (
       <div className="space-y-1.5">
         <div className="bg-slate-950 border border-slate-800 rounded-xl p-2">
+          <InteractivePlotSurface
+            lang={lang}
+            view={acView}
+            onChangeView={setAcView}
+            plotFracs={{
+              left: padL / svgW,
+              right: padR / svgW,
+              top: padT / svgH,
+              bottom: (svgH - (padT + magH)) / svgH,
+            }}
+            allowYZoom
+            formatRangeLabel={(fx0, fx1) =>
+              `${formatShortFreqTick(Math.pow(10, logMin + fx0 * logSpan))}Hz → ${formatShortFreqTick(Math.pow(10, logMin + fx1 * logSpan))}Hz`
+            }
+            isLarge={isLarge}
+            testId={isLarge ? 'scope-ac-surface' : 'inline-ac-surface'}
+          >
           <svg
             viewBox={`0 0 ${svgW} ${svgH}`}
             data-testid={isLarge ? 'scope-ac-bode-svg' : 'inline-ac-bode-svg'}
@@ -3087,17 +4183,27 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
               setHoverIndexAc(pickIdxFromClientX(e.clientX, e.currentTarget.getBoundingClientRect()));
             }}
             onTouchStart={(e) => {
+              if (e.touches.length !== 1) return;
               const t = e.touches[0];
               if (!t) return;
               setHoverIndexAc(pickIdxFromClientX(t.clientX, e.currentTarget.getBoundingClientRect()));
             }}
             onTouchMove={(e) => {
+              if (e.touches.length !== 1 || isScopeZoomed(acView)) return;
               const t = e.touches[0];
               if (!t) return;
               setHoverIndexAc(pickIdxFromClientX(t.clientX, e.currentTarget.getBoundingClientRect()));
             }}
             onMouseLeave={() => setHoverIndexAc(null)}
           >
+            <defs>
+              <clipPath id={acClipMag}>
+                <rect x={padL} y={padT} width={plotW} height={magH} />
+              </clipPath>
+              <clipPath id={acClipPh}>
+                <rect x={padL} y={phTop} width={plotW} height={phH} />
+              </clipPath>
+            </defs>
             {/* Magnitude & Phase Plot Frames */}
             <rect x={padL} y={padT} width={plotW} height={magH} fill="#070d1a" stroke="#1e293b" rx={isLarge ? 4 : 2} />
             <rect x={padL} y={phTop} width={plotW} height={phH} fill="#070d1a" stroke="#1e293b" rx={isLarge ? 4 : 2} />
@@ -3121,7 +4227,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   fill="#94a3b8"
                   fontFamily="monospace"
                 >
-                  {dbTick.toFixed(0)}dB
+                  {dbTick.toFixed(maxDb - minDb < 15 ? 1 : 0)}dB
                 </text>
               </g>
             ))}
@@ -3150,40 +4256,41 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
               </g>
             ))}
 
-            {/* Dynamic Decade Frequency Grid */}
-            {decExps.map((exp, idx) => {
-              const fHz = Math.pow(10, exp);
+            {/* Dynamic Log-Frequency Grid (auto sub-decade ticks when zoomed!) */}
+            {freqTicksHz.map((fHz, idx) => {
               const gx = xOfHz(fHz);
-              const showLbl = isLarge || decExps.length <= 7 || idx % 2 === 0;
+              if (gx < padL - 1 || gx > padL + plotW + 1) return null;
               return (
-                <g key={exp}>
+                <g key={`${fHz}_${idx}`}>
                   <line x1={gx} x2={gx} y1={padT} y2={padT + magH} stroke="#1e293b" strokeWidth={0.75} strokeDasharray={isLarge ? '3 3' : undefined} />
                   <line x1={gx} x2={gx} y1={phTop} y2={phTop + phH} stroke="#1e293b" strokeWidth={0.75} strokeDasharray={isLarge ? '3 3' : undefined} />
-                  {showLbl && (
-                    <text
-                      x={gx}
-                      y={phTop + phH + (isLarge ? 18 : 13)}
-                      textAnchor="middle"
-                      fontSize={isLarge ? 11 : 7.8}
-                      fill="#94a3b8"
-                      fontFamily="monospace"
-                    >
-                      {fmtDecTick(exp)}{isLarge ? 'Hz' : ''}
-                    </text>
-                  )}
+                  <text
+                    x={gx}
+                    y={phTop + phH + (isLarge ? 18 : 13)}
+                    textAnchor="middle"
+                    fontSize={isLarge ? 11 : 7.8}
+                    fill="#94a3b8"
+                    fontFamily="monospace"
+                  >
+                    {formatShortFreqTick(fHz)}{isLarge ? 'Hz' : ''}
+                  </text>
                 </g>
               );
             })}
 
-            {/* Traces */}
-            {showPreLayoutBode && (
-              <>
+            {/* Traces (clipped strictly inside Mag & Phase plot frames!) */}
+            <g clipPath={`url(#${acClipMag})`}>
+              {showPreLayoutBode && (
                 <path d={preMagPath} fill="none" stroke="#38bdf8" strokeWidth={isLarge ? 2 : 1.4} strokeDasharray={isLarge ? '6 4' : '4,3'} opacity={0.85} />
+              )}
+              <path d={postMagPath} fill="none" stroke="#e879f9" strokeWidth={isLarge ? 2.6 : 2.2} />
+            </g>
+            <g clipPath={`url(#${acClipPh})`}>
+              {showPreLayoutBode && (
                 <path d={prePhPath} fill="none" stroke="#38bdf8" strokeWidth={isLarge ? 1.8 : 1.3} strokeDasharray={isLarge ? '6 4' : '4,3'} opacity={0.78} />
-              </>
-            )}
-            <path d={postMagPath} fill="none" stroke="#e879f9" strokeWidth={isLarge ? 2.6 : 2.2} />
-            <path d={postPhPath} fill="none" stroke={isLarge ? '#34d399' : '#38bdf8'} strokeWidth={isLarge ? 2.3 : 2.0} />
+              )}
+              <path d={postPhPath} fill="none" stroke={isLarge ? '#34d399' : '#38bdf8'} strokeWidth={isLarge ? 2.3 : 2.0} />
+            </g>
 
             {/* Subplot Legends */}
             {isLarge && (
@@ -3238,15 +4345,17 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             {/* Live Hover Crosshair */}
             {hoverPt && (() => {
               const hx = xOfHz(hoverPt.freqHz);
+              if (hx < padL - 1 || hx > padL + plotW + 1) return null;
               return (
                 <g pointerEvents="none">
                   <line x1={hx} y1={padT} x2={hx} y2={phTop + phH} stroke="#e2e8f0" strokeWidth={1.1} strokeDasharray="3 2" />
-                  <circle cx={hx} cy={yMag(hoverPt.postMagDb)} r={isLarge ? 5 : 3.5} fill="#e879f9" stroke="#ffffff" strokeWidth={1.4} />
-                  <circle cx={hx} cy={yPh(hoverPt.postPhaseDeg)} r={isLarge ? 5 : 3.5} fill={isLarge ? '#34d399' : '#38bdf8'} stroke="#ffffff" strokeWidth={1.4} />
+                  <circle cx={hx} cy={yMag(hoverPt.postMagDb)} r={isLarge ? 5 : 3.5} fill="#e879f9" stroke="#ffffff" strokeWidth={1.4} clipPath={`url(#${acClipMag})`} />
+                  <circle cx={hx} cy={yPh(hoverPt.postPhaseDeg)} r={isLarge ? 5 : 3.5} fill={isLarge ? '#34d399' : '#38bdf8'} stroke="#ffffff" strokeWidth={1.4} clipPath={`url(#${acClipPh})`} />
                 </g>
               );
             })()}
           </svg>
+          </InteractivePlotSurface>
 
           {/* Footer Legend + Live Hover Readout Strip */}
           <div className="flex items-center justify-between gap-2 flex-wrap text-[10px] text-slate-400 px-1 pt-1.5 font-mono">
@@ -3573,6 +4682,20 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             >
               <Maximize2 className="w-3 h-3" />
               <span>{lang === 'en' ? 'Scope' : 'Ekran'}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="spice-guide-btn"
+              onClick={() => setShowSimGuide(true)}
+              className="p-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-slate-400 hover:text-sky-300 transition cursor-pointer"
+              title={
+                lang === 'en'
+                  ? 'SPICE & RF Simulation Guide — what each analysis & parameter means'
+                  : 'SPICE & RF Simülasyon Rehberi — her simülasyon ve parametre ne anlama gelir'
+              }
+              aria-label={lang === 'en' ? 'Simulation Guide' : 'Simülasyon Rehberi'}
+            >
+              <HelpCircle className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
@@ -4030,6 +5153,61 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                         <Plus className="w-3 h-3" />
                         <span>{lang === 'en' ? 'Probe' : 'Prob'}</span>
                       </button>
+
+                      {onStartSiliconReplay && (tranResult.points.length > 1 || isLayoutDirty || isSiliconReplayActive) && (
+                        <button
+                          type="button"
+                          data-testid="spice-replay-on-silicon-btn"
+                          disabled={!isSiliconReplayActive && !hasValidFreshTran}
+                          onClick={() => {
+                            if (isSiliconReplayActive) {
+                              onStopSiliconReplay?.();
+                            } else if (hasValidFreshTran) {
+                              onStartSiliconReplay({
+                                tran: tranResult,
+                                engineLabel: activeTranEngineLabel,
+                                vdd: simVdd,
+                                circuitSignature: simSnapshot.circuitSignature,
+                              });
+                            }
+                          }}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-extrabold border transition ${
+                            isSiliconReplayActive
+                              ? 'bg-amber-400 border-amber-200 text-slate-950 shadow-[0_0_12px_rgba(251,191,36,0.6)] cursor-pointer'
+                              : hasValidFreshTran
+                              ? 'bg-gradient-to-r from-amber-500/20 to-orange-500/20 hover:from-amber-400 hover:to-orange-400 border-amber-400/60 text-amber-200 hover:text-slate-950 cursor-pointer'
+                              : 'bg-slate-900/80 border-amber-500/30 text-amber-300/60 opacity-65 cursor-not-allowed'
+                          }`}
+                          title={
+                            isLayoutDirty
+                              ? lang === 'en'
+                                ? 'Circuit modified — click Run to re-simulate .TRAN before replaying on silicon'
+                                : 'Devre değişti — Silikonda oynatmadan önce Çalıştır ile .TRAN simüle edin'
+                              : !hasValidFreshTran && !isSiliconReplayActive
+                              ? lang === 'en'
+                                ? 'Run a valid .TRAN simulation first to replay on silicon'
+                                : 'Silikonda oynatmak için önce geçerli bir .TRAN simülasyonu çalıştırın'
+                              : lang === 'en'
+                              ? 'Replay this real SPICE .TRAN waveform directly on the 2D Silicon Layout (glowing wires, MOSFET current flow & heat!)'
+                              : 'Bu gerçek SPICE .TRAN dalga formunu doğrudan 2B Silikon Serim üzerinde canlı oynat (parlayan yollar, MOSFET akımı & ısı!)'
+                          }
+                        >
+                          <Zap className="w-3 h-3" />
+                          <span>
+                            {isSiliconReplayActive
+                              ? lang === 'en'
+                                ? 'Replaying'
+                                : 'Oynatılıyor'
+                              : isLayoutDirty
+                              ? lang === 'en'
+                                ? 'Run .TRAN first'
+                                : 'Önce .TRAN'
+                              : lang === 'en'
+                              ? 'Replay on Silicon'
+                              : 'Silikonda Oynat'}
+                          </span>
+                        </button>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-1 bg-slate-950 p-0.5 rounded-lg border border-slate-800">
@@ -4545,216 +5723,28 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                                   : 'Sürülen kaynak yok (tüm pinler Hi-Z). Kaynak bağlamak için "+ Pin Sür…" kullanın.'}
                               </div>
                             )}
-                            {activeDrivenNets.map((inName) => {
+                            {activeDrivenNets.map((inName, pIdx) => {
                               const isFbLocked =
                                 unityGainFeedback && analogPreset.invFeedbackInput === inName;
                               const cfg: PinStimulusConfig = pinStimuli[inName] ?? { kind: 'clock' };
                               return (
-                                <div
+                                <PinStimulusEditor
                                   key={inName}
-                                  className="bg-slate-900/90 px-2 py-1.5 rounded-lg border border-slate-800 space-y-1.5"
-                                >
-                                  <div className="flex items-center justify-between gap-1.5">
-                                    <div className="flex items-center gap-1 min-w-0">
-                                      <span className="font-mono font-bold text-white text-[11px] truncate">
-                                        {cfg.kind === 'idc' ? `I(${inName})` : `V(${inName})`}
-                                      </span>
-                                      {!isFbLocked && (
-                                        <button
-                                          type="button"
-                                          data-testid={`tran-undrive-${inName}`}
-                                          onClick={() => removeCustomDrivenNet(inName)}
-                                          title={
-                                            lang === 'en'
-                                              ? 'Remove source (set pin Hi-Z / probe only)'
-                                              : 'Kaynağı kaldır (Hi-Z / sadece prob)'
-                                          }
-                                          className="p-0.5 rounded text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
-                                        >
-                                          <X className="w-3 h-3" />
-                                        </button>
-                                      )}
-                                    </div>
-                                    {isFbLocked ? (
-                                      <span className="px-2 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/40 text-emerald-300 font-mono text-[10px] font-bold">
-                                        ⇄ {lang === 'en' ? `Feedback ← ${analogPreset.primaryOut}` : `Geri Besleme ← ${analogPreset.primaryOut}`}
-                                      </span>
-                                    ) : (
-                                      <select
-                                        value={cfg.kind}
-                                        onChange={(e) => {
-                                          const nextKind = e.target.value as StimulusKind;
-                                          if (nextKind === 'none') {
-                                            removeCustomDrivenNet(inName);
-                                            return;
-                                          }
-                                          updatePinStimulus(inName, {
-                                            kind: nextKind,
-                                            ...(nextKind === 'sine'
-                                              ? {
-                                                  dcV: cfg.dcV ?? Number((vddVoltage * 0.5).toFixed(2)),
-                                                  ampMv: cfg.ampMv ?? 20,
-                                                  freqMHz: cfg.freqMHz ?? 10,
-                                                }
-                                              : {}),
-                                            ...(nextKind === 'dc'
-                                              ? {
-                                                  dcV: cfg.dcV ?? Number((vddVoltage * 0.5).toFixed(2)),
-                                                }
-                                              : {}),
-                                            ...(nextKind === 'idc'
-                                              ? { currentUa: cfg.currentUa ?? 40 }
-                                              : {}),
-                                          });
-                                          if (nextKind === 'sine') setAutoScaleY(true);
-                                        }}
-                                        className="bg-slate-800 border border-slate-700 rounded px-1.5 py-0.5 text-[10.5px] text-sky-300 font-mono"
-                                      >
-                                        <option value="clock">
-                                          {lang === 'en' ? 'PULSE (0→VDD)' : 'DARBE (0→VDD)'}
-                                        </option>
-                                        <option value="unit_step">
-                                          {lang === 'en' ? 'UNIT STEP u(t) (0→VDD)' : 'BİRİM BASAMAK u(t) (0→VDD)'}
-                                        </option>
-                                        <option value="fall_step">
-                                          {lang === 'en' ? 'FALL STEP (VDD→0)' : 'DÜŞEN BASAMAK (VDD→0)'}
-                                        </option>
-                                        <option value="invert_clock">
-                                          {lang === 'en' ? 'INV PULSE (VDD→0)' : 'TERS DARBE'}
-                                        </option>
-                                        <option value="sine">
-                                          {lang === 'en' ? 'SIN (Analog Sine)' : 'SİNÜS (Analog)'}
-                                        </option>
-                                        <option value="dc">
-                                          {lang === 'en' ? 'DC (Analog Bias V)' : 'DC (Analog Voltaj)'}
-                                        </option>
-                                        <option value="idc">
-                                          {lang === 'en' ? 'IDC (Current µA)' : 'IDC (Akım Kaynağı µA)'}
-                                        </option>
-                                        <option value="high">VDC = {vddVoltage}V (1)</option>
-                                        <option value="low">VDC = 0.0V (0)</option>
-                                        <option value="none">
-                                          {lang === 'en' ? 'None (Off / Hi-Z Probe)' : 'Kapalı (Hi-Z / Sadece Prob)'}
-                                        </option>
-                                      </select>
-                                    )}
-                                  </div>
-
-                                  {!isFbLocked && (cfg.kind === 'unit_step' || cfg.kind === 'fall_step') && (
-                                    <div className="flex items-center gap-2 text-[10px] font-mono">
-                                      <span className="text-slate-400 shrink-0">t_delay (ns)</span>
-                                      <input
-                                        type="range"
-                                        min={0.05}
-                                        max={Math.max(0.5, Number((durationNs * 0.7).toFixed(2)))}
-                                        step={0.05}
-                                        value={cfg.stepDelayNs ?? 0.2}
-                                        onChange={(e) =>
-                                          updatePinStimulus(inName, {
-                                            stepDelayNs: parseFloat(e.target.value),
-                                          })
-                                        }
-                                        className="flex-1 accent-emerald-500"
-                                      />
-                                      <span className="text-emerald-300 font-bold w-12 text-right">
-                                        {(cfg.stepDelayNs ?? 0.2).toFixed(2)}ns
-                                      </span>
-                                    </div>
-                                  )}
-
-                                  {!isFbLocked && cfg.kind === 'sine' && (
-                                    <div className="grid grid-cols-3 gap-1.5 text-[10px] font-mono">
-                                      <label className="space-y-0.5">
-                                        <span className="text-slate-400 block">V_dc (V)</span>
-                                        <input
-                                          type="number"
-                                          step={0.02}
-                                          min={0}
-                                          max={vddVoltage}
-                                          value={cfg.dcV ?? Number((vddVoltage * 0.5).toFixed(2))}
-                                          onChange={(e) =>
-                                            updatePinStimulus(inName, {
-                                              dcV: Math.max(0, Math.min(vddVoltage, parseFloat(e.target.value) || 0)),
-                                            })
-                                          }
-                                          className="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-amber-300"
-                                        />
-                                      </label>
-                                      <label className="space-y-0.5">
-                                        <span className="text-slate-400 block">Amp (mV)</span>
-                                        <input
-                                          type="number"
-                                          step={1}
-                                          min={0.5}
-                                          max={Math.round(vddVoltage * 500)}
-                                          value={cfg.ampMv ?? 20}
-                                          onChange={(e) =>
-                                            updatePinStimulus(inName, {
-                                              ampMv: Math.max(0.2, parseFloat(e.target.value) || 1),
-                                            })
-                                          }
-                                          className="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-fuchsia-300"
-                                        />
-                                      </label>
-                                      <label className="space-y-0.5">
-                                        <span className="text-slate-400 block">Freq (MHz)</span>
-                                        <input
-                                          type="number"
-                                          step={1}
-                                          min={0.5}
-                                          max={500}
-                                          value={cfg.freqMHz ?? 10}
-                                          onChange={(e) =>
-                                            updatePinStimulus(inName, {
-                                              freqMHz: Math.max(0.2, parseFloat(e.target.value) || 1),
-                                            })
-                                          }
-                                          className="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-emerald-300"
-                                        />
-                                      </label>
-                                    </div>
-                                  )}
-
-                                  {!isFbLocked && cfg.kind === 'dc' && (
-                                    <div className="flex items-center gap-2">
-                                      <input
-                                        type="range"
-                                        min={0}
-                                        max={vddVoltage}
-                                        step={0.01}
-                                        value={cfg.dcV ?? vddVoltage * 0.5}
-                                        onChange={(e) =>
-                                          updatePinStimulus(inName, { dcV: parseFloat(e.target.value) })
-                                        }
-                                        className="flex-1 accent-amber-500"
-                                      />
-                                      <span className="font-mono text-[10.5px] font-bold text-amber-300 w-14 text-right">
-                                        {(cfg.dcV ?? vddVoltage * 0.5).toFixed(3)}V
-                                      </span>
-                                    </div>
-                                  )}
-
-                                  {!isFbLocked && cfg.kind === 'idc' && (
-                                    <div className="flex items-center gap-2">
-                                      <input
-                                        type="range"
-                                        min={5}
-                                        max={200}
-                                        step={5}
-                                        value={cfg.currentUa ?? 40}
-                                        onChange={(e) =>
-                                          updatePinStimulus(inName, {
-                                            currentUa: parseInt(e.target.value, 10),
-                                          })
-                                        }
-                                        className="flex-1 accent-emerald-500"
-                                      />
-                                      <span className="font-mono text-[10.5px] font-bold text-emerald-300 w-14 text-right">
-                                        {cfg.currentUa ?? 40} µA
-                                      </span>
-                                    </div>
-                                  )}
-                                </div>
+                                  lang={lang}
+                                  pinName={inName}
+                                  pinIndex={pIdx}
+                                  cfg={cfg}
+                                  vddVoltage={vddVoltage}
+                                  durationNs={durationNs}
+                                  basePeriodNs={basePeriodNs}
+                                  riseTimePs={riseTimePs}
+                                  isFbLocked={isFbLocked}
+                                  fbOutName={analogPreset.primaryOut}
+                                  testIdPrefix="tran"
+                                  onChange={(patch) => updatePinStimulus(inName, patch)}
+                                  onRemove={() => removeCustomDrivenNet(inName)}
+                                  onAutoScaleY={() => setAutoScaleY(true)}
+                                />
                               );
                             })}
                           </div>
@@ -4764,7 +5754,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   )}
                 </div>
 
-                {/* 6. ACCORDION 2: Simulation & Load Setup (Every parameter appears ONCE — zero duplicates!) */}
+                {/* 6. ACCORDION 2: Simulation & Load Setup (Full Pro Numeric Control!) */}
                 <div className="bg-slate-950/80 border border-slate-800 rounded-xl overflow-hidden">
                   <button
                     type="button"
@@ -4781,76 +5771,119 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       <span>{lang === 'en' ? 'Simulation & Load' : 'Simülasyon & Yük'}</span>
                     </span>
                     <span className="font-mono text-[10px] text-slate-400 truncate">
-                      T={durationNs}ns · C_L={loadCapFf}fF
+                      T={durationNs}ns · Δt={stepPsChoice === 'auto' ? 'Auto' : `${stepPsChoice}p`}
+                      {tranResult.points.length > 0 ? ` (${tranResult.points.length} pts)` : ''} · C_L={loadCapFf}fF
                       {analogPreset.kind === 'miller_opamp' ? ` · C_C=${millerCcFf}fF` : ''}
                     </span>
                   </button>
 
                   {openSetupDrawer && (
                     <div className="px-3 pb-3 pt-2 border-t border-slate-800/80 space-y-2.5">
-                      {/* Time Window, Step, Edge, Method — Single unified grid */}
+                      {/* Time Window (T_stop, T_start), Free Step Size Δt, Edge tr/tf, Integration */}
                       <div className="grid grid-cols-2 gap-2 text-[10px] font-mono">
                         <label className="space-y-0.5">
                           <span className="text-slate-400 block font-sans text-[9.5px]">T_stop (ns)</span>
                           <input
                             type="number"
+                            data-testid="tran-tstop-input"
                             step={hasAnyAnalogStim ? 10 : 0.5}
-                            min={hasAnyAnalogStim ? 10 : 0.2}
-                            max={hasAnyAnalogStim ? 500 : 100}
+                            min={0.1}
+                            max={100000}
                             value={hasAnyAnalogStim ? analogDurationNs : durationNs}
                             onChange={(e) => {
                               const v = parseFloat(e.target.value);
                               if (!Number.isFinite(v) || v <= 0) return;
-                              if (hasAnyAnalogStim) setAnalogDurationNs(Math.max(10, Math.min(500, v)));
-                              else setDigitalStopNs(Math.max(0.2, Math.min(100, v)));
+                              if (hasAnyAnalogStim) setAnalogDurationNs(Math.max(0.5, Math.min(100000, v)));
+                              else setDigitalStopNs(Math.max(0.1, Math.min(100000, v)));
                             }}
                             className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-sky-300 font-bold"
                           />
                         </label>
                         <label className="space-y-0.5">
-                          <span className="text-slate-400 block font-sans text-[9.5px]">Step Δt</span>
-                          <select
-                            value={String(stepPsChoice)}
-                            onChange={(e) =>
-                              setStepPsChoice(e.target.value === 'auto' ? 'auto' : Number(e.target.value))
-                            }
+                          <span className="text-slate-400 block font-sans text-[9.5px]">T_start (ns)</span>
+                          <input
+                            type="number"
+                            data-testid="tran-tstart-input"
+                            step={0.1}
+                            min={0}
+                            max={Math.max(0, Number((durationNs * 0.9).toFixed(2)))}
+                            value={tranStartNs}
+                            onChange={(e) => {
+                              const v = parseFloat(e.target.value);
+                              if (Number.isFinite(v) && v >= 0) setTranStartNs(v);
+                            }}
+                            className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-cyan-300 font-bold"
+                          />
+                        </label>
+                        <div className="space-y-0.5">
+                          <div className="flex items-center justify-between font-sans text-[9.5px] gap-1">
+                            <span className="text-slate-400 truncate">
+                              Step Δt (ps)
+                              {stepPsChoice !== 'auto' && effectiveStepPs > stepPsChoice + 0.05 && (
+                                <span
+                                  className="ml-1 font-mono text-[8.5px] text-amber-300"
+                                  title={
+                                    lang === 'en'
+                                      ? `Capped at 2500 points (effective Δt = ${effectiveStepPs} ps)`
+                                      : `2500 nokta sınırı (etkin Δt = ${effectiveStepPs} ps)`
+                                  }
+                                >
+                                  →{effectiveStepPs}p
+                                </span>
+                              )}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setStepPsChoice(stepPsChoice === 'auto' ? 2 : 'auto')}
+                              className={`px-1 py-0.2 rounded font-mono text-[8.5px] font-bold border cursor-pointer ${
+                                stepPsChoice === 'auto'
+                                  ? 'bg-emerald-600/30 border-emerald-400 text-emerald-200'
+                                  : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
+                              }`}
+                            >
+                              Auto
+                            </button>
+                          </div>
+                          <input
+                            type="number"
+                            data-testid="tran-step-input"
+                            step={1}
+                            min={0.2}
+                            max={50000}
+                            value={stepPsChoice === 'auto' ? effectiveStepPs : stepPsChoice}
+                            onChange={(e) => {
+                              const v = parseFloat(e.target.value);
+                              if (Number.isFinite(v) && v >= 0.2) setStepPsChoice(v);
+                            }}
                             className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-emerald-300 font-bold"
-                          >
-                            <option value="auto">Auto</option>
-                            <option value="1">1 ps</option>
-                            <option value="2">2 ps</option>
-                            <option value="5">5 ps</option>
-                            <option value="10">10 ps</option>
-                            <option value="25">25 ps</option>
-                          </select>
-                        </label>
+                          />
+                        </div>
                         <label className="space-y-0.5">
-                          <span className="text-slate-400 block font-sans text-[9.5px]">Edge tr/tf</span>
-                          <select
+                          <span className="text-slate-400 block font-sans text-[9.5px]">Edge tr/tf (ps)</span>
+                          <input
+                            type="number"
+                            data-testid="tran-edge-input"
+                            step={5}
+                            min={0.5}
+                            max={100000}
                             value={riseTimePs}
-                            onChange={(e) => setRiseTimePs(Number(e.target.value))}
+                            onChange={(e) => {
+                              const v = parseFloat(e.target.value);
+                              if (Number.isFinite(v) && v >= 0.5) setRiseTimePs(v);
+                            }}
                             className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-amber-300 font-bold"
-                          >
-                            <option value={5}>5 ps</option>
-                            <option value={10}>10 ps</option>
-                            <option value={15}>15 ps</option>
-                            <option value={20}>20 ps</option>
-                            <option value={40}>40 ps</option>
-                            <option value={60}>60 ps</option>
-                            <option value={100}>100 ps</option>
-                            <option value={200}>200 ps</option>
-                          </select>
+                          />
                         </label>
-                        <label className="space-y-0.5">
+                        <label className="col-span-2 space-y-0.5">
                           <span className="text-slate-400 block font-sans text-[9.5px]">
-                            {lang === 'en' ? 'Integration' : 'Entegrasyon'}
+                            {lang === 'en' ? 'Integration Method' : 'Entegrasyon Yöntemi'}
                           </span>
                           <select
                             value={integrationMethod}
                             onChange={(e) => setIntegrationMethod(e.target.value as TranIntegrationMethod)}
                             className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-fuchsia-300 font-bold"
                           >
-                            <option value="trapezoidal">Trapezoidal</option>
+                            <option value="trapezoidal">Trapezoidal (2nd-order)</option>
                             <option value="backward_euler">
                               {simEngine === 'ngspice' ? 'Gear (Stiff)' : 'Backward Euler'}
                             </option>
@@ -4858,40 +5891,73 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                         </label>
                       </div>
 
-                      {/* Output Load Capacitance Slider */}
+                      {/* Output Load Capacitance Slider + Exact Numeric Input */}
                       <div>
-                        <div className="flex justify-between text-[10.5px] mb-0.5">
+                        <div className="flex items-center justify-between text-[10.5px] mb-0.5">
                           <span className="text-slate-300">
                             {lang === 'en' ? 'Output Load (C_load):' : 'Çıkış Yükü (C_load):'}
                           </span>
-                          <span className="font-mono font-bold text-amber-300">{loadCapFf} fF</span>
+                          <div className="flex items-center gap-1 font-mono">
+                            <input
+                              type="number"
+                              min={0}
+                              max={100000}
+                              step={5}
+                              value={loadCapFf}
+                              onChange={(e) => {
+                                const v = parseFloat(e.target.value);
+                                if (Number.isFinite(v) && v >= 0) setLoadCapFf(v);
+                              }}
+                              className="w-16 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-right text-[10px] font-bold text-amber-300"
+                            />
+                            <span className="text-amber-300 text-[10px]">fF</span>
+                          </div>
                         </div>
                         <input
                           type="range"
                           min={0}
                           max={200}
                           step={5}
-                          value={loadCapFf}
+                          value={Math.min(200, loadCapFf)}
                           onChange={(e) => setLoadCapFf(parseInt(e.target.value, 10))}
                           className="w-full accent-amber-500"
                         />
                       </div>
 
-                      {/* Digital Clock Period (only when in digital Pulse mode) */}
+                      {/* Digital Base Clock Period (Slider + Exact Numeric Input) */}
                       {!hasAnyAnalogStim && (
                         <div>
-                          <div className="flex justify-between text-[10.5px] mb-0.5">
+                          <div className="flex items-center justify-between text-[10.5px] mb-0.5">
                             <span className="text-slate-300">
-                              {lang === 'en' ? 'Clock Period:' : 'Saat Periyodu:'}
+                              {lang === 'en' ? 'Default Period:' : 'Varsayılan Periyot:'}
                             </span>
-                            <span className="font-mono font-bold text-sky-300">{basePeriodNs} ns</span>
+                            <div className="flex items-center gap-1 font-mono">
+                              <input
+                                type="number"
+                                data-testid="tran-period-input"
+                                min={0.05}
+                                max={10000}
+                                step={0.1}
+                                value={basePeriodNs}
+                                onChange={(e) => {
+                                  const nextP = parseFloat(e.target.value);
+                                  if (!Number.isFinite(nextP) || nextP < 0.05) return;
+                                  setBasePeriodNs(nextP);
+                                  if (digitalStopNs !== null && nextP * 1.25 > digitalStopNs) {
+                                    setDigitalStopNs(null);
+                                  }
+                                }}
+                                className="w-16 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-right text-[10px] font-bold text-sky-300"
+                              />
+                              <span className="text-sky-300 text-[10px]">ns</span>
+                            </div>
                           </div>
                           <input
                             type="range"
                             min={0.5}
                             max={20.0}
                             step={0.5}
-                            value={basePeriodNs}
+                            value={Math.min(20, Math.max(0.5, basePeriodNs))}
                             onChange={(e) => {
                               const nextP = parseFloat(e.target.value);
                               setBasePeriodNs(nextP);
@@ -5007,6 +6073,73 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                             </option>
                           ))}
                       </select>
+                    </label>
+                  </div>
+
+                  {/* Pro DC Sweep Range: V_start, V_stop, V_step (mV) */}
+                  <div className="grid grid-cols-3 gap-1.5 pt-1.5 border-t border-slate-800/90 text-[9.5px] font-mono">
+                    <label className="space-y-0.5">
+                      <span className="text-slate-400 block font-sans">V_start (V)</span>
+                      <input
+                        type="number"
+                        data-testid="dc-vstart-input"
+                        step={0.05}
+                        min={-2}
+                        max={simVdd}
+                        value={Number(effectiveDcStartV.toFixed(3))}
+                        onChange={(e) => {
+                          const v = parseFloat(e.target.value);
+                          if (Number.isFinite(v)) setDcVStart(v);
+                        }}
+                        className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-amber-300 font-bold"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-slate-400 block font-sans">V_stop (V)</span>
+                      <input
+                        type="number"
+                        data-testid="dc-vstop-input"
+                        step={0.05}
+                        min={0.05}
+                        max={Math.max(5, simVdd * 2)}
+                        value={Number(effectiveDcStopV.toFixed(3))}
+                        onChange={(e) => {
+                          const v = parseFloat(e.target.value);
+                          if (Number.isFinite(v)) setDcVStop(v);
+                        }}
+                        className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-amber-300 font-bold"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <div className="flex items-center justify-between font-sans">
+                        <span className="text-slate-400">Step (mV)</span>
+                        {(dcVStart !== null || dcVStop !== null || dcVStepMv !== 20) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDcVStart(null);
+                              setDcVStop(null);
+                              setDcVStepMv(20);
+                            }}
+                            className="text-[8.5px] text-sky-400 hover:text-sky-200 cursor-pointer"
+                          >
+                            0→VDD
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        type="number"
+                        data-testid="dc-vstep-input"
+                        step={2}
+                        min={1}
+                        max={500}
+                        value={dcVStepMv}
+                        onChange={(e) => {
+                          const v = parseFloat(e.target.value);
+                          if (Number.isFinite(v) && v >= 1) setDcVStepMv(v);
+                        }}
+                        className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-emerald-300 font-bold"
+                      />
                     </label>
                   </div>
 
@@ -5452,9 +6585,6 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
               const fmtFreq = (f: number | null) =>
                 f === null ? '—' : formatAcFreqHz(f * 1e6);
               const bsimSpec = simEngine === 'ngspice' ? ngAcResult?.specCard ?? null : null;
-              const hasBiasOrComp =
-                (hasAnyAnalogStim && Object.keys(analogFixedBias).length > 0) ||
-                analogPreset.kind === 'miller_opamp';
 
               return (
                 <div className="space-y-2.5">
@@ -5551,6 +6681,19 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                         </label>
                       </div>
                     </div>
+                    <FreqSweepBar
+                      lang={lang}
+                      fStartHz={acFStartHz}
+                      fStopHz={acFStopHz}
+                      ptsPerDec={acPtsPerDec}
+                      accent="text-fuchsia-300"
+                      testIdPrefix="ac"
+                      onChange={(patch) => {
+                        if (patch.fStartHz !== undefined) setAcFStartHz(patch.fStartHz);
+                        if (patch.fStopHz !== undefined) setAcFStopHz(patch.fStopHz);
+                        if (patch.ptsPerDec !== undefined) setAcPtsPerDec(patch.ptsPerDec);
+                      }}
+                    />
                   </div>
 
                   {/* 2. Interactive Dual Bode SVG — Immediately Visible Above the Fold! */}
@@ -5656,105 +6799,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     </div>
                   )}
 
-                  {/* 4. Collapsible DC Bias & Miller Compensation Drawer (only shown on analog topologies) */}
-                  {hasBiasOrComp && (
-                    <div className="bg-slate-950/80 border border-slate-800 rounded-xl overflow-hidden">
-                      <button
-                        type="button"
-                        data-testid="ac-drawer-bias"
-                        onClick={() => setOpenAcBiasDrawer((v) => !v)}
-                        className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-slate-900/70 transition cursor-pointer"
-                      >
-                        <span className="flex items-center gap-1.5 text-[10.5px] font-bold text-slate-200">
-                          {openAcBiasDrawer ? (
-                            <ChevronDown className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                          ) : (
-                            <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                          )}
-                          <span>
-                            {lang === 'en' ? 'DC Bias & Compensation' : 'DC Kutuplama & Kompanzasyon'}
-                          </span>
-                        </span>
-                        <span className="font-mono text-[10px] text-slate-400 truncate">
-                          {analogPreset.kind === 'miller_opamp'
-                            ? `C_C=${millerCcFf}fF · R_Z=${(millerRzOhm / 1000).toFixed(1)}kΩ`
-                            : `${Object.keys(analogFixedBias).length} bias`}
-                        </span>
-                      </button>
-
-                      {openAcBiasDrawer && (
-                        <div className="px-3 pb-3 pt-2 border-t border-slate-800/80 space-y-2.5">
-                          {hasAnyAnalogStim && Object.keys(analogFixedBias).length > 0 && (
-                            <div className="space-y-1.5">
-                              {Object.entries(analogFixedBias).map(([pinName, vVal]) => (
-                                <div key={pinName} className="flex items-center justify-between gap-2 text-[10px]">
-                                  <span className="font-mono font-bold text-slate-200 w-12 truncate">
-                                    {pinName}
-                                  </span>
-                                  <input
-                                    type="range"
-                                    min={0}
-                                    max={simVdd}
-                                    step={0.01}
-                                    value={vVal}
-                                    aria-label={`AC DC Bias ${pinName}`}
-                                    onChange={(e) => {
-                                      const nextV = Number(e.target.value);
-                                      if (Number.isFinite(nextV)) {
-                                        updatePinStimulus(pinName, {
-                                          kind: pinStimuli[pinName]?.kind === 'sine' ? 'sine' : 'dc',
-                                          dcV: Number(Math.max(0, Math.min(simVdd, nextV)).toFixed(3)),
-                                        });
-                                      }
-                                    }}
-                                    className="flex-1 accent-amber-400 cursor-pointer"
-                                  />
-                                  <span className="font-mono font-bold text-amber-200 w-11 text-right">
-                                    {vVal.toFixed(2)}V
-                                  </span>
-                                </div>
-                              ))}
-                            </div>
-                          )}
-
-                          {analogPreset.kind === 'miller_opamp' && (
-                            <div className="grid grid-cols-2 gap-2 pt-1.5 border-t border-slate-800/80">
-                              <label className="space-y-0.5">
-                                <div className="flex justify-between text-[10px]">
-                                  <span className="text-slate-300">Miller C_C:</span>
-                                  <b className="font-mono text-sky-300">{millerCcFf} fF</b>
-                                </div>
-                                <input
-                                  type="range"
-                                  min={0}
-                                  max={400}
-                                  step={20}
-                                  value={millerCcFf}
-                                  onChange={(e) => setMillerCcFf(parseInt(e.target.value, 10))}
-                                  className="w-full accent-sky-500"
-                                />
-                              </label>
-                              <label className="space-y-0.5">
-                                <div className="flex justify-between text-[10px]">
-                                  <span className="text-slate-300">Nulling R_Z:</span>
-                                  <b className="font-mono text-amber-300">{(millerRzOhm / 1000).toFixed(1)} kΩ</b>
-                                </div>
-                                <input
-                                  type="range"
-                                  min={0}
-                                  max={5000}
-                                  step={250}
-                                  value={millerRzOhm}
-                                  onChange={(e) => setMillerRzOhm(parseInt(e.target.value, 10))}
-                                  className="w-full accent-amber-500"
-                                />
-                              </label>
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )}
+                  {/* 4. ALWAYS-VISIBLE Universal DC Operating-Point Bias & AC/IDC Sources Workbench */}
+                  {renderUniversalAcBiasPanel('ac')}
                 </div>
               );
             })()}
@@ -6225,59 +7271,92 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
             {/* ==================== MODE 7: 2-PORT RF S-PARAMETERS & SMITH CHART ==================== */}
             {analysisMode === 'sparam' && rfNetworkResult && (
-              <SParamView
-                lang={lang}
-                cellName={simCellName}
-                nets={simNets}
-                result={rfNetworkResult}
-                port1={activeAcInput}
-                port2={activeAcOutput}
-                onChangePort1={setSelectedAcInput}
-                onChangePort2={setSelectedAcOutput}
-                z0Ohm={rfZ0Ohm}
-                onChangeZ0Ohm={setRfZ0Ohm}
-                includeLoadCap={rfIncludeLoadCap}
-                onChangeIncludeLoadCap={setRfIncludeLoadCap}
-                showPreLayout={rfShowPreLayout}
-                onChangeShowPreLayout={setRfShowPreLayout}
-              />
+              <div className="space-y-2.5">
+                <SParamView
+                  lang={lang}
+                  cellName={simCellName}
+                  nets={simNets}
+                  result={rfNetworkResult}
+                  port1={activeAcInput}
+                  port2={activeAcOutput}
+                  onChangePort1={setSelectedAcInput}
+                  onChangePort2={setSelectedAcOutput}
+                  z0Ohm={rfZ0Ohm}
+                  onChangeZ0Ohm={setRfZ0Ohm}
+                  includeLoadCap={rfIncludeLoadCap}
+                  onChangeIncludeLoadCap={setRfIncludeLoadCap}
+                  showPreLayout={rfShowPreLayout}
+                  onChangeShowPreLayout={setRfShowPreLayout}
+                  fStartHz={rfFStartHz}
+                  fStopHz={rfFStopHz}
+                  ptsPerDec={rfPtsPerDec}
+                  onChangeFreqSweep={(patch) => {
+                    if (patch.fStartHz !== undefined) setRfFStartHz(patch.fStartHz);
+                    if (patch.fStopHz !== undefined) setRfFStopHz(patch.fStopHz);
+                    if (patch.ptsPerDec !== undefined) setRfPtsPerDec(patch.ptsPerDec);
+                  }}
+                />
+                {renderUniversalAcBiasPanel('rf')}
+              </div>
             )}
 
             {/* ==================== MODE 8: 2-PORT OPEN-CIRCUIT Z-PARAMETERS ==================== */}
             {analysisMode === 'zparam' && rfNetworkResult && (
-              <ZParamView
-                lang={lang}
-                nets={simNets}
-                result={rfNetworkResult}
-                port1={activeAcInput}
-                port2={activeAcOutput}
-                onChangePort1={setSelectedAcInput}
-                onChangePort2={setSelectedAcOutput}
-                includeLoadCap={rfIncludeLoadCap}
-                onChangeIncludeLoadCap={setRfIncludeLoadCap}
-                showPreLayout={rfShowPreLayout}
-                onChangeShowPreLayout={setRfShowPreLayout}
-              />
+              <div className="space-y-2.5">
+                <ZParamView
+                  lang={lang}
+                  nets={simNets}
+                  result={rfNetworkResult}
+                  port1={activeAcInput}
+                  port2={activeAcOutput}
+                  onChangePort1={setSelectedAcInput}
+                  onChangePort2={setSelectedAcOutput}
+                  includeLoadCap={rfIncludeLoadCap}
+                  onChangeIncludeLoadCap={setRfIncludeLoadCap}
+                  showPreLayout={rfShowPreLayout}
+                  onChangeShowPreLayout={setRfShowPreLayout}
+                  fStartHz={rfFStartHz}
+                  fStopHz={rfFStopHz}
+                  ptsPerDec={rfPtsPerDec}
+                  onChangeFreqSweep={(patch) => {
+                    if (patch.fStartHz !== undefined) setRfFStartHz(patch.fStartHz);
+                    if (patch.fStopHz !== undefined) setRfFStopHz(patch.fStopHz);
+                    if (patch.ptsPerDec !== undefined) setRfPtsPerDec(patch.ptsPerDec);
+                  }}
+                />
+                {renderUniversalAcBiasPanel('zparam')}
+              </div>
             )}
 
             {/* ==================== MODE 9: ADJOINT-MNA SPICE .NOISE ANALYSIS ==================== */}
             {analysisMode === 'noise' && noiseResult && (
-              <NoiseSimView
-                lang={lang}
-                nets={simNets}
-                result={noiseResult}
-                port1={activeAcInput}
-                port2={activeAcOutput}
-                onChangePort1={setSelectedAcInput}
-                onChangePort2={setSelectedAcOutput}
-                sourceResOhm={noiseSourceResOhm}
-                onChangeSourceResOhm={setNoiseSourceResOhm}
-                tempC={noiseTempC}
-                onChangeTempC={setNoiseTempC}
-                onSelectMosfet={(mid) =>
-                  onSelectMosfet(highlightedMosfetId === mid ? null : mid)
-                }
-              />
+              <div className="space-y-2.5">
+                <NoiseSimView
+                  lang={lang}
+                  nets={simNets}
+                  result={noiseResult}
+                  port1={activeAcInput}
+                  port2={activeAcOutput}
+                  onChangePort1={setSelectedAcInput}
+                  onChangePort2={setSelectedAcOutput}
+                  sourceResOhm={noiseSourceResOhm}
+                  onChangeSourceResOhm={setNoiseSourceResOhm}
+                  tempC={noiseTempC}
+                  onChangeTempC={setNoiseTempC}
+                  fStartHz={noiseFStartHz}
+                  fStopHz={noiseFStopHz}
+                  ptsPerDec={noisePtsPerDec}
+                  onChangeFreqSweep={(patch) => {
+                    if (patch.fStartHz !== undefined) setNoiseFStartHz(patch.fStartHz);
+                    if (patch.fStopHz !== undefined) setNoiseFStopHz(patch.fStopHz);
+                    if (patch.ptsPerDec !== undefined) setNoisePtsPerDec(patch.ptsPerDec);
+                  }}
+                  onSelectMosfet={(mid) =>
+                    onSelectMosfet(highlightedMosfetId === mid ? null : mid)
+                  }
+                />
+                {renderUniversalAcBiasPanel('noise')}
+              </div>
             )}
 
             {/* Non-blocking BSIM4 loading placeholder when switching into a BSIM4 mode */}
@@ -6450,6 +7529,19 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
           return (
             <div className="space-y-3">
               {acToolbar}
+              <FreqSweepBar
+                lang={lang}
+                fStartHz={acFStartHz}
+                fStopHz={acFStopHz}
+                ptsPerDec={acPtsPerDec}
+                accent="text-fuchsia-300"
+                testIdPrefix="scope-ac"
+                onChange={(patch) => {
+                  if (patch.fStartHz !== undefined) setAcFStartHz(patch.fStartHz);
+                  if (patch.fStopHz !== undefined) setAcFStopHz(patch.fStopHz);
+                  if (patch.ptsPerDec !== undefined) setAcPtsPerDec(patch.ptsPerDec);
+                }}
+              />
               {bsimSpec && (
                 <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 font-mono">
                   <div className="p-2.5 rounded-xl bg-slate-950 border border-emerald-500/40">
@@ -7049,67 +8141,127 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
               </div>
             ) : null}
 
-            {/* Timing Window (T_stop), Edge Time & Step Size right inside Pro Scope! */}
-            <div className="grid grid-cols-3 gap-1.5 text-[10px] font-mono">
+            {/* Full Pro Timing Window (T_stop, T_start), Edge Time & Free Step Size Δt right inside Pro Scope! */}
+            <div className="grid grid-cols-2 gap-1.5 text-[10px] font-mono">
               <label className="space-y-0.5">
                 <span className="text-slate-400 block font-sans text-[9.5px]">T_stop (ns)</span>
                 <input
                   type="number"
                   data-testid="scope-tstop-input"
                   step={hasAnyAnalogStim ? 10 : 0.5}
-                  min={hasAnyAnalogStim ? 10 : 0.2}
-                  max={hasAnyAnalogStim ? 500 : 100}
+                  min={0.1}
+                  max={100000}
                   value={hasAnyAnalogStim ? analogDurationNs : durationNs}
                   onChange={(e) => {
                     const v = parseFloat(e.target.value);
                     if (!Number.isFinite(v) || v <= 0) return;
-                    if (hasAnyAnalogStim) setAnalogDurationNs(Math.max(10, Math.min(500, v)));
-                    else setDigitalStopNs(Math.max(0.2, Math.min(100, v)));
+                    if (hasAnyAnalogStim) setAnalogDurationNs(Math.max(0.5, Math.min(100000, v)));
+                    else setDigitalStopNs(Math.max(0.1, Math.min(100000, v)));
                   }}
                   className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-sky-300 font-bold"
                 />
               </label>
               <label className="space-y-0.5">
-                <span className="text-slate-400 block font-sans text-[9.5px]">Edge tr/tf</span>
-                <select
-                  value={riseTimePs}
-                  onChange={(e) => setRiseTimePs(Number(e.target.value))}
-                  className="w-full bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-amber-300 font-bold"
-                >
-                  <option value={5}>5 ps</option>
-                  <option value={10}>10 ps</option>
-                  <option value={15}>15 ps</option>
-                  <option value={20}>20 ps</option>
-                  <option value={40}>40 ps</option>
-                  <option value={60}>60 ps</option>
-                  <option value={100}>100 ps</option>
-                  <option value={200}>200 ps</option>
-                </select>
+                <span className="text-slate-400 block font-sans text-[9.5px]">T_start (ns)</span>
+                <input
+                  type="number"
+                  data-testid="scope-tstart-input"
+                  step={0.1}
+                  min={0}
+                  max={Math.max(0, Number((durationNs * 0.9).toFixed(2)))}
+                  value={tranStartNs}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isFinite(v) && v >= 0) setTranStartNs(v);
+                  }}
+                  className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-cyan-300 font-bold"
+                />
               </label>
+              <div className="space-y-0.5">
+                <div className="flex items-center justify-between font-sans text-[9.5px] gap-1">
+                  <span className="text-slate-400 truncate">
+                    Step Δt (ps)
+                    {stepPsChoice !== 'auto' && effectiveStepPs > stepPsChoice + 0.05 && (
+                      <span
+                        className="ml-1 font-mono text-[8.5px] text-amber-300"
+                        title={
+                          lang === 'en'
+                            ? `Capped at 2500 points (effective Δt = ${effectiveStepPs} ps)`
+                            : `2500 nokta sınırı (etkin Δt = ${effectiveStepPs} ps)`
+                        }
+                      >
+                        →{effectiveStepPs}p
+                      </span>
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setStepPsChoice(stepPsChoice === 'auto' ? 2 : 'auto')}
+                    className={`px-1 rounded font-mono text-[8.5px] font-bold border cursor-pointer ${
+                      stepPsChoice === 'auto'
+                        ? 'bg-emerald-600/30 border-emerald-400 text-emerald-200'
+                        : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    Auto
+                  </button>
+                </div>
+                <input
+                  type="number"
+                  data-testid="scope-step-input"
+                  step={1}
+                  min={0.2}
+                  max={50000}
+                  value={stepPsChoice === 'auto' ? effectiveStepPs : stepPsChoice}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isFinite(v) && v >= 0.2) setStepPsChoice(v);
+                  }}
+                  className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-emerald-300 font-bold"
+                />
+              </div>
               <label className="space-y-0.5">
-                <span className="text-slate-400 block font-sans text-[9.5px]">Step Δt</span>
-                <select
-                  value={String(stepPsChoice)}
-                  onChange={(e) =>
-                    setStepPsChoice(e.target.value === 'auto' ? 'auto' : Number(e.target.value))
-                  }
-                  className="w-full bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-emerald-300 font-bold"
-                >
-                  <option value="auto">Auto</option>
-                  <option value="1">1 ps</option>
-                  <option value="2">2 ps</option>
-                  <option value="5">5 ps</option>
-                  <option value="10">10 ps</option>
-                  <option value="25">25 ps</option>
-                </select>
+                <span className="text-slate-400 block font-sans text-[9.5px]">Edge tr/tf (ps)</span>
+                <input
+                  type="number"
+                  data-testid="scope-edge-input"
+                  step={5}
+                  min={0.5}
+                  max={100000}
+                  value={riseTimePs}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (Number.isFinite(v) && v >= 0.5) setRiseTimePs(v);
+                  }}
+                  className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-amber-300 font-bold"
+                />
               </label>
             </div>
 
             {!hasAnyAnalogStim && (
               <div>
-                <div className="flex justify-between text-[11px] mb-1">
-                  <span>{lang === 'en' ? 'Clock Period:' : 'Saat Periyodu:'}</span>
-                  <b className="font-mono text-sky-300">{basePeriodNs} ns</b>
+                <div className="flex items-center justify-between text-[11px] mb-1">
+                  <span>{lang === 'en' ? 'Default Period:' : 'Varsayılan Periyot:'}</span>
+                  <div className="flex items-center gap-1 font-mono">
+                    <input
+                      type="number"
+                      data-testid="scope-period-input"
+                      min={0.05}
+                      max={10000}
+                      step={0.1}
+                      value={basePeriodNs}
+                      onChange={(e) => {
+                        const nextP = parseFloat(e.target.value);
+                        if (!Number.isFinite(nextP) || nextP < 0.05) return;
+                        setBasePeriodNs(nextP);
+                        if (digitalStopNs !== null && nextP * 1.25 > digitalStopNs) {
+                          setDigitalStopNs(null);
+                        }
+                      }}
+                      className="w-16 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-right text-[10px] font-bold text-sky-300"
+                    />
+                    <span className="text-sky-300 text-[10px]">ns</span>
+                  </div>
                 </div>
                 <input
                   type="range"
@@ -7117,7 +8269,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   min={0.5}
                   max={20.0}
                   step={0.5}
-                  value={basePeriodNs}
+                  value={Math.min(20, Math.max(0.5, basePeriodNs))}
                   onChange={(e) => {
                     const nextP = parseFloat(e.target.value);
                     setBasePeriodNs(nextP);
@@ -7131,22 +8283,36 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             )}
 
             <div>
-              <div className="flex justify-between text-[11px] mb-1">
+              <div className="flex items-center justify-between text-[11px] mb-1">
                 <span>C_load:</span>
-                <b className="font-mono text-amber-300">{loadCapFf} fF</b>
+                <div className="flex items-center gap-1 font-mono">
+                  <input
+                    type="number"
+                    min={0}
+                    max={100000}
+                    step={5}
+                    value={loadCapFf}
+                    onChange={(e) => {
+                      const v = parseFloat(e.target.value);
+                      if (Number.isFinite(v) && v >= 0) setLoadCapFf(v);
+                    }}
+                    className="w-16 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-right text-[10px] font-bold text-amber-300"
+                  />
+                  <span className="text-amber-300 text-[10px]">fF</span>
+                </div>
               </div>
               <input
                 type="range"
                 min={0}
                 max={200}
                 step={5}
-                value={loadCapFf}
+                value={Math.min(200, loadCapFf)}
                 onChange={(e) => setLoadCapFf(parseInt(e.target.value, 10))}
                 className="w-full accent-amber-500 cursor-pointer"
               />
             </div>
 
-            {/* Driven Pin Sources right inside Pro Scope (add/remove/change any pin stimulus!) */}
+            {/* Driven Pin Sources right inside Pro Scope (full Pro PULSE/SIN/STEP/PWL/DC/IDC editor!) */}
             {allProbeCandidates.some((p) => p.role !== 'PWR') && (
               <div className="space-y-1.5 pt-2 border-t border-slate-800">
                 <div className="flex items-center justify-between gap-1.5">
@@ -7175,224 +8341,49 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     </select>
                   )}
                 </div>
-                <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
+                <div className="space-y-1.5 max-h-64 overflow-y-auto pr-0.5">
                   {activeDrivenNets.length === 0 && (
                     <div className="text-[10px] text-slate-400 italic px-2 py-1 rounded bg-slate-900/60 border border-dashed border-slate-800">
                       {lang === 'en' ? 'No active sources (Hi-Z)' : 'Aktif kaynak yok (Hi-Z)'}
                     </div>
                   )}
-                  {activeDrivenNets.map((inName) => {
+                  {activeDrivenNets.map((inName, pIdx) => {
                     const isFbLocked =
                       unityGainFeedback && analogPreset.invFeedbackInput === inName;
                     const cfg: PinStimulusConfig = pinStimuli[inName] ?? { kind: 'clock' };
                     return (
-                      <div
+                      <PinStimulusEditor
                         key={inName}
-                        className="bg-slate-900/90 px-2 py-1.5 rounded-lg border border-slate-800 space-y-1"
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <div className="flex items-center gap-1 min-w-0">
-                            <span className="font-mono font-bold text-white text-[10.5px] truncate">
-                              {cfg.kind === 'idc' ? `I(${inName})` : `V(${inName})`}
-                            </span>
-                            {!isFbLocked && (
-                              <button
-                                type="button"
-                                onClick={() => removeCustomDrivenNet(inName)}
-                                title={lang === 'en' ? 'Remove source (Hi-Z)' : 'Kaynağı kaldır (Hi-Z)'}
-                                className="p-0.5 rounded text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
-                              >
-                                <X className="w-3 h-3" />
-                              </button>
-                            )}
-                          </div>
-                          {isFbLocked ? (
-                            <span className="px-1.5 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/40 text-emerald-300 font-mono text-[9.5px] font-bold">
-                              ⇄ FB
-                            </span>
-                          ) : (
-                            <select
-                              data-testid={`scope-pin-stim-${inName}`}
-                              value={cfg.kind}
-                              onChange={(e) => {
-                                const nextKind = e.target.value as StimulusKind;
-                                if (nextKind === 'none') {
-                                  removeCustomDrivenNet(inName);
-                                  return;
-                                }
-                                updatePinStimulus(inName, {
-                                  kind: nextKind,
-                                  ...(nextKind === 'sine'
-                                    ? {
-                                        dcV: cfg.dcV ?? Number((simVdd * 0.5).toFixed(2)),
-                                        ampMv: cfg.ampMv ?? 20,
-                                        freqMHz: cfg.freqMHz ?? 10,
-                                      }
-                                    : {}),
-                                  ...(nextKind === 'dc'
-                                    ? { dcV: cfg.dcV ?? Number((simVdd * 0.5).toFixed(2)) }
-                                    : {}),
-                                  ...(nextKind === 'idc'
-                                    ? { currentUa: cfg.currentUa ?? 40 }
-                                    : {}),
-                                });
-                                if (nextKind === 'sine') setAutoScaleY(true);
-                              }}
-                              className="bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-[10px] text-sky-300 font-mono max-w-[138px]"
-                            >
-                              <option value="clock">{lang === 'en' ? 'PULSE' : 'DARBE'}</option>
-                              <option value="unit_step">{lang === 'en' ? 'Step u(t)' : 'Basamak u(t)'}</option>
-                              <option value="fall_step">{lang === 'en' ? 'Fall Step' : 'Düşen'}</option>
-                              <option value="invert_clock">{lang === 'en' ? 'INV PULSE' : 'TERS DARBE'}</option>
-                              <option value="sine">{lang === 'en' ? 'SIN (Sine)' : 'SİNÜS'}</option>
-                              <option value="dc">DC (V)</option>
-                              <option value="idc">IDC (µA)</option>
-                              <option value="high">VDC = {simVdd}V</option>
-                              <option value="low">VDC = 0V</option>
-                              <option value="none">{lang === 'en' ? 'Off (Hi-Z)' : 'Kapalı (Hi-Z)'}</option>
-                            </select>
-                          )}
-                        </div>
-                        {!isFbLocked && (cfg.kind === 'unit_step' || cfg.kind === 'fall_step') && (
-                          <div className="flex items-center gap-1.5 text-[9.5px] font-mono">
-                            <span className="text-slate-400">delay</span>
-                            <input
-                              type="range"
-                              min={0.05}
-                              max={Math.max(0.5, Number((durationNs * 0.7).toFixed(2)))}
-                              step={0.05}
-                              value={cfg.stepDelayNs ?? 0.2}
-                              onChange={(e) =>
-                                updatePinStimulus(inName, { stepDelayNs: parseFloat(e.target.value) })
-                              }
-                              className="flex-1 accent-emerald-500 cursor-pointer"
-                            />
-                            <span className="text-emerald-300 font-bold w-10 text-right">
-                              {(cfg.stepDelayNs ?? 0.2).toFixed(2)}ns
-                            </span>
-                          </div>
-                        )}
-                        {!isFbLocked && cfg.kind === 'sine' && (
-                          <div className="grid grid-cols-3 gap-1 text-[9.5px] font-mono">
-                            <label>
-                              <span className="text-slate-400 block">Vdc</span>
-                              <input
-                                type="number"
-                                step={0.05}
-                                min={0}
-                                max={simVdd}
-                                value={cfg.dcV ?? Number((simVdd * 0.5).toFixed(2))}
-                                onChange={(e) =>
-                                  updatePinStimulus(inName, {
-                                    dcV: Math.max(0, Math.min(simVdd, parseFloat(e.target.value) || 0)),
-                                  })
-                                }
-                                className="w-full bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-amber-300"
-                              />
-                            </label>
-                            <label>
-                              <span className="text-slate-400 block">mV</span>
-                              <input
-                                type="number"
-                                step={1}
-                                min={0.5}
-                                max={Math.round(simVdd * 500)}
-                                value={cfg.ampMv ?? 20}
-                                onChange={(e) =>
-                                  updatePinStimulus(inName, {
-                                    ampMv: Math.max(0.2, parseFloat(e.target.value) || 1),
-                                  })
-                                }
-                                className="w-full bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-fuchsia-300"
-                              />
-                            </label>
-                            <label>
-                              <span className="text-slate-400 block">MHz</span>
-                              <input
-                                type="number"
-                                step={1}
-                                min={0.5}
-                                max={500}
-                                value={cfg.freqMHz ?? 10}
-                                onChange={(e) =>
-                                  updatePinStimulus(inName, {
-                                    freqMHz: Math.max(0.2, parseFloat(e.target.value) || 1),
-                                  })
-                                }
-                                className="w-full bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-emerald-300"
-                              />
-                            </label>
-                          </div>
-                        )}
-                        {!isFbLocked && cfg.kind === 'dc' && (
-                          <div className="flex items-center gap-1.5 text-[9.5px] font-mono">
-                            <input
-                              type="range"
-                              min={0}
-                              max={simVdd}
-                              step={0.01}
-                              value={cfg.dcV ?? simVdd * 0.5}
-                              onChange={(e) =>
-                                updatePinStimulus(inName, { dcV: parseFloat(e.target.value) })
-                              }
-                              className="flex-1 accent-amber-500 cursor-pointer"
-                            />
-                            <span className="text-amber-300 font-bold w-11 text-right">
-                              {(cfg.dcV ?? simVdd * 0.5).toFixed(2)}V
-                            </span>
-                          </div>
-                        )}
-                      </div>
+                        lang={lang}
+                        pinName={inName}
+                        pinIndex={pIdx}
+                        cfg={cfg}
+                        vddVoltage={simVdd}
+                        durationNs={durationNs}
+                        basePeriodNs={basePeriodNs}
+                        riseTimePs={riseTimePs}
+                        isFbLocked={isFbLocked}
+                        fbOutName={analogPreset.primaryOut}
+                        compact
+                        testIdPrefix="scope"
+                        onChange={(patch) => updatePinStimulus(inName, patch)}
+                        onRemove={() => removeCustomDrivenNet(inName)}
+                        onAutoScaleY={() => setAutoScaleY(true)}
+                      />
                     );
                   })}
                 </div>
               </div>
             )}
 
-            {hasAnyAnalogStim && Object.keys(analogFixedBias).length > 0 && (
-              <div className="space-y-1.5 pt-1 border-t border-slate-800">
-                <div className="text-[10px] font-bold uppercase text-amber-300">
-                  {lang === 'en' ? 'Live DC Bias Voltages' : 'Canlı DC Kutuplama'}
-                </div>
-                {Object.entries(analogFixedBias).map(([pinName, vVal]) => (
-                  <div key={pinName} className="flex items-center gap-2 text-[10.5px]">
-                    <span className="font-mono font-bold text-slate-200 w-12 truncate">{pinName}</span>
-                    <input
-                      type="range"
-                      min={0}
-                      max={simVdd}
-                      step={0.01}
-                      value={vVal}
-                      onChange={(e) =>
-                        updatePinStimulus(pinName, {
-                          kind: pinStimuli[pinName]?.kind === 'sine' ? 'sine' : 'dc',
-                          dcV: Number(e.target.value),
-                        })
-                      }
-                      className="flex-1 accent-amber-400 cursor-pointer"
-                    />
-                    <span className="font-mono text-amber-200 w-11 text-right">{vVal.toFixed(2)}V</span>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {analogPreset.kind === 'miller_opamp' && (
-              <div className="space-y-2 pt-1 border-t border-slate-800">
-                <div>
-                  <div className="flex justify-between text-[11px]">
-                    <span>Miller C_C:</span>
-                    <b className="font-mono text-sky-300">{millerCcFf} fF</b>
-                  </div>
-                  <input type="range" min={20} max={800} step={20} value={millerCcFf} onChange={(e) => setMillerCcFf(Number(e.target.value))} className="w-full accent-sky-400 cursor-pointer" />
-                </div>
-                <div>
-                  <div className="flex justify-between text-[11px]">
-                    <span>Nulling R_Z:</span>
-                    <b className="font-mono text-amber-300">{(millerRzOhm / 1000).toFixed(1)} kΩ</b>
-                  </div>
-                  <input type="range" min={0} max={10000} step={250} value={millerRzOhm} onChange={(e) => setMillerRzOhm(Number(e.target.value))} className="w-full accent-amber-400 cursor-pointer" />
-                </div>
+            {(analysisMode === 'ac' ||
+              analysisMode === 'op' ||
+              analysisMode === 'dc' ||
+              analysisMode === 'sparam' ||
+              analysisMode === 'zparam' ||
+              analysisMode === 'noise') && (
+              <div className="pt-1 border-t border-slate-800">
+                {renderUniversalAcBiasPanel('scope-ac', true)}
               </div>
             )}
 
@@ -7609,6 +8600,21 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
                     <button
                       type="button"
+                      data-testid="scope-guide-btn"
+                      onClick={() => setShowSimGuide(true)}
+                      className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 hover:text-sky-300 transition cursor-pointer"
+                      title={
+                        lang === 'en'
+                          ? 'SPICE & RF Simulation Guide — what each analysis & parameter means'
+                          : 'SPICE & RF Simülasyon Rehberi — her simülasyon ve parametre ne anlama gelir'
+                      }
+                      aria-label={lang === 'en' ? 'Simulation Guide' : 'Simülasyon Rehberi'}
+                    >
+                      <HelpCircle className="w-3.5 h-3.5" />
+                    </button>
+
+                    <button
+                      type="button"
                       data-testid="scope-close-btn"
                       onClick={() => setIsFullModalOpen(false)}
                       className="px-2 sm:px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-[11px] font-bold text-white flex items-center gap-1 cursor-pointer"
@@ -7693,11 +8699,12 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                             type="button"
                             data-testid={`scope-zoom-${z}x`}
                             onClick={() => {
-                              setScopeZoom(z);
-                              if (z === 1) setScopePanFrac(0);
+                              setTranView((v) =>
+                                z === 1 ? FULL_SCOPE_VIEW : setScopeZoomX(v, z)
+                              );
                             }}
                             className={`px-2 py-0.5 rounded font-mono text-[10.5px] font-bold transition cursor-pointer ${
-                              scopeZoom === z
+                              Math.abs(scopeZoom - z) < 0.08
                                 ? 'bg-sky-600 text-white shadow'
                                 : 'bg-slate-800 text-slate-400 hover:text-white'
                             }`}
@@ -7705,7 +8712,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                             {z}×
                           </button>
                         ))}
-                        {scopeZoom > 1 && (
+                        {isScopeZoomed(tranView) && (
                           <div className="flex items-center gap-1.5 ml-1">
                             <ZoomOut className="w-3 h-3 text-slate-400" />
                             <input
@@ -7714,19 +8721,20 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                               max={1}
                               step={0.01}
                               value={scopePanFrac}
-                              onChange={(e) => setScopePanFrac(Number(e.target.value))}
+                              onChange={(e) =>
+                                setTranView((v) =>
+                                  setScopeZoomX(v, getScopeZoomFactorX(v), Number(e.target.value))
+                                )
+                              }
                               aria-label="Time Window Pan"
                               className="w-20 sm:w-32 accent-sky-400 cursor-pointer"
                             />
                             <ZoomIn className="w-3 h-3 text-sky-400" />
                             <button
                               type="button"
-                              onClick={() => {
-                                setScopeZoom(1);
-                                setScopePanFrac(0);
-                              }}
+                              onClick={() => setTranView(FULL_SCOPE_VIEW)}
                               className="p-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 cursor-pointer"
-                              title={lang === 'en' ? 'Reset Zoom' : 'Yakınlaştırmayı Sıfırla'}
+                              title={lang === 'en' ? 'Reset Zoom (Dbl-Click)' : 'Yakınlaştırmayı Sıfırla (Çift Tık)'}
                             >
                               <RotateCcw className="w-3 h-3" />
                             </button>
@@ -7833,57 +8841,108 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     renderScopeMc()
                   ) : analysisMode === 'op' ? (
                     renderScopeOp()
-                  ) : analysisMode === 'sparam' && rfNetworkResult ? (
-                    <SParamView
-                      lang={lang}
-                      cellName={simCellName}
-                      nets={simNets}
-                      result={rfNetworkResult}
-                      port1={activeAcInput}
-                      port2={activeAcOutput}
-                      onChangePort1={setSelectedAcInput}
-                      onChangePort2={setSelectedAcOutput}
-                      z0Ohm={rfZ0Ohm}
-                      onChangeZ0Ohm={setRfZ0Ohm}
-                      includeLoadCap={rfIncludeLoadCap}
-                      onChangeIncludeLoadCap={setRfIncludeLoadCap}
-                      showPreLayout={rfShowPreLayout}
-                      onChangeShowPreLayout={setRfShowPreLayout}
-                      isLarge
-                    />
-                  ) : analysisMode === 'zparam' && rfNetworkResult ? (
-                    <ZParamView
-                      lang={lang}
-                      nets={simNets}
-                      result={rfNetworkResult}
-                      port1={activeAcInput}
-                      port2={activeAcOutput}
-                      onChangePort1={setSelectedAcInput}
-                      onChangePort2={setSelectedAcOutput}
-                      includeLoadCap={rfIncludeLoadCap}
-                      onChangeIncludeLoadCap={setRfIncludeLoadCap}
-                      showPreLayout={rfShowPreLayout}
-                      onChangeShowPreLayout={setRfShowPreLayout}
-                      isLarge
-                    />
-                  ) : analysisMode === 'noise' && noiseResult ? (
-                    <NoiseSimView
-                      lang={lang}
-                      nets={simNets}
-                      result={noiseResult}
-                      port1={activeAcInput}
-                      port2={activeAcOutput}
-                      onChangePort1={setSelectedAcInput}
-                      onChangePort2={setSelectedAcOutput}
-                      sourceResOhm={noiseSourceResOhm}
-                      onChangeSourceResOhm={setNoiseSourceResOhm}
-                      tempC={noiseTempC}
-                      onChangeTempC={setNoiseTempC}
-                      onSelectMosfet={(mid) =>
-                        onSelectMosfet(highlightedMosfetId === mid ? null : mid)
-                      }
-                      isLarge
-                    />
+                  ) : analysisMode === 'sparam' ? (
+                    rfNetworkResult ? (
+                      <SParamView
+                        lang={lang}
+                        cellName={simCellName}
+                        nets={simNets}
+                        result={rfNetworkResult}
+                        port1={activeAcInput}
+                        port2={activeAcOutput}
+                        onChangePort1={setSelectedAcInput}
+                        onChangePort2={setSelectedAcOutput}
+                        z0Ohm={rfZ0Ohm}
+                        onChangeZ0Ohm={setRfZ0Ohm}
+                        includeLoadCap={rfIncludeLoadCap}
+                        onChangeIncludeLoadCap={setRfIncludeLoadCap}
+                        showPreLayout={rfShowPreLayout}
+                        onChangeShowPreLayout={setRfShowPreLayout}
+                        fStartHz={rfFStartHz}
+                        fStopHz={rfFStopHz}
+                        ptsPerDec={rfPtsPerDec}
+                        onChangeFreqSweep={(patch) => {
+                          if (patch.fStartHz !== undefined) setRfFStartHz(patch.fStartHz);
+                          if (patch.fStopHz !== undefined) setRfFStopHz(patch.fStopHz);
+                          if (patch.ptsPerDec !== undefined) setRfPtsPerDec(patch.ptsPerDec);
+                        }}
+                        isLarge
+                      />
+                    ) : (
+                      <div className="p-10 rounded-xl bg-slate-950 border border-cyan-500/35 text-center space-y-2">
+                        <Loader2 className="w-7 h-7 animate-spin text-cyan-400 mx-auto" />
+                        <div className="text-xs font-mono text-cyan-200">
+                          {lang === 'en' ? 'Solving 2-Port S-Parameters...' : '2-Port S-Parametreleri çözülüyor...'}
+                        </div>
+                      </div>
+                    )
+                  ) : analysisMode === 'zparam' ? (
+                    rfNetworkResult ? (
+                      <ZParamView
+                        lang={lang}
+                        nets={simNets}
+                        result={rfNetworkResult}
+                        port1={activeAcInput}
+                        port2={activeAcOutput}
+                        onChangePort1={setSelectedAcInput}
+                        onChangePort2={setSelectedAcOutput}
+                        includeLoadCap={rfIncludeLoadCap}
+                        onChangeIncludeLoadCap={setRfIncludeLoadCap}
+                        showPreLayout={rfShowPreLayout}
+                        onChangeShowPreLayout={setRfShowPreLayout}
+                        fStartHz={rfFStartHz}
+                        fStopHz={rfFStopHz}
+                        ptsPerDec={rfPtsPerDec}
+                        onChangeFreqSweep={(patch) => {
+                          if (patch.fStartHz !== undefined) setRfFStartHz(patch.fStartHz);
+                          if (patch.fStopHz !== undefined) setRfFStopHz(patch.fStopHz);
+                          if (patch.ptsPerDec !== undefined) setRfPtsPerDec(patch.ptsPerDec);
+                        }}
+                        isLarge
+                      />
+                    ) : (
+                      <div className="p-10 rounded-xl bg-slate-950 border border-indigo-500/35 text-center space-y-2">
+                        <Loader2 className="w-7 h-7 animate-spin text-indigo-400 mx-auto" />
+                        <div className="text-xs font-mono text-indigo-200">
+                          {lang === 'en' ? 'Solving 2-Port Z-Parameters...' : '2-Port Z-Parametreleri çözülüyor...'}
+                        </div>
+                      </div>
+                    )
+                  ) : analysisMode === 'noise' ? (
+                    noiseResult ? (
+                      <NoiseSimView
+                        lang={lang}
+                        nets={simNets}
+                        result={noiseResult}
+                        port1={activeAcInput}
+                        port2={activeAcOutput}
+                        onChangePort1={setSelectedAcInput}
+                        onChangePort2={setSelectedAcOutput}
+                        sourceResOhm={noiseSourceResOhm}
+                        onChangeSourceResOhm={setNoiseSourceResOhm}
+                        tempC={noiseTempC}
+                        onChangeTempC={setNoiseTempC}
+                        fStartHz={noiseFStartHz}
+                        fStopHz={noiseFStopHz}
+                        ptsPerDec={noisePtsPerDec}
+                        onChangeFreqSweep={(patch) => {
+                          if (patch.fStartHz !== undefined) setNoiseFStartHz(patch.fStartHz);
+                          if (patch.fStopHz !== undefined) setNoiseFStopHz(patch.fStopHz);
+                          if (patch.ptsPerDec !== undefined) setNoisePtsPerDec(patch.ptsPerDec);
+                        }}
+                        onSelectMosfet={(mid) =>
+                          onSelectMosfet(highlightedMosfetId === mid ? null : mid)
+                        }
+                        isLarge
+                      />
+                    ) : (
+                      <div className="p-10 rounded-xl bg-slate-950 border border-teal-500/35 text-center space-y-2">
+                        <Loader2 className="w-7 h-7 animate-spin text-teal-400 mx-auto" />
+                        <div className="text-xs font-mono text-teal-200">
+                          {lang === 'en' ? 'Solving BSIM4.8 .NOISE PSD & NF...' : 'BSIM4.8 .NOISE PSD ve NF çözülüyor...'}
+                        </div>
+                      </div>
+                    )
                   ) : analysisMode === 'dc' ? (
                     <div className="space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-slate-900/95 border border-slate-800 text-[11px]">
@@ -7926,6 +8985,51 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                                 ))}
                             </select>
                           </label>
+                          <div className="flex items-center gap-1.5 font-mono text-[10px]">
+                            <span className="text-slate-400 font-sans">V:</span>
+                            <input
+                              type="number"
+                              step={0.05}
+                              min={-2}
+                              max={simVdd}
+                              value={Number(effectiveDcStartV.toFixed(3))}
+                              onChange={(e) => {
+                                const v = parseFloat(e.target.value);
+                                if (Number.isFinite(v)) setDcVStart(v);
+                              }}
+                              className="w-14 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-amber-300 font-bold"
+                              title="V_start (V)"
+                            />
+                            <span className="text-slate-500">→</span>
+                            <input
+                              type="number"
+                              step={0.05}
+                              min={0.05}
+                              max={Math.max(5, simVdd * 2)}
+                              value={Number(effectiveDcStopV.toFixed(3))}
+                              onChange={(e) => {
+                                const v = parseFloat(e.target.value);
+                                if (Number.isFinite(v)) setDcVStop(v);
+                              }}
+                              className="w-14 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-amber-300 font-bold"
+                              title="V_stop (V)"
+                            />
+                            <span className="text-slate-400 font-sans">Δ:</span>
+                            <input
+                              type="number"
+                              step={2}
+                              min={1}
+                              max={500}
+                              value={dcVStepMv}
+                              onChange={(e) => {
+                                const v = parseFloat(e.target.value);
+                                if (Number.isFinite(v) && v >= 1) setDcVStepMv(v);
+                              }}
+                              className="w-12 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-emerald-300 font-bold"
+                              title="V_step (mV)"
+                            />
+                            <span className="text-emerald-300/80">mV</span>
+                          </div>
                         </div>
                         {activeDrivenNets.filter((n) => n !== activeSweepInput).length > 0 && (
                           <div className="flex items-center gap-1 flex-wrap">
@@ -8038,6 +9142,22 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
           ? createPortal(scopeModalNode, document.body)
           : scopeModalNode;
       })()}
+
+      {/* Discreet Corner Beginner & Pro SPICE Simulation Pocket Guide Modal */}
+      {showSimGuide &&
+        (() => {
+          const guideNode = (
+            <SpiceSimGuideModal
+              lang={lang}
+              initialMode={analysisMode}
+              onSelectMode={(m) => setAnalysisMode(m)}
+              onClose={() => setShowSimGuide(false)}
+            />
+          );
+          return typeof document !== 'undefined'
+            ? createPortal(guideNode, document.body)
+            : guideNode;
+        })()}
     </div>
   );
 };

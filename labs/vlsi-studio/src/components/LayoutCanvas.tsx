@@ -34,6 +34,21 @@ import {
 import type { CanvasSurfaceColors } from '../data/themes';
 import type { DcOpResult } from '../engine/spiceSimulator';
 import {
+  lookupReplayVoltage,
+  SpiceReplayFrame,
+  SpiceReplaySummary,
+  voltageToSiliconColor,
+} from '../engine/spiceReplayEngine';
+import {
+  buildSiliconFlowNetwork,
+  SiliconFlowNetwork,
+  solveSiliconFlowCurrents,
+} from '../engine/siliconCurrentFlow';
+import type { SpiceReplayOptions } from './SpiceReplayHud';
+import { LivePCellEditorPopover } from './LivePCellEditorPopover';
+import { countPCellMasterRefs } from '../engine/pcellGenerator';
+import { resolvePhysicalLayer } from '../engine/pdkStackResolver';
+import {
   AlignCenterHorizontal,
   AlignCenterVertical,
   AlignEndHorizontal,
@@ -60,6 +75,7 @@ import {
   Magnet,
   RotateCw,
   Route,
+  Sliders,
   Sparkles,
   Tag,
   Trash2,
@@ -69,6 +85,7 @@ import {
 } from 'lucide-react';
 import {
   AlignMode,
+  AnyPCellParams,
   CellDefinition,
   CellInstance,
   CrossSectionCut,
@@ -687,6 +704,13 @@ interface LayoutCanvasProps {
   ) => void;
   onFlattenInstance?: (instanceId: string) => void;
   onMakeInstanceUnique?: (instanceId: string) => void;
+  /** Live post-placement PCell parameter editing hooks (hierarchical SREF/AREF & grouped SDL PCells!) */
+  onUpdatePCellInstance?: (
+    instanceId: string,
+    nextParams: AnyPCellParams,
+    scope: 'this' | 'all'
+  ) => void;
+  onUpdateGroupedPCell?: (groupId: string, nextParams: AnyPCellParams) => string[] | null;
   // Physical Sign-Off, Live DRC Halo & 2D Cross-Section Cut Line
   signoffReport?: SignoffReport;
   signoffHeatmapMode?: 'none' | 'latchup' | 'density';
@@ -738,6 +762,10 @@ interface LayoutCanvasProps {
   /** Live DC Operating Point Back-Annotation overlay (Id, gm/Id, Vov, SAT/SUBTH/LIN/OFF on MOSFETs) */
   showDcOpOverlay?: boolean;
   dcOpOverlay?: DcOpResult | null;
+  /** Live Replay SPICE on Silicon transient playback frame, summary & overlay options */
+  spiceReplayFrame?: SpiceReplayFrame | null;
+  spiceReplaySummary?: SpiceReplaySummary | null;
+  spiceReplayOptions?: SpiceReplayOptions;
   /** Active cell name for Da Vinci folio cartouche */
   cellName?: string;
   passives?: ExtractedPassive[];
@@ -750,6 +778,8 @@ interface LayoutCanvasProps {
   lvsStatus?: string;
   /** True on portrait phones (<768px) and compact landscape phones (<520px height) */
   isCompactMobile?: boolean;
+  /** True while a full-screen 3D/Fab/Litho/SEM/Schematic modal covers the canvas — sleeps all 2D rAF loops at 0% CPU/GPU */
+  suspendBackgroundLoops?: boolean;
 }
 
 export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
@@ -793,6 +823,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   onMakeSubcellFromSelection,
   onFlattenInstance,
   onMakeInstanceUnique,
+  onUpdatePCellInstance,
+  onUpdateGroupedPCell,
   signoffReport,
   signoffHeatmapMode = 'none',
   crossSectionCut = null,
@@ -830,6 +862,9 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   daVinciSubtitle = '',
   showDcOpOverlay = false,
   dcOpOverlay = null,
+  spiceReplayFrame = null,
+  spiceReplaySummary = null,
+  spiceReplayOptions,
   cellName = 'CMOS_CELL',
   passives = [],
   simResult,
@@ -839,10 +874,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   arcadeSettings = DEFAULT_ARCADE_FX_SETTINGS,
   lvsStatus,
   isCompactMobile = false,
+  suspendBackgroundLoops = false,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const arcadeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [showMobileGeoEdit, setShowMobileGeoEdit] = useState<boolean>(false);
+  const [isPCellEditorOpen, setIsPCellEditorOpen] = useState<boolean>(false);
+  const [pcellEditScope, setPCellEditScope] = useState<'this' | 'all'>('this');
   const isTouchPrimaryNow = () =>
     typeof window !== 'undefined' &&
     (Boolean(window.matchMedia?.('(pointer: coarse)').matches) ||
@@ -901,6 +939,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       setShannonHoverTarget(null);
       return;
     }
+    if (suspendBackgroundLoops) return;
     const anim = shannonAnimRef.current;
     const prog = anim.progress;
     const motionDisabled =
@@ -965,7 +1004,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     };
     rafId = requestAnimationFrame(step);
     return () => cancelAnimationFrame(rafId);
-  }, [shannonMode, mosfets, simResult]);
+  }, [shannonMode, mosfets, simResult, suspendBackgroundLoops]);
 
   const [isPanning, setIsPanning] = useState(false);
   const [panStart, setPanStart] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -1620,6 +1659,83 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     return Array.from(gSet);
   }, [boxes, instances, selectedBoxIds, selectedInstanceIds]);
 
+  // Detect if the current selection is a single editable live PCell (either hierarchical SREF/AREF or grouped SDL PCell)
+  const activeSelectedPCellTarget = useMemo(() => {
+    if (
+      selectedInstanceIds.length === 1 &&
+      selectedBoxIds.length === 0 &&
+      selectedLabelIds.length === 0 &&
+      selectedGroupIds.length === 0
+    ) {
+      const inst = instances.find((i) => i.id === selectedInstanceIds[0]);
+      if (!inst) return null;
+      const master = cellLibrary[inst.cellId];
+      if (!master?.pcellParams) return null;
+      return {
+        targetType: 'instance' as const,
+        key: `inst:${inst.id}`,
+        inst,
+        master,
+        title: inst.name,
+        params: master.pcellParams,
+        sharedCount: countPCellMasterRefs(inst.cellId, instances, cellLibrary),
+      };
+    }
+    if (
+      selectedGroupIds.length === 1 &&
+      selectedInstanceIds.length === 0 &&
+      selectedBoxIds.length > 0
+    ) {
+      const gid = selectedGroupIds[0];
+      const grpBoxes = boxes.filter((b) => b.groupId === gid);
+      const pcellBox = grpBoxes.find((b) => Boolean(b.pcellParams));
+      if (!pcellBox?.pcellParams) return null;
+      return {
+        targetType: 'group' as const,
+        key: `grp:${gid}`,
+        groupId: gid,
+        title: pcellBox.groupName || gid,
+        params: pcellBox.pcellParams,
+        sharedCount: 1,
+      };
+    }
+    return null;
+  }, [
+    selectedInstanceIds,
+    selectedBoxIds.length,
+    selectedLabelIds.length,
+    selectedGroupIds,
+    instances,
+    cellLibrary,
+    boxes,
+  ]);
+
+  const prevPCellTargetKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const nextKey = activeSelectedPCellTarget?.key ?? null;
+    if (!nextKey) {
+      setIsPCellEditorOpen(false);
+    } else if (prevPCellTargetKeyRef.current && prevPCellTargetKeyRef.current !== nextKey) {
+      setPCellEditScope('this');
+    }
+    prevPCellTargetKeyRef.current = nextKey;
+  }, [activeSelectedPCellTarget?.key]);
+
+  const handleApplyActivePCellParams = useCallback(
+    (nextParams: AnyPCellParams) => {
+      if (!activeSelectedPCellTarget) return;
+      if (activeSelectedPCellTarget.targetType === 'instance') {
+        onUpdatePCellInstance?.(activeSelectedPCellTarget.inst.id, nextParams, pcellEditScope);
+      } else {
+        const nextBoxIds = onUpdateGroupedPCell?.(activeSelectedPCellTarget.groupId, nextParams);
+        if (nextBoxIds && nextBoxIds.length > 0) {
+          setSelectedBoxIds(nextBoxIds);
+        }
+      }
+    },
+    [activeSelectedPCellTarget, onUpdatePCellInstance, onUpdateGroupedPCell, pcellEditScope]
+  );
+
   const hitTestMultiStretchHandle = useCallback(
     (clientX: number, clientY: number): 'n' | 's' | 'e' | 'w' | null => {
       if (
@@ -1685,8 +1801,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     const viewW = canvas.parentElement?.clientWidth || canvas.width || 800;
     const viewH = canvas.parentElement?.clientHeight || canvas.height || 600;
     if (boxes.length === 0 && instances.length === 0) {
-      setZoom(18);
-      setPan({ x: 120, y: viewH - 100 });
+      setZoom(isCompactMobile ? 7 : 10);
+      setPan({ x: Math.round(viewW * 0.14), y: Math.round(viewH * 0.78) });
       return;
     }
     let minX = Infinity;
@@ -1721,8 +1837,9 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     }
     const rawW = Math.max(14, maxX - minX);
     const rawH = Math.max(14, maxY - minY);
-    const padX = Math.max(14, rawW * 0.22);
-    const padY = Math.max(14, rawH * 0.22);
+    const isSingleStarterCell = boxes.length === 0 && instances.length === 1;
+    const padX = isSingleStarterCell ? Math.max(28, rawW * 0.9) : Math.max(14, rawW * 0.22);
+    const padY = isSingleStarterCell ? Math.max(24, rawH * 0.7) : Math.max(14, rawH * 0.22);
     const spanX = rawW + padX;
     const spanY = rawH + padY;
     const usableHeight = Math.max(200, viewH - 76);
@@ -1745,7 +1862,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       x: Math.round(viewW / 2 - centerX * newZoom),
       y: Math.round((viewH + 36) / 2 + centerY * newZoom),
     });
-  }, [boxes, labels, instances, cellLibrary]);
+  }, [boxes, labels, instances, cellLibrary, isCompactMobile]);
 
   // Active Edit-in-Place world <-> local transforms:
   // Extraction overlays (MOSFETs, Nets, DRC, Flylines, Sign-Off, Cut Line) are computed in
@@ -2113,30 +2230,40 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     };
   }, [highlightedNetId, nets, worldRectToLocal, buildMonolithicUnion]);
 
-  // Precompute seamless single-piece unified fills + outer-only perimeter contours per net for Shannon View!
-  // Separates Polysilicon gates from Metal/Diffusion so students never confuse Gate Poly with Metal busbars,
-  // while keeping each layer monolithic and cached strictly on layout geometry changes.
+  const isSpiceReplayActive = Boolean(spiceReplayFrame);
+
+  // Precompute seamless single-piece unified fills + outer-only perimeter contours per net
+  // for BOTH Shannon Switch View AND Replay SPICE on Silicon (works across ANY PDK!).
   const shannonNetGeometries = useMemo(() => {
     type UnionGeom = {
       fillRects: Array<{ x1: number; y1: number; x2: number; y2: number }>;
       outlineSegments: Array<{ x1: number; y1: number; x2: number; y2: number }>;
     };
     const map = new Map<string, { body: UnionGeom; poly: UnionGeom }>();
-    if (!shannonMode) return map;
+    if (!shannonMode && !isSpiceReplayActive) return map;
 
     for (const net of nets) {
       const bodyRects: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
       const polyRects: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
 
       for (const t of net.tiles) {
-        if (t.layer === 'nwell' || t.layer === 'ntap' || t.layer === 'ptap') continue;
+        const rl = resolvePhysicalLayer(t.layer, tech);
+        if (
+          !rl.isPhysical ||
+          rl.stageGroup === 'well' ||
+          rl.stageGroup === 'deep_well' ||
+          rl.stageGroup === 'passivation' ||
+          rl.role === 'tap'
+        ) {
+          continue;
+        }
         const rt = worldRectToLocal(t);
         const x1 = Math.min(rt.x1, rt.x2);
         const x2 = Math.max(rt.x1, rt.x2);
         const y1 = Math.min(rt.y1, rt.y2);
         const y2 = Math.max(rt.y1, rt.y2);
         if (x2 - x1 <= 1e-4 || y2 - y1 <= 1e-4) continue;
-        if (t.layer === 'poly') {
+        if (rl.stageGroup === 'poly') {
           polyRects.push({ x1, y1, x2, y2 });
         } else {
           bodyRects.push({ x1, y1, x2, y2 });
@@ -2151,7 +2278,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     }
 
     return map;
-  }, [shannonMode, nets, worldRectToLocal, buildMonolithicUnion]);
+  }, [shannonMode, isSpiceReplayActive, nets, tech, worldRectToLocal, buildMonolithicUnion]);
 
   // Smooth Zoom-to-Violation when user clicks a DRC or Sign-Off issue
   const lastFocusKeyRef = useRef<number>(0);
@@ -2355,6 +2482,64 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     stormMode,
     isLightCanvas: daVinciMode || (canvasColors?.isLightPaper ?? false),
   });
+  // Precompute physical Kirchhoff wire/channel/passive skeleton once per layout when SPICE Replay is active!
+  const isFalstadParticlesActive = Boolean(
+    spiceReplayFrame && (spiceReplayOptions?.showCurrentParticles ?? true)
+  );
+  const siliconFlowNetwork = useMemo<SiliconFlowNetwork | null>(() => {
+    if (!isFalstadParticlesActive) return null;
+    return buildSiliconFlowNetwork(nets, mosfets, passives, labels, tech, worldRectToLocal);
+  }, [isFalstadParticlesActive, nets, mosfets, passives, labels, tech, worldRectToLocal]);
+
+  const isAcSmallSignalFlow = Boolean(spiceReplayOptions?.acSmallSignalFlow);
+
+  const siliconFlowCurrents = useMemo<Map<string, number> | null>(() => {
+    if (!siliconFlowNetwork || !spiceReplayFrame) return null;
+    return solveSiliconFlowCurrents(siliconFlowNetwork, spiceReplayFrame, {
+      acSmallSignalOnly: isAcSmallSignalFlow,
+      summary: spiceReplaySummary,
+    });
+  }, [siliconFlowNetwork, spiceReplayFrame, isAcSmallSignalFlow, spiceReplaySummary]);
+
+  const falstadFlowRef = useRef<{
+    active: boolean;
+    network: SiliconFlowNetwork | null;
+    currents: Map<string, number> | null;
+    frame: SpiceReplayFrame | null;
+    electronFlow: boolean;
+    acSmallSignalFlow: boolean;
+    peakCurrentUa: number;
+    phaseBySeg: Map<string, number>;
+  }>({
+    active: false,
+    network: null,
+    currents: null,
+    frame: null,
+    electronFlow: true,
+    acSmallSignalFlow: false,
+    peakCurrentUa: 50,
+    phaseBySeg: new Map<string, number>(),
+  });
+  falstadFlowRef.current.active = isFalstadParticlesActive;
+  falstadFlowRef.current.network = siliconFlowNetwork;
+  falstadFlowRef.current.currents = siliconFlowCurrents;
+  falstadFlowRef.current.frame = spiceReplayFrame;
+  falstadFlowRef.current.electronFlow = spiceReplayOptions?.electronFlow ?? true;
+  falstadFlowRef.current.acSmallSignalFlow = isAcSmallSignalFlow;
+  falstadFlowRef.current.peakCurrentUa = isAcSmallSignalFlow
+    ? Math.max(1.5, spiceReplaySummary?.peakAcCurrentUa ?? 8)
+    : Math.max(15, spiceReplaySummary?.peakIddUa ?? spiceReplayFrame?.peakIddUa ?? 50);
+
+  // Clear accumulated phases when leaving Replay mode or toggling Total vs AC ΔI mode
+  useEffect(() => {
+    if (!isFalstadParticlesActive) {
+      falstadFlowRef.current.phaseBySeg.clear();
+    }
+  }, [isFalstadParticlesActive]);
+  useEffect(() => {
+    falstadFlowRef.current.phaseBySeg.clear();
+  }, [isAcSmallSignalFlow]);
+
   arcadeCameraRef.current.panX = pan.x;
   arcadeCameraRef.current.panY = pan.y;
   arcadeCameraRef.current.zoom = zoom;
@@ -2394,6 +2579,299 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         targetH
       );
     }
+
+    // ---- SILICON-NATIVE DRUDE CHARGE CARRIERS (STANDING AT REST, CALM DRIFT + TAILS, MULTI-LANE CHANNELS & MAXWELL CAP E-FIELD!) ----
+    const ff = falstadFlowRef.current;
+    if (ff.active && ff.network && ff.currents) {
+      const z = Math.max(0.25, cam.zoom);
+      const baseSpacingLambda = Math.max(1.8, 21 / z); // Calm ~21px lattice spacing at any zoom!
+      const isElectron = ff.electronFlow;
+      const isAcOnly = ff.acSmallSignalFlow;
+      const dirFlip = isElectron ? -1 : 1;
+      const beadColor = isAcOnly
+        ? '#6ee7b7'
+        : isElectron
+        ? '#67e8f9'
+        : '#fde047';
+      const restColor = isAcOnly
+        ? 'rgba(110, 231, 183, 0.72)'
+        : isElectron
+        ? 'rgba(165, 235, 252, 0.75)'
+        : 'rgba(254, 240, 138, 0.75)';
+      const tailColor = isAcOnly
+        ? 'rgba(52, 211, 153, 0.72)'
+        : isElectron
+        ? 'rgba(34, 211, 238, 0.75)'
+        : 'rgba(250, 204, 21, 0.75)';
+      const haloColor = isAcOnly
+        ? 'rgba(52, 211, 153, 0.24)'
+        : isElectron
+        ? 'rgba(34, 211, 238, 0.24)'
+        : 'rgba(250, 204, 21, 0.25)';
+      const rimColor = cam.isLightCanvas ? 'rgba(15, 23, 42, 0.78)' : 'rgba(2, 6, 23, 0.86)';
+      const refI = isAcOnly
+        ? Math.max(1.0, ff.peakCurrentUa * 0.65)
+        : Math.max(12, ff.peakCurrentUa * 0.55);
+
+      const drawCarrierDot = (
+        px: number,
+        py: number,
+        ux: number,
+        uy: number,
+        motion: number, // 0 = calm resting Drude electron, 0..1 = moving intensity
+        rBase = 1.65
+      ) => {
+        if (px < -16 || px > targetW + 16 || py < -16 || py > targetH + 16) return;
+        const rPx = Math.min(3.1, rBase + motion * 1.15);
+
+        // Sleek directional velocity tail ONLY when actually moving (shows speed & direction even while paused!)
+        if (motion >= 0.05) {
+          const tailPx = Math.min(11.5, 2.5 + motion * 9.0);
+          ctx.save();
+          ctx.globalAlpha = Math.min(0.85, 0.25 + motion * 0.6);
+          ctx.strokeStyle = tailColor;
+          ctx.lineWidth = Math.max(1.2, rPx * 0.85);
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(px - ux * tailPx, py - uy * tailPx);
+          ctx.lineTo(px, py);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Gentle aura ONLY on active strong current (zero loud halo at rest!)
+        if (motion > 0.14) {
+          ctx.globalAlpha = Math.min(0.8, motion * 0.75);
+          ctx.fillStyle = haloColor;
+          ctx.beginPath();
+          ctx.arc(px, py, rPx * 1.55, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Crisp dark micro-rim + standing/drifting carrier body (clearly legible at rest, zero halo clutter!)
+        ctx.globalAlpha = 0.48 + motion * 0.50;
+        ctx.fillStyle = rimColor;
+        ctx.beginPath();
+        ctx.arc(px, py, rPx + 0.85, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = motion > 0.06 ? beadColor : restColor;
+        ctx.beginPath();
+        ctx.arc(px, py, rPx, 0, Math.PI * 2);
+        ctx.fill();
+
+        if (motion > 0.12) {
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(px, py, rPx * 0.38, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      };
+
+      ctx.save();
+
+      // 1. REAL MAXWELL CAPACITOR DIELECTRIC DISPLACEMENT FIELD (NO FAKE ELECTRONS JUMPING THROUGH OXIDE!)
+      if (ff.frame && ff.network.capacitors.length > 0) {
+        const vddCap = Math.max(0.2, ff.frame.vdd || 1.8);
+        for (const cap of ff.network.capacitors) {
+          const sx1 = cam.panX + cap.rect.x1 * z;
+          const sy1 = cam.panY - cap.rect.y2 * z;
+          const sx2 = cam.panX + cap.rect.x2 * z;
+          const sy2 = cam.panY - cap.rect.y1 * z;
+          const cw = sx2 - sx1;
+          const ch = sy2 - sy1;
+          if (cw < 10 || ch < 10 || sx2 < 0 || sx1 > targetW || sy2 < 0 || sy1 > targetH) continue;
+
+          const vA = lookupReplayVoltage(ff.frame.nodeVoltages, cap.netA, vddCap) ?? 0;
+          const vB = lookupReplayVoltage(ff.frame.nodeVoltages, cap.netB, vddCap) ?? 0;
+          const dV = vA - vB;
+          const iCap = ff.currents.get(cap.refSegId) ?? 0;
+          const fieldMag = Math.min(1, Math.abs(dV) / (vddCap * 0.75));
+          const dispMag = Math.min(1, Math.abs(iCap) / Math.max(0.5, refI * 0.25));
+
+          ctx.save();
+          // Subtle parallel dielectric E-field flux lines spanning Plate A <-> Plate B
+          const lineCount = Math.max(3, Math.min(5, Math.round((cap.horizontal ? ch : cw) / 14)));
+          const aFirst = cap.horizontal ? cap.ptA.x <= cap.ptB.x : cap.ptA.y >= cap.ptB.y;
+          const fieldDir = (dV >= 0 ? 1 : -1) * (aFirst ? 1 : -1);
+
+          const fieldIntensity = Math.max(dispMag, fieldMag * 0.85);
+          ctx.strokeStyle =
+            fieldIntensity > 0.12
+              ? `rgba(196, 181, 253, ${(0.38 + fieldIntensity * 0.52).toFixed(2)})`
+              : 'rgba(148, 163, 184, 0.38)';
+          ctx.lineWidth = 1.15 + fieldIntensity * 0.75;
+          ctx.setLineDash([4, 3]);
+          const phaseShift = ((ff.phaseBySeg.get(`cap_${cap.id}`) ?? 0) * 7) % 7;
+          ctx.lineDashOffset = -phaseShift;
+
+          for (let k = 0; k < lineCount; k++) {
+            const f = (k + 0.5) / lineCount;
+            ctx.beginPath();
+            if (cap.horizontal) {
+              const ly = sy1 + ch * (0.16 + 0.68 * f);
+              ctx.moveTo(sx1 + 6, ly);
+              ctx.lineTo(sx2 - 6, ly);
+            } else {
+              const lx = sx1 + cw * (0.16 + 0.68 * f);
+              ctx.moveTo(lx, sy1 + 6);
+              ctx.lineTo(lx, sy2 - 6);
+            }
+            ctx.stroke();
+          }
+          ctx.setLineDash([]);
+
+          // Live surface charge polarity markers (+ / -) on the two metal plates (breathing with V_A - V_B!)
+          if (cw >= 28 && ch >= 16) {
+            const leftPositive = (aFirst && dV >= 0) || (!aFirst && dV < 0);
+            ctx.font = 'bold 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            const chargeAlpha = Math.max(0.35, 0.35 + fieldMag * 0.55 + dispMag * 0.2);
+            if (cap.horizontal) {
+              ctx.fillStyle = leftPositive
+                ? `rgba(251, 191, 36, ${chargeAlpha.toFixed(2)})`
+                : `rgba(56, 189, 248, ${chargeAlpha.toFixed(2)})`;
+              ctx.fillText(leftPositive ? '+' : '−', sx1 + 7, sy1 + ch * 0.5);
+              ctx.fillStyle = leftPositive
+                ? `rgba(56, 189, 248, ${chargeAlpha.toFixed(2)})`
+                : `rgba(251, 191, 36, ${chargeAlpha.toFixed(2)})`;
+              ctx.fillText(leftPositive ? '−' : '+', sx2 - 7, sy1 + ch * 0.5);
+            } else {
+              ctx.fillStyle = leftPositive
+                ? `rgba(251, 191, 36, ${chargeAlpha.toFixed(2)})`
+                : `rgba(56, 189, 248, ${chargeAlpha.toFixed(2)})`;
+              ctx.fillText(leftPositive ? '+' : '−', sx1 + cw * 0.5, sy1 + 7);
+              ctx.fillStyle = leftPositive
+                ? `rgba(56, 189, 248, ${chargeAlpha.toFixed(2)})`
+                : `rgba(251, 191, 36, ${chargeAlpha.toFixed(2)})`;
+              ctx.fillText(leftPositive ? '−' : '+', sx1 + cw * 0.5, sy2 - 7);
+            }
+
+            // Tiny E-field direction chevron in the center of the dielectric when V_A != V_B
+            if (Math.abs(dV) > 0.015) {
+              const mx = (sx1 + sx2) * 0.5;
+              const my = (sy1 + sy2) * 0.5;
+              ctx.strokeStyle = `rgba(196, 181, 253, ${(0.45 + fieldMag * 0.45).toFixed(2)})`;
+              ctx.lineWidth = 1.4;
+              ctx.beginPath();
+              if (cap.horizontal) {
+                ctx.moveTo(mx - fieldDir * 3, my - 3.5);
+                ctx.lineTo(mx + fieldDir * 3, my);
+                ctx.lineTo(mx - fieldDir * 3, my + 3.5);
+              } else {
+                ctx.moveTo(mx - 3.5, my - fieldDir * 3);
+                ctx.lineTo(mx, my + fieldDir * 3);
+                ctx.lineTo(mx + 3.5, my - fieldDir * 3);
+              }
+              ctx.stroke();
+            }
+          }
+          ctx.restore();
+        }
+      }
+
+      // 2. QUIET STANDING FREE-ELECTRON SEA ON ALL ZERO-CURRENT / INPUT / DEAD-END METAL TRACES (ALWAYS AT REST!)
+      for (const rChain of ff.network.restingWireChains) {
+        if (rChain.totalLength < 1.2) continue;
+        const pts = rChain.points;
+        const cum = rChain.cumLengths;
+        let legIdx = 0;
+        for (let d = baseSpacingLambda * 0.5; d < rChain.totalLength; d += baseSpacingLambda) {
+          while (legIdx < cum.length - 2 && cum[legIdx + 1] < d) legIdx++;
+          const legStart = cum[legIdx];
+          const legLen = Math.max(1e-6, cum[legIdx + 1] - legStart);
+          const t = (d - legStart) / legLen;
+          const wx = pts[legIdx].x + (pts[legIdx + 1].x - pts[legIdx].x) * t;
+          const wy = pts[legIdx].y + (pts[legIdx + 1].y - pts[legIdx].y) * t;
+          drawCarrierDot(cam.panX + wx * z, cam.panY - wy * z, 0, 0, 0, 1.85);
+        }
+      }
+
+      // 3. LIVE STANDING + SMOOTHLY DRIFTING / SLOSHING CARRIERS ON ALL ACTIVE WIRES, RESISTORS & MULTI-LANE MOSFET CHANNELS!
+      for (const chain of ff.network.chains) {
+        if (chain.kind === 'cap_dielectric') continue;
+        if (chain.totalLength < (chain.kind === 'channel' ? 0.3 : 0.65)) continue;
+
+        const iUa = (ff.currents.get(chain.refSegId) ?? 0) * chain.refSign;
+        const absI = Math.abs(iUa);
+        const motionSign = (iUa >= 0 ? 1 : -1) * dirFlip;
+        const stopFloor = isAcOnly ? 0.03 : 0.05;
+        const motion =
+          absI <= stopFloor ? 0 : Math.min(1, Math.pow(absI / refI, 0.62));
+
+        // 3A. SILICON EXCLUSIVE: Multi-lane parallel carriers across real MOSFET channel width W!
+        if (chain.kind === 'channel' && chain.channelRect && ff.frame) {
+          const ms = chain.deviceId ? ff.frame.mosfetStates[chain.deviceId] : undefined;
+          // When MOSFET is OFF, depleted gate blocks carriers (resting electrons wait outside on diffusion!)
+          if (!ms || ms.region === 'OFF') continue;
+
+          const ch = chain.channelRect;
+          const isVert = chain.isVerticalGate ?? ch.y2 - ch.y1 >= ch.x2 - ch.x1;
+          const chW = isVert ? ch.y2 - ch.y1 : ch.x2 - ch.x1;
+          const lanes = Math.max(1, Math.min(4, Math.round((chW * z) / 13)));
+          const spacingLambda = Math.min(baseSpacingLambda, Math.max(1.2, chain.totalLength * 0.9));
+          const rawPhase = ff.phaseBySeg.get(chain.id) ?? 0;
+
+          const p0 = chain.points[0];
+          const p1 = chain.points[1];
+          const dxS = p1.x - p0.x;
+          const dyS = -(p1.y - p0.y);
+          const dLen = Math.max(1e-6, Math.hypot(dxS, dyS));
+          const ux = (dxS / dLen) * motionSign;
+          const uy = (dyS / dLen) * motionSign;
+
+          for (let lane = 0; lane < lanes; lane++) {
+            const fW = (lane + 0.5) / lanes; // 0..1 uniformly across full physical transistor width W!
+            const laneShift = (lane / lanes) * spacingLambda * 0.45;
+            const startOffset =
+              (((rawPhase + laneShift) % spacingLambda) + spacingLambda) % spacingLambda;
+            const offsetNorm = (fW - 0.5) * 0.80; // -0.40 .. +0.40 of channel width W
+
+            for (let d = startOffset; d < chain.totalLength; d += spacingLambda) {
+              const t = d / chain.totalLength; // 0 at p0, 1 at p1
+              let wx = p0.x + (p1.x - p0.x) * t;
+              let wy = p0.y + (p1.y - p0.y) * t;
+              if (isVert) {
+                wy = (ch.y1 + ch.y2) * 0.5 + chW * offsetNorm;
+              } else {
+                wx = (ch.x1 + ch.x2) * 0.5 + chW * offsetNorm;
+              }
+              drawCarrierDot(cam.panX + wx * z, cam.panY - wy * z, ux, uy, motion, 1.6);
+            }
+          }
+          continue;
+        }
+
+        // 3B. Active Metal/Diff Wires & Conductive Resistors (ALWAYS visible — calm standing dots when I=0, drifting/sloshing when I!=0!)
+        const spacingLambda = baseSpacingLambda;
+        const rawPhase = ff.phaseBySeg.get(chain.id) ?? 0;
+        const startOffset = ((rawPhase % spacingLambda) + spacingLambda) % spacingLambda;
+        const pts = chain.points;
+        const cum = chain.cumLengths;
+        let legIdx = 0;
+
+        for (let d = startOffset; d < chain.totalLength; d += spacingLambda) {
+          while (legIdx < cum.length - 2 && cum[legIdx + 1] < d) {
+            legIdx++;
+          }
+          const legStart = cum[legIdx];
+          const legLen = Math.max(1e-6, cum[legIdx + 1] - legStart);
+          const t = (d - legStart) / legLen;
+          const wx = pts[legIdx].x + (pts[legIdx + 1].x - pts[legIdx].x) * t;
+          const wy = pts[legIdx].y + (pts[legIdx + 1].y - pts[legIdx].y) * t;
+          const dxS = pts[legIdx + 1].x - pts[legIdx].x;
+          const dyS = -(pts[legIdx + 1].y - pts[legIdx].y);
+          const dLen = Math.max(1e-6, Math.hypot(dxS, dyS));
+          const ux = (dxS / dLen) * motionSign;
+          const uy = (dyS / dLen) * motionSign;
+
+          drawCarrierDot(cam.panX + wx * z, cam.panY - wy * z, ux, uy, motion, 1.85);
+        }
+      }
+      ctx.restore();
+    }
+
     if (!cam.settings.enabled) return;
     renderArcadeFx(
       ctx,
@@ -2477,17 +2955,33 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   // Keep overlay locked to pan/zoom/resize in the same paint frame (zero camera lag!)
   useLayoutEffect(() => {
     const hasAtmo = (neonGridMode && !daVinciMode) || stormMode;
-    if (!hasAtmo && (!arcadeSettings.enabled || !isArcadeFxActive(arcadeFxRef.current, arcadeSettings))) {
+    if (
+      !hasAtmo &&
+      !isFalstadParticlesActive &&
+      (!arcadeSettings.enabled || !isArcadeFxActive(arcadeFxRef.current, arcadeSettings))
+    ) {
       return;
     }
     drawArcadeOverlayFrame();
-  }, [pan, zoom, canvasSize, arcadeSettings, neonGridMode, stormMode, daVinciMode, drawArcadeOverlayFrame]);
+  }, [
+    pan,
+    zoom,
+    canvasSize,
+    arcadeSettings,
+    neonGridMode,
+    stormMode,
+    daVinciMode,
+    isFalstadParticlesActive,
+    suspendBackgroundLoops,
+    drawArcadeOverlayFrame,
+  ]);
 
-  // Dedicated overlay rAF loop: ZERO React state updates, pauses on tab hidden, auto-sleeps at 0% CPU
+  // Dedicated overlay rAF loop: ZERO React state updates, pauses on tab hidden or 3D/fullscreen modals, auto-sleeps at 0% CPU
   useEffect(() => {
+    if (suspendBackgroundLoops) return;
     const hasAtmo = (neonGridMode && !daVinciMode) || stormMode;
     const hasArcade = arcadeSettings.enabled && isArcadeFxActive(arcadeFxRef.current, arcadeSettings);
-    if (!hasAtmo && !hasArcade) {
+    if (!hasAtmo && !hasArcade && !isFalstadParticlesActive) {
       drawArcadeOverlayFrame();
       return;
     }
@@ -2518,6 +3012,39 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         maxY: cam.panY / z + padLambda,
       };
 
+      // Smoothly integrate calm Drude carrier displacement along every continuous FlowChain!
+      // Calm, watchable drift velocity (0 at I = 0 -> smooth forward/back AC slosh & gentle deceleration to a dead stop!)
+      const ff = falstadFlowRef.current;
+      if (ff.active && ff.network && ff.currents) {
+        const dirFlip = ff.electronFlow ? -1 : 1;
+        const isAcOnly = ff.acSmallSignalFlow;
+        const refI = isAcOnly
+          ? Math.max(1.0, ff.peakCurrentUa * 0.65)
+          : Math.max(12, ff.peakCurrentUa * 0.55);
+        const stopFloor = isAcOnly ? 0.03 : 0.05;
+
+        for (const chain of ff.network.chains) {
+          const iUa = (ff.currents.get(chain.refSegId) ?? 0) * chain.refSign;
+          const absI = Math.abs(iUa);
+          if (absI <= stopFloor) continue;
+          const sign = (iUa >= 0 ? 1 : -1) * dirFlip;
+          const norm = absI / refI;
+          // Zen, watchable drift speed in lambda/sec (never frantic strobing!)
+          const speedLambdaPerSec = Math.min(9.5, 6.0 * Math.pow(norm, 0.72));
+          const prev = ff.phaseBySeg.get(chain.id) ?? 0;
+          ff.phaseBySeg.set(chain.id, prev + sign * speedLambdaPerSec * dt);
+        }
+        // Subtle displacement E-field phase inside MIM/MOM capacitors
+        for (const cap of ff.network.capacitors) {
+          const iCap = ff.currents.get(cap.refSegId) ?? 0;
+          if (Math.abs(iCap) <= stopFloor) continue;
+          const sgn = iCap >= 0 ? 1 : -1;
+          const spd = Math.min(5.0, 3.2 * Math.pow(Math.abs(iCap) / Math.max(0.5, refI * 0.3), 0.7));
+          const prev = ff.phaseBySeg.get(`cap_${cap.id}`) ?? 0;
+          ff.phaseBySeg.set(`cap_${cap.id}`, prev + sgn * spd * dt);
+        }
+      }
+
       if (cam.neonGridMode || cam.stormMode) {
         stepAtmosphereOverlay(atmoFxRef.current, cam.neonGridMode, cam.stormMode, dt, w, h);
       }
@@ -2526,7 +3053,12 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       }
       drawArcadeOverlayFrame();
 
-      if (cam.neonGridMode || cam.stormMode || isArcadeFxActive(arcadeFxRef.current, cam.settings)) {
+      if (
+        cam.neonGridMode ||
+        cam.stormMode ||
+        ff.active ||
+        isArcadeFxActive(arcadeFxRef.current, cam.settings)
+      ) {
         scheduleNext();
       }
     };
@@ -2542,7 +3074,10 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         lastTime = performance.now();
         const cam = arcadeCameraRef.current;
         if (
-          (cam.neonGridMode || cam.stormMode || isArcadeFxActive(arcadeFxRef.current, cam.settings)) &&
+          (cam.neonGridMode ||
+            cam.stormMode ||
+            falstadFlowRef.current.active ||
+            isArcadeFxActive(arcadeFxRef.current, cam.settings)) &&
           !rafId
         ) {
           scheduleNext();
@@ -2558,7 +3093,16 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       document.removeEventListener('visibilitychange', onVisibilityChange);
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [arcadeSettings, arcadeWakeSeq, neonGridMode, stormMode, daVinciMode, drawArcadeOverlayFrame]);
+  }, [
+    arcadeSettings,
+    arcadeWakeSeq,
+    neonGridMode,
+    stormMode,
+    daVinciMode,
+    isFalstadParticlesActive,
+    suspendBackgroundLoops,
+    drawArcadeOverlayFrame,
+  ]);
 
   const handleSelectIntersectingSameLayer = useCallback(() => {
     if (selectedBoxIds.length === 0) return;
@@ -3892,9 +4436,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         ? 1
         : Math.max(0.04, shannonAnimRef.current.reveal)
       : 0;
-    if (shannonMode) {
+    if (shannonMode && !isSpiceReplayActive) {
       const targetDim = isLightPaper ? 0.18 : 0.14;
       ctx.globalAlpha = 1 - (1 - targetDim) * shannonReveal;
+    } else if (isSpiceReplayActive) {
+      ctx.globalAlpha = isLightPaper ? 0.28 : 0.24;
     }
     for (const lid of sortedLayers) {
       if (visibleLayers[lid] === false) continue;
@@ -4101,7 +4647,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     ctx.restore();
 
     // ==================== SHANNON SWITCH VIEW (1937): SEAMLESS LOGIC BUSBARS + MECHANICAL RELAY SWITCHES ====================
-    if (shannonMode && simResult) {
+    if (shannonMode && !spiceReplayFrame && simResult) {
       ctx.save();
       ctx.globalAlpha = shannonReveal;
       const vddRef = vddVoltage ?? tech.defaultVdd ?? 1.8;
@@ -4298,9 +4844,99 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
 
         const gateSt = classifyNetLogic(m.gateNet);
         const gateBit = gateSt === 'HIGH' ? '1' : gateSt === 'LOW' ? '0' : '?';
-        const srcPal = logicPalette(classifyNetLogic(m.sourceNet));
-        const drnPal = logicPalette(classifyNetLogic(m.drainNet));
+        const srcSt = classifyNetLogic(m.sourceNet);
+        const drnSt = classifyNetLogic(m.drainNet);
+        const srcPal = logicPalette(srcSt);
+        const drnPal = logicPalette(drnSt);
         const gatePal = logicPalette(gateSt);
+
+        // Actual logic potential conducted across the switch when closed (S <-> D shorted!)
+        const shortedSt: ShannonNetState =
+          srcSt === 'CONTEND' ||
+          drnSt === 'CONTEND' ||
+          (srcSt === 'HIGH' && drnSt === 'LOW') ||
+          (srcSt === 'LOW' && drnSt === 'HIGH')
+            ? 'CONTEND'
+            : srcSt === 'HIGH' || drnSt === 'HIGH'
+            ? 'HIGH'
+            : srcSt === 'LOW' || drnSt === 'LOW'
+            ? 'LOW'
+            : srcSt === 'ANALOG' || drnSt === 'ANALOG'
+            ? 'ANALOG'
+            : 'FLOAT';
+
+        const shortedInner =
+          shortedSt === 'HIGH'
+            ? isLightPaper
+              ? {
+                  tint: 'rgba(245, 158, 11, 0.19)',
+                  band: 'rgba(245, 158, 11, 0.34)',
+                  shadow: 'rgba(245, 158, 11, 0.45)',
+                  bladeGlow: 'rgba(217, 119, 6, 0.46)',
+                  bladeCore: '#d97706',
+                }
+              : {
+                  tint: 'rgba(251, 191, 36, 0.22)',
+                  band: 'rgba(251, 191, 36, 0.38)',
+                  shadow: 'rgba(251, 191, 36, 0.55)',
+                  bladeGlow: 'rgba(251, 191, 36, 0.58)',
+                  bladeCore: '#fef08a',
+                }
+            : shortedSt === 'LOW'
+            ? isLightPaper
+              ? {
+                  tint: 'rgba(2, 132, 199, 0.17)',
+                  band: 'rgba(2, 132, 199, 0.30)',
+                  shadow: 'rgba(2, 132, 199, 0.40)',
+                  bladeGlow: 'rgba(2, 132, 199, 0.42)',
+                  bladeCore: '#0284c7',
+                }
+              : {
+                  tint: 'rgba(56, 189, 248, 0.23)',
+                  band: 'rgba(56, 189, 248, 0.40)',
+                  shadow: 'rgba(56, 189, 248, 0.55)',
+                  bladeGlow: 'rgba(56, 189, 248, 0.60)',
+                  bladeCore: '#bae6fd',
+                }
+            : shortedSt === 'ANALOG'
+            ? isLightPaper
+              ? {
+                  tint: 'rgba(147, 51, 234, 0.16)',
+                  band: 'rgba(147, 51, 234, 0.28)',
+                  shadow: 'rgba(147, 51, 234, 0.38)',
+                  bladeGlow: 'rgba(147, 51, 234, 0.40)',
+                  bladeCore: '#9333ea',
+                }
+              : {
+                  tint: 'rgba(192, 132, 252, 0.22)',
+                  band: 'rgba(192, 132, 252, 0.36)',
+                  shadow: 'rgba(192, 132, 252, 0.50)',
+                  bladeGlow: 'rgba(192, 132, 252, 0.52)',
+                  bladeCore: '#e9d5ff',
+                }
+            : shortedSt === 'CONTEND'
+            ? {
+                tint: 'rgba(244, 63, 94, 0.28)',
+                band: 'rgba(244, 63, 94, 0.46)',
+                shadow: 'rgba(244, 63, 94, 0.60)',
+                bladeGlow: 'rgba(244, 63, 94, 0.64)',
+                bladeCore: '#fda4af',
+              }
+            : isLightPaper
+            ? {
+                tint: 'rgba(148, 163, 184, 0.12)',
+                band: 'rgba(148, 163, 184, 0.22)',
+                shadow: 'rgba(100, 116, 139, 0.25)',
+                bladeGlow: 'rgba(100, 116, 139, 0.32)',
+                bladeCore: '#64748b',
+              }
+            : {
+                tint: 'rgba(148, 163, 184, 0.14)',
+                band: 'rgba(148, 163, 184, 0.24)',
+                shadow: 'rgba(148, 163, 184, 0.35)',
+                bladeGlow: 'rgba(148, 163, 184, 0.38)',
+                bladeCore: '#cbd5e1',
+              };
 
         const rawSpan = Math.max(32, Math.min(64, isHorizSwitch ? Math.max(chW * 1.8, chH * 0.75) : Math.max(chH * 1.8, chW * 0.75)));
         const rawBoxW = isHorizSwitch ? rawSpan + 24 : Math.max(44, rawSpan * 0.76);
@@ -4319,13 +4955,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           ((shannonHoverTarget.kind === 'mosfet' && shannonHoverTarget.id === m.id) ||
             (shannonHoverTarget.kind === 'port' && shannonHoverTarget.netName === m.gateNet));
 
-        // Switch Relay Housing Card (glows warmly when conducting, crisp neutral when open, highlights on hover)
+        // Switch Relay Housing Card (subtle inner tint of conducted voltage when closed, neutral insulated card when open)
         ctx.shadowColor = isSwitchHovered
           ? 'rgba(255, 255, 255, 0.55)'
           : isOn
-          ? isPmos
-            ? 'rgba(251, 191, 36, 0.55)'
-            : 'rgba(52, 211, 153, 0.55)'
+          ? shortedInner.shadow
           : 'rgba(15, 23, 42, 0.35)';
         ctx.shadowBlur = isSwitchHovered ? 18 : isOn ? 16 : 6;
         ctx.fillStyle = isLightPaper
@@ -4333,8 +4967,40 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             ? 'rgba(255, 255, 255, 0.96)'
             : 'rgba(248, 250, 252, 0.90)'
           : isOn
-          ? 'rgba(8, 22, 26, 0.95)'
+          ? 'rgba(10, 18, 30, 0.94)'
           : 'rgba(15, 23, 42, 0.90)';
+        ctx.beginPath();
+        ctx.roundRect(-boxW / 2, -boxH / 2, boxW, boxH, 10);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+
+        // Translucent conducted-value inner glow & S<->D short-circuit bridge band when CLOSED (smoothly animated by animT)
+        if (animT > 0.04) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.roundRect(-boxW / 2, -boxH / 2, boxW, boxH, 10);
+          ctx.clip();
+
+          // Soft interior wash reflecting the shorted logic value (amber=1, sky=0, purple=analog, rose=contend)
+          ctx.globalAlpha = shannonReveal * animT;
+          ctx.fillStyle = shortedInner.tint;
+          ctx.fillRect(-boxW / 2, -boxH / 2, boxW, boxH);
+
+          // Luminous conductive channel band running straight across the S <-> D shorting axis
+          if (!isHorizSwitch) {
+            ctx.rotate(Math.PI / 2);
+          }
+          const bandSpan = (isHorizSwitch ? boxW : boxH) / 2;
+          const bandGrad = ctx.createLinearGradient(0, 4 - 13, 0, 4 + 13);
+          bandGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+          bandGrad.addColorStop(0.5, shortedInner.band);
+          bandGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          ctx.fillStyle = bandGrad;
+          ctx.fillRect(-bandSpan, 4 - 13, bandSpan * 2, 26);
+          ctx.restore();
+        }
+
+        // Crisp Housing Border (retains PMOS amber / NMOS emerald polarity identity)
         ctx.strokeStyle = isSwitchHovered
           ? '#ffffff'
           : isOn
@@ -4348,10 +5014,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         if (!isOn && !isSwitchHovered) ctx.setLineDash([4, 3]);
         ctx.beginPath();
         ctx.roundRect(-boxW / 2, -boxH / 2, boxW, boxH, 10);
-        ctx.fill();
         ctx.stroke();
         ctx.setLineDash([]);
-        ctx.shadowBlur = 0;
 
         // Rotate local drawing frame by 90° if switch conducts vertically (Top <-> Bottom)
         ctx.save();
@@ -4409,10 +5073,10 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         const tipX = -half + Math.cos(angle) * bladeLen;
         const tipY = 4 + Math.sin(angle) * bladeLen;
 
-        // Glow under closed blade
+        // Luminous shorted-potential halo under closed blade
         if (animT > 0.7) {
-          ctx.strokeStyle = isPmos ? 'rgba(251, 191, 36, 0.45)' : 'rgba(52, 211, 153, 0.45)';
-          ctx.lineWidth = 9;
+          ctx.strokeStyle = shortedInner.bladeGlow;
+          ctx.lineWidth = 10;
           ctx.lineCap = 'round';
           ctx.beginPath();
           ctx.moveTo(-half, 4);
@@ -4420,12 +5084,10 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           ctx.stroke();
         }
 
-        // Metallic Knife-Switch Arm
+        // Metallic Knife-Switch Arm (glows with the conducted signal potential when closed)
         ctx.strokeStyle =
           animT > 0.7
-            ? isPmos
-              ? '#fde047'
-              : '#4ade80'
+            ? shortedInner.bladeCore
             : isLightPaper
             ? '#475569'
             : '#e2e8f0';
@@ -4920,7 +5582,433 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       ctx.restore();
     }
 
-    if ((showTransistorOverlay || (showDcOpOverlay && dcOpOverlay)) && !shannonMode) {
+    // ==================== REPLAY SPICE ON SILICON: PURE VOLTAGE COLORMAP + FALSTAD MOVING CURRENT PARTICLES ====================
+    if (spiceReplayFrame) {
+      const showTags = spiceReplayOptions?.showVoltageTags ?? true;
+      const showParticles = spiceReplayOptions?.showCurrentParticles ?? true;
+      const isElectron = spiceReplayOptions?.electronFlow ?? false;
+      const boostAnalog = spiceReplayOptions?.boostAnalogContrast ?? false;
+      const vddRef = Math.max(0.2, spiceReplayFrame.vdd || tech.defaultVdd || 1.8);
+
+      const paintReplayUnion = (
+        union: {
+          fillRects: Array<{ x1: number; y1: number; x2: number; y2: number }>;
+          outlineSegments: Array<{ x1: number; y1: number; x2: number; y2: number }>;
+        },
+        fill: string,
+        stroke: string,
+        glow: string,
+        isOvershootOrUnder: boolean
+      ) => {
+        if (union.fillRects.length === 0) return;
+        ctx.save();
+        if (isOvershootOrUnder) {
+          ctx.shadowColor = glow;
+          ctx.shadowBlur = 12;
+        }
+        ctx.fillStyle = fill;
+        ctx.beginPath();
+        for (const r of union.fillRects) {
+          const p1 = lambdaToScreen(r.x1, r.y2);
+          const p2 = lambdaToScreen(r.x2, r.y1);
+          if (p2.sx < -24 || p1.sx > width + 24 || p2.sy < -24 || p1.sy > height + 24) continue;
+          ctx.rect(
+            Math.floor(p1.sx),
+            Math.floor(p1.sy),
+            Math.ceil(p2.sx) - Math.floor(p1.sx),
+            Math.ceil(p2.sy) - Math.floor(p1.sy)
+          );
+        }
+        ctx.fill();
+
+        if (union.outlineSegments.length > 0) {
+          ctx.strokeStyle = stroke;
+          ctx.lineWidth = isOvershootOrUnder ? 2.5 : 1.75;
+          ctx.beginPath();
+          for (const seg of union.outlineSegments) {
+            const p1 = lambdaToScreen(seg.x1, seg.y1);
+            const p2 = lambdaToScreen(seg.x2, seg.y2);
+            if (
+              Math.max(p1.sx, p2.sx) < -24 ||
+              Math.min(p1.sx, p2.sx) > width + 24 ||
+              Math.max(p1.sy, p2.sy) < -24 ||
+              Math.min(p1.sy, p2.sy) > height + 24
+            ) {
+              continue;
+            }
+            ctx.moveTo(p1.sx, p1.sy);
+            ctx.lineTo(p2.sx, p2.sy);
+          }
+          ctx.stroke();
+        }
+        ctx.restore();
+      };
+
+      // 1. Paint Polysilicon Gates first, then Metal/Diff/Via monolithic busbars with rock-steady V(t) voltage fills!
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      for (const pass of ['poly', 'body'] as const) {
+        for (const net of nets) {
+          const geom = shannonNetGeometries.get(net.id);
+          if (!geom) continue;
+          const union = pass === 'poly' ? geom.poly : geom.body;
+          if (union.fillRects.length === 0) continue;
+
+          const v = lookupReplayVoltage(spiceReplayFrame.nodeVoltages, net.name, vddRef);
+          if (v === undefined) continue;
+          const swingStats =
+            spiceReplaySummary?.netSwings[net.name] ??
+            spiceReplaySummary?.netSwings[net.name.toUpperCase()];
+          const pal = voltageToSiliconColor(v, vddRef, {
+            isPoly: pass === 'poly',
+            isLightPaper,
+            boostAnalogContrast: boostAnalog,
+            swingStats,
+          });
+          paintReplayUnion(
+            union,
+            pal.fill,
+            pal.stroke,
+            pal.glow,
+            pal.isOvershoot || pal.isUndershoot
+          );
+        }
+      }
+      ctx.restore();
+
+      // Track placed pill rectangles so MOSFET current tags & V(t) badges NEVER overlap each other!
+      const placedBadges: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+
+      // 2. SILICON-NATIVE 2D MOSFET CHANNEL PHYSICS (Live Gradual-Channel Inversion Sheet & Saturation Pinch-Off Wedge!)
+      //    Impossible in 1D schematic simulators: shows real depletion barrier when OFF, uniform inversion sheet in LIN,
+      //    and physically oriented Source->Drain tapered pinch-off wedge in SAT directly inside each gate's W x L silicon channel!
+      const chChainByMosId = new Map<string, { drainPt: { x: number; y: number }; sourcePt: { x: number; y: number } }>();
+      if (siliconFlowNetwork) {
+        for (const c of siliconFlowNetwork.chains) {
+          if (c.kind === 'channel' && c.deviceId && c.points.length >= 2) {
+            chChainByMosId.set(c.deviceId, { drainPt: c.points[0], sourcePt: c.points[1] });
+          }
+        }
+      }
+
+      for (const m of mosfets) {
+        const ms = spiceReplayFrame.mosfetStates[m.id];
+        if (!ms) continue;
+        const ch = worldRectToLocal(m.channelBbox);
+        const p1 = lambdaToScreen(ch.x1, ch.y2);
+        const p2 = lambdaToScreen(ch.x2, ch.y1);
+        const rw = Math.max(3, p2.sx - p1.sx);
+        const rh = Math.max(3, p2.sy - p1.sy);
+        if (p2.sx < -40 || p1.sx > width + 40 || p2.sy < -40 || p1.sy > height + 40) continue;
+        const cx = (p1.sx + p2.sx) * 0.5;
+        const cy = (p1.sy + p2.sy) * 0.5;
+        const isVertGate = rh >= rw;
+
+        const isConducting = ms.region === 'SAT' || ms.region === 'LIN';
+        ctx.save();
+        if (isConducting) {
+          // TRUE TOP-DOWN (W x L) PLANAR MOSFET PHYSICS (Translationally uniform across FULL width W!):
+          //   - Sheet inversion charge Q_inv(x) = C_ox * (V_ov - V(x)) is densest at Source and fades along L toward Drain.
+          //   - In SAT (V_DS >= V_ov), inversion pinches off along a straight line PARALLEL to the gate edge across FULL width W,
+          //     leaving a Drain high-field space-charge depletion strip ΔL (channel-length modulation)!
+          const chPts = chChainByMosId.get(m.id);
+          const physSourceIsDrainPt =
+            m.type === 'nmos' ? ms.vd < ms.vs : ms.vd > ms.vs;
+          const physSrc = chPts ? (physSourceIsDrainPt ? chPts.drainPt : chPts.sourcePt) : null;
+          const physDrn = chPts ? (physSourceIsDrainPt ? chPts.sourcePt : chPts.drainPt) : null;
+
+          const vovSafe = Math.max(0.05, ms.vov);
+          const absVds = Math.abs(ms.vds);
+          const isSat = ms.region === 'SAT';
+          const drainChargeRatio = isSat ? 0 : Math.max(0, 1 - absVds / vovSafe);
+          // Channel-length modulation depletion fraction ΔL / L along the Drain edge (full width W!)
+          const deltaLFrac = isSat
+            ? Math.min(0.32, 0.15 + 0.14 * Math.min(1, Math.max(0, absVds - vovSafe) / Math.max(0.25, vddRef * 0.6)))
+            : 0;
+          const pinchStop = 1 - deltaLFrac;
+
+          const invRgb = m.type === 'nmos' ? '34, 211, 238' : '251, 191, 36';
+          const strength = 0.28 + ms.conductionIntensity * 0.34;
+          const srcAlpha = Math.min(0.68, strength + 0.16);
+          const drnAlpha = isSat ? 0.04 : Math.max(0.10, srcAlpha * (0.25 + 0.75 * drainChargeRatio));
+
+          if (isVertGate) {
+            const srcIsLeft = physSrc && physDrn ? physSrc.x <= physDrn.x : true;
+            const xSrc = srcIsLeft ? p1.sx : p2.sx;
+            const xDrn = srcIsLeft ? p2.sx : p1.sx;
+            const grad = ctx.createLinearGradient(xSrc, cy, xDrn, cy);
+            grad.addColorStop(0, `rgba(${invRgb}, ${srcAlpha.toFixed(2)})`);
+            if (isSat) {
+              grad.addColorStop(pinchStop, `rgba(${invRgb}, 0.07)`);
+              grad.addColorStop(Math.min(1, pinchStop + 0.02), 'rgba(15, 23, 42, 0.42)');
+              grad.addColorStop(1, 'rgba(15, 23, 42, 0.48)');
+            } else {
+              grad.addColorStop(1, `rgba(${invRgb}, ${drnAlpha.toFixed(2)})`);
+            }
+            ctx.fillStyle = grad;
+            ctx.fillRect(p1.sx, p1.sy, rw, rh);
+
+            // Crisp parallel Pinch-Off Boundary Line across FULL width W in SAT!
+            if (isSat && rw >= 8) {
+              const xPinch = xSrc + (xDrn - xSrc) * pinchStop;
+              ctx.strokeStyle = `rgba(${invRgb}, 0.72)`;
+              ctx.lineWidth = 1.15;
+              ctx.setLineDash([3, 2.5]);
+              ctx.beginPath();
+              ctx.moveTo(xPinch, p1.sy + 1);
+              ctx.lineTo(xPinch, p2.sy - 1);
+              ctx.stroke();
+              ctx.setLineDash([]);
+            }
+          } else {
+            const srcIsTop = physSrc && physDrn ? physSrc.y >= physDrn.y : true;
+            const ySrc = srcIsTop ? p1.sy : p2.sy;
+            const yDrn = srcIsTop ? p2.sy : p1.sy;
+            const grad = ctx.createLinearGradient(cx, ySrc, cx, yDrn);
+            grad.addColorStop(0, `rgba(${invRgb}, ${srcAlpha.toFixed(2)})`);
+            if (isSat) {
+              grad.addColorStop(pinchStop, `rgba(${invRgb}, 0.07)`);
+              grad.addColorStop(Math.min(1, pinchStop + 0.02), 'rgba(15, 23, 42, 0.42)');
+              grad.addColorStop(1, 'rgba(15, 23, 42, 0.48)');
+            } else {
+              grad.addColorStop(1, `rgba(${invRgb}, ${drnAlpha.toFixed(2)})`);
+            }
+            ctx.fillStyle = grad;
+            ctx.fillRect(p1.sx, p1.sy, rw, rh);
+
+            if (isSat && rh >= 8) {
+              const yPinch = ySrc + (yDrn - ySrc) * pinchStop;
+              ctx.strokeStyle = `rgba(${invRgb}, 0.72)`;
+              ctx.lineWidth = 1.15;
+              ctx.setLineDash([3, 2.5]);
+              ctx.beginPath();
+              ctx.moveTo(p1.sx + 1, yPinch);
+              ctx.lineTo(p2.sx - 1, yPinch);
+              ctx.stroke();
+              ctx.setLineDash([]);
+            }
+          }
+
+          ctx.strokeStyle = isLightPaper
+            ? 'rgba(15, 23, 42, 0.72)'
+            : 'rgba(248, 250, 252, 0.68)';
+          ctx.lineWidth = 1.4;
+          ctx.strokeRect(p1.sx, p1.sy, rw, rh);
+        } else {
+          // Depleted OFF gate barrier (physically blocks resting electrons!)
+          ctx.fillStyle = isLightPaper
+            ? 'rgba(100, 116, 139, 0.22)'
+            : 'rgba(15, 23, 42, 0.48)';
+          ctx.fillRect(p1.sx, p1.sy, rw, rh);
+          ctx.strokeStyle = isLightPaper
+            ? 'rgba(100, 116, 139, 0.48)'
+            : 'rgba(148, 163, 184, 0.30)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.strokeRect(p1.sx, p1.sy, rw, rh);
+          ctx.setLineDash([]);
+        }
+
+        // Clean compact current readout pill on conducting MOSFETs when zoomed in (supports both Total I and AC ΔI!)
+        if (showParticles && zoom >= 6.5 && isConducting) {
+          let shownUa = ms.idUa;
+          let signPrefix = '';
+          if (isAcSmallSignalFlow && spiceReplaySummary) {
+            const signedNow = ms.currentSign !== 0 ? ms.idUa * ms.currentSign : 0;
+            const deltaUa = signedNow - (spiceReplaySummary.meanMosfetSignedUa[m.id] ?? 0);
+            shownUa = Math.abs(deltaUa);
+            signPrefix = deltaUa >= 0.05 ? '+' : deltaUa <= -0.05 ? '−' : '±';
+          }
+          if (shownUa >= (isAcSmallSignalFlow ? 0.05 : 0.2)) {
+            const idTxt =
+              shownUa >= 100
+                ? `${signPrefix}${shownUa.toFixed(0)}µA`
+                : shownUa >= 1
+                ? `${signPrefix}${shownUa.toFixed(1)}µA`
+                : `${signPrefix}${(shownUa * 1000).toFixed(0)}nA`;
+            const pillTxt = `${m.id} ${idTxt}`;
+            ctx.font = 'bold 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+            const tw = ctx.measureText(pillTxt).width;
+            const bw = tw + 16;
+            const bh = 15;
+            const px = cx - bw * 0.5;
+            const py = p2.sy + 3;
+            placedBadges.push({ x1: px, y1: py, x2: px + bw, y2: py + bh });
+
+            const pillAccent = isAcSmallSignalFlow
+              ? '#6ee7b7'
+              : isElectron
+              ? '#67e8f9'
+              : '#fde047';
+            ctx.fillStyle = isLightPaper ? 'rgba(255, 252, 245, 0.92)' : 'rgba(6, 11, 22, 0.88)';
+            ctx.strokeStyle = isAcSmallSignalFlow
+              ? 'rgba(52, 211, 153, 0.7)'
+              : isElectron
+              ? 'rgba(34, 211, 238, 0.65)'
+              : 'rgba(250, 204, 21, 0.65)';
+            ctx.lineWidth = 1.1;
+            ctx.beginPath();
+            ctx.roundRect(px, py, bw, bh, 4);
+            ctx.fill();
+            ctx.stroke();
+
+            ctx.fillStyle = pillAccent;
+            ctx.beginPath();
+            ctx.arc(px + 6.5, py + bh * 0.5, 2.5, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.fillStyle = isLightPaper ? '#0f172a' : '#f1f5f9';
+            ctx.fillText(pillTxt, px + 12, py + 10.5);
+          }
+        }
+        ctx.restore();
+      }
+
+      // 3. Live Floating V(t) Voltage Probe Badges anchored cleanly on Physical Nets (with full collision avoidance!)
+      if (showTags && zoom >= 2.6) {
+        const labelAnchorByName = new Map<string, { x: number; y: number; text: string }>();
+        const labelAnchorByUpper = new Map<string, { x: number; y: number; text: string }>();
+        for (const lbl of labels) {
+          const nm = lbl.text.trim();
+          if (!nm) continue;
+          const entry = { x: lbl.x, y: lbl.y, text: nm };
+          if (!labelAnchorByName.has(nm)) labelAnchorByName.set(nm, entry);
+          const up = nm.toUpperCase();
+          if (!labelAnchorByUpper.has(up)) labelAnchorByUpper.set(up, entry);
+        }
+
+        const resolveNetBadgeAnchor = (net: ExtractedNet) => {
+          const direct = labelAnchorByName.get(net.name) ?? labelAnchorByUpper.get(net.name.toUpperCase());
+          if (direct) return direct;
+          if (net.isGround || net.name === '0') {
+            for (const alias of ['GND', 'VSS', 'AGND', 'DGND', 'VSSA', 'VSSD', '0']) {
+              const hit = labelAnchorByUpper.get(alias);
+              if (hit) return hit;
+            }
+          }
+          if (net.isSupply || /^(VDD|VCC|VDDA|VDDD|AVDD|DVDD)$/i.test(net.name)) {
+            for (const alias of ['VDD', 'VCC', 'VDDA', 'VDDD', 'AVDD', 'DVDD']) {
+              const hit = labelAnchorByUpper.get(alias);
+              if (hit) return hit;
+            }
+          }
+          return undefined;
+        };
+
+        // Prioritize active signal nets (IN/OUT/internal) ahead of constant VDD/GND rails
+        const sortedNetsForTags = [...nets].sort((a, b) => {
+          const aRail = a.isSupply || a.isGround || /^(VDD|VSS|GND|VCC|VDDA|VSSA|0)$/i.test(a.name) ? 1 : 0;
+          const bRail = b.isSupply || b.isGround || /^(VDD|VSS|GND|VCC|VDDA|VSSA|0)$/i.test(b.name) ? 1 : 0;
+          if (aRail !== bRail) return aRail - bRail;
+          const aLabeled = resolveNetBadgeAnchor(a) ? 0 : 1;
+          const bLabeled = resolveNetBadgeAnchor(b) ? 0 : 1;
+          return aLabeled - bLabeled;
+        });
+
+        ctx.save();
+        ctx.font = 'bold 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+        for (const net of sortedNetsForTags) {
+          const v = lookupReplayVoltage(spiceReplayFrame.nodeVoltages, net.name, vddRef);
+          if (v === undefined) continue;
+
+          // Determine anchor point & friendly display name (e.g. GND instead of '0')
+          const resolvedLbl = resolveNetBadgeAnchor(net);
+          let anchor: { x: number; y: number } | undefined = resolvedLbl;
+          if (!anchor) {
+            // Fall back to centroid of the largest metal/poly tile on this net
+            let bestArea = -1;
+            for (const t of net.tiles) {
+              const rl = resolvePhysicalLayer(t.layer, tech);
+              if (!rl.isPhysical || rl.stageGroup === 'well' || rl.stageGroup === 'deep_well') continue;
+              const rt = worldRectToLocal(t);
+              const area = Math.abs(rt.x2 - rt.x1) * Math.abs(rt.y2 - rt.y1) * (rl.role === 'metal' ? 2.5 : 1);
+              if (area > bestArea) {
+                bestArea = area;
+                anchor = { x: (rt.x1 + rt.x2) * 0.5, y: (rt.y1 + rt.y2) * 0.5 };
+              }
+            }
+          }
+          if (!anchor) continue;
+
+          const scr = lambdaToScreen(anchor.x, anchor.y);
+          if (scr.sx < 24 || scr.sx > width - 24 || scr.sy < 24 || scr.sy > height - 74) continue;
+
+          const dvDt =
+            spiceReplayFrame.nodeDvDt[net.name] ??
+            spiceReplayFrame.nodeDvDt[net.name.toUpperCase()] ??
+            0;
+          const swingStats =
+            spiceReplaySummary?.netSwings[net.name] ??
+            spiceReplaySummary?.netSwings[net.name.toUpperCase()];
+          const pal = voltageToSiliconColor(v, vddRef, {
+            isPoly: false,
+            isLightPaper,
+            boostAnalogContrast: boostAnalog,
+            swingStats,
+          });
+
+          const arrow = dvDt > 0.65 ? '↑' : dvDt < -0.65 ? '↓' : '';
+          const vStr =
+            Math.abs(v) < 0.095 && Math.abs(v) > 0.0005
+              ? `${(v * 1000).toFixed(0)}mV`
+              : `${v.toFixed(2)}V`;
+          const displayName = resolvedLbl?.text ?? (net.isGround && net.name === '0' ? 'GND' : net.name);
+          const shortNet = displayName.length > 8 ? displayName.slice(0, 8) : displayName;
+          const badgeTxt = `${shortNet} ${vStr}${arrow}`;
+          const tw = ctx.measureText(badgeTxt).width;
+          const bw = tw + 18;
+          const bh = 18;
+
+          // Try clean non-overlapping slot: above anchor -> below anchor -> above shifted
+          const candidates = [
+            { bx: scr.sx - bw * 0.5, by: scr.sy - bh - 12 },
+            { bx: scr.sx - bw * 0.5, by: scr.sy + 12 },
+            { bx: scr.sx + 10, by: scr.sy - bh * 0.5 },
+          ];
+          let chosen: { bx: number; by: number } | null = null;
+          for (const cand of candidates) {
+            if (cand.by < 8 || cand.by + bh > height - 68) continue;
+            const collides = placedBadges.some(
+              (r) =>
+                !(
+                  cand.bx + bw + 3 < r.x1 ||
+                  cand.bx - 3 > r.x2 ||
+                  cand.by + bh + 3 < r.y1 ||
+                  cand.by - 3 > r.y2
+                )
+            );
+            if (!collides) {
+              chosen = cand;
+              break;
+            }
+          }
+          if (!chosen) continue;
+          const { bx, by } = chosen;
+          placedBadges.push({ x1: bx, y1: by, x2: bx + bw, y2: by + bh });
+
+          ctx.fillStyle = pal.badgeBg;
+          ctx.strokeStyle = pal.stroke;
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.roundRect(bx, by, bw, bh, 6);
+          ctx.fill();
+          ctx.stroke();
+
+          // Live colored voltage dot
+          ctx.fillStyle = pal.stroke;
+          ctx.beginPath();
+          ctx.arc(bx + 7, by + bh * 0.5, 3, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.fillStyle = pal.text;
+          ctx.fillText(badgeTxt, bx + 13, by + 12.5);
+        }
+        ctx.restore();
+      }
+    }
+
+    if ((showTransistorOverlay || (showDcOpOverlay && dcOpOverlay)) && !shannonMode && !spiceReplayFrame) {
       // When inside Edit-in-Place, gently dim MOSFET channel overlays that belong to the surrounding
       // dimmed parent context so the active cell's transistors stand out cleanly.
       let activeLocalBounds: Rect | null = null;
@@ -5121,6 +6209,93 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         ctx.strokeRect(p1.sx, p1.sy, w, h);
         ctx.restore();
       }
+    }
+
+    // Live Foundry Latch-Up / Floating N-Well Error Halos (ALWAYS visible when DRC overlay is ON,
+    // even before opening the Sign-Off heatmap — never let an outer-space transistor or floating well hide!)
+    if (
+      showDrcOverlay &&
+      signoffHeatmapMode !== 'latchup' &&
+      signoffReport &&
+      signoffReport.latchupMetrics.some((m) => m.status === 'fail')
+    ) {
+      const failedLu = signoffReport.latchupMetrics.filter((m) => m.status === 'fail');
+      // Group co-located failed transistors (within 40λ) into clean cluster boxes so 5-finger mirrors draw 1 crisp badge
+      const visited = new Array<boolean>(failedLu.length).fill(false);
+      ctx.save();
+      for (let i = 0; i < failedLu.length; i++) {
+        if (visited[i]) continue;
+        visited[i] = true;
+        const cluster = [failedLu[i]];
+        const queue = [failedLu[i]];
+        while (queue.length > 0) {
+          const cur = queue.shift()!;
+          const cx = (cur.bbox.x1 + cur.bbox.x2) / 2;
+          const cy = (cur.bbox.y1 + cur.bbox.y2) / 2;
+          for (let j = 0; j < failedLu.length; j++) {
+            if (visited[j] || failedLu[j].requiredTap !== cur.requiredTap) continue;
+            const ox = (failedLu[j].bbox.x1 + failedLu[j].bbox.x2) / 2;
+            const oy = (failedLu[j].bbox.y1 + failedLu[j].bbox.y2) / 2;
+            if (Math.hypot(cx - ox, cy - oy) <= 45) {
+              visited[j] = true;
+              cluster.push(failedLu[j]);
+              queue.push(failedLu[j]);
+            }
+          }
+        }
+        let x1 = Infinity,
+          y1 = Infinity,
+          x2 = -Infinity,
+          y2 = -Infinity;
+        let maxD = 0;
+        let anyMissing = false;
+        for (const m of cluster) {
+          x1 = Math.min(x1, m.bbox.x1);
+          y1 = Math.min(y1, m.bbox.y1);
+          x2 = Math.max(x2, m.bbox.x2);
+          y2 = Math.max(y2, m.bbox.y2);
+          if (!Number.isFinite(m.distanceUm)) anyMissing = true;
+          else if (m.distanceUm > maxD) maxD = m.distanceUm;
+        }
+        const vb = worldRectToLocal({ x1: x1 - 2, y1: y1 - 2, x2: x2 + 2, y2: y2 + 2 });
+        const p1 = lambdaToScreen(vb.x1, vb.y2);
+        const p2 = lambdaToScreen(vb.x2, vb.y1);
+        const w = Math.max(14, p2.sx - p1.sx);
+        const h = Math.max(14, p2.sy - p1.sy);
+
+        ctx.fillStyle = 'rgba(244, 63, 94, 0.16)';
+        ctx.strokeStyle = '#fb7185';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([6, 3]);
+        ctx.fillRect(p1.sx, p1.sy, w, h);
+        ctx.strokeRect(p1.sx, p1.sy, w, h);
+        ctx.setLineDash([]);
+
+        const reqTap = cluster[0].requiredTap;
+        const badgeText = anyMissing
+          ? reqTap === 'ntap'
+            ? lang === 'en'
+              ? `LU.NTAP: FLOATING N-WELL (${cluster.length} PMOS)`
+              : `LU.NTAP: YÜZEN N-KUYU (${cluster.length} PMOS)`
+            : lang === 'en'
+            ? `LU.PTAP: NO P-TAP (${cluster.length} NMOS)`
+            : `LU.PTAP: P-TAP YOK (${cluster.length} NMOS)`
+          : `LU.${reqTap.toUpperCase()}: ${maxD.toFixed(1)}µm > ${signoffReport.maxTapDistanceLimitUm}µm`;
+        ctx.font = 'bold 10px monospace';
+        const tw = ctx.measureText(badgeText).width;
+        const bx = p1.sx;
+        const by = p1.sy - 20;
+        ctx.fillStyle = 'rgba(136, 19, 55, 0.94)';
+        ctx.strokeStyle = '#fb7185';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, tw + 12, 17, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffe4e6';
+        ctx.fillText(badgeText, bx + 6, by + 12);
+      }
+      ctx.restore();
     }
 
     // Live Schematic-Driven Layout (SDL) Rubber-Band Ratsnest Flylines!
@@ -6814,6 +7989,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     daVinciSubtitle,
     showDcOpOverlay,
     dcOpOverlay,
+    spiceReplayFrame,
+    spiceReplaySummary,
+    spiceReplayOptions,
+    siliconFlowNetwork,
+    isAcSmallSignalFlow,
     cellName,
     isCompactMobile,
     simResult,
@@ -7036,7 +8216,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           offerDropStitch(dropAssist);
         }
         showToast(
-          lang === 'en'
+          placingCell.pcellParams
+            ? lang === 'en'
+              ? `Placed live PCell ${placingCell.name} at (${pt.x}λ, ${pt.y}λ) — Double-click or click Edit PCell to tweak fingers, W/L & options!`
+              : `Canlı PCell ${placingCell.name} (${pt.x}λ, ${pt.y}λ) konumuna eklendi — Parmak, W/L ve seçenekleri değiştirmek için çift tıklayın!`
+            : lang === 'en'
             ? `Instantiated live SREF ${placingCell.name} at (${pt.x}λ, ${pt.y}λ) — Double-click to Edit-in-Place!`
             : `Canlı SREF ${placingCell.name} (${pt.x}λ, ${pt.y}λ) konumuna eklendi — Yerinde düzenlemek için çift tıklayın!`
         );
@@ -8792,7 +9976,24 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     .map((id) => boxes.find((b) => b.id === id))
     .filter((b): b is LayoutBox => Boolean(b));
 
-  const layoutDieBounds = useMemo(() => computeBoxesBounds(boxes), [boxes]);
+  const layoutDieBounds = useMemo(() => {
+    let b = computeBoxesBounds(boxes);
+    for (const inst of instances) {
+      const ib = computeInstanceBounds(inst, cellLibrary);
+      if (!ib) continue;
+      if (!b) {
+        b = { ...ib };
+      } else {
+        b = {
+          x1: Math.min(b.x1, ib.x1),
+          y1: Math.min(b.y1, ib.y1),
+          x2: Math.max(b.x2, ib.x2),
+          y2: Math.max(b.y2, ib.y2),
+        };
+      }
+    }
+    return b;
+  }, [boxes, instances, cellLibrary]);
   const diePhysicalW = layoutDieBounds
     ? ((layoutDieBounds.x2 - layoutDieBounds.x1) * tech.lambdaUm).toFixed(2)
     : '0.00';
@@ -8819,15 +10020,31 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             setWireAnchor(null);
             return;
           }
-          // Double-click ANY hierarchical instance -> Hierarchical Edit-in-Place!
-          if (onEnterEditInPlace && instances.length > 0) {
+          // Double-click ANY hierarchical instance -> Live PCell Editor (for PCells) or Hierarchical Edit-in-Place (for regular subcells)!
+          if (instances.length > 0) {
             const rawPt = screenToLambda(e.clientX, e.clientY, false);
             const hitInst = getHitInstanceAtPoint(rawPt);
             if (hitInst) {
-              const tile = findClickedArrayTile(hitInst, rawPt, cellLibrary);
-              onEnterEditInPlace(hitInst, tile.col, tile.row);
-              return;
+              const hitMaster = cellLibrary[hitInst.cellId];
+              if (hitMaster?.pcellParams && onUpdatePCellInstance) {
+                setSelectedBoxIds([]);
+                setSelectedLabelIds([]);
+                setOverlappingBoxIds([]);
+                syncSelectedInstances([hitInst.id]);
+                setIsPCellEditorOpen(true);
+                return;
+              }
+              if (onEnterEditInPlace) {
+                const tile = findClickedArrayTile(hitInst, rawPt, cellLibrary);
+                onEnterEditInPlace(hitInst, tile.col, tile.row);
+                return;
+              }
             }
+          }
+          // Double-click a grouped local PCell (e.g. Schematic-to-Layout MOSFET/Res/Cap) -> Live PCell Editor!
+          if (activeSelectedPCellTarget?.targetType === 'group' && onUpdateGroupedPCell) {
+            setIsPCellEditorOpen(true);
+            return;
           }
           if (selectedBoxIds.length > 0) {
             handleSelectIntersectingSameLayer();
@@ -9467,9 +10684,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       </div>
 
       {/* Bottom Selected Rectangle / Multi-Unit Inspector — Dedicated Guaranteed-Visible Compact Bar on Mobile (ABOVE bottom dock & browser bar!) */}
-      {(selectedBoxIds.length > 0 ||
-        selectedInstanceIds.length > 1 ||
-        (selectedInstanceIds.length === 1 && selectedGroupIds.length > 0)) && isCompactMobile && (
+      {!placingCell &&
+        !spiceReplayFrame &&
+        (selectedBoxIds.length > 0 ||
+          selectedInstanceIds.length > 1 ||
+          (selectedInstanceIds.length === 1 && selectedGroupIds.length > 0)) && isCompactMobile && (
         <div className="absolute vlsi-bottom-above-dock left-2 right-2 z-30 flex flex-col gap-1.5 pointer-events-none">
           {/* Expandable Mini W/H/Layer Editor on Mobile */}
           {showMobileGeoEdit && selectedBox && (() => {
@@ -9555,6 +10774,21 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
 
           {/* Primary Single-Row Mobile Selection Action Pill — DELETE ALWAYS FIRST & UNCLIPPED! */}
           <div className="pointer-events-auto mx-auto max-w-full flex items-center gap-1 overflow-x-auto vlsi-no-scrollbar bg-slate-900/95 border border-amber-400/80 rounded-2xl px-1.5 py-1 shadow-2xl text-[11px] text-slate-100 backdrop-blur-md">
+            {activeSelectedPCellTarget?.targetType === 'group' && onUpdateGroupedPCell && (
+              <button
+                type="button"
+                data-testid="edit-pcell-btn"
+                onClick={() => setIsPCellEditorOpen((v) => !v)}
+                className={`shrink-0 flex items-center gap-1 px-2.5 py-1.5 rounded-xl font-bold shadow-md transition ${
+                  isPCellEditorOpen
+                    ? 'bg-fuchsia-500 text-white'
+                    : 'bg-gradient-to-r from-fuchsia-600 to-indigo-600 text-white'
+                }`}
+              >
+                <Sliders className="w-3.5 h-3.5" />
+                <span>{lang === 'en' ? 'PCell' : 'PCell'}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -9761,14 +10995,77 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       )}
 
       {/* Desktop Bottom Selected Rectangle / Multi-Unit Inspector, Alignment, Copy/Paste, Transform & Group Controls */}
-      {(selectedBoxIds.length > 0 ||
-        selectedInstanceIds.length > 1 ||
-        (selectedInstanceIds.length === 1 && selectedGroupIds.length > 0)) && !isCompactMobile && (
+      {!placingCell &&
+        !spiceReplayFrame &&
+        (selectedBoxIds.length > 0 ||
+          selectedInstanceIds.length > 1 ||
+          (selectedInstanceIds.length === 1 && selectedGroupIds.length > 0)) && !isCompactMobile && (
         <div className="absolute bottom-3 left-3 right-3 max-w-5xl mx-auto bg-slate-900/95 border border-amber-400/70 rounded-xl px-3.5 py-2.5 shadow-2xl text-xs text-slate-100 backdrop-blur-md flex flex-col gap-2 z-10">
           {/* Row 0: Copy / Paste / Duplicate / Array • Transform • Align & Distribute • Group / Flatten / Save Cell */}
           <div className="flex items-center justify-between gap-1.5 flex-wrap border-b border-slate-800 pb-2">
-            {/* Clipboard & Array + Continue Wire */}
+            {/* Clipboard & Array + Live PCell + Continue Wire */}
             <div className="flex items-center gap-1 flex-wrap">
+              {activeSelectedPCellTarget?.targetType === 'group' && onUpdateGroupedPCell && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="edit-pcell-btn"
+                    onClick={() => setIsPCellEditorOpen((v) => !v)}
+                    className={`flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-bold shadow transition cursor-pointer ${
+                      isPCellEditorOpen
+                        ? 'bg-fuchsia-500 text-white ring-2 ring-fuchsia-300/60'
+                        : 'bg-gradient-to-r from-fuchsia-600 to-indigo-600 hover:from-fuchsia-500 hover:to-indigo-500 text-white'
+                    }`}
+                    title={
+                      lang === 'en'
+                        ? 'Edit live PCell parameters (fingers, W/L, dummy gates, guard ring, strips...)'
+                        : 'Canlı PCell parametrelerini düzenle (parmak, W/L, dummy kapı, koruma halkası...)'
+                    }
+                  >
+                    <Sliders className="w-3.5 h-3.5 shrink-0" />
+                    <span>{lang === 'en' ? 'Edit PCell' : 'PCell Düzenle'}</span>
+                  </button>
+                  {activeSelectedPCellTarget.params.kind === 'mosfet' && (() => {
+                    const mp = activeSelectedPCellTarget.params;
+                    return (
+                      <div className="flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-950 border border-fuchsia-500/45 text-[10.5px] font-mono">
+                        <span className="text-fuchsia-300 font-bold mr-0.5">NF</span>
+                        <button
+                          type="button"
+                          data-testid="inline-pcell-nf-dec"
+                          disabled={mp.fingers <= 1}
+                          onClick={() =>
+                            handleApplyActivePCellParams({
+                              ...mp,
+                              fingers: Math.max(1, mp.fingers - 1),
+                              routeSdMetal: mp.fingers - 1 > 1 ? true : mp.routeSdMetal,
+                            })
+                          }
+                          className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-35 text-slate-100 font-bold cursor-pointer"
+                        >
+                          −
+                        </button>
+                        <span className="px-1 text-amber-300 font-bold">{mp.fingers}</span>
+                        <button
+                          type="button"
+                          data-testid="inline-pcell-nf-inc"
+                          disabled={mp.fingers >= 16}
+                          onClick={() =>
+                            handleApplyActivePCellParams({
+                              ...mp,
+                              fingers: Math.min(16, mp.fingers + 1),
+                              routeSdMetal: true,
+                            })
+                          }
+                          className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-35 text-slate-100 font-bold cursor-pointer"
+                        >
+                          +
+                        </button>
+                      </div>
+                    );
+                  })()}
+                </>
+              )}
               {(() => {
                 const contBox = [...selectedBoxIds]
                   .reverse()
@@ -10472,7 +11769,9 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       )}
 
       {/* Bottom Selected Port / Node Label Inspector (Supports 1 Port OR Multi-Port Selection Box!) */}
-      {selectedLabelIds.length > 0 &&
+      {!placingCell &&
+        !spiceReplayFrame &&
+        selectedLabelIds.length > 0 &&
         selectedBoxIds.length === 0 &&
         selectedInstanceIds.length === 0 && (() => {
         const selLabels = labels.filter((l) => selectedLabelIds.includes(l.id));
@@ -10606,7 +11905,9 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       })()}
 
       {/* Bottom Selected Hierarchical Instance Inspector Bar (Edit-in-Place, AREF Array, Transform, Make Unique, Flatten!) */}
-      {selectedInstanceIds.length === 1 &&
+      {!placingCell &&
+        !spiceReplayFrame &&
+        selectedInstanceIds.length === 1 &&
         selectedBoxIds.length === 0 &&
         selectedLabelIds.length === 0 &&
         selectedGroupIds.length === 0 && (() => {
@@ -10633,10 +11934,89 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                 : 'bottom-3 left-1/2 -translate-x-1/2 max-w-[96%] flex-wrap z-10'
             } bg-slate-900/95 border-2 border-cyan-400/80 rounded-xl px-3 py-2 shadow-2xl text-xs text-slate-100 backdrop-blur-md flex items-center gap-2`}
           >
-            <span className="font-bold text-cyan-300 flex items-center gap-1.5">
+            <span className="font-bold text-cyan-300 flex items-center gap-1.5 shrink-0">
               <Boxes className="w-3.5 h-3.5 text-cyan-400" />
               <span>{master.name}</span>
+              {master.pcellParams && (
+                <span className="px-1.5 py-0.2 rounded bg-fuchsia-500/25 border border-fuchsia-400/60 text-[9.5px] font-mono text-fuchsia-200">
+                  PCell
+                </span>
+              )}
             </span>
+
+            {master.pcellParams && onUpdatePCellInstance && (
+              <>
+                <button
+                  type="button"
+                  data-testid="edit-pcell-btn"
+                  onClick={() => setIsPCellEditorOpen((v) => !v)}
+                  className={`shrink-0 flex items-center gap-1 px-2.5 py-1 rounded-lg font-bold text-[11px] shadow transition cursor-pointer ${
+                    isPCellEditorOpen
+                      ? 'bg-fuchsia-500 text-white ring-2 ring-fuchsia-300/70'
+                      : 'bg-gradient-to-r from-fuchsia-600 to-indigo-600 hover:from-fuchsia-500 hover:to-indigo-500 text-white'
+                  }`}
+                  title={
+                    lang === 'en'
+                      ? 'Edit live PCell parameters (fingers, W/L, dummy gates, guard ring... · Double-click PCell)'
+                      : 'Canlı PCell parametrelerini düzenle (parmak, W/L, dummy kapı, koruma halkası... · Çift tık)'
+                  }
+                >
+                  <Sliders className="w-3.5 h-3.5" />
+                  <span>{lang === 'en' ? 'Edit PCell' : 'PCell Düzenle'}</span>
+                </button>
+
+                {!isCompactMobile && master.pcellParams.kind === 'mosfet' && (() => {
+                  const mp = master.pcellParams;
+                  return (
+                    <div className="shrink-0 flex items-center gap-0.5 px-1.5 py-0.5 rounded-lg bg-slate-950 border border-fuchsia-500/45 text-[10.5px] font-mono">
+                      <span className="text-fuchsia-300 font-bold mr-0.5">NF</span>
+                      <button
+                        type="button"
+                        data-testid="inline-pcell-nf-dec"
+                        disabled={mp.fingers <= 1}
+                        onClick={() =>
+                          onUpdatePCellInstance(
+                            selInst.id,
+                            {
+                              ...mp,
+                              fingers: Math.max(1, mp.fingers - 1),
+                            },
+                            pcellEditScope
+                          )
+                        }
+                        className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-35 text-slate-100 font-bold cursor-pointer"
+                        title={lang === 'en' ? 'Decrease Fingers' : 'Parmak Azalt'}
+                      >
+                        −
+                      </button>
+                      <span data-testid="inline-pcell-nf-val" className="px-1 text-amber-300 font-bold">
+                        {mp.fingers}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="inline-pcell-nf-inc"
+                        disabled={mp.fingers >= 16}
+                        onClick={() =>
+                          onUpdatePCellInstance(
+                            selInst.id,
+                            {
+                              ...mp,
+                              fingers: Math.min(16, mp.fingers + 1),
+                              routeSdMetal: true,
+                            },
+                            pcellEditScope
+                          )
+                        }
+                        className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-35 text-slate-100 font-bold cursor-pointer"
+                        title={lang === 'en' ? 'Increase Fingers' : 'Parmak Artır'}
+                      >
+                        +
+                      </button>
+                    </div>
+                  );
+                })()}
+              </>
+            )}
 
             <input
               type="text"
@@ -10836,6 +12216,27 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           </div>
         );
       })()}
+
+      {/* Live Post-Placement PCell Parameter Editor Popover (All 8 PCell Kinds, Desktop & Mobile!) */}
+      {!placingCell && !spiceReplayFrame && isPCellEditorOpen && activeSelectedPCellTarget && (
+        <LivePCellEditorPopover
+          lang={lang}
+          tech={tech}
+          params={activeSelectedPCellTarget.params}
+          title={activeSelectedPCellTarget.title}
+          sharedInstanceCount={activeSelectedPCellTarget.sharedCount}
+          scope={pcellEditScope}
+          onChangeScope={setPCellEditScope}
+          onChangeParams={handleApplyActivePCellParams}
+          onEnterEditInPlace={
+            activeSelectedPCellTarget.targetType === 'instance' && onEnterEditInPlace
+              ? () => onEnterEditInPlace(activeSelectedPCellTarget.inst, 0, 0)
+              : undefined
+          }
+          onClose={() => setIsPCellEditorOpen(false)}
+          isCompactMobile={isCompactMobile}
+        />
+      )}
 
       {highlightedNetId &&
         selectedBoxIds.length === 0 &&

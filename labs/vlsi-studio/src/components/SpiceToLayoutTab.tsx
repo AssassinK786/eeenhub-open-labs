@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo, useRef } from 'react';
 import {
   Activity,
   Box,
@@ -8,14 +8,17 @@ import {
   EyeOff,
   GitCompare,
   Sparkles,
+  Upload,
   Wand2,
   Waypoints,
   Wrench,
+  Zap,
 } from 'lucide-react';
 import { ExtractionResult, Language, TechFile } from '../types/vlsi';
 import {
   LVS_TEMPLATES,
   LvsReport,
+  parseSpiceSourcesAndBiases,
   RatsnestFlyline,
   RefMosfet,
   RefPassive,
@@ -62,9 +65,28 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
   onOpen3DModal,
   onOpenSimTab,
 }) => {
+  const spiceFileInputRef = useRef<HTMLInputElement | null>(null);
   const matchedTemplate = LVS_TEMPLATES.find(
     (t) => t.netlist.trim() === refNetlistText.trim()
   );
+  const detectedSources = useMemo(
+    () => parseSpiceSourcesAndBiases(refNetlistText),
+    [refNetlistText]
+  );
+
+  const handleSpiceFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = typeof reader.result === 'string' ? reader.result : '';
+      if (text.trim()) {
+        onChangeRefNetlistText(text);
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
+  };
 
   const pmosCount = refDevices.filter((d) => d.type === 'pmos').length;
   const nmosCount = refDevices.filter((d) => d.type === 'nmos').length;
@@ -116,18 +138,41 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
                 : 'Devre Seç veya SPICE Yapıştır'}
             </span>
           </span>
-          {totalRefCount > 0 ? (
-            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-mono text-[10px] font-bold">
-              {refDevices.length > 0 ? `${refDevices.length}M (${pmosCount}P/${nmosCount}N)` : ''}
-              {refDevices.length > 0 && refPassives.length > 0 ? ' + ' : ''}
-              {refPassives.length > 0 ? `${refPassives.length}RC` : ''} · {uniqueNets.size}{' '}
-              {lang === 'en' ? 'nets' : 'düğ'}
-            </span>
-          ) : (
-            <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[10px] font-bold">
-              {lang === 'en' ? 'No M/R/C lines' : 'M/R/C satırı yok'}
-            </span>
-          )}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <input
+              ref={spiceFileInputRef}
+              type="file"
+              accept=".cir,.sp,.spice,.net,.txt"
+              onChange={handleSpiceFileUpload}
+              className="hidden"
+            />
+            <button
+              type="button"
+              data-testid="upload-spice-file-btn"
+              onClick={() => spiceFileInputRef.current?.click()}
+              className="px-2 py-0.5 rounded-md bg-sky-600/20 hover:bg-sky-600/35 border border-sky-400/50 text-sky-200 font-bold text-[10px] flex items-center gap-1 transition cursor-pointer"
+              title={
+                lang === 'en'
+                  ? 'Import a .cir / .sp / .spice file from disk (auto-imports MOSFETs, R/C, .subckt & DC/AC bias sources!)'
+                  : 'Diskten .cir / .sp / .spice dosyası yükle (MOSFET, R/C, .subckt ve DC/AC bias kaynakları otomatik okunur!)'
+              }
+            >
+              <Upload className="w-3 h-3 shrink-0" />
+              <span>{lang === 'en' ? 'Import .cir/.sp' : '.cir/.sp Yükle'}</span>
+            </button>
+            {totalRefCount > 0 ? (
+              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 font-mono text-[10px] font-bold">
+                {refDevices.length > 0 ? `${refDevices.length}M (${pmosCount}P/${nmosCount}N)` : ''}
+                {refDevices.length > 0 && refPassives.length > 0 ? ' + ' : ''}
+                {refPassives.length > 0 ? `${refPassives.length}RC` : ''} · {uniqueNets.size}{' '}
+                {lang === 'en' ? 'nets' : 'düğ'}
+              </span>
+            ) : (
+              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[10px] font-bold">
+                {lang === 'en' ? 'No M/R/C lines' : 'M/R/C satırı yok'}
+              </span>
+            )}
+          </div>
         </div>
 
         {/* One-Click Template Chips */}
@@ -173,6 +218,40 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
           placeholder="M1 OUT IN VDD VDD PMOS W=8 L=2&#10;M2 OUT IN GND GND NMOS W=6 L=2"
           className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2 font-mono text-[11px] text-emerald-300 focus:outline-none focus:border-emerald-500 leading-relaxed resize-y"
         />
+
+        {detectedSources.hasAnySources && (
+          <div
+            data-testid="imported-spice-sources-banner"
+            className="p-2 rounded-lg bg-amber-950/35 border border-amber-500/40 text-[10px] font-mono text-amber-200 flex items-start gap-1.5"
+          >
+            <Zap className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+            <div className="min-w-0 leading-snug">
+              <span className="font-bold text-amber-300">
+                {lang === 'en'
+                  ? 'Auto-detected SPICE Bias / AC Sources (loaded into Simulator): '
+                  : 'Otomatik Algılanan SPICE Bias / AC Kaynakları (Simülatöre aktarılır): '}
+              </span>
+              {[
+                detectedSources.vddVoltage !== undefined ? `VDD=${detectedSources.vddVoltage}V` : '',
+                ...Object.entries(detectedSources.dcBiases).map(
+                  ([n, v]) =>
+                    `${n}=${v}V${
+                      detectedSources.acInput === n
+                        ? ' (AC+)'
+                        : detectedSources.acRefInput === n
+                        ? ' (AC−)'
+                        : ''
+                    }`
+                ),
+                ...detectedSources.currentBiases.map(
+                  (c) => `${c.node}=${c.currentUa}µA(${c.direction === 'to_gnd' ? '↓GND' : '↑VDD'})`
+                ),
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </div>
+          </div>
+        )}
       </div>
 
       {/* STEP 2: Generate Layout Actions (Two Clear Workflows) */}

@@ -74,6 +74,105 @@ export interface LayoutPassiveMeta {
   role?: 'body' | 'top' | 'bot' | 'finger';
 }
 
+export type PCellKind =
+  | 'mosfet'
+  | 'diff_pair'
+  | 'current_mirror'
+  | 'guard_ring'
+  | 'substrate_tap'
+  | 'mim_cap'
+  | 'mom_cap'
+  | 'poly_res';
+
+export interface MosfetPCellParams {
+  kind: 'mosfet';
+  mosType: 'nmos' | 'pmos';
+  wPerFingerLambda: number;
+  lLambda: number;
+  fingers: number;
+  dummyGates: boolean;
+  routeSdMetal: boolean;
+  guardRing: boolean;
+  instanceTag?: string;
+  gateLabel?: string;
+  drainLabel?: string;
+  sourceLabel?: string;
+}
+
+export interface DiffPairPCellParams {
+  kind: 'diff_pair';
+  mosType: 'nmos' | 'pmos';
+  wPerFingerLambda: number;
+  lLambda: number;
+  pattern: 'abba' | 'quad_2d';
+  dummyGates: boolean;
+  guardRing: boolean;
+}
+
+export interface CurrentMirrorPCellParams {
+  kind: 'current_mirror';
+  mosType: 'nmos' | 'pmos';
+  wPerFingerLambda: number;
+  lLambda: number;
+  refFingers: number;
+  outFingers: number;
+  diodeConnected: boolean;
+  dummyGates: boolean;
+  guardRing: boolean;
+}
+
+export interface GuardRingPCellParams {
+  kind: 'guard_ring';
+  tapType: 'ptap' | 'ntap';
+  innerWidthLambda: number;
+  innerHeightLambda: number;
+  ringWidthLambda: number;
+}
+
+export interface MomCapPCellParams {
+  kind: 'mom_cap';
+  fingers: number;
+  fingerLengthLambda: number;
+  metalLevels: 1 | 2 | 3;
+}
+
+export interface PolyResPCellParams {
+  kind: 'poly_res';
+  strips: number;
+  stripLengthLambda: number;
+  stripWidthLambda: number;
+  dummyStrips: boolean;
+  sheetResOverrideOhmPerSq?: number;
+  contactResOhm?: number;
+  pdkModelName?: string;
+}
+
+export interface MimCapPCellParams {
+  kind: 'mim_cap';
+  widthLambda: number;
+  lengthLambda: number;
+  areaCapFfPerUm2: number;
+  perimCapFfPerUm: number;
+  pdkModelName?: string;
+}
+
+export interface SubstrateTapPCellParams {
+  kind: 'substrate_tap';
+  tapType: 'ptap' | 'ntap';
+  cols: number;
+  rows: number;
+}
+
+export type AnyPCellParams =
+  | MosfetPCellParams
+  | DiffPairPCellParams
+  | CurrentMirrorPCellParams
+  | GuardRingPCellParams
+  | SubstrateTapPCellParams
+  | MomCapPCellParams
+  | MimCapPCellParams
+  | PolyResPCellParams;
+
 export interface LayoutBox extends Rect {
   id: string;
   layer: LayerId;
@@ -85,6 +184,8 @@ export interface LayoutBox extends Rect {
   isResistorBody?: boolean;
   /** Optional physical passive device metadata (Poly Resistor, MIM Cap, MOM Cap PCells) */
   passiveMeta?: LayoutPassiveMeta;
+  /** Optional live Parametric Cell (PCell) DNA so grouped PCells (e.g. SDL devices) can be edited in place! */
+  pcellParams?: AnyPCellParams;
 }
 
 export interface LayoutLabel {
@@ -108,6 +209,8 @@ export interface SubcircuitCell {
   labels: LayoutLabel[];
   /** Optional nested hierarchical child instances */
   instances?: CellInstance[];
+  /** Optional live Parametric Cell (PCell) parameters for post-placement re-parameterization */
+  pcellParams?: AnyPCellParams;
 }
 
 export interface OrthoTransform {
@@ -152,6 +255,8 @@ export interface CellDefinition {
   boxes: LayoutBox[];
   labels: LayoutLabel[];
   instances: CellInstance[];
+  /** Optional live Parametric Cell (PCell) parameters — enables live editing of placed PCell instances! */
+  pcellParams?: AnyPCellParams;
 }
 
 export interface EditContextFrame {

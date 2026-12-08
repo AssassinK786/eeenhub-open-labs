@@ -1,4 +1,4 @@
-# VLSI Studio (`v1.7.3`)
+# VLSI Studio (`v1.8.0`)
 
 Part of **[EEENHUB Open Web Labs](https://github.com/baykalsarioglu/eeenhub-open-labs)** — developed at the **Department of Electrical & Electronics Engineering, Istanbul Bilgi University** ([eeenhub.com/vlsi](https://eeenhub.com/vlsi/)).
 
@@ -9,11 +9,18 @@ Part of **[EEENHUB Open Web Labs](https://github.com/baykalsarioglu/eeenhub-open
 ```bash
 npm install
 npm run dev         # Start local dev server
-npm run verify:all  # Run 7,043 workflow, chaos, BSIM4 & adversarial SPICE physics checks
+npm run verify:all  # Run 10,031 workflow, chaos, tapeout, hierarchy, PCell, replay, PDK, UX-Pro, BSIM4 & adversarial SPICE checks
 npm run build       # Typecheck & build static bundle into dist/
 ```
 
-## Key Highlights (`v1.7.3`)
+## Key Highlights (`v1.8.0`)
+
+- **3D Silicon Walk Explorer (`v1.8.0`):** First/third-person jetpack explorer right inside your live 3D CMOS wafer — real-fab procedural textures, high-contrast calibrated layer/voltage shading, glowing clickable port beacons (`0V ↔ VDD` voltage flipping + shockwave rings), live moving golden current sparks on HIGH traces, live pinned node/MOSFET inspection card, and safe plaza spawn on large dies.
+- **Replay SPICE on Silicon (`v1.8.0`):** Animate real `ngspice-46 + KLU · BSIM4.8.2` `.TRAN` branch currents (`0.01%` KCL parity), Manhattan trace carrier particles, MOSFET channel pinch-off, and capacitor E-fields directly on the live 2D mask layout.
+- **Cleanroom Fab Animator, 2D DUV Optical Lithography, Die SEM Microscope & JEDEC Package Studio (`v1.8.0`):** Step-by-step wafer process animation across any open PDK stack (`Sky130A`, `GF180MCU`, `IHP SG13G2`, `FreePDK45`, `SCMOS`), 2D DUV diffraction & resist contour simulator, optical/SEM die photomicrographs, and JEDEC wirebond blueprints.
+- **Enterable Hierarchical Block Schematics & Live Parametric PDK PCells (`v1.8.0`):** Multi-level enterable schematic subcell blocks (IC/gate/op-amp symbols) with live master propagation, Fork Master, and Hierarchical Layout SREF → Block Schematic reconstruction; double-click live PCell editing (`this` vs `all` scope) with clean instance-scoped pins (`:SRC`, `:IREF`, `:IOUT`) and 1st-click LVS-clean `Sync ECO`.
+- **Internet SPICE `.cir`/`.sp`/`.subckt` Importer, Always-Visible `.AC` DC Bias Workbench, Mouse-Zoom Oscilloscope & Unplaced Schematic Label Quick-Stamp (`v1.8.0`):** Import real `.cir`/`.sp`/`.subckt` netlists with automatic DC bias & bidirectional `VDD`/`GND` current-source extraction, interactive wheel/drag-box/pinch zoom & pan across all plots (`.TRAN`/`.DC`/`.AC`/`S`/`Z`/`.NOISE`), and smart unplaced schematic label suggestions in the Layout Label tool.
+- **Foundry Same-Well Latch-Up, Layout/Schematic ERC, Multi-Layer M1–M6 CMP Dummy Fill & Interactive `(?)` Rule Guides (`v1.8.0`):** True Same-Well contacted N-Tap & P-Tap Latch-Up detection with live canvas error halos (`LU.PTAP`, `LU.NTAP: FLOATING N-WELL`), Floating-Island & Untied-Tap ERC, per-layer (`+ Fill M1/M2/…`) & 1-click `Auto-Fill Low Layers` DRC-clean Dummy Metal Fill, unmistakable `PASS`/`WARN`/`FAIL` badges, and bilingual (EN/TR) `(?)` physics guides & full Foundry Glossary (`10,031` automated checks across 10 suites).
 
 - **Magnetic Smart Pin Assist, Whole-Net Metal Surface Snapping & Exact-Width Wire Continue (`v1.7.3`):** Live open-port beacons for SREF/AREF subcells, passive PCells, and bare MOSFET pins; magnetic routing snaps anywhere along wide metal rails and MIM capacitor plates with automatic PDK Zero-DRC Contact/Via staircases (`M1→Via1→Via2→M3/M4`), Intermediate-Layer Via Short Protection, Net-Aware Short-Circuit Guards, 1-click Placement/Drag Quick-Stitch proposals, exact-width `Wire Continue` priority on existing buses, mirrored passive Ratsnest orientation fidelity (`R1:IN`/`R1:OUT`), and a prominent 1-click **New Blank Circuit** control in the toolbar, `File` menu, and mobile drawer.
 - **Smart Prefixed Net Classification, Per-Pin Hi-Z Control & Fullscreen Pro Scope Stimulus Bench (`v1.7.3`):** Prefixed passive terminals (`R1:OUT`, `C1:OUT`, `*_OUT`) automatically classify as outputs (`[OUT]`), unknown labeled passive nodes stay Hi-Z, every driven source can be un-driven (`×` / `Off (Hi-Z)`) or re-attached via `+ Drive Pin…`, and the fullscreen **Pro Oscilloscope** now embeds live `Pulse` / `Step u(t)` / `Fall Step`, `T_stop` (up to `100 ns`), `Clock Period` (up to `20 ns`), `Edge tr/tf`, `Step Δt`, and per-pin `Driven Sources` controls.

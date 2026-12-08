@@ -19,6 +19,11 @@ import {
   generatePCell,
   PCellKind,
 } from '../engine/pcellGenerator';
+import {
+  getPdkPassiveCatalog,
+  solveCapacitorGeometry,
+  solveResistorGeometry,
+} from '../data/pdkDeviceCatalog';
 
 interface PCellModalProps {
   lang: Language;
@@ -54,22 +59,49 @@ export const PCellModal: React.FC<PCellModalProps> = ({
   const [outFingers, setOutFingers] = useState<number>(4);
   const [diodeConnected, setDiodeConnected] = useState<boolean>(true);
 
-  // Guard Ring parameters
+  // Guard Ring & Tap parameters
   const [tapType, setTapType] = useState<'ptap' | 'ntap'>('ptap');
   const [innerW, setInnerW] = useState<number>(24);
   const [innerH, setInnerH] = useState<number>(20);
   const [ringW, setRingW] = useState<number>(4);
+  const [tapCols, setTapCols] = useState<number>(2);
+  const [tapRows, setTapRows] = useState<number>(2);
+
+  // Active PDK passive models (MIM Cap + High-R / XHigh-R Poly Resistor!)
+  const pdkCatalog = useMemo(() => getPdkPassiveCatalog(tech), [tech]);
+  const pdkPolyModels = useMemo(() => {
+    const polyOnly = pdkCatalog.resistors.filter((r) => r.layer === 'poly');
+    return polyOnly.length > 0 ? polyOnly : pdkCatalog.resistors;
+  }, [pdkCatalog]);
+  const pdkMimModel = useMemo(
+    () => pdkCatalog.capacitors.find((c) => c.topology === 'mim') ?? pdkCatalog.capacitors[0],
+    [pdkCatalog]
+  );
+
+  // MIM Cap parameters
+  const [mimW, setMimW] = useState<number>(22);
+  const [mimL, setMimL] = useState<number>(22);
 
   // MOM Cap parameters
   const [capFingers, setCapFingers] = useState<number>(10);
   const [capLen, setCapLen] = useState<number>(24);
   const [capMetals, setCapMetals] = useState<1 | 2 | 3>(2);
 
-  // Poly Resistor parameters
-  const [resStrips, setResStrips] = useState<number>(6);
+  // Poly Resistor parameters (defaults to High-R Poly when PDK provides one!)
+  const [resModelId, setResModelId] = useState<string>(
+    () =>
+      pdkPolyModels.find((m) => m.sheetResOhmPerSq >= 200 && m.sheetResOhmPerSq <= 600)?.id ??
+      pdkPolyModels[0]?.id ??
+      ''
+  );
+  const activeResModel = useMemo(
+    () => pdkPolyModels.find((m) => m.id === resModelId) ?? pdkPolyModels[0],
+    [pdkPolyModels, resModelId]
+  );
+  const [resStrips, setResStrips] = useState<number>(4);
   const [resLen, setResLen] = useState<number>(24);
-  const [resWidth, setResWidth] = useState<number>(2);
-  const [resDummies, setResDummies] = useState<boolean>(true);
+  const [resWidth, setResWidth] = useState<number>(4);
+  const [resDummies, setResDummies] = useState<boolean>(false);
 
   const [savedNotice, setSavedNotice] = useState<boolean>(false);
 
@@ -116,6 +148,22 @@ export const PCellModal: React.FC<PCellModalProps> = ({
           innerHeightLambda: innerH,
           ringWidthLambda: ringW,
         };
+      case 'substrate_tap':
+        return {
+          kind: 'substrate_tap',
+          tapType,
+          cols: tapCols,
+          rows: tapRows,
+        };
+      case 'mim_cap':
+        return {
+          kind: 'mim_cap',
+          widthLambda: mimW,
+          lengthLambda: mimL,
+          areaCapFfPerUm2: pdkMimModel?.areaCapFfPerUm2 ?? 2.0,
+          perimCapFfPerUm: pdkMimModel?.perimCapFfPerUm ?? 0.16,
+          pdkModelName: pdkMimModel?.pdkModelName,
+        };
       case 'mom_cap':
         return {
           kind: 'mom_cap',
@@ -130,6 +178,9 @@ export const PCellModal: React.FC<PCellModalProps> = ({
           stripLengthLambda: resLen,
           stripWidthLambda: resWidth,
           dummyStrips: resDummies,
+          sheetResOverrideOhmPerSq: activeResModel?.sheetResOhmPerSq,
+          contactResOhm: activeResModel?.contactResOhm,
+          pdkModelName: activeResModel?.pdkModelName,
         };
     }
   }, [
@@ -149,6 +200,11 @@ export const PCellModal: React.FC<PCellModalProps> = ({
     innerW,
     innerH,
     ringW,
+    tapCols,
+    tapRows,
+    mimW,
+    mimL,
+    pdkMimModel,
     capFingers,
     capLen,
     capMetals,
@@ -156,6 +212,7 @@ export const PCellModal: React.FC<PCellModalProps> = ({
     resLen,
     resWidth,
     resDummies,
+    activeResModel,
   ]);
 
   const result = useMemo(() => generatePCell(params, tech), [params, tech]);
@@ -178,12 +235,14 @@ export const PCellModal: React.FC<PCellModalProps> = ({
   const vbH = Math.max(12, result.heightLambda + pad * 2);
 
   const kindTabs: Array<{ id: PCellKind; en: string; tr: string; tag: string }> = [
-    { id: 'mosfet', en: 'Multi-Finger MOSFET', tr: 'Çok Parmaklı MOSFET', tag: 'NF + Dummy' },
-    { id: 'diff_pair', en: 'Common-Centroid Diff Pair', tr: 'Common-Centroid Dif. Çift', tag: 'ABBA / Quad' },
-    { id: 'current_mirror', en: 'Interdigitated Mirror', tr: 'İç İçe Akım Aynası', tag: 'M:N Match' },
-    { id: 'guard_ring', en: 'Guard Ring', tr: 'Koruma Halkası', tag: 'P/N-Tap' },
-    { id: 'mom_cap', en: 'MOM Finger Cap', tr: 'MOM Kapasitör', tag: 'M1–M3' },
-    { id: 'poly_res', en: 'Poly Resistor', tr: 'Poly Direnç', tag: 'Serpentine' },
+    { id: 'mosfet', en: 'MOSFET', tr: 'MOSFET', tag: 'NF' },
+    { id: 'diff_pair', en: 'Diff Pair', tr: 'Dif. Çift', tag: 'ABBA' },
+    { id: 'current_mirror', en: 'Current Mirror', tr: 'Akım Aynası', tag: 'M:N' },
+    { id: 'poly_res', en: 'Poly Resistor', tr: 'Poly Direnç', tag: 'High-R' },
+    { id: 'mim_cap', en: 'MIM Cap', tr: 'MIM Kap.', tag: 'Plate' },
+    { id: 'mom_cap', en: 'MOM Cap', tr: 'MOM Kap.', tag: 'M1–M3' },
+    { id: 'substrate_tap', en: 'Sub. Tap', tr: 'Alttaş Tap', tag: 'P/N' },
+    { id: 'guard_ring', en: 'Guard Ring', tr: 'Koruma Halkası', tag: 'Ring' },
   ];
 
   return (
@@ -221,8 +280,8 @@ export const PCellModal: React.FC<PCellModalProps> = ({
           </button>
         </div>
 
-        {/* PCell Kind Tabs */}
-        <div className="px-4 py-2 bg-slate-950/70 border-b border-slate-800 flex items-center gap-1.5 overflow-x-auto shrink-0">
+        {/* PCell Kind Tabs (cleanly wrapped on desktop — zero horizontal clipping!) */}
+        <div className="px-4 py-2 bg-slate-950/70 border-b border-slate-800 flex items-center gap-1.5 flex-nowrap sm:flex-wrap overflow-x-auto vlsi-no-scrollbar shrink-0">
           {kindTabs.map((t) => {
             const active = kind === t.id;
             return (
@@ -551,6 +610,126 @@ export const PCellModal: React.FC<PCellModalProps> = ({
               </>
             )}
 
+            {kind === 'substrate_tap' && (
+              <>
+                <div className="grid grid-cols-2 gap-1.5 bg-slate-950 p-1 rounded-lg border border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setTapType('ptap')}
+                    className={`py-1.5 rounded-md font-bold text-xs transition ${
+                      tapType === 'ptap' ? 'bg-amber-600 text-white' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    P-Tap (GND)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTapType('ntap')}
+                    className={`py-1.5 rounded-md font-bold text-xs transition ${
+                      tapType === 'ntap' ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    N-Tap (VDD)
+                  </button>
+                </div>
+                <div>
+                  <div className="flex justify-between text-[11px] mb-1">
+                    <span>{lang === 'en' ? 'Contact Columns' : 'Kontak Sütunu'}</span>
+                    <span className="font-mono text-sky-300">{tapCols}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={4}
+                    step={1}
+                    value={tapCols}
+                    onChange={(e) => setTapCols(parseInt(e.target.value, 10))}
+                    className="w-full accent-sky-500"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between text-[11px] mb-1">
+                    <span>{lang === 'en' ? 'Contact Rows' : 'Kontak Satırı'}</span>
+                    <span className="font-mono text-sky-300">{tapRows}</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={4}
+                    step={1}
+                    value={tapRows}
+                    onChange={(e) => setTapRows(parseInt(e.target.value, 10))}
+                    className="w-full accent-sky-500"
+                  />
+                </div>
+              </>
+            )}
+
+            {kind === 'mim_cap' && (
+              <>
+                <div className="p-2 rounded-lg bg-slate-950 border border-slate-800 text-[10.5px] space-y-1">
+                  <div className="font-bold text-sky-300">{pdkMimModel?.displayName || 'MIM Cap'}</div>
+                  <div className="font-mono text-[10px] text-slate-400">{pdkMimModel?.pdkModelName}</div>
+                </div>
+                <div>
+                  <div className="text-[10.5px] text-slate-400 mb-1">
+                    {lang === 'en' ? 'Quick Target Capacitance:' : 'Hızlı Hedef Kapasitans:'}
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {[10, 25, 50, 100, 200].map((targetF) => (
+                      <button
+                        key={targetF}
+                        type="button"
+                        onClick={() => {
+                          if (!pdkMimModel) return;
+                          const solved = solveCapacitorGeometry(targetF, pdkMimModel, tech);
+                          if (solved.widthLambda) setMimW(solved.widthLambda);
+                          if (solved.lengthLambda) setMimL(solved.lengthLambda);
+                        }}
+                        className="px-2 py-0.5 rounded bg-sky-500/20 hover:bg-sky-500 text-sky-200 hover:text-slate-950 font-mono font-bold text-[10.5px] transition cursor-pointer"
+                      >
+                        {targetF} fF
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <div className="flex justify-between text-[11px] mb-1">
+                    <span>{lang === 'en' ? 'Plate Width (W)' : 'Plaka Genişliği (W)'}</span>
+                    <span className="font-mono text-sky-300">
+                      {mimW}λ ({(mimW * tech.lambdaUm).toFixed(2)}µm)
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={8}
+                    max={80}
+                    step={2}
+                    value={mimW}
+                    onChange={(e) => setMimW(parseInt(e.target.value, 10))}
+                    className="w-full accent-sky-500"
+                  />
+                </div>
+                <div>
+                  <div className="flex justify-between text-[11px] mb-1">
+                    <span>{lang === 'en' ? 'Plate Length (L)' : 'Plaka Uzunluğu (L)'}</span>
+                    <span className="font-mono text-sky-300">
+                      {mimL}λ ({(mimL * tech.lambdaUm).toFixed(2)}µm)
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={8}
+                    max={80}
+                    step={2}
+                    value={mimL}
+                    onChange={(e) => setMimL(parseInt(e.target.value, 10))}
+                    className="w-full accent-sky-500"
+                  />
+                </div>
+              </>
+            )}
+
             {kind === 'mom_cap' && (
               <>
                 <div>
@@ -610,6 +789,61 @@ export const PCellModal: React.FC<PCellModalProps> = ({
 
             {kind === 'poly_res' && (
               <>
+                <div className="space-y-1">
+                  <label className="text-[10.5px] font-semibold text-slate-300 block">
+                    {lang === 'en' ? 'PDK Resistor Layer / Model:' : 'PDK Direnç Katmanı / Modeli:'}
+                  </label>
+                  <select
+                    value={activeResModel?.id || ''}
+                    onChange={(e) => {
+                      const nextModel = pdkPolyModels.find((m) => m.id === e.target.value);
+                      setResModelId(e.target.value);
+                      if (nextModel) {
+                        const minW = Math.max(
+                          tech.layers.poly.minWidthLambda || 2,
+                          Math.ceil(nextModel.minWidthUm / tech.lambdaUm)
+                        );
+                        setResWidth(Math.min(8, minW));
+                      }
+                    }}
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-[11px] text-slate-100"
+                  >
+                    {pdkPolyModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.displayName}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <div className="text-[10.5px] text-slate-400 mb-1">
+                    {lang === 'en' ? 'Quick Target Resistance:' : 'Hızlı Hedef Direnç:'}
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {[
+                      { label: '1kΩ', val: 1000 },
+                      { label: '5kΩ', val: 5000 },
+                      { label: '10kΩ', val: 10000 },
+                      { label: '50kΩ', val: 50000 },
+                      { label: '100kΩ', val: 100000 },
+                    ].map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => {
+                          if (!activeResModel) return;
+                          const solved = solveResistorGeometry(preset.val, activeResModel, tech);
+                          setResStrips(Math.max(2, Math.min(16, solved.strips)));
+                          setResLen(Math.max(10, Math.min(60, solved.stripLengthLambda)));
+                          setResWidth(Math.max(2, Math.min(8, solved.stripWidthLambda)));
+                        }}
+                        className="px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500 text-rose-200 hover:text-white font-mono font-bold text-[10.5px] transition cursor-pointer"
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <div>
                   <div className="flex justify-between text-[11px] mb-1">
                     <span>{lang === 'en' ? 'Serpentine Strips' : 'Serpantin Şerit Sayısı'}</span>
@@ -618,7 +852,7 @@ export const PCellModal: React.FC<PCellModalProps> = ({
                   <input
                     type="range"
                     min={2}
-                    max={12}
+                    max={16}
                     step={1}
                     value={resStrips}
                     onChange={(e) => setResStrips(parseInt(e.target.value, 10))}
@@ -804,8 +1038,8 @@ export const PCellModal: React.FC<PCellModalProps> = ({
             <Cpu className="w-4 h-4 text-fuchsia-400" />
             <span>
               {lang === 'en'
-                ? 'Places as a movable, rotatable & flattenable subcircuit instance (H: Flip, R: Rotate, Shift+Click: Multi-place).'
-                : 'Taşınabilir, döndürülebilir ve çözülebilir alt devre olarak yerleştirilir (H: Aynala, R: Döndür, Shift+Tık: Çoklu).'}
+                ? 'Places as a live editable PCell (Double-click after placing to tweak fingers, W/L, dummies & guard ring · H: Flip, R: Rotate).'
+                : 'Canlı düzenlenebilir PCell olarak yerleştirilir (Yerleştirdikten sonra parmak, W/L, dummy & koruma halkası için çift tıklayın · H: Aynala, R: Döndür).'}
             </span>
           </div>
 

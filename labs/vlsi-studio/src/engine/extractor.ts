@@ -1394,6 +1394,7 @@ function extractLayoutFastSpatial(
   // 3. Resolve Labels to piece roots
   const rootLabels = new Map<number, string[]>();
   const rootLabelPoints = new Map<number, Array<{ label: string; x: number; y: number }>>();
+  const rootHasTopPrimary = new Set<number>();
   for (const lbl of labels) {
     const cleanText = lbl.text.trim();
     if (!cleanText) continue;
@@ -1443,6 +1444,9 @@ function extractLayoutFastSpatial(
       const pts = rootLabelPoints.get(matchedRoot) || [];
       pts.push({ label: cleanText, x: lbl.x, y: lbl.y });
       rootLabelPoints.set(matchedRoot, pts);
+      if (!cleanText.includes(':') && !lbl.groupId?.startsWith('hier:')) {
+        rootHasTopPrimary.add(matchedRoot);
+      }
     }
   }
 
@@ -1471,6 +1475,9 @@ function extractLayoutFastSpatial(
     rootBbox.set(r, { x1, y1, x2, y2 });
   }
   const sortedRoots = Array.from(rootPieces.keys()).sort((a, b) => {
+    const topA = rootHasTopPrimary.has(a);
+    const topB = rootHasTopPrimary.has(b);
+    if (topA !== topB) return topA ? -1 : 1;
     const ba = rootBbox.get(a)!;
     const bb = rootBbox.get(b)!;
     if (ba.y1 !== bb.y1) return ba.y1 - bb.y1;
@@ -1556,11 +1563,20 @@ function extractLayoutFastSpatial(
         isPowerRail: grp.isPowerRail,
         islands: grp.roots.map((r) => {
           const bb = rootBbox.get(r)!;
+          const pts = rootLabelPoints.get(r) || [];
+          const targetUpper = grp.displayLabel.toUpperCase();
+          const matchedPt =
+            pts.find(
+              (p) =>
+                p.label.toUpperCase() === targetUpper ||
+                (targetUpper === 'GND' && isGroundName(p.label)) ||
+                (targetUpper === 'VDD' && isSupplyName(p.label))
+            ) ?? pts[0];
           return {
             netId: `net-${r}`,
             netName: rootToNetName.get(r)!,
-            cx: (bb.x1 + bb.x2) / 2,
-            cy: (bb.y1 + bb.y2) / 2,
+            cx: matchedPt ? matchedPt.x : (bb.x1 + bb.x2) / 2,
+            cy: matchedPt ? matchedPt.y : (bb.y1 + bb.y2) / 2,
             bbox: bb,
           };
         }),
@@ -2052,6 +2068,7 @@ export function extractLayout(
   // 4. Resolve Labels to Electrical Nets
   const rootLabels = new Map<string, string[]>();
   const rootLabelPoints = new Map<string, Array<{ label: string; x: number; y: number }>>();
+  const rootHasTopPrimaryTile = new Set<string>();
 
   const condPriorityForLayer: Partial<Record<LayerId, CondLayer[]>> = {
     metal6: ['metal6', 'via5', 'metal5'],
@@ -2129,6 +2146,9 @@ export function extractLayout(
       const pts = rootLabelPoints.get(matchedRoot) || [];
       pts.push({ label: cleanText, x: lbl.x, y: lbl.y });
       rootLabelPoints.set(matchedRoot, pts);
+      if (!cleanText.includes(':') && !lbl.groupId?.startsWith('hier:')) {
+        rootHasTopPrimaryTile.add(matchedRoot);
+      }
     }
   }
 
@@ -2158,8 +2178,11 @@ export function extractLayout(
     }
   }
 
-  // Sort roots deterministically (bottom-left -> top-right) so split-island numbering (IN, IN#2..IN#N) is stable!
+  // Sort roots deterministically (top-level user labels ALWAYS first, then bottom-left -> top-right)
   const sortedRoots = Array.from(allRoots).sort((a, b) => {
+    const topA = rootHasTopPrimaryTile.has(a);
+    const topB = rootHasTopPrimaryTile.has(b);
+    if (topA !== topB) return topA ? -1 : 1;
     const ba = rootBbox.get(a)!;
     const bb = rootBbox.get(b)!;
     if (ba.y1 !== bb.y1) return ba.y1 - bb.y1;
@@ -2251,11 +2274,20 @@ export function extractLayout(
         isPowerRail: grp.isPowerRail,
         islands: grp.roots.map((r) => {
           const bb = rootBbox.get(r)!;
+          const pts = rootLabelPoints.get(r) || [];
+          const targetUpper = grp.displayLabel.toUpperCase();
+          const matchedPt =
+            pts.find(
+              (p) =>
+                p.label.toUpperCase() === targetUpper ||
+                (targetUpper === 'GND' && isGroundName(p.label)) ||
+                (targetUpper === 'VDD' && isSupplyName(p.label))
+            ) ?? pts[0];
           return {
             netId: r,
             netName: rootToNetName.get(r)!,
-            cx: (bb.x1 + bb.x2) / 2,
-            cy: (bb.y1 + bb.y2) / 2,
+            cx: matchedPt ? matchedPt.x : (bb.x1 + bb.x2) / 2,
+            cy: matchedPt ? matchedPt.y : (bb.y1 + bb.y2) / 2,
             bbox: bb,
           };
         }),

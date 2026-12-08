@@ -279,6 +279,12 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
 
     const pasCols = Math.min(4, Math.max(1, passives.length));
     const pasRows = passives.length > 0 ? Math.ceil(passives.length / pasCols) : 0;
+    const maxPasNetLen = passives.reduce(
+      (mx, p) => Math.max(mx, (p.netA || '').length, (p.netB || '').length),
+      8
+    );
+    const pasColSpacing = Math.max(155, Math.ceil(maxPasNetLen * 6.2) + 40);
+    const pasStartX = Math.max(92, Math.ceil((maxPasNetLen * 6.2) / 2) + 32);
     const pasStartY = mosfets.length > 0 ? gndY + 76 : 64;
     const pasRowH = 112;
     const pasSectionH = pasRows > 0 ? pasRows * pasRowH + 28 : 0;
@@ -286,7 +292,7 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
     const width = Math.max(
       440,
       leftMargin + maxCols * colSpacing + rightMargin,
-      passives.length > 0 ? 100 + pasCols * 145 : 440
+      passives.length > 0 ? pasStartX * 2 + (pasCols - 1) * pasColSpacing + 40 : 440
     );
     const height = mosfets.length > 0 ? gndY + 62 + pasSectionH : Math.max(240, pasStartY + pasSectionH + 20);
     const centerX = leftMargin + ((maxCols - 1) * colSpacing) / 2 + 30;
@@ -380,6 +386,8 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
       primaryOutNet,
       pasStartY,
       pasCols,
+      pasColSpacing,
+      pasStartX,
       pasRowH,
     };
   }, [mosfets, passives, nets]);
@@ -428,6 +436,8 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
       primaryOutNet,
       pasStartY,
       pasCols,
+      pasColSpacing,
+      pasStartX,
       pasRowH,
     } = schematic;
 
@@ -1087,7 +1097,7 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
             {passives.map((p, idx) => {
               const col = idx % pasCols;
               const row = Math.floor(idx / pasCols);
-              const px = 92 + col * 145;
+              const px = pasStartX + col * pasColSpacing;
               const py = pasStartY + 46 + row * pasRowH;
               const colA = getNetColor(p.netA);
               const colB = getNetColor(p.netB);

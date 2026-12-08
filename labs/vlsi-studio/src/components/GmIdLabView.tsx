@@ -7,7 +7,7 @@ import {
   GmIdSweepResult,
   solveGmIdSizing,
 } from '../engine/ngspiceCore';
-import { ngspiceClient, NgspiceStatusEvent } from '../engine/ngspiceClient';
+import { isNgspiceAbortedError, ngspiceClient, NgspiceStatusEvent } from '../engine/ngspiceClient';
 
 interface GmIdLabViewProps {
   lang: Language;
@@ -75,6 +75,10 @@ export const GmIdLabView: React.FC<GmIdLabViewProps> = ({
       })
       .catch((err: unknown) => {
         if (cancelled) return;
+        if (isNgspiceAbortedError(err)) {
+          setIsRunning(false);
+          return;
+        }
         setErrorMsg(err instanceof Error ? err.message : String(err));
         setIsRunning(false);
       });

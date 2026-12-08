@@ -21,6 +21,7 @@
 import { ExtractedMosfet, ExtractedNet, TechFile } from '../types/vlsi';
 import {
   AnalogMnaOptions,
+  FreqSweepRangeOptions,
   classifyCircuitNets,
   estimateNetWireResistanceOhm,
   evaluateMosfetDevice,
@@ -852,7 +853,8 @@ export function runSpiceRfNetworkAnalysis(
   includeLoadCap = false,
   numPoints = 72,
   customFixedBias?: Record<string, number>,
-  mnaOpts?: AnalogMnaOptions
+  mnaOpts?: AnalogMnaOptions,
+  freqRange?: FreqSweepRangeOptions
 ): RfNetworkResult {
   const net = buildLinearizedNetwork(
     mosfets,
@@ -872,14 +874,19 @@ export function runSpiceRfNetworkAnalysis(
   const g0 = 1 / safeZ0;
 
   const hasCompCap = net.passives.some((p) => p.kind === 'cap' && p.value >= 20e-15);
-  const fMinExp = hasCompCap ? 5 : 6; // 100 kHz (Miller Op-Amp) or 1 MHz (RF/High-speed CMOS)
-  const fMaxExp = 11; // 100 GHz (captures full f_T and f_max roll-off for deep-submicron CMOS)
+  const fStartHz = Math.max(10, freqRange?.fStartHz ?? (hasCompCap ? 1e5 : 1e6));
+  const fStopHz = Math.max(fStartHz * 10, freqRange?.fStopHz ?? 1e11);
+  const fMinExp = Math.log10(fStartHz);
+  const fMaxExp = Math.log10(fStopHz);
+  const effectivePts = freqRange?.ptsPerDec
+    ? Math.max(16, Math.min(260, Math.round(Math.max(0.5, fMaxExp - fMinExp) * freqRange.ptsPerDec) + 1))
+    : numPoints;
 
   const evalSweep = (includeLayoutPex: boolean): RfNetworkPoint[] => {
     const pts: RfNetworkPoint[] = [];
 
-    for (let i = 0; i < numPoints; i++) {
-      const exp = fMinExp + ((fMaxExp - fMinExp) * i) / Math.max(1, numPoints - 1);
+    for (let i = 0; i < effectivePts; i++) {
+      const exp = fMinExp + ((fMaxExp - fMinExp) * i) / Math.max(1, effectivePts - 1);
       const freqHz = Math.pow(10, exp);
       const mna = assembleTwoPortYMatrix(
         net,
@@ -1141,7 +1148,8 @@ export function runSpiceNoiseAnalysis(
   loadCapFf = 20,
   numPoints = 72,
   customFixedBias?: Record<string, number>,
-  mnaOpts?: AnalogMnaOptions
+  mnaOpts?: AnalogMnaOptions,
+  freqRange?: FreqSweepRangeOptions
 ): NoiseAnalysisResult {
   const net = buildLinearizedNetwork(
     mosfets,
@@ -1163,12 +1171,17 @@ export function runSpiceNoiseAnalysis(
   const fourKt = 4 * K_BOLTZMANN * tempK;
   const fourKt0 = 4 * K_BOLTZMANN * T0_IEEE_KELVIN;
 
-  // Sweep 10 Hz -> 10 GHz (9 decades: clearly reveals 1/f slope, flicker corner fc, flat thermal floor & BW roll-off)
-  const fMinExp = 1; // 10 Hz
-  const fMaxExp = 10; // 10 GHz
+  // Sweep frequency range (default 10 Hz -> 10 GHz, or custom Pro fStartHz..fStopHz & ptsPerDec!)
+  const fStartHz = Math.max(0.1, freqRange?.fStartHz ?? 10);
+  const fStopHz = Math.max(fStartHz * 10, freqRange?.fStopHz ?? 1e10);
+  const fMinExp = Math.log10(fStartHz);
+  const fMaxExp = Math.log10(fStopHz);
+  const effectivePts = freqRange?.ptsPerDec
+    ? Math.max(16, Math.min(260, Math.round(Math.max(0.5, fMaxExp - fMinExp) * freqRange.ptsPerDec) + 1))
+    : numPoints;
   const freqs: number[] = [];
-  for (let i = 0; i < numPoints; i++) {
-    const exp = fMinExp + ((fMaxExp - fMinExp) * i) / Math.max(1, numPoints - 1);
+  for (let i = 0; i < effectivePts; i++) {
+    const exp = fMinExp + ((fMaxExp - fMinExp) * i) / Math.max(1, effectivePts - 1);
     freqs.push(Math.pow(10, exp));
   }
 

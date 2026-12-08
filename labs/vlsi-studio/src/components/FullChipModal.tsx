@@ -26,6 +26,7 @@ import {
 } from '../types/vlsi';
 import { SimResult } from '../engine/quickSim';
 import { PcbEvalBoardView } from './PcbEvalBoardView';
+import { JedecOutlineSvg } from './JedecOutlineSvg';
 
 interface FullChipModalProps {
   lang: Language;
@@ -1734,6 +1735,62 @@ export const FullChipModal: React.FC<FullChipModalProps> = ({
                   </div>
                 </div>
 
+                {/* Real-World Macro Package Gallery (click any package family to switch) */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  {(
+                    [
+                      { family: 'qfn' as const, defaultId: 'QFN32' as const, label: 'QFN (No-Lead SMD)', sub: '3×3 to 9×9 mm' },
+                      { family: 'soic' as const, defaultId: 'SOIC8' as const, label: 'SOIC-8 (Gull-Wing)', sub: '4.9×3.9 mm' },
+                      { family: 'dip' as const, defaultId: 'DIP16' as const, label: 'DIP-16 (Through-Hole)', sub: '19.3×6.4 mm' },
+                      { family: 'tqfp' as const, defaultId: 'TQFP44' as const, label: 'TQFP-44 (Fine-Pitch)', sub: '10×10 mm' },
+                    ]
+                  ).map((card) => {
+                    const active = pkg.family === card.family;
+                    const cardSpec =
+                      JEDEC_PACKAGES.find((p) => p.id === card.defaultId) ?? JEDEC_PACKAGES[0];
+                    return (
+                      <button
+                        key={card.family}
+                        type="button"
+                        onClick={() => handleSelectPackage(card.defaultId)}
+                        className={`group rounded-xl overflow-hidden border text-left transition cursor-pointer ${
+                          active
+                            ? 'border-amber-400 ring-2 ring-amber-400/35 bg-slate-950'
+                            : 'border-slate-800 hover:border-slate-600 bg-slate-950/70'
+                        }`}
+                      >
+                        <div className="aspect-[16/10] overflow-hidden bg-slate-950 relative">
+                          <JedecOutlineSvg
+                            family={cardSpec.family}
+                            name={cardSpec.name}
+                            jedecCode={cardSpec.jedecCode}
+                            pinCount={cardSpec.pinCount}
+                            bodyWmm={cardSpec.bodyWmm}
+                            bodyHmm={cardSpec.bodyHmm}
+                            bodyTmm={cardSpec.bodyTmm}
+                            leadSpanXmm={cardSpec.leadSpanXmm}
+                            leadSpanYmm={cardSpec.leadSpanYmm}
+                            pitchMm={cardSpec.pitchMm}
+                            paddleWmm={cardSpec.paddleWmm}
+                            paddleHmm={cardSpec.paddleHmm}
+                            cellName={cellName}
+                            lang={lang}
+                          />
+                          {active && (
+                            <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-amber-400 text-slate-950 font-mono font-bold text-[9px]">
+                              {lang === 'en' ? 'ACTIVE' : 'AKTİF'}
+                            </span>
+                          )}
+                        </div>
+                        <div className="p-2">
+                          <div className="text-[11px] font-bold text-white truncate">{card.label}</div>
+                          <div className="text-[9.5px] font-mono text-slate-400">{card.sub}</div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
                 {/* Package Mechanical Comparison Table */}
                 <div className="overflow-x-auto">
                   <table className="w-full text-[11px] font-mono border-collapse">
@@ -1860,8 +1917,88 @@ export const FullChipModal: React.FC<FullChipModalProps> = ({
 
           {/* Right Control Panel */}
           <aside className="w-full lg:w-84 bg-slate-900 border-t lg:border-t-0 lg:border-l border-slate-800 p-3 sm:p-3.5 flex flex-col gap-3 lg:overflow-y-auto text-xs text-slate-200 shrink-0">
+            {/* Precision JEDEC Mechanical Package Blueprint + Human-Hair Scale Comparator */}
+            <div className="shrink-0 rounded-xl overflow-hidden border border-slate-700/80 bg-slate-950/85 shadow-lg">
+              <div className="relative aspect-[16/10] bg-slate-950 overflow-hidden" data-testid="fullchip-package-photo">
+                <JedecOutlineSvg
+                  family={pkg.family}
+                  name={pkg.name}
+                  jedecCode={pkg.jedecCode}
+                  pinCount={pkg.pinCount}
+                  bodyWmm={pkg.bodyWmm}
+                  bodyHmm={pkg.bodyHmm}
+                  bodyTmm={pkg.bodyTmm}
+                  leadSpanXmm={pkg.leadSpanXmm}
+                  leadSpanYmm={pkg.leadSpanYmm}
+                  pitchMm={pkg.pitchMm}
+                  paddleWmm={pkg.paddleWmm}
+                  paddleHmm={pkg.paddleHmm}
+                  cellName={cellName}
+                  lang={lang}
+                />
+              </div>
+              {/* Physical Micro-Scale Comparator: Your CMOS Cell vs. 70 µm Human Hair & 8 µm Red Blood Cell */}
+              <div className="p-2.5 space-y-1.5 border-t border-slate-800/90">
+                <div className="flex items-center justify-between text-[9.5px] font-mono text-slate-400 uppercase">
+                  <span>{lang === 'en' ? 'True Micro-Scale' : 'Gerçek Mikro Ölçek'}</span>
+                  <span className="text-cyan-300 font-bold">
+                    {physicalMetrics.coreWUm.toFixed(1)} × {physicalMetrics.coreHUm.toFixed(1)} µm
+                  </span>
+                </div>
+                {(() => {
+                  const maxDimUm = Math.max(physicalMetrics.coreWUm, physicalMetrics.coreHUm, 0.5);
+                  const hairUm = 70;
+                  const refMax = Math.max(hairUm, maxDimUm);
+                  const cellPct = Math.max(4, Math.min(100, (maxDimUm / refMax) * 100));
+                  const hairPct = Math.max(8, Math.min(100, (hairUm / refMax) * 100));
+                  const rbcPct = Math.max(3, Math.min(100, (8 / refMax) * 100));
+                  const fitsAcrossHair = (hairUm / maxDimUm).toFixed(1);
+                  return (
+                    <div className="space-y-1 text-[9.5px] font-mono">
+                      <div className="flex items-center gap-2">
+                        <span className="w-16 text-slate-400 truncate">
+                          {lang === 'en' ? 'Human Hair' : 'Saç Teli'}
+                        </span>
+                        <div className="flex-1 h-2 bg-slate-900 rounded-full overflow-hidden">
+                          <div className="h-full bg-amber-400/80 rounded-full" style={{ width: `${hairPct}%` }} />
+                        </div>
+                        <span className="w-11 text-right text-amber-300">70 µm</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="w-16 text-cyan-300 font-bold truncate">
+                          {lang === 'en' ? 'Your Cell' : 'Hücreniz'}
+                        </span>
+                        <div className="flex-1 h-2 bg-slate-900 rounded-full overflow-hidden">
+                          <div className="h-full bg-cyan-400 rounded-full" style={{ width: `${cellPct}%` }} />
+                        </div>
+                        <span className="w-11 text-right text-cyan-200">{maxDimUm.toFixed(1)} µm</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span className="w-16 text-slate-400 truncate">
+                          {lang === 'en' ? 'Blood Cell' : 'Alyuvar'}
+                        </span>
+                        <div className="flex-1 h-2 bg-slate-900 rounded-full overflow-hidden">
+                          <div className="h-full bg-rose-400/80 rounded-full" style={{ width: `${rbcPct}%` }} />
+                        </div>
+                        <span className="w-11 text-right text-rose-300">8 µm</span>
+                      </div>
+                      <div className="text-[9.5px] text-slate-400 pt-0.5 leading-snug">
+                        {Number(fitsAcrossHair) >= 1
+                          ? lang === 'en'
+                            ? `≈ ${fitsAcrossHair}× of your circuit fits side-by-side across a single human hair! That’s why microscopic silicon dies are encased in millimeter-scale epoxy packages with gold bond wires so humans & PCBs can solder them.`
+                            : `Tek bir insan saç telinin genişliğine devrenizden ≈ ${fitsAcrossHair} adet sığar! Bu yüzden mikroskobik silisyum zar, PCB’ye lehimlenebilsin diye altın tellerle milimetre ölçekli plastik pakete bağlanır.`
+                          : lang === 'en'
+                          ? `Your circuit spans ${(maxDimUm / hairUm).toFixed(1)}× the width of a human hair — gold wirebonds bridge the die to millimeter-scale package pins.`
+                          : `Devreniz bir saç telinin yaklaşık ${(maxDimUm / hairUm).toFixed(1)}× katı genişlikte — altın teller zarı milimetre ölçekli paket bacaklarına bağlar.`}
+                      </div>
+                    </div>
+                  );
+                })()}
+              </div>
+            </div>
+
             {/* Camera Presets */}
-            <div className="space-y-2 bg-slate-950/75 p-3 rounded-xl border border-amber-500/30">
+            <div className="shrink-0 space-y-2 bg-slate-950/75 p-3 rounded-xl border border-amber-500/30">
               <div className="font-bold text-amber-400 uppercase tracking-wider text-[10px] flex items-center gap-1.5">
                 <Compass className="w-3.5 h-3.5" />
                 <span>{lang === 'en' ? 'Camera Angles' : 'Kamera Açıları'}</span>

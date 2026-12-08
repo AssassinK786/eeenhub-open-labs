@@ -244,14 +244,10 @@ function parseDimensionToUm(rawVal: string, lambdaUm: number): number {
 }
 
 /**
- * Parses a SPICE netlist text into a list of reference MOSFETs for LVS & SDL.
- * Supports standard M-lines (M1 D G S B MODEL W=... L=... M=...) and line continuations (+).
+ * Joins SPICE '+' continuation lines and flattens any `.subckt ... .ends` + `X...` calls
+ * (so downloaded internet SPICE files wrapped in `.subckt` import cleanly into LVS & SDL!).
  */
-export function parseSpiceReferenceNetlist(
-  spiceText: string,
-  tech: TechFile
-): RefMosfet[] {
-  // Join SPICE '+' continuation lines
+export function flattenSpiceSubcktsForImport(spiceText: string): string[] {
   const rawLines = spiceText.split(/\r?\n/);
   const logicalLines: string[] = [];
   for (const rl of rawLines) {
@@ -264,6 +260,437 @@ export function parseSpiceReferenceNetlist(
     }
   }
 
+  interface SubcktDef {
+    name: string;
+    pins: string[];
+    body: string[];
+  }
+  const subckts = new Map<string, SubcktDef>();
+  const topLines: string[] = [];
+  let activeSub: SubcktDef | null = null;
+
+  for (const line of logicalLines) {
+    const clean = line.split(/[;$]/)[0].trim();
+    if (!clean) continue;
+    if (/^\.subckt\b/i.test(clean)) {
+      const toks = clean.split(/\s+/);
+      const name = (toks[1] || 'SUB').toUpperCase();
+      const pins = toks.slice(2).filter((t) => !t.includes('='));
+      activeSub = { name, pins, body: [] };
+      continue;
+    }
+    if (/^\.ends\b/i.test(clean)) {
+      if (activeSub) {
+        subckts.set(activeSub.name, activeSub);
+        activeSub = null;
+      }
+      continue;
+    }
+    if (activeSub) activeSub.body.push(clean);
+    else topLines.push(clean);
+  }
+
+  // If the file defined ONLY .subckt block(s) with no top-level devices or X calls, expose the last .subckt body directly!
+  const hasTopDevicesOrCalls = topLines.some((l) => /^[mrcx]/i.test(l));
+  if (subckts.size > 0 && !hasTopDevicesOrCalls) {
+    const defs = Array.from(subckts.values());
+    const mainDef = defs[defs.length - 1];
+    return [...topLines, ...mainDef.body];
+  }
+
+  if (subckts.size === 0) return topLines;
+
+  // Recursively expand X-calls against parsed .subckt definitions
+  const expanded: string[] = [];
+  const expandLines = (
+    lines: string[],
+    prefix: string,
+    portMap: Map<string, string> | null,
+    depth: number
+  ) => {
+    if (depth > 8) return;
+    const mapNet = (raw: string): string => {
+      const key = raw.trim().toUpperCase();
+      if (!portMap) return raw;
+      if (portMap.has(key)) return portMap.get(key)!;
+      const norm = normalizeLvsNetName(raw);
+      if (norm === 'VDD' || norm === 'GND' || key === '0') return raw;
+      return `${prefix}:${raw}`;
+    };
+
+    for (const line of lines) {
+      if (/^x/i.test(line)) {
+        const toks = line.replace(/\s*=\s*/g, '=').split(/\s+/);
+        // Find subckt name: last non-param token
+        let subIdx = toks.length - 1;
+        while (subIdx > 0 && toks[subIdx].includes('=')) subIdx--;
+        const subName = (toks[subIdx] || '').toUpperCase();
+        const def = subckts.get(subName);
+        if (def && subIdx >= 2) {
+          const instName = toks[0].replace(/[^A-Za-z0-9_]/g, '').toUpperCase();
+          const actualNodes = toks.slice(1, subIdx);
+          const childMap = new Map<string, string>();
+          def.pins.forEach((p, idx) => {
+            if (actualNodes[idx]) childMap.set(p.toUpperCase(), mapNet(actualNodes[idx]));
+          });
+          const nextPfx = prefix ? `${prefix}_${instName}` : instName;
+          expandLines(def.body, nextPfx, childMap, depth + 1);
+          continue;
+        }
+      }
+      if (!portMap) {
+        expanded.push(line);
+        continue;
+      }
+      const normLine = line.replace(/\s*=\s*/g, '=');
+      const toks = normLine.split(/\s+/);
+      const first = (toks[0]?.[0] || '').toUpperCase();
+      if (first === 'M' && toks.length >= 6) {
+        toks[0] = `M_${prefix}_${toks[0].replace(/^M/i, '')}`;
+        toks[1] = mapNet(toks[1]);
+        toks[2] = mapNet(toks[2]);
+        toks[3] = mapNet(toks[3]);
+        toks[4] = mapNet(toks[4]);
+        expanded.push(toks.join(' '));
+      } else if ((first === 'R' || first === 'C') && toks.length >= 4) {
+        toks[0] = `${first}_${prefix}_${toks[0].slice(1)}`;
+        toks[1] = mapNet(toks[1]);
+        toks[2] = mapNet(toks[2]);
+        expanded.push(toks.join(' '));
+      } else {
+        expanded.push(line);
+      }
+    }
+  };
+
+  expandLines(topLines, '', null, 0);
+  return expanded;
+}
+
+export interface ImportedSpiceSources {
+  /** Detected supply voltage from VDD/VCC DC source, if present */
+  vddVoltage?: number;
+  /** Detected DC voltage bias per node (e.g. { VBIAS: 0.65, VIP: 0.9, VIN: 0.9 }) */
+  dcBiases: Record<string, number>;
+  /** Detected DC current bias sources (both VDD->node injection and node->GND sink!) */
+  currentBiases: Array<{
+    node: string;
+    currentUa: number;
+    direction: 'from_vdd' | 'to_gnd';
+  }>;
+  /** Primary AC small-signal input net (from `AC ...` source), if present */
+  acInput?: string;
+  /** Secondary inverted AC reference net (for differential `AC 0.5 180` pairs), if present */
+  acRefInput?: string;
+  /** Optional sine wave params detected from SIN(vo va freq) */
+  sineSources: Record<string, { dcV: number; ampMv: number; freqMHz: number; phaseDeg?: number }>;
+  /** Optional .ac dec <pts> <fstart> <fstop> directive bounds */
+  acSweep?: { fStartHz: number; fStopHz: number; ptsPerDec: number };
+  /** True if at least one V/I bias or AC source was discovered */
+  hasAnySources: boolean;
+}
+
+/**
+ * Parses standard SPICE voltage sources (`V...`), current sources (`I...`), and `.ac` directives
+ * from any pasted or uploaded SPICE deck so downloaded internet circuits auto-populate VDD,
+ * DC operating-point biases, current-source biases, and AC excitation immediately!
+ */
+export function parseSpiceSourcesAndBiases(spiceText: string): ImportedSpiceSources {
+  const result: ImportedSpiceSources = {
+    dcBiases: {},
+    currentBiases: [],
+    sineSources: {},
+    hasAnySources: false,
+  };
+  const lines = flattenSpiceSubcktsForImport(spiceText);
+  const acCandidates: Array<{ node: string; mag: number; phaseDeg: number }> = [];
+
+  for (const rawLine of lines) {
+    const clean = rawLine.split(/[;$]/)[0].trim();
+    if (!clean) continue;
+
+    // Parse `.ac dec <pts> <fstart> <fstop>`
+    if (/^\.ac\b/i.test(clean)) {
+      const toks = clean.split(/\s+/);
+      if (toks.length >= 5 && /^dec$/i.test(toks[1])) {
+        const pts = parseInt(toks[2], 10);
+        const fStart = parseSpiceEngValue(toks[3], 10);
+        const fStop = parseSpiceEngValue(toks[4], 1e10);
+        if (Number.isFinite(fStart) && Number.isFinite(fStop) && fStop > fStart) {
+          result.acSweep = {
+            fStartHz: Math.max(0.1, fStart),
+            fStopHz: Math.max(fStart * 10, fStop),
+            ptsPerDec: Number.isFinite(pts) ? Math.max(5, Math.min(60, pts)) : 14,
+          };
+        }
+      }
+      continue;
+    }
+
+    const first = clean[0].toUpperCase();
+    if (first !== 'V' && first !== 'I') continue;
+
+    // Tokenize while keeping parenthesized SIN(...) / PULSE(...) expressions intact
+    const flatToks = clean
+      .replace(/\s*=\s*/g, '=')
+      .replace(/\(/g, ' ( ')
+      .replace(/\)/g, ' ) ')
+      .replace(/,/g, ' ')
+      .trim()
+      .split(/\s+/);
+    if (flatToks.length < 4) continue;
+
+    const nPos = normalizeLvsNetName(flatToks[1]);
+    const nNeg = normalizeLvsNetName(flatToks[2]);
+    const restStr = clean.slice(clean.indexOf(flatToks[2]) + flatToks[2].length).trim();
+
+    if (first === 'V') {
+      const isPosGnd = nPos === 'GND' || flatToks[1] === '0';
+      const isNegGnd = nNeg === 'GND' || flatToks[2] === '0';
+      if (!isPosGnd && !isNegGnd) continue; // skip floating series V-sources
+      const targetNode = isNegGnd ? nPos : nNeg;
+      const polarity = isNegGnd ? 1 : -1;
+
+      let dcVal: number | null = null;
+      const dcMatch = restStr.match(/\bdc\s+([+-]?[\d.]+(?:[eE][+-]?\d+)?[a-zA-Z]*)/i);
+      if (dcMatch) {
+        const parsed = parseSpiceEngValue(dcMatch[1], NaN);
+        if (Number.isFinite(parsed)) dcVal = parsed * polarity;
+      }
+
+      // Check SIN(vo va freq [td theta phase])
+      const sinMatch = restStr.match(/\bsin\s*\(([^)]+)\)/i);
+      if (sinMatch) {
+        const sArgs = sinMatch[1].trim().split(/[\s,]+/);
+        const vo = parseSpiceEngValue(sArgs[0] || '0', 0) * polarity;
+        const va = parseSpiceEngValue(sArgs[1] || '0.01', 0.01);
+        const freqHz = parseSpiceEngValue(sArgs[2] || '1e6', 1e6);
+        const phaseDeg = sArgs[5] ? parseFloat(sArgs[5]) : 0;
+        if (dcVal === null) dcVal = vo;
+        result.sineSources[targetNode] = {
+          dcV: Number(vo.toFixed(4)),
+          ampMv: Number(Math.max(0.1, Math.abs(va) * 1000).toFixed(2)),
+          freqMHz: Number(Math.max(0.001, freqHz / 1e6).toFixed(4)),
+          ...(Number.isFinite(phaseDeg) ? { phaseDeg } : {}),
+        };
+      }
+
+      // Plain positional DC value: `VBIAS VBIAS 0 0.65` (token[3] is numeric, not AC/PULSE/SIN/PWL)
+      if (dcVal === null && !/^(ac|pulse|sin|pwl|exp)\b/i.test(flatToks[3])) {
+        const posVal = parseSpiceEngValue(flatToks[3], NaN);
+        if (Number.isFinite(posVal)) dcVal = posVal * polarity;
+      }
+
+      // Check AC <mag> [phase]
+      const acMatch = restStr.match(
+        /\bac(?:\s+([+-]?[\d.]+(?:[eE][+-]?\d+)?[a-zA-Z]*))?(?:\s+([+-]?[\d.]+))?/i
+      );
+      if (acMatch && targetNode !== 'VDD' && targetNode !== 'GND') {
+        const mag = acMatch[1] ? parseSpiceEngValue(acMatch[1], 1) : 1;
+        const phaseDeg = acMatch[2] ? parseFloat(acMatch[2]) : 0;
+        if (Number.isFinite(mag) && Math.abs(mag) > 0) {
+          acCandidates.push({
+            node: targetNode,
+            mag: Math.abs(mag),
+            phaseDeg: Number.isFinite(phaseDeg) ? phaseDeg : 0,
+          });
+        }
+      }
+
+      if (dcVal !== null && Number.isFinite(dcVal)) {
+        if (targetNode === 'VDD') {
+          if (dcVal > 0.2 && dcVal <= 12) {
+            result.vddVoltage = Number(dcVal.toFixed(3));
+            result.hasAnySources = true;
+          }
+        } else if (targetNode !== 'GND') {
+          result.dcBiases[targetNode] = Number(dcVal.toFixed(4));
+          result.hasAnySources = true;
+        }
+      }
+    } else if (first === 'I') {
+      // Current source: `IBIAS VDD IREF DC 20u` (from_vdd) OR `IBIAS TAIL 0 DC 40u` (to_gnd)
+      let iAmps: number | null = null;
+      const dcMatch = restStr.match(/\bdc\s+([+-]?[\d.]+(?:[eE][+-]?\d+)?[a-zA-Z]*)/i);
+      if (dcMatch) {
+        const v = parseSpiceEngValue(dcMatch[1], NaN);
+        if (Number.isFinite(v)) iAmps = v;
+      } else if (!/^(ac|pulse|sin|pwl)\b/i.test(flatToks[3])) {
+        const v = parseSpiceEngValue(flatToks[3], NaN);
+        if (Number.isFinite(v)) iAmps = v;
+      }
+      if (iAmps === null || !Number.isFinite(iAmps) || Math.abs(iAmps) < 1e-12) continue;
+
+      const posIsRail = nPos === 'VDD' || nPos === 'GND' || flatToks[1] === '0';
+      const negIsRail = nNeg === 'VDD' || nNeg === 'GND' || flatToks[2] === '0';
+      if (nPos === 'VDD' && !negIsRail) {
+        // Flows VDD -> nNeg (inject into nNeg if positive, sink if negative)
+        result.currentBiases.push({
+          node: nNeg,
+          currentUa: Number((Math.abs(iAmps) * 1e6).toFixed(3)),
+          direction: iAmps >= 0 ? 'from_vdd' : 'to_gnd',
+        });
+        result.hasAnySources = true;
+      } else if ((nNeg === 'GND' || flatToks[2] === '0') && !posIsRail) {
+        // Flows nPos -> GND (sink from nPos if positive, inject if negative)
+        result.currentBiases.push({
+          node: nPos,
+          currentUa: Number((Math.abs(iAmps) * 1e6).toFixed(3)),
+          direction: iAmps >= 0 ? 'to_gnd' : 'from_vdd',
+        });
+        result.hasAnySources = true;
+      } else if ((nPos === 'GND' || flatToks[1] === '0') && !negIsRail) {
+        // Flows GND -> nNeg (inject into nNeg if positive)
+        result.currentBiases.push({
+          node: nNeg,
+          currentUa: Number((Math.abs(iAmps) * 1e6).toFixed(3)),
+          direction: iAmps >= 0 ? 'from_vdd' : 'to_gnd',
+        });
+        result.hasAnySources = true;
+      }
+    }
+  }
+
+  if (acCandidates.length > 0) {
+    const posAc = acCandidates.find((c) => Math.abs(c.phaseDeg % 360) < 45) ?? acCandidates[0];
+    result.acInput = posAc.node;
+    result.hasAnySources = true;
+    const negAc = acCandidates.find(
+      (c) =>
+        c.node !== posAc.node &&
+        (Math.abs(Math.abs(c.phaseDeg % 360) - 180) < 45 || acCandidates.length === 2)
+    );
+    if (negAc) result.acRefInput = negAc.node;
+  }
+
+  return result;
+}
+
+export interface UnplacedSchematicLabelsResult {
+  /** Named nets from Schematic / Golden Reference that are NOT yet labeled on the Layout */
+  unplaced: string[];
+  /** Named nets from Schematic / Golden Reference that ARE already labeled on the Layout */
+  placed: string[];
+  /** Standard quick fallback presets excluding anything already shown above */
+  standardFallback: string[];
+  /** Optional flyline-proximity suggested unplaced net right at the clicked (x, y) coordinate */
+  suggestedAtPoint: string | null;
+}
+
+/**
+ * Computes which Schematic / Golden LVS Reference ports & named nets have NOT yet been
+ * placed on the Layout — sorted by engineering priority and optionally pinpointing the
+ * exact unplaced net near a clicked `(clickX, clickY)` via active Ratsnest flylines!
+ */
+export function computeUnplacedSchematicLabels(
+  refDevices: RefMosfet[],
+  refPassives: RefPassive[],
+  layoutLabels: LayoutLabel[],
+  layoutNets: Array<{ name: string; isLabeled?: boolean }> = [],
+  extraSchematicNames: string[] = [],
+  flylines: RatsnestFlyline[] = [],
+  clickCoord?: { x: number; y: number } | null
+): UnplacedSchematicLabelsResult {
+  const isAnonAutoNet = (n: string) =>
+    /^(N|NET|NODE)_?\d+$/i.test(n) || n === 'NC' || n === '0' || !n;
+  const expectedSet = new Set<string>();
+  const addExpected = (raw: string) => {
+    const norm = normalizeLvsNetName(raw);
+    if (!norm || isAnonAutoNet(norm)) return;
+    if (norm.includes(':')) return; // skip internal SREF instance paths
+    expectedSet.add(norm);
+  };
+
+  for (const d of refDevices) {
+    addExpected(d.gateNet);
+    addExpected(d.drainNet);
+    addExpected(d.sourceNet);
+    addExpected(d.bulkNet);
+  }
+  for (const p of refPassives) {
+    addExpected(p.nodeA);
+    addExpected(p.nodeB);
+  }
+  for (const nm of extraSchematicNames) {
+    addExpected(nm);
+  }
+
+  const placedOnLayout = new Set<string>();
+  for (const lbl of layoutLabels) {
+    const norm = normalizeLvsNetName(lbl.text);
+    if (norm && !norm.includes(':')) placedOnLayout.add(norm);
+  }
+  for (const net of layoutNets) {
+    if (net.isLabeled && !net.name.includes(':')) {
+      const norm = normalizeLvsNetName(net.name);
+      if (norm) placedOnLayout.add(norm);
+    }
+  }
+
+  const priorityRank = (nm: string): number => {
+    if (nm === 'VDD') return 1;
+    if (nm === 'GND') return 2;
+    if (/^(IN|VIN|VIP|A|B|CLK|EN)/i.test(nm)) return 3;
+    if (/^(VBIAS|IBIAS|VB|IB|VCM|VREF)/i.test(nm)) return 4;
+    if (/^(OUT|VOUT|Y|Q|QB)/i.test(nm)) return 5;
+    return 6;
+  };
+  const sortNets = (arr: string[]) =>
+    arr.sort((a, b) => priorityRank(a) - priorityRank(b) || a.localeCompare(b));
+
+  const unplaced: string[] = [];
+  const placed: string[] = [];
+  for (const nm of expectedSet) {
+    if (placedOnLayout.has(nm)) placed.push(nm);
+    else unplaced.push(nm);
+  }
+  sortNets(unplaced);
+  sortNets(placed);
+
+  // Check if clickCoord sits right on/near an active Ratsnest flyline endpoint belonging to an unplaced net!
+  let suggestedAtPoint: string | null = null;
+  if (clickCoord && flylines.length > 0 && unplaced.length > 0) {
+    const unplacedSet = new Set(unplaced);
+    let bestDist = 16; // within 16λ of flyline anchor
+    for (const fl of flylines) {
+      const flNorm = normalizeLvsNetName(fl.netName);
+      if (!unplacedSet.has(flNorm)) continue;
+      const d1 = Math.hypot(fl.x1 - clickCoord.x, fl.y1 - clickCoord.y);
+      const d2 = Math.hypot(fl.x2 - clickCoord.x, fl.y2 - clickCoord.y);
+      const d = Math.min(d1, d2);
+      if (d < bestDist) {
+        bestDist = d;
+        suggestedAtPoint = flNorm;
+      }
+    }
+  }
+
+  // Promote suggestedAtPoint to front of `unplaced`
+  if (suggestedAtPoint) {
+    const idx = unplaced.indexOf(suggestedAtPoint);
+    if (idx > 0) {
+      unplaced.splice(idx, 1);
+      unplaced.unshift(suggestedAtPoint);
+    }
+  }
+
+  const standardPresets = ['IN', 'OUT', 'VDD', 'GND', 'A', 'B', 'Y', 'CLK'];
+  const standardFallback = standardPresets.filter((p) => !expectedSet.has(p));
+
+  return { unplaced, placed, standardFallback, suggestedAtPoint };
+}
+
+/**
+ * Parses a SPICE netlist text into a list of reference MOSFETs for LVS & SDL.
+ * Supports standard M-lines (M1 D G S B MODEL W=... L=... M=... NF=...), line continuations (+),
+ * spaced `W = 10u`, SI units (`u`, `n`), AND `.subckt ... .ends` + `X...` flattening!
+ */
+export function parseSpiceReferenceNetlist(
+  spiceText: string,
+  tech: TechFile
+): RefMosfet[] {
+  const logicalLines = flattenSpiceSubcktsForImport(spiceText);
+
   const devices: RefMosfet[] = [];
   for (const line of logicalLines) {
     // Strip inline comments
@@ -271,7 +698,7 @@ export function parseSpiceReferenceNetlist(
     if (!clean || clean.startsWith('.')) continue;
     if (!/^m/i.test(clean)) continue;
 
-    const tokens = clean.split(/\s+/);
+    const tokens = clean.replace(/\s*=\s*/g, '=').split(/\s+/);
     if (tokens.length < 6) continue;
 
     const id = tokens[0].toUpperCase();
@@ -304,6 +731,7 @@ export function parseSpiceReferenceNetlist(
     let wUm = 6 * tech.lambdaUm;
     let lUm = 2 * tech.lambdaUm;
     let mult = 1;
+    let nf = 1;
 
     for (let i = 6; i < tokens.length; i++) {
       const kv = tokens[i].split('=');
@@ -315,10 +743,13 @@ export function parseSpiceReferenceNetlist(
       else if (k === 'm' || k === 'mult') {
         const mv = parseFloat(v);
         if (Number.isFinite(mv) && mv > 0) mult = mv;
+      } else if (k === 'nf') {
+        const nfv = parseFloat(v);
+        if (Number.isFinite(nfv) && nfv > 0) nf = nfv;
       }
     }
 
-    const effWUm = Number((wUm * mult).toFixed(4));
+    const effWUm = Number((wUm * mult * nf).toFixed(4));
     const effLUm = Number(lUm.toFixed(4));
     devices.push({
       id,
@@ -342,17 +773,18 @@ export function parseSpiceReferenceNetlist(
  * Parses SPICE passive devices (Resistors `R...` and Capacitors `C...`) so they
  * can also be synthesized into physical Serpentine Poly Resistors and MOM Capacitors
  * during Schematic → Layout / SPICE → Layout generation — even when unconnected!
+ * Also supports `.subckt` flattening and `r=10k`/`c=100f` parameter forms.
  */
 export function parseSpiceReferencePassives(netlistText: string): RefPassive[] {
   const passives: RefPassive[] = [];
-  const rawLines = netlistText.split(/\r?\n/);
+  const logicalLines = flattenSpiceSubcktsForImport(netlistText);
 
-  for (const raw of rawLines) {
+  for (const raw of logicalLines) {
     const trimmed = raw.trim();
     if (!trimmed || trimmed.startsWith('*') || trimmed.startsWith('.')) continue;
     const noComment = trimmed.split(/[;$]/)[0].trim();
     if (!noComment) continue;
-    const tokens = noComment.split(/\s+/);
+    const tokens = noComment.replace(/\s*=\s*/g, '=').split(/\s+/);
     if (tokens.length < 3) continue;
 
     const id = tokens[0];
@@ -361,7 +793,9 @@ export function parseSpiceReferencePassives(netlistText: string): RefPassive[] {
 
     const nodeA = normalizeLvsNetName(tokens[1]);
     const nodeB = normalizeLvsNetName(tokens[2]);
-    const value = tokens[3] || (first === 'R' ? '10k' : '50f');
+    let rawValTok = tokens[3] || (first === 'R' ? '10k' : '50f');
+    if (/^[rc]=/i.test(rawValTok)) rawValTok = rawValTok.slice(2);
+    const value = rawValTok;
     const rawModel = tokens[4]?.replace(/^model=/i, '');
     passives.push({
       id,
@@ -369,7 +803,7 @@ export function parseSpiceReferencePassives(netlistText: string): RefPassive[] {
       nodeA,
       nodeB,
       value,
-      ...(rawModel ? { modelName: rawModel } : {}),
+      ...(rawModel && !rawModel.includes('=') ? { modelName: rawModel } : {}),
     });
   }
   return passives;
@@ -479,6 +913,24 @@ export function foldParallelLayoutMosfets(
     if (list.length > 1 && refCnt === list.length) {
       for (const single of list) {
         allFolded.push(makeFolded([single]));
+      }
+    } else if (list.length > 1 && refCnt > 1) {
+      // If Schematic explicitly has multiple parallel devices with distinct finger widths or bulks
+      // (e.g. M1 W=6 M=2 + M2 W=10 M=1 generated by From Layout!), fold by (wLambda, bulkNet) so
+      // LVS preserves exact 1:1 parity instead of over-merging distinct parallel transistors!
+      const byWB = new Map<string, ExtractedMosfet[]>();
+      for (const m of list) {
+        const wbKey = `${m.wLambda}::${normalizeLvsNetName(m.bulkNet)}`;
+        const arr = byWB.get(wbKey) || [];
+        arr.push(m);
+        byWB.set(wbKey, arr);
+      }
+      if (byWB.size === refCnt) {
+        for (const subList of byWB.values()) {
+          allFolded.push(makeFolded(subList));
+        }
+      } else {
+        allFolded.push(makeFolded(list));
       }
     } else {
       allFolded.push(makeFolded(list));
@@ -686,16 +1138,17 @@ function matchCircuitGraph(
 
   const isAutoNetName = (n: string) => /^N\d+$/i.test(n);
 
-  // Seed refToLayNet with explicit power rails, labeled primary layout ports, and user-named nets.
-  // Never pre-lock anonymous auto-generated N\d+ nets when unlabeled on Layout — let structural
-  // graph refinement discover true topological equivalence (e.g. Schematic N1 <-> Layout N30)!
+  // Seed refToLayNet with explicit power rails, user-named nets,
+  // AND exact-matching hierarchical SREF nets (e.g. `I_DIFF_ABBA_NMOS_0:INP` imported via From Layout!).
+  // Never pre-lock anonymous auto-generated N\d+ internal nets (even if SDL auto-stamped `N1`/`N2`
+  // labels on internal routes!) — let Weisfeiler-Lehman graph refinement discover exact topological
+  // equivalence even when hierarchical subcells renumber anonymous internal nodes (`N3` -> `N1`)!
   const refToLayNet = new Map<string, string>();
   for (const rn of refNetNames) {
-    if (!layoutNetNames.has(rn) || rn.includes(':')) continue;
+    if (!layoutNetNames.has(rn)) continue;
     if (
       rn === 'VDD' ||
       rn === 'GND' ||
-      labeledPrimaryLayoutNets.has(rn) ||
       !isAutoNetName(rn)
     ) {
       refToLayNet.set(rn, rn);
@@ -1806,6 +2259,15 @@ export function generateSdlLayoutFromNetlist(
         tech
       );
 
+      const hints = makeMosfetPinHintLabels(dev);
+      const sdlMosPcellParams = pcell.cell.pcellParams
+        ? {
+            ...pcell.cell.pcellParams,
+            gateLabel: hints.gateLabel,
+            drainLabel: hints.drainLabel,
+            sourceLabel: hints.sourceLabel,
+          }
+        : undefined;
       const gid = `sdl-${dev.id}-${ts}-${idx}`;
       for (const b of pcell.cell.boxes) {
         outBoxes.push({
@@ -1817,10 +2279,10 @@ export function generateSdlLayoutFromNetlist(
           y2: b.y2 + baseY,
           groupId: gid,
           groupName: dev.id,
+          ...(sdlMosPcellParams ? { pcellParams: sdlMosPcellParams } : {}),
         });
       }
 
-      const hints = makeMosfetPinHintLabels(dev);
       // Extract exact Metal 1 pin coordinates from temporary __G__/__S__/__D__ markers
       for (let li = 0; li < pcell.cell.labels.length; li++) {
         const lbl = pcell.cell.labels[li];
@@ -1928,6 +2390,7 @@ export function generateSdlLayoutFromNetlist(
           y2: b.y2 + dy,
           groupId: gid,
           groupName,
+          ...(pcell.cell.pcellParams ? { pcellParams: { ...pcell.cell.pcellParams } } : {}),
         });
       });
 
@@ -2690,6 +3153,7 @@ export function syncSchematicToLayoutEco(
         y2: b.y2 + dy,
         groupId: gid,
         groupName: gName,
+        ...(pcell.cell.pcellParams ? { pcellParams: { ...pcell.cell.pcellParams } } : {}),
       });
     });
     pcell.cell.labels.forEach((l, li) => {
@@ -2731,6 +3195,7 @@ export function syncSchematicToLayoutEco(
         y2: b.y2 + dy,
         groupId: gid,
         groupName,
+        ...(pcell.cell.pcellParams ? { pcellParams: { ...pcell.cell.pcellParams } } : {}),
       });
     });
     pcell.cell.labels.slice(0, 2).forEach((l, li) => {
@@ -2988,14 +3453,17 @@ export function computeRatsnestFlylines(
     });
   }
 
-  // 3. Add supply/port rail anchors so single-pin or disconnected nets connect directly to VDD/GND/IN/OUT!
-  for (const [refNet, anchor] of railAnchors.entries()) {
-    if (pinsByRefNet.has(refNet)) {
+  // 3. Add supply/port rail anchors mapped via `mapRefNet(refNet)` so single-pin/disconnected nets
+  //    connect to VDD/GND/IN/OUT AND renumbered anonymous nets (ref `N1` <-> layout `N3`) never false-collide!
+  for (const refNet of Array.from(pinsByRefNet.keys())) {
+    const mappedLayNet = mapRefNet(refNet);
+    const anchor = railAnchors.get(mappedLayNet);
+    if (anchor) {
       pushPin(refNet, {
         x: anchor.x,
         y: anchor.y,
         clusterKey: anchor.clusterKey,
-        label: refNet,
+        label: mappedLayNet,
       });
     }
   }

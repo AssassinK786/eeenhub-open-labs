@@ -28,9 +28,83 @@ export interface ReleaseEntry {
 
 export const RELEASE_NOTES: ReleaseEntry[] = [
   {
-    version: '1.7.3',
+    version: '1.8.0',
     dateEn: 'Latest Release',
     dateTr: 'Son Sürüm',
+    headlineEn:
+      '3D Silicon Walk Explorer, Replay SPICE on Silicon (BSIM4 Branch Currents), Cleanroom Fab / DUV Litho / SEM Studio, Hierarchical Block Schematics, Live PDK PCells, Internet SPICE Import & Foundry Latch-Up / ERC Guides',
+    headlineTr:
+      '3B Silisyum Gezgini, Silisyum Üzerinde Canlı SPICE (BSIM4 Akımları), Temiz Oda Fab / DUV Litografi / SEM Stüdyosu, Hiyerarşik Blok Şemalar, Canlı PDK PCell, İnternet SPICE İçe Aktarma & Dökümhane Latch-Up / ERC Rehberi',
+    highlights: [
+      {
+        tagEn: '3D Silicon Walk',
+        tagTr: '3B Silisyum Gezgini',
+        titleEn: 'First/Third-Person Jetpack Silicon Walk with Live Voltage Flipping & Spark Flow',
+        titleTr: 'Canlı Voltaj Çevirme ve Kıvılcım Akışlı Birinci/Üçüncü Şahıs 3B Silisyum Gezgini',
+        detailEn:
+          'Shrink down onto your live 3D CMOS wafer, walk or jetpack across real-fab procedural silicon & metal canyons, click glowing port beacons to flip pin voltages (0V ↔ VDD) with shockwave rings, watch live golden current sparks race along HIGH metal traces, inspect any node or MOSFET live in place, and spawn safely on even the largest multi-hundred-transistor dies.',
+        detailTr:
+          'Canlı 3B CMOS yonganızın içine inin; gerçek üretim dokulu silisyum ve metal kanyonlarda yürüyün veya jetpack ile uçun, parlayan pin işaretçilerine tıklayıp gerilimleri (0V ↔ VDD) şok dalgalarıyla değiştirin, HIGH hatlarda akan canlı altın kıvılcımları izleyin ve tüm düğümleri/transistörleri anında inceleyin.',
+        tryExampleId: 'miller_opamp_2stg',
+        tryLabelEn: 'Try on Miller Op-Amp',
+        tryLabelTr: 'Miller Op-Amp ile Dene',
+      },
+      {
+        tagEn: 'Replay on Silicon',
+        tagTr: 'Silisyumda SPICE',
+        titleEn: 'Replay Real ngspice-46 BSIM4.8.2 Branch Currents & Carriers Directly on the Mask',
+        titleTr: 'Gerçek ngspice-46 BSIM4.8.2 Dal Akımları ve Taşıyıcıları Doğrudan Maskede Oynatın',
+        detailEn:
+          'Scrub any .TRAN simulation directly over the 2D silicon layout with exact Kirchhoff branch-current parity (0.01% KCL accuracy against ngspice-46 BSIM4.8.2), Manhattan trace particle flow, MOSFET channel pinch-off & carrier visualization, capacitor E-field pulsing, and zero-phantom-current guards on switched CMOS gates.',
+        detailTr:
+          'Herhangi bir .TRAN simülasyonunu gerçek ngspice-46 BSIM4.8.2 ile %0,01 KCL uyumlu dal akımları, Manhattan metal parçacık akışı, MOSFET kanal sıkışması (pinch-off) ve kapasitör elektrik alan nabzıyla doğrudan 2B maske üzerinde kare kare oynatın.',
+      },
+      {
+        tagEn: 'Fab · Litho · SEM',
+        tagTr: 'Fab · Lito · SEM',
+        titleEn: 'Cleanroom Fab Animator, DUV Optical Lithography Sim, Die SEM Microscope & JEDEC Package',
+        titleTr: 'Temiz Oda Fab Animatörü, DUV Optik Litografi, Çip SEM Mikroskobu & JEDEC Paket Stüdyosu',
+        detailEn:
+          'Watch your exact circuit fabricated step-by-step across any open PDK stack (deposition, lithography, etch, implant, CMP), simulate 2D DUV optical diffraction aerial images and resist contours, inspect realistic optical/SEM wafer die photomicrographs, and export JEDEC package wirebond blueprints.',
+        detailTr:
+          'Kendi devrenizin seçili açık PDK yığınında adım adım (biriktirme, litografi, aşındırma, iyon ekimi, CMP) üretimini izleyin; 2B DUV optik kırınım ve rezist kontür simülasyonu, gerçekçi optik/SEM mikroskop görüntüsü ve JEDEC paket bağlama çizimleri oluşturun.',
+      },
+      {
+        tagEn: 'Hierarchical Sch & PCells',
+        tagTr: 'Hiyerarşik Şema & PCell',
+        titleEn: 'Enterable Hierarchical Block Schematics, Live Parametric PCells & 1-Click Sync ECO',
+        titleTr: 'İçine Girilebilir Hiyerarşik Blok Şemalar, Canlı Parametrik PCell & Tek Tık Sync ECO',
+        detailEn:
+          'Create and nest enterable schematic subcell blocks (IC, gate, op-amp symbols) with master propagation, Fork Master, and Hierarchical Layout SREF → Block Schematic reconstruction. Double-click any placed PCell (MOSFET, ABBA/Quad Diff Pair, Current Mirror, Guard Ring, Well Tap, Poly Res, MIM/MOM Cap) to edit fingers, W/L & guard rings live with instance-scoped pins (:SRC/:IREF/:IOUT) and 1st-click LVS-clean Sync ECO.',
+        detailTr:
+          'İçine girilebilir hiyerarşik şema blokları (IC, kapı, op-amp sembolleri) oluşturun, ana hücre düzenlemelerini tüm kopyalara anında yansıtın ve Layout SREF hücrelerinden doğrudan blok şeması kurun. Yerleştirdiğiniz her PCell’e çift tıklayıp parmak sayısı, W/L ve Guard Ring ayarlarını canlı düzenleyin; çakışmasız :SRC/:IREF/:IOUT pinleriyle ilk tıkta LVS temiz Sync ECO yapın.',
+      },
+      {
+        tagEn: 'Internet SPICE & Scope',
+        tagTr: 'İnternet SPICE & Scope',
+        titleEn: 'Internet .cir/.sp/.subckt Importer, Always-Visible .AC DC Bias Workbench & Mouse Zoom Scope',
+        titleTr: 'İnternet .cir/.sp/.subckt İçe Aktarma, Her Zaman Görünür .AC DC Bias & Fareyle Zoom Osiloskop',
+        detailEn:
+          'Import real-world .cir/.sp/.subckt netlists (nested .subckt, + continuations, nf=, bidirectional VDD/GND current sources) with automatic DC bias extraction, always-visible .AC operating-point bias controls, smooth mouse-wheel/drag-box/pinch zoom & pan across all plots (.TRAN/.DC/.AC/S/Z/.NOISE), and smart Unplaced Schematic Labels Quick-Stamp in the Layout Label tool.',
+        detailTr:
+          'İnternetten indirilen gerçek .cir/.sp/.subckt dosyalarını (iç içe .subckt, + devam satırları, nf=, çift yönlü VDD/GND akım kaynakları) otomatik DC bias çıkarımıyla içe aktarın; tüm grafiklerde (.TRAN/.DC/.AC/S/Z/.NOISE) fare tekerleği/kutu seçimiyle yakınlaştırıp kaydırın ve Layout Etiket aracında eksik şema etiketlerini tek tıkla yerleştirin.',
+      },
+      {
+        tagEn: 'Foundry Sign-Off & Guides',
+        tagTr: 'Sign-Off & Rehberler',
+        titleEn: 'Same-Well Latch-Up, Layout/Sch ERC, Multi-Layer M1–M6 Dummy Fill & Interactive (?) Rule Guides',
+        titleTr: 'Aynı-Kuyu Latch-Up, Layout/Şema ERC, Çok Katmanlı M1–M6 Dummy Fill & İnteraktif (?) Kural Rehberi',
+        detailEn:
+          'Upgraded physical verification with true Same-Well contacted N-Tap & Deep-N-Well Latch-Up detection (live red canvas halos for floating N-Wells and out-of-range P-Taps), Layout & Schematic Floating-Island / Untied-Tap ERC, per-layer (+ Fill M1/M2/…) & 1-click Auto-Fill Low Layers CMP Dummy Metal Fill, unmistakable PASS/WARN/FAIL badges, and bilingual (?) plain-language physics guides explaining what every rule means, why silicon fails, and how to fix it (10,031 automated verification checks across 10 suites).',
+        detailTr:
+          'Fiziksel doğrulama; aynı N-Kuyu içinde kontaklı N-Tap (yüzen N-Kuyu tespiti) ve P-Tap Latch-Up mesafe kontrolü (tuval üzerinde anlık kırmızı uyarı haloları), Layout & Şematik Yüzen Ada / Bağsız Tap ERC, katman bazlı (+ Dolgu M1/M2/…) ve tek tık tüm eksik katmanları dolduran CMP Dummy Metal Fill, net TEMİZ/UYARI/HATA rozetleri ve her kuralın yanında (?) fizik rehberiyle güçlendirildi (10 test paketinde 10.031 otomatik kontrol).',
+      },
+    ],
+  },
+  {
+    version: '1.7.3',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
     headlineEn:
       'Magnetic Smart Pin & Whole-Net Surface Routing with Auto-Via, Exact-Width Wire Continue, 1-Click New Blank Circuit & Fullscreen Pro Scope Stimulus Bench',
     headlineTr:

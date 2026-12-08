@@ -888,6 +888,37 @@ export const VlsiTextbookModal: React.FC<VlsiTextbookModalProps> = ({
             ))}
           </div>
 
+          {/* 5B. Optional Real-Foundry Tape-Out & DFM Survival Notes (Dummy Metal Fill, No-Fill, OPC, Antenna, Seal Ring!) */}
+          {chapter.foundryRealities && chapter.foundryRealities.length > 0 && (
+            <div className="space-y-2" data-testid="textbook-foundry-realities">
+              <div className="text-[10px] font-mono uppercase tracking-wider font-bold text-cyan-400">
+                {lang === 'tr'
+                  ? 'Gerçek Fabrika & Tape-Out İncelikleri (DFM)'
+                  : 'Real Foundry & Tape-Out Subtleties (DFM)'}
+              </div>
+              <div className="grid grid-cols-1 gap-2">
+                {chapter.foundryRealities.map((item, idx) => (
+                  <div
+                    key={idx}
+                    className={`${isDocked ? 'p-2.5' : 'p-3.5'} rounded-xl border border-cyan-500/35 bg-cyan-950/20 space-y-1`}
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="font-bold text-[12px] text-white leading-snug">
+                        {lang === 'tr' ? item.titleTr : item.titleEn}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/40 font-mono text-[9px] font-bold text-cyan-200 shrink-0">
+                        {item.badge}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-300 leading-relaxed">
+                      {lang === 'tr' ? item.bodyTr : item.bodyEn}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* 6. One-Sentence Key Takeaway */}
           <div className="p-3 rounded-xl border border-emerald-500/45 bg-emerald-950/30 flex items-start gap-2.5 text-[11.5px] leading-relaxed text-emerald-50">
             <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />

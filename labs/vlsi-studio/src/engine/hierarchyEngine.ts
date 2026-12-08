@@ -409,12 +409,16 @@ export function flattenHierarchy(
           }
 
           if (labelMode !== 'none') {
+            const isPcellMaster = Boolean(master.pcellParams);
             for (let li = 0; li < master.labels.length; li++) {
               const ml = master.labels[li];
               const tp = transformPoint(ml.x, ml.y, tileT);
               const upper = ml.text.trim().toUpperCase();
               let text = ml.text.trim();
-              if (labelMode === 'prefix' && !POWER_LABEL_NAMES.has(upper)) {
+              // Standalone PDK PCell instances ALWAYS keep local instance-scoped pins so dropping
+              // an unwired PCell next to an existing circuit never creates phantom Split-Net VDD/GND
+              // collisions; non-PCell standard-cell/hierarchical subcells keep global rail semantics.
+              if (labelMode === 'prefix' && (isPcellMaster || !POWER_LABEL_NAMES.has(upper))) {
                 const pinBase = text.includes(':') ? text.split(':').slice(-1)[0] : text;
                 text = `${fullPath.replace(/\//g, '_')}:${pinBase}`;
               }
@@ -574,10 +578,18 @@ export function subcircuitToCellDefinition(
   sub: SubcircuitCell,
   existingLibrary: Record<string, CellDefinition>
 ): { cellDef: CellDefinition; reused: boolean } {
-  // Reuse an existing master in library if identical cellId already exists!
-  if (existingLibrary[sub.id]) {
-    return { cellDef: existingLibrary[sub.id], reused: true };
+  // Reuse an existing master in library ONLY if identical cellId exists AND (for PCells) exact parameters match!
+  const existing = existingLibrary[sub.id];
+  if (
+    existing &&
+    (!sub.pcellParams ||
+      JSON.stringify(existing.pcellParams) === JSON.stringify(sub.pcellParams))
+  ) {
+    return { cellDef: existing, reused: true };
   }
+  const resolvedId = existing
+    ? `${sub.id}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`
+    : sub.id;
   const bbox = computeBoxesBounds(sub.boxes) || { x1: 0, y1: 0, x2: 10, y2: 10 };
   const ox = bbox.x1;
   const oy = bbox.y1;
@@ -607,11 +619,12 @@ export function subcircuitToCellDefinition(
   return {
     reused: false,
     cellDef: {
-      id: sub.id,
+      id: resolvedId,
       name: sub.name.toUpperCase().replace(/[^A-Za-z0-9_]/g, '_') || 'SUBCELL',
       boxes: normBoxes,
       labels: normLabels,
       instances: sub.instances ? sub.instances.map((i) => ({ ...i })) : [],
+      ...(sub.pcellParams ? { pcellParams: { ...sub.pcellParams } } : {}),
     },
   };
 }
@@ -871,6 +884,7 @@ export function makeInstanceUnique(
     boxes: master.boxes.map((b) => ({ ...b, id: makeUid('cb') })),
     labels: master.labels.map((l) => ({ ...l, id: makeUid('cl') })),
     instances: (master.instances || []).map((ci) => ({ ...ci, id: makeUid('ci') })),
+    ...(master.pcellParams ? { pcellParams: { ...master.pcellParams } } : {}),
   };
 
   return {

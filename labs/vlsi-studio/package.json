@@ -1,7 +1,7 @@
 {
   "name": "vlsi-studio",
   "private": true,
-  "version": "1.7.3",
+  "version": "1.8.0",
   "author": "Assoc. Prof. Baykal Sarıoğlu <baykal.sarioglu@bilgi.edu.tr>",
   "description": "VLSI Studio — Web-based CMOS IC Layout, DRC & SPICE Extraction Environment",
   "type": "module",
@@ -14,7 +14,13 @@
     "verify:chaos": "esbuild tests/chaoticUserFuzzer.test.ts --bundle --platform=node --format=esm --jsx=automatic --outfile=node_modules/.cache/chaoticUserFuzzer.test.mjs && node node_modules/.cache/chaoticUserFuzzer.test.mjs",
     "verify:ngspice": "esbuild tests/ngspiceBsim4.test.ts --bundle --platform=node --format=esm --packages=external --outfile=node_modules/.cache/ngspiceBsim4.test.mjs && node node_modules/.cache/ngspiceBsim4.test.mjs",
     "verify:spice-torture": "esbuild tests/spiceTortureAudit.test.ts --bundle --platform=node --format=esm --packages=external --outfile=node_modules/.cache/spiceTortureAudit.test.mjs && node node_modules/.cache/spiceTortureAudit.test.mjs",
-    "verify:all": "npm run verify:workflows && npm run verify:chaos && npm run verify:ngspice && npm run verify:spice-torture"
+    "verify:tapeout": "esbuild tests/edaTapeoutIntegritySuite.test.ts --bundle --platform=node --format=esm --jsx=automatic --packages=external --outfile=node_modules/.cache/edaTapeoutIntegritySuite.test.mjs && node node_modules/.cache/edaTapeoutIntegritySuite.test.mjs",
+    "verify:hierarchy": "esbuild tests/hierarchicalSchematicSuite.test.ts --bundle --platform=node --format=esm --jsx=automatic --packages=external --outfile=node_modules/.cache/hierarchicalSchematicSuite.test.mjs && node node_modules/.cache/hierarchicalSchematicSuite.test.mjs",
+    "verify:pcells": "esbuild tests/livePCellEditing.test.ts --bundle --platform=node --format=esm --outfile=node_modules/.cache/livePCellEditing.test.mjs && node node_modules/.cache/livePCellEditing.test.mjs",
+    "verify:replay": "esbuild tests/spiceReplayEngine.test.ts --bundle --platform=node --format=esm --outfile=node_modules/.cache/spiceReplayEngine.test.mjs && node node_modules/.cache/spiceReplayEngine.test.mjs",
+    "verify:pdk": "esbuild tests/pdkStackResolver.test.ts --bundle --platform=node --format=esm --outfile=node_modules/.cache/pdkStackResolver.test.mjs && node node_modules/.cache/pdkStackResolver.test.mjs",
+    "verify:ux-pro": "esbuild tests/labelBiasScopeSuite.test.ts --bundle --platform=node --format=esm --packages=external --outfile=node_modules/.cache/labelBiasScopeSuite.test.mjs && node node_modules/.cache/labelBiasScopeSuite.test.mjs",
+    "verify:all": "npm run verify:workflows && npm run verify:chaos && npm run verify:tapeout && npm run verify:hierarchy && npm run verify:pcells && npm run verify:replay && npm run verify:pdk && npm run verify:ux-pro && npm run verify:ngspice && npm run verify:spice-torture"
   },
   "dependencies": {
     "@o.z/ngspice-wasm": "^0.0.0",

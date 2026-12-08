@@ -14,6 +14,14 @@ import {
   RfNetworkResult,
   generateVlsiTouchstoneS2p,
 } from '../engine/rfNoiseEngine';
+import {
+  FULL_SCOPE_VIEW,
+  ScopeViewWindow,
+  applyYViewRange,
+  formatShortFreqTick,
+  generateLogFreqTicks,
+} from '../engine/scopeViewport';
+import { InteractivePlotSurface } from './InteractivePlotSurface';
 
 // ============================================================================
 // FORMATTING HELPERS
@@ -110,6 +118,129 @@ const PortSelectorBar: React.FC<{
   );
 };
 
+export function parseFreqHzInput(raw: string): number | null {
+  const s = raw.trim().toLowerCase().replace(/\s+/g, '').replace(/hz$/i, '');
+  if (!s) return null;
+  const m = /^([+-]?\d*\.?\d+(?:e[+-]?\d+)?)(meg|k|m|g|t)?$/i.exec(s);
+  if (!m) return null;
+  const val = parseFloat(m[1]);
+  if (!Number.isFinite(val) || val <= 0) return null;
+  const u = (m[2] || '').toLowerCase();
+  if (u === 'k') return val * 1e3;
+  if (u === 'm' || u === 'meg') return val * 1e6;
+  if (u === 'g') return val * 1e9;
+  if (u === 't') return val * 1e12;
+  return val;
+}
+
+export function formatFreqInput(hz: number): string {
+  if (!Number.isFinite(hz) || hz <= 0) return '10';
+  if (hz >= 1e9) return `${Number((hz / 1e9).toFixed(3))}G`;
+  if (hz >= 1e6) return `${Number((hz / 1e6).toFixed(3))}M`;
+  if (hz >= 1e3) return `${Number((hz / 1e3).toFixed(3))}k`;
+  return `${Number(hz.toFixed(2))}`;
+}
+
+export const FreqSweepBar: React.FC<{
+  lang: Language;
+  fStartHz: number;
+  fStopHz: number;
+  ptsPerDec: number;
+  accent?: string;
+  testIdPrefix?: string;
+  onChange: (next: { fStartHz?: number; fStopHz?: number; ptsPerDec?: number }) => void;
+}> = ({
+  lang,
+  fStartHz,
+  fStopHz,
+  ptsPerDec,
+  accent = 'text-cyan-300',
+  testIdPrefix = 'freq',
+  onChange,
+}) => {
+  const [startTxt, setStartTxt] = React.useState(() => formatFreqInput(fStartHz));
+  const [stopTxt, setStopTxt] = React.useState(() => formatFreqInput(fStopHz));
+
+  React.useEffect(() => {
+    setStartTxt(formatFreqInput(fStartHz));
+  }, [fStartHz]);
+  React.useEffect(() => {
+    setStopTxt(formatFreqInput(fStopHz));
+  }, [fStopHz]);
+
+  const commitStart = () => {
+    const parsed = parseFreqHzInput(startTxt);
+    if (parsed !== null && parsed >= 0.1 && parsed < fStopHz) {
+      onChange({ fStartHz: parsed });
+    } else {
+      setStartTxt(formatFreqInput(fStartHz));
+    }
+  };
+  const commitStop = () => {
+    const parsed = parseFreqHzInput(stopTxt);
+    if (parsed !== null && parsed > fStartHz && parsed <= 1e12) {
+      onChange({ fStopHz: parsed });
+    } else {
+      setStopTxt(formatFreqInput(fStopHz));
+    }
+  };
+
+  return (
+    <div className="grid grid-cols-3 gap-1.5 bg-slate-900/80 border border-slate-800 rounded-lg px-2 py-1.5 text-[9.5px] font-mono">
+      <label className="space-y-0.5">
+        <span className="text-slate-400 block font-sans">
+          {lang === 'en' ? 'f_start (Hz/k/M/G)' : 'f_başla (Hz/k/M/G)'}
+        </span>
+        <input
+          type="text"
+          data-testid={`${testIdPrefix}-fstart-input`}
+          value={startTxt}
+          onChange={(e) => setStartTxt(e.target.value)}
+          onBlur={commitStart}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') commitStart();
+          }}
+          className={`w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-bold ${accent}`}
+        />
+      </label>
+      <label className="space-y-0.5">
+        <span className="text-slate-400 block font-sans">
+          {lang === 'en' ? 'f_stop (Hz/k/M/G)' : 'f_bitiş (Hz/k/M/G)'}
+        </span>
+        <input
+          type="text"
+          data-testid={`${testIdPrefix}-fstop-input`}
+          value={stopTxt}
+          onChange={(e) => setStopTxt(e.target.value)}
+          onBlur={commitStop}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') commitStop();
+          }}
+          className={`w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-bold ${accent}`}
+        />
+      </label>
+      <label className="space-y-0.5">
+        <span className="text-slate-400 block font-sans">
+          {lang === 'en' ? 'Pts / Decade' : 'Nokta / Dekad'}
+        </span>
+        <input
+          type="number"
+          data-testid={`${testIdPrefix}-pts-input`}
+          min={4}
+          max={60}
+          step={2}
+          value={ptsPerDec}
+          onChange={(e) => {
+            const v = parseInt(e.target.value, 10);
+            if (Number.isFinite(v) && v >= 4 && v <= 60) onChange({ ptsPerDec: v });
+          }}
+          className="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-bold text-amber-300"
+        />
+      </label>
+    </div>
+  );
+};
+
 // ============================================================================
 // 1. S-PARAMETER + SMITH CHART + STABILITY VIEW (.SP)
 // ============================================================================
@@ -129,6 +260,10 @@ export interface SParamViewProps {
   onChangeIncludeLoadCap: (v: boolean) => void;
   showPreLayout: boolean;
   onChangeShowPreLayout: (v: boolean) => void;
+  fStartHz?: number;
+  fStopHz?: number;
+  ptsPerDec?: number;
+  onChangeFreqSweep?: (next: { fStartHz?: number; fStopHz?: number; ptsPerDec?: number }) => void;
   isLarge?: boolean;
 }
 
@@ -147,9 +282,14 @@ export const SParamView: React.FC<SParamViewProps> = ({
   onChangeIncludeLoadCap,
   showPreLayout,
   onChangeShowPreLayout,
+  fStartHz = 1e6,
+  fStopHz = 1e11,
+  ptsPerDec = 14,
+  onChangeFreqSweep,
   isLarge = false,
 }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [sView, setSView] = useState<ScopeViewWindow>(FULL_SCOPE_VIEW);
   const [showTraces, setShowTraces] = useState({
     s21: true,
     s11: true,
@@ -180,13 +320,16 @@ export const SParamView: React.FC<SParamViewProps> = ({
 
   if (pts.length === 0) return null;
 
-  const fMinLog = Math.log10(pts[0].freqHz);
-  const fMaxLog = Math.log10(pts[pts.length - 1].freqHz);
-  const fSpanLog = Math.max(0.1, fMaxLog - fMinLog);
+  const fullFMinLog = Math.log10(pts[0].freqHz);
+  const fullFMaxLog = Math.log10(pts[pts.length - 1].freqHz);
+  const fullFSpanLog = Math.max(0.1, fullFMaxLog - fullFMinLog);
+  const fMinLog = fullFMinLog + sView.x0 * fullFSpanLog;
+  const fMaxLog = fullFMinLog + sView.x1 * fullFSpanLog;
+  const fSpanLog = Math.max(1e-4, fMaxLog - fMinLog);
 
-  // Auto-range dB Y-axis smoothly from active traces
-  let dbMin = -40;
-  let dbMax = 10;
+  // Auto-range dB Y-axis smoothly from active traces (with Y-zoom support!)
+  let baseDbMin = -40;
+  let baseDbMax = 10;
   {
     let lo = Infinity;
     let hi = -Infinity;
@@ -197,11 +340,12 @@ export const SParamView: React.FC<SParamViewProps> = ({
       if (showTraces.s12) { lo = Math.min(lo, p.s12.magDb); hi = Math.max(hi, p.s12.magDb); }
     }
     if (Number.isFinite(lo) && Number.isFinite(hi)) {
-      dbMin = Math.max(-80, Math.floor((lo - 5) / 10) * 10);
-      dbMax = Math.min(60, Math.ceil((hi + 5) / 10) * 10);
-      if (dbMax - dbMin < 20) dbMax = dbMin + 20;
+      baseDbMin = Math.max(-80, Math.floor((lo - 5) / 10) * 10);
+      baseDbMax = Math.min(60, Math.ceil((hi + 5) / 10) * 10);
+      if (baseDbMax - baseDbMin < 20) baseDbMax = baseDbMin + 20;
     }
   }
+  const [dbMin, dbMax] = applyYViewRange(baseDbMin, baseDbMax, sView);
 
   // S-param Magnitude Chart Geometry
   const svgW = isLarge ? 680 : 395;
@@ -215,18 +359,27 @@ export const SParamView: React.FC<SParamViewProps> = ({
 
   const xOfF = (hz: number) => padL + ((Math.log10(hz) - fMinLog) / fSpanLog) * plotW;
   const yOfDb = (db: number) =>
-    padT + plotH - ((Math.max(dbMin, Math.min(dbMax, db)) - dbMin) / (dbMax - dbMin)) * plotH;
+    padT + plotH - ((db - dbMin) / Math.max(1e-4, dbMax - dbMin)) * plotH;
 
   const buildPath = (arr: typeof pts, getter: (p: (typeof pts)[number]) => number) =>
     arr
       .map((p, i) => `${i === 0 ? 'M' : 'L'}${xOfF(p.freqHz).toFixed(1)},${yOfDb(getter(p)).toFixed(1)}`)
       .join(' ');
 
-  // Decade grid ticks
-  const decades: number[] = [];
-  for (let exp = Math.ceil(fMinLog); exp <= Math.floor(fMaxLog); exp++) {
-    decades.push(Math.pow(10, exp));
-  }
+  // Dynamic Log-Frequency ticks (adds 2/5 sub-decade ticks automatically when zoomed!)
+  const decades = generateLogFreqTicks(Math.pow(10, fMinLog), Math.pow(10, fMaxLog), isLarge ? 8 : 5);
+  const sClipId = isLarge ? 'clip-rf-sparam-lg' : 'clip-rf-sparam-sm';
+  const sSubClipId = isLarge ? 'clip-rf-sparam-sub-lg' : 'clip-rf-sparam-sub-sm';
+  const pickSIdxFromFrac = (frac: number) => {
+    const targetLog = fMinLog + frac * fSpanLog;
+    let best = 0;
+    let bestD = Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const d = Math.abs(Math.log10(Math.max(1, pts[i].freqHz)) - targetLog);
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    return best;
+  };
 
   // Smith Chart Geometry
   const smithSize = isLarge ? 250 : 196;
@@ -280,20 +433,34 @@ export const SParamView: React.FC<SParamViewProps> = ({
       <div className="flex items-center justify-between gap-1.5 flex-wrap bg-slate-900/90 border border-slate-800 rounded-lg px-2 py-1.5">
         <div className="flex items-center gap-1 flex-wrap">
           <span className="text-[10px] text-slate-400 font-bold">Z₀:</span>
-          {[50, 75, 100, 500, 1000].map((val) => (
+          {[50, 75, 100, 500].map((val) => (
             <button
               key={val}
               type="button"
               onClick={() => onChangeZ0Ohm(val)}
-              className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono font-bold border transition ${
+              className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono font-bold border transition cursor-pointer ${
                 z0Ohm === val
                   ? 'bg-cyan-600 border-cyan-400 text-white'
                   : 'bg-slate-950 border-slate-700 text-slate-400 hover:text-white'
               }`}
             >
-              {val >= 1000 ? '1kΩ' : `${val}Ω`}
+              {val}Ω
             </button>
           ))}
+          <input
+            type="number"
+            data-testid="sparam-z0-input"
+            min={1}
+            max={100000}
+            step={5}
+            value={z0Ohm}
+            onChange={(e) => {
+              const v = parseFloat(e.target.value);
+              if (Number.isFinite(v) && v >= 1) onChangeZ0Ohm(v);
+            }}
+            title={lang === 'en' ? 'Custom reference impedance Z0 (Ω)' : 'Özel referans empedansı Z0 (Ω)'}
+            className="w-14 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 font-mono text-[9.5px] font-bold text-cyan-300"
+          />
         </div>
         <div className="flex items-center gap-2">
           <label className="flex items-center gap-1 text-[10px] text-slate-300 cursor-pointer">
@@ -329,6 +496,18 @@ export const SParamView: React.FC<SParamViewProps> = ({
           </button>
         </div>
       </div>
+
+      {onChangeFreqSweep && (
+        <FreqSweepBar
+          lang={lang}
+          fStartHz={fStartHz}
+          fStopHz={fStopHz}
+          ptsPerDec={ptsPerDec}
+          accent="text-cyan-300"
+          testIdPrefix="rf"
+          onChange={onChangeFreqSweep}
+        />
+      )}
 
       {/* Warning banner when multi-input digital gate is cut off */}
       {m.s21PeakDb < -35 && (
@@ -429,8 +608,20 @@ export const SParamView: React.FC<SParamViewProps> = ({
         </span>
       </div>
 
-      {/* Main S-Parameter Magnitude (dB) Plot */}
+      {/* Main S-Parameter Magnitude (dB) Plot (Mouse Wheel / Box-Zoom / Pan enabled!) */}
       <div className="bg-slate-950 border border-slate-800 rounded-xl p-1.5">
+        <InteractivePlotSurface
+          lang={lang}
+          view={sView}
+          onChangeView={setSView}
+          plotFracs={{ left: padL / svgW, right: padR / svgW, top: padT / svgH, bottom: padB / svgH }}
+          allowYZoom
+          formatRangeLabel={(fx0, fx1) =>
+            `${formatShortFreqTick(Math.pow(10, fMinLog + fx0 * fSpanLog))}Hz → ${formatShortFreqTick(Math.pow(10, fMinLog + fx1 * fSpanLog))}Hz`
+          }
+          isLarge={isLarge}
+          testId={isLarge ? 'scope-sparam-surface' : 'inline-sparam-surface'}
+        >
         <svg
           viewBox={`0 0 ${svgW} ${svgH}`}
           className="w-full h-auto block cursor-crosshair select-none"
@@ -438,10 +629,15 @@ export const SParamView: React.FC<SParamViewProps> = ({
             const rect = e.currentTarget.getBoundingClientRect();
             const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * svgW;
             const frac = Math.max(0, Math.min(1, (relX - padL) / plotW));
-            setHoverIdx(Math.round(frac * (pts.length - 1)));
+            setHoverIdx(pickSIdxFromFrac(frac));
           }}
           onMouseLeave={() => setHoverIdx(null)}
         >
+          <defs>
+            <clipPath id={sClipId}>
+              <rect x={padL} y={padT} width={plotW} height={plotH} />
+            </clipPath>
+          </defs>
           <rect x={padL} y={padT} width={plotW} height={plotH} fill="#070d1a" stroke="#1e293b" />
           {/* Horizontal dB Grid */}
           {[0, 0.25, 0.5, 0.75, 1].map((frac, i) => {
@@ -465,12 +661,12 @@ export const SParamView: React.FC<SParamViewProps> = ({
                   fontSize="8.5"
                   fontFamily="monospace"
                 >
-                  {dbVal.toFixed(0)}
+                  {dbMax - dbMin < 15 ? dbVal.toFixed(1) : dbVal.toFixed(0)}
                 </text>
               </g>
             );
           })}
-          {/* Vertical Decade Grid */}
+          {/* Vertical Log-Frequency Grid */}
           {decades.map((f) => {
             const gx = xOfF(f);
             return (
@@ -484,12 +680,13 @@ export const SParamView: React.FC<SParamViewProps> = ({
                   fontSize="8.5"
                   fontFamily="monospace"
                 >
-                  {formatFreqShort(f).replace('.00', '').replace('.0', '')}
+                  {formatShortFreqTick(f)}
                 </text>
               </g>
             );
           })}
 
+          <g clipPath={`url(#${sClipId})`}>
           {/* Pre-Layout PEX dashed overlays */}
           {showPreLayout && showTraces.s21 && (
             <path
@@ -549,11 +746,13 @@ export const SParamView: React.FC<SParamViewProps> = ({
           {showTraces.s12 && (
             <circle cx={xOfF(hoverPt.freqHz)} cy={yOfDb(hoverPt.s12.magDb)} r={2.6} fill="#a78bfa" stroke="#090d16" />
           )}
+          </g>
 
           <text x={padL + 5} y={padT + 10} fill="#94a3b8" fontSize="8.5" fontFamily="monospace">
             |S_ij| (dB) · {port1}→{port2}
           </text>
         </svg>
+        </InteractivePlotSurface>
 
         {/* Live 4-parameter cursor strip */}
         <div className="grid grid-cols-4 gap-1 px-1.5 pt-1 text-[9.5px] font-mono">
@@ -701,6 +900,11 @@ export const SParamView: React.FC<SParamViewProps> = ({
           </div>
 
           <svg viewBox={`0 0 ${svgW} ${subH}`} className="w-full h-auto block">
+            <defs>
+              <clipPath id={sSubClipId}>
+                <rect x={padL} y={padT} width={plotW} height={subPlotH} />
+              </clipPath>
+            </defs>
             <rect x={padL} y={padT} width={plotW} height={subPlotH} fill="#070d1a" stroke="#1e293b" />
             {showPhaseAndGain === 'rfgain' ? (
               <>
@@ -720,6 +924,7 @@ export const SParamView: React.FC<SParamViewProps> = ({
                 <text x={padL - 4} y={padT + 8} textAnchor="end" fill="#64748b" fontSize="8" fontFamily="monospace">
                   {gainMax}
                 </text>
+                <g clipPath={`url(#${sSubClipId})`}>
                 <path
                   d={pts
                     .map((p, i) => `${i === 0 ? 'M' : 'L'}${xOfF(p.freqHz).toFixed(1)},${yOfRfGain(p.msgMagDb).toFixed(1)}`)
@@ -737,6 +942,7 @@ export const SParamView: React.FC<SParamViewProps> = ({
                   strokeWidth={1.7}
                   strokeDasharray="4 2"
                 />
+                </g>
               </>
             ) : (
               <>
@@ -754,6 +960,7 @@ export const SParamView: React.FC<SParamViewProps> = ({
                 <text x={padL - 4} y={padT + subPlotH} textAnchor="end" fill="#64748b" fontSize="8" fontFamily="monospace">
                   -180
                 </text>
+                <g clipPath={`url(#${sSubClipId})`}>
                 <path
                   d={pts
                     .map((p, i) => `${i === 0 ? 'M' : 'L'}${xOfF(p.freqHz).toFixed(1)},${yOfPhase(p.s21.phaseDeg).toFixed(1)}`)
@@ -770,6 +977,7 @@ export const SParamView: React.FC<SParamViewProps> = ({
                   stroke="#fbbf24"
                   strokeWidth={1.5}
                 />
+                </g>
               </>
             )}
             <line
@@ -780,6 +988,7 @@ export const SParamView: React.FC<SParamViewProps> = ({
               stroke="#e2e8f0"
               strokeDasharray="2 2"
               opacity={0.7}
+              clipPath={`url(#${sSubClipId})`}
             />
           </svg>
 
@@ -841,6 +1050,10 @@ export interface ZParamViewProps {
   onChangeIncludeLoadCap: (v: boolean) => void;
   showPreLayout: boolean;
   onChangeShowPreLayout: (v: boolean) => void;
+  fStartHz?: number;
+  fStopHz?: number;
+  ptsPerDec?: number;
+  onChangeFreqSweep?: (next: { fStartHz?: number; fStopHz?: number; ptsPerDec?: number }) => void;
   isLarge?: boolean;
 }
 
@@ -856,9 +1069,14 @@ export const ZParamView: React.FC<ZParamViewProps> = ({
   onChangeIncludeLoadCap,
   showPreLayout,
   onChangeShowPreLayout,
+  fStartHz = 1e6,
+  fStopHz = 1e11,
+  ptsPerDec = 14,
+  onChangeFreqSweep,
   isLarge = false,
 }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [zView, setZView] = useState<ScopeViewWindow>(FULL_SCOPE_VIEW);
   const [zPlotMode, setZPlotMode] = useState<'mag' | 'reim'>('mag');
   const [showTraces, setShowTraces] = useState({
     z11: true,
@@ -877,9 +1095,12 @@ export const ZParamView: React.FC<ZParamViewProps> = ({
       : Math.floor(pts.length * 0.4);
   const hoverPt = pts[activeIdx] ?? pts[0];
 
-  const fMinLog = Math.log10(pts[0].freqHz);
-  const fMaxLog = Math.log10(pts[pts.length - 1].freqHz);
-  const fSpanLog = Math.max(0.1, fMaxLog - fMinLog);
+  const fullFMinLog = Math.log10(pts[0].freqHz);
+  const fullFMaxLog = Math.log10(pts[pts.length - 1].freqHz);
+  const fullFSpanLog = Math.max(0.1, fullFMaxLog - fullFMinLog);
+  const fMinLog = fullFMinLog + zView.x0 * fullFSpanLog;
+  const fMaxLog = fullFMinLog + zView.x1 * fullFSpanLog;
+  const fSpanLog = Math.max(1e-4, fMaxLog - fMinLog);
 
   const svgW = isLarge ? 680 : 395;
   const svgH = isLarge ? 235 : 178;
@@ -891,6 +1112,18 @@ export const ZParamView: React.FC<ZParamViewProps> = ({
   const plotH = svgH - padT - padB;
 
   const xOfF = (hz: number) => padL + ((Math.log10(hz) - fMinLog) / fSpanLog) * plotW;
+  const zClipId = isLarge ? 'clip-rf-zparam-lg' : 'clip-rf-zparam-sm';
+  const zPhClipId = isLarge ? 'clip-rf-zparam-ph-lg' : 'clip-rf-zparam-ph-sm';
+  const pickZIdxFromFrac = (frac: number) => {
+    const targetLog = fMinLog + frac * fSpanLog;
+    let best = 0;
+    let bestD = Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const d = Math.abs(Math.log10(Math.max(1, pts[i].freqHz)) - targetLog);
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    return best;
+  };
 
   // Log10(|Z|) bounds
   let zLogMin = 1; // 10 Ohm
@@ -942,10 +1175,7 @@ export const ZParamView: React.FC<ZParamViewProps> = ({
   const yOfSigned = (v: number) =>
     padT + plotH * 0.5 - (signedLog(v) / maxSigned) * (plotH * 0.45);
 
-  const decades: number[] = [];
-  for (let exp = Math.ceil(fMinLog); exp <= Math.floor(fMaxLog); exp++) {
-    decades.push(Math.pow(10, exp));
-  }
+  const decades = generateLogFreqTicks(Math.pow(10, fMinLog), Math.pow(10, fMaxLog), isLarge ? 8 : 5);
 
   return (
     <div className="space-y-2.5">
@@ -1005,6 +1235,18 @@ export const ZParamView: React.FC<ZParamViewProps> = ({
           </label>
         </div>
       </div>
+
+      {onChangeFreqSweep && (
+        <FreqSweepBar
+          lang={lang}
+          fStartHz={fStartHz}
+          fStopHz={fStopHz}
+          ptsPerDec={ptsPerDec}
+          accent="text-indigo-300"
+          testIdPrefix="zparam"
+          onChange={onChangeFreqSweep}
+        />
+      )}
 
       {/* Live 4-Element Z-Matrix Cards at Hovered Frequency */}
       <div className="grid grid-cols-2 gap-1.5 font-mono">
@@ -1079,8 +1321,20 @@ export const ZParamView: React.FC<ZParamViewProps> = ({
         </div>
       )}
 
-      {/* Main Z-Parameter SVG Plot */}
+      {/* Main Z-Parameter SVG Plot (Mouse Wheel / Box-Zoom / Pan enabled!) */}
       <div className="bg-slate-950 border border-slate-800 rounded-xl p-1.5">
+        <InteractivePlotSurface
+          lang={lang}
+          view={zView}
+          onChangeView={setZView}
+          plotFracs={{ left: padL / svgW, right: padR / svgW, top: padT / svgH, bottom: padB / svgH }}
+          allowYZoom={false}
+          formatRangeLabel={(fx0, fx1) =>
+            `${formatShortFreqTick(Math.pow(10, fMinLog + fx0 * fSpanLog))}Hz → ${formatShortFreqTick(Math.pow(10, fMinLog + fx1 * fSpanLog))}Hz`
+          }
+          isLarge={isLarge}
+          testId={isLarge ? 'scope-zparam-surface' : 'inline-zparam-surface'}
+        >
         <svg
           viewBox={`0 0 ${svgW} ${svgH}`}
           className="w-full h-auto block cursor-crosshair select-none"
@@ -1088,10 +1342,15 @@ export const ZParamView: React.FC<ZParamViewProps> = ({
             const rect = e.currentTarget.getBoundingClientRect();
             const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * svgW;
             const frac = Math.max(0, Math.min(1, (relX - padL) / plotW));
-            setHoverIdx(Math.round(frac * (pts.length - 1)));
+            setHoverIdx(pickZIdxFromFrac(frac));
           }}
           onMouseLeave={() => setHoverIdx(null)}
         >
+          <defs>
+            <clipPath id={zClipId}>
+              <rect x={padL} y={padT} width={plotW} height={plotH} />
+            </clipPath>
+          </defs>
           <rect x={padL} y={padT} width={plotW} height={plotH} fill="#070d1a" stroke="#1e293b" />
           {decades.map((f) => {
             const gx = xOfF(f);
@@ -1099,7 +1358,7 @@ export const ZParamView: React.FC<ZParamViewProps> = ({
               <g key={f}>
                 <line x1={gx} x2={gx} y1={padT} y2={padT + plotH} stroke="#1e293b" strokeDasharray="2 3" />
                 <text x={gx} y={svgH - 6} textAnchor="middle" fill="#64748b" fontSize="8.5" fontFamily="monospace">
-                  {formatFreqShort(f).replace('.00', '').replace('.0', '')}
+                  {formatShortFreqTick(f)}
                 </text>
               </g>
             );
@@ -1120,6 +1379,7 @@ export const ZParamView: React.FC<ZParamViewProps> = ({
                 );
               })}
 
+              <g clipPath={`url(#${zClipId})`}>
               {showPreLayout && showTraces.z11 && (
                 <path
                   d={prePts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOfF(p.freqHz).toFixed(1)},${yOfZLog(p.z11.mag).toFixed(1)}`).join(' ')}
@@ -1172,6 +1432,7 @@ export const ZParamView: React.FC<ZParamViewProps> = ({
                   strokeWidth={2.0}
                 />
               )}
+              </g>
               <text x={padL + 5} y={padT + 10} fill="#94a3b8" fontSize="8.5" fontFamily="monospace">
                 |Z_ij(jω)| (Ω, Log)
               </text>
@@ -1194,6 +1455,7 @@ export const ZParamView: React.FC<ZParamViewProps> = ({
               <text x={padL - 4} y={padT + plotH - 2} textAnchor="end" fill="#64748b" fontSize="7.5" fontFamily="monospace">
                 -Cap
               </text>
+              <g clipPath={`url(#${zClipId})`}>
               <path
                 d={pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOfF(p.freqHz).toFixed(1)},${yOfSigned(p.z11.re).toFixed(1)}`).join(' ')}
                 fill="none"
@@ -1220,6 +1482,7 @@ export const ZParamView: React.FC<ZParamViewProps> = ({
                 strokeWidth={1.5}
                 strokeDasharray="4 2"
               />
+              </g>
               <text x={padL + 5} y={padT + 10} fill="#94a3b8" fontSize="8" fontFamily="monospace">
                 Solid=Re(Z) · Dashed=Im(Z) (Z11 amber, Z22 pink)
               </text>
@@ -1234,19 +1497,27 @@ export const ZParamView: React.FC<ZParamViewProps> = ({
             stroke="#e2e8f0"
             strokeDasharray="2 2"
             opacity={0.75}
+            clipPath={`url(#${zClipId})`}
           />
         </svg>
+        </InteractivePlotSurface>
       </div>
 
       {/* Phase Chart (Z11 & Z22) */}
       <div className="bg-slate-950 border border-slate-800 rounded-xl p-1.5">
         <svg viewBox={`0 0 ${svgW} ${phH}`} className="w-full h-auto block">
+          <defs>
+            <clipPath id={zPhClipId}>
+              <rect x={padL} y={padT} width={plotW} height={phPlotH} />
+            </clipPath>
+          </defs>
           <rect x={padL} y={padT} width={plotW} height={phPlotH} fill="#070d1a" stroke="#1e293b" />
           <line x1={padL} x2={padL + plotW} y1={yOfPhase(0)} y2={yOfPhase(0)} stroke="#334155" strokeDasharray="2 2" />
           <line x1={padL} x2={padL + plotW} y1={yOfPhase(-90)} y2={yOfPhase(-90)} stroke="#1e293b" strokeDasharray="2 3" />
           <text x={padL - 4} y={padT + 8} textAnchor="end" fill="#64748b" fontSize="8" fontFamily="monospace">+180°</text>
           <text x={padL - 4} y={yOfPhase(0) + 3} textAnchor="end" fill="#94a3b8" fontSize="8" fontFamily="monospace">0°</text>
           <text x={padL - 4} y={yOfPhase(-90) + 3} textAnchor="end" fill="#64748b" fontSize="8" fontFamily="monospace">-90°</text>
+          <g clipPath={`url(#${zPhClipId})`}>
           <path
             d={pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOfF(p.freqHz).toFixed(1)},${yOfPhase(p.z11.phaseDeg).toFixed(1)}`).join(' ')}
             fill="none"
@@ -1268,6 +1539,7 @@ export const ZParamView: React.FC<ZParamViewProps> = ({
             strokeDasharray="2 2"
             opacity={0.7}
           />
+          </g>
           <text x={padL + 5} y={padT + 10} fill="#94a3b8" fontSize="8" fontFamily="monospace">
             ∠Z₁₁ (amber) & ∠Z₂₂ (pink) — -90° = Capacitive, 0° = Resistive
           </text>
@@ -1293,6 +1565,10 @@ export interface NoiseSimViewProps {
   onChangeSourceResOhm: (v: number) => void;
   tempC: number;
   onChangeTempC: (v: number) => void;
+  fStartHz?: number;
+  fStopHz?: number;
+  ptsPerDec?: number;
+  onChangeFreqSweep?: (next: { fStartHz?: number; fStopHz?: number; ptsPerDec?: number }) => void;
   onSelectMosfet?: (mosfetId: string | null) => void;
   isLarge?: boolean;
 }
@@ -1309,10 +1585,15 @@ export const NoiseSimView: React.FC<NoiseSimViewProps> = ({
   onChangeSourceResOhm,
   tempC,
   onChangeTempC,
+  fStartHz = 10,
+  fStopHz = 1e9,
+  ptsPerDec = 10,
+  onChangeFreqSweep,
   onSelectMosfet,
   isLarge = false,
 }) => {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [nView, setNView] = useState<ScopeViewWindow>(FULL_SCOPE_VIEW);
   const [spectrumRef, setSpectrumRef] = useState<'input' | 'output'>('input');
 
   const pts = result.points;
@@ -1325,9 +1606,12 @@ export const NoiseSimView: React.FC<NoiseSimViewProps> = ({
       : Math.floor(pts.length * 0.55);
   const hoverPt = pts[activeIdx] ?? pts[0];
 
-  const fMinLog = Math.log10(pts[0].freqHz);
-  const fMaxLog = Math.log10(pts[pts.length - 1].freqHz);
-  const fSpanLog = Math.max(0.1, fMaxLog - fMinLog);
+  const fullFMinLog = Math.log10(pts[0].freqHz);
+  const fullFMaxLog = Math.log10(pts[pts.length - 1].freqHz);
+  const fullFSpanLog = Math.max(0.1, fullFMaxLog - fullFMinLog);
+  const fMinLog = fullFMinLog + nView.x0 * fullFSpanLog;
+  const fMaxLog = fullFMinLog + nView.x1 * fullFSpanLog;
+  const fSpanLog = Math.max(1e-4, fMaxLog - fMinLog);
 
   const svgW = isLarge ? 680 : 395;
   const svgH = isLarge ? 235 : 180;
@@ -1339,6 +1623,18 @@ export const NoiseSimView: React.FC<NoiseSimViewProps> = ({
   const plotH = svgH - padT - padB;
 
   const xOfF = (hz: number) => padL + ((Math.log10(hz) - fMinLog) / fSpanLog) * plotW;
+  const nClipId = isLarge ? 'clip-rf-noise-lg' : 'clip-rf-noise-sm';
+  const nfClipId = isLarge ? 'clip-rf-nf-lg' : 'clip-rf-nf-sm';
+  const pickNIdxFromFrac = (frac: number) => {
+    const targetLog = fMinLog + frac * fSpanLog;
+    let best = 0;
+    let bestD = Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const d = Math.abs(Math.log10(Math.max(1, pts[i].freqHz)) - targetLog);
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    return best;
+  };
 
   // Pick plotted series (Input-Referred vs Output Noise in nV/rtHz)
   const getMain = (p: (typeof pts)[number]) =>
@@ -1381,9 +1677,7 @@ export const NoiseSimView: React.FC<NoiseSimViewProps> = ({
   const yOfNf = (nf: number) =>
     padT + nfPlotH - (Math.max(0, Math.min(nfMax, nf)) / nfMax) * nfPlotH;
 
-  const decades = [1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10].filter(
-    (f) => f >= pts[0].freqHz * 0.99 && f <= pts[pts.length - 1].freqHz * 1.01
-  );
+  const decades = generateLogFreqTicks(Math.pow(10, fMinLog), Math.pow(10, fMaxLog), isLarge ? 8 : 5);
 
   return (
     <div className="space-y-2.5">
@@ -1399,14 +1693,14 @@ export const NoiseSimView: React.FC<NoiseSimViewProps> = ({
       {/* Source Resistance Rs + Temperature T + Input/Output Reference Toggle */}
       <div className="bg-slate-900/90 border border-slate-800 rounded-lg p-2 space-y-2">
         <div className="flex items-center justify-between gap-1.5 flex-wrap">
-          <div className="flex items-center gap-1">
+          <div className="flex items-center gap-1 flex-wrap">
             <span className="text-[10px] text-slate-400 font-bold">R_s:</span>
             {[50, 200, 1000, 10000].map((val) => (
               <button
                 key={val}
                 type="button"
                 onClick={() => onChangeSourceResOhm(val)}
-                className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono font-bold border ${
+                className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono font-bold border cursor-pointer ${
                   sourceResOhm === val
                     ? 'bg-teal-600 border-teal-400 text-white'
                     : 'bg-slate-950 border-slate-700 text-slate-400 hover:text-white'
@@ -1415,6 +1709,20 @@ export const NoiseSimView: React.FC<NoiseSimViewProps> = ({
                 {val >= 1000 ? `${val / 1000}kΩ` : `${val}Ω`}
               </button>
             ))}
+            <input
+              type="number"
+              data-testid="noise-rs-input"
+              min={0}
+              max={1000000}
+              step={10}
+              value={sourceResOhm}
+              onChange={(e) => {
+                const v = parseFloat(e.target.value);
+                if (Number.isFinite(v) && v >= 0) onChangeSourceResOhm(v);
+              }}
+              title={lang === 'en' ? 'Custom source resistance R_s (Ω)' : 'Özel kaynak direnci R_s (Ω)'}
+              className="w-16 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 font-mono text-[9.5px] font-bold text-teal-300"
+            />
           </div>
           <div className="flex items-center gap-1">
             <button
@@ -1459,6 +1767,18 @@ export const NoiseSimView: React.FC<NoiseSimViewProps> = ({
           </b>
         </label>
       </div>
+
+      {onChangeFreqSweep && (
+        <FreqSweepBar
+          lang={lang}
+          fStartHz={fStartHz}
+          fStopHz={fStopHz}
+          ptsPerDec={ptsPerDec}
+          accent="text-teal-300"
+          testIdPrefix="noise"
+          onChange={onChangeFreqSweep}
+        />
+      )}
 
       {/* Key Noise Metric Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 font-mono">
@@ -1512,6 +1832,18 @@ export const NoiseSimView: React.FC<NoiseSimViewProps> = ({
           <span className="font-mono text-slate-300">f={formatFreqShort(hoverPt.freqHz)}</span>
         </div>
 
+        <InteractivePlotSurface
+          lang={lang}
+          view={nView}
+          onChangeView={setNView}
+          plotFracs={{ left: padL / svgW, right: padR / svgW, top: padT / svgH, bottom: padB / svgH }}
+          allowYZoom={false}
+          formatRangeLabel={(fx0, fx1) =>
+            `${formatShortFreqTick(Math.pow(10, fMinLog + fx0 * fSpanLog))}Hz → ${formatShortFreqTick(Math.pow(10, fMinLog + fx1 * fSpanLog))}Hz`
+          }
+          isLarge={isLarge}
+          testId={isLarge ? 'scope-noise-surface' : 'inline-noise-surface'}
+        >
         <svg
           viewBox={`0 0 ${svgW} ${svgH}`}
           className="w-full h-auto block cursor-crosshair select-none"
@@ -1519,10 +1851,15 @@ export const NoiseSimView: React.FC<NoiseSimViewProps> = ({
             const rect = e.currentTarget.getBoundingClientRect();
             const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * svgW;
             const frac = Math.max(0, Math.min(1, (relX - padL) / plotW));
-            setHoverIdx(Math.round(frac * (pts.length - 1)));
+            setHoverIdx(pickNIdxFromFrac(frac));
           }}
           onMouseLeave={() => setHoverIdx(null)}
         >
+          <defs>
+            <clipPath id={nClipId}>
+              <rect x={padL} y={padT} width={plotW} height={plotH} />
+            </clipPath>
+          </defs>
           <rect x={padL} y={padT} width={plotW} height={plotH} fill="#070d1a" stroke="#1e293b" />
 
           {/* Log Y Grid */}
@@ -1541,20 +1878,20 @@ export const NoiseSimView: React.FC<NoiseSimViewProps> = ({
             );
           })}
 
-          {/* Decade X Grid */}
-          {decades.map((f, idx) => {
-            if (!isLarge && idx % 2 === 1 && idx < decades.length - 1) return null;
+          {/* Dynamic Log-Freq X Grid */}
+          {decades.map((f) => {
             const gx = xOfF(f);
             return (
               <g key={f}>
                 <line x1={gx} x2={gx} y1={padT} y2={padT + plotH} stroke="#1e293b" strokeDasharray="2 3" />
                 <text x={gx} y={svgH - 6} textAnchor="middle" fill="#64748b" fontSize="8" fontFamily="monospace">
-                  {formatFreqShort(f).replace('.00', '').replace('.0', '')}
+                  {formatShortFreqTick(f)}
                 </text>
               </g>
             );
           })}
 
+          <g clipPath={`url(#${nClipId})`}>
           {/* Rs Thermal Floor Line (in Input-Referred mode) */}
           {spectrumRef === 'input' && m.rsThermalFloorNvRtHz > 0 && (
             <line
@@ -1638,7 +1975,9 @@ export const NoiseSimView: React.FC<NoiseSimViewProps> = ({
             fill={spectrumRef === 'input' ? '#38bdf8' : '#fbbf24'}
             stroke="#090d16"
           />
+          </g>
         </svg>
+        </InteractivePlotSurface>
 
         {/* Live Legend & Hover Readout */}
         <div className="flex items-center justify-between flex-wrap gap-1 px-1.5 pt-1 text-[9.5px] font-mono">
@@ -1660,6 +1999,11 @@ export const NoiseSimView: React.FC<NoiseSimViewProps> = ({
           <span className="font-mono text-teal-200 font-bold">NF = {hoverPt.noiseFigureDb} dB</span>
         </div>
         <svg viewBox={`0 0 ${svgW} ${nfH}`} className="w-full h-auto block">
+          <defs>
+            <clipPath id={nfClipId}>
+              <rect x={padL} y={padT} width={plotW} height={nfPlotH} />
+            </clipPath>
+          </defs>
           <rect x={padL} y={padT} width={plotW} height={nfPlotH} fill="#070d1a" stroke="#1e293b" />
           {[0, 0.5, 1].map((frac, i) => {
             const v = nfMax * (1 - frac);
@@ -1673,6 +2017,7 @@ export const NoiseSimView: React.FC<NoiseSimViewProps> = ({
               </g>
             );
           })}
+          <g clipPath={`url(#${nfClipId})`}>
           <path
             d={pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${xOfF(p.freqHz).toFixed(1)},${yOfNf(p.noiseFigureDb).toFixed(1)}`).join(' ')}
             fill="none"
@@ -1689,6 +2034,7 @@ export const NoiseSimView: React.FC<NoiseSimViewProps> = ({
             opacity={0.7}
           />
           <circle cx={xOfF(hoverPt.freqHz)} cy={yOfNf(hoverPt.noiseFigureDb)} r={3.2} fill="#2dd4bf" stroke="#090d16" />
+          </g>
         </svg>
       </div>
 

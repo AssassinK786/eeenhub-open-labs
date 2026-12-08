@@ -79,6 +79,10 @@ export interface TranTimePoint {
   nodeVoltages: Record<string, number>;
   iddUa: number;
   powerUw: number;
+  /** Exact SPICE BSIM4 per-MOSFET drain current magnitudes |I_D(t)| in µA (from ngspice @m[id]) */
+  mosfetCurrentsUa?: Record<string, number>;
+  /** Exact SPICE signed per-passive branch currents I_A->B(t) in µA (from ngspice @r[i] / @c[i]) */
+  passiveCurrentsUa?: Record<string, number>;
 }
 
 export interface AnalogPassive {
@@ -91,10 +95,12 @@ export interface AnalogPassive {
 }
 
 export interface AnalogCurrentSource {
-  /** Node into which DC current is injected from VDD (e.g. 'IREF') */
+  /** Node into which DC current is injected from VDD or sunk to GND (e.g. 'IREF', 'TAIL') */
   node: string;
-  /** Positive current in Amps injected into `node` */
+  /** Positive current magnitude in Amps */
   currentAmps: number;
+  /** 'from_vdd' (default: injects current from VDD into node) or 'to_gnd' (sinks current from node to GND) */
+  direction?: 'from_vdd' | 'to_gnd';
 }
 
 export interface AnalogVddLoad {
@@ -122,6 +128,7 @@ export type StimulusKind =
   | 'low'
   | 'dc'
   | 'sine'
+  | 'pwl'
   | 'idc';
 
 export type TranIntegrationMethod = 'trapezoidal' | 'backward_euler';
@@ -136,18 +143,50 @@ export interface TranProgressInfo {
 
 export interface PinStimulusConfig {
   kind: StimulusKind;
-  /** DC voltage or Sine DC offset in Volts */
+  /** DC voltage or Sine DC offset (VO) in Volts */
   dcV?: number;
-  /** Sine peak amplitude in mV */
+  /** Sine peak amplitude (VA) in mV */
   ampMv?: number;
-  /** Sine frequency in MHz */
+  /** Sine frequency (FREQ) in MHz */
   freqMHz?: number;
-  /** Sine phase offset in degrees (0 or 180 for differential) */
+  /** Sine phase offset (PHI) in degrees (0 or 180 for differential) */
   phaseDeg?: number;
-  /** Constant DC current injected from VDD into this pin in uA (for 'idc') */
+  /** Sine exponential damping factor (THETA) in 1/us */
+  dampingPerUs?: number;
+  /** Constant DC current in uA (for 'idc') */
   currentUa?: number;
-  /** Step trigger delay in ns (for 'unit_step' and 'fall_step') */
+  /** Direction for 'idc': 'from_vdd' (inject VDD -> pin, default) or 'to_gnd' (sink pin -> GND) */
+  idcDirection?: 'from_vdd' | 'to_gnd';
+  /** Step trigger delay (TD) in ns (for 'unit_step' and 'fall_step') */
   stepDelayNs?: number;
+  /** Low / initial voltage level V1 in Volts (for PULSE / STEP) */
+  vLowV?: number;
+  /** High / pulsed voltage level V2 in Volts (for PULSE / STEP) */
+  vHighV?: number;
+  /** Initial delay TD in ns (for PULSE / SIN) */
+  delayNs?: number;
+  /** Independent rise time TR in ps (for PULSE / UNIT_STEP) */
+  risePs?: number;
+  /** Independent fall time TF in ps (for PULSE / FALL_STEP) */
+  fallPs?: number;
+  /** Independent pulse width PW in ns (for PULSE / INV_PULSE) */
+  pulseWidthNs?: number;
+  /** Independent period PER in ns (for PULSE / INV_PULSE) */
+  periodNs?: number;
+  /** Piecewise-Linear time-voltage pairs, e.g. "0n 0, 1n 0, 1.05n 1.8, 3n 1.8, 3.05n 0" */
+  pwlSpec?: string;
+}
+
+export interface DcSweepRangeOptions {
+  vStartV?: number;
+  vStopV?: number;
+  vStepV?: number;
+}
+
+export interface FreqSweepRangeOptions {
+  fStartHz?: number;
+  fStopHz?: number;
+  ptsPerDec?: number;
 }
 
 export type AnalogCircuitKind =
@@ -200,6 +239,8 @@ export interface TranMetrics {
 
 export interface TranSimConfig {
   durationNs: number;
+  /** Optional start time T_start in ns (solves from t=0, records output from tStartNs..durationNs) */
+  tStartNs?: number;
   stepPs: number;
   basePeriodNs: number;
   riseTimePs: number;
@@ -226,6 +267,8 @@ export interface TranSimResult {
   internalNets: string[];
   nodeCapsFf: Record<string, number>;
   metrics: TranMetrics;
+  /** True when points carry exact per-device SPICE branch currents (@m[id], @r[i], @c[i]) */
+  hasExactBranchCurrents?: boolean;
 }
 
 export interface TruthTableRow {
@@ -1202,11 +1245,11 @@ export function solveAnalogDcOp(
         stampRes(feedbackPair.outNode, feedbackPair.fbInNode, 1.0);
       }
 
-      // Stamp constant DC current sources (injecting currentAmps into node -> F[node] -= I)
+      // Stamp constant DC current sources (from_vdd injects +I into node; to_gnd sinks -I to GND)
       for (const cs of currentSources) {
         const iN = nodeIdx.get(cs.node);
         if (iN !== undefined) {
-          rhs[iN] += cs.currentAmps;
+          rhs[iN] += cs.direction === 'to_gnd' ? -cs.currentAmps : cs.currentAmps;
         }
       }
 
@@ -1317,9 +1360,9 @@ export function solveAnalogDcOp(
       totalIddAmps += ev.idAmps;
     }
   }
-  // Include current delivered by external VDD loads & IDC current sources
+  // Include current delivered by external VDD loads & from_vdd IDC current sources
   for (const cs of currentSources) {
-    totalIddAmps += Math.max(0, cs.currentAmps);
+    if (cs.direction !== 'to_gnd') totalIddAmps += Math.max(0, cs.currentAmps);
   }
   for (const ld of externalVddLoads) {
     if (ld.resOhm > 0) {
@@ -1353,7 +1396,8 @@ export function runSpiceDcSweep(
   numSteps = 90,
   customFixedBias?: Record<string, number>,
   targetOutputNet?: string,
-  mnaOpts?: AnalogMnaOptions
+  mnaOpts?: AnalogMnaOptions,
+  sweepRange?: DcSweepRangeOptions
 ): DcSweepResult {
   const { outputNets, inputNets } = classifyCircuitNets(mosfets, nets);
   const actualSweepInput =
@@ -1371,11 +1415,23 @@ export function runSpiceDcSweep(
     )?.name ||
     actualSweepInput;
 
+  const sweepVStart = Number.isFinite(sweepRange?.vStartV) ? sweepRange!.vStartV! : 0;
+  const sweepVStopRaw = Number.isFinite(sweepRange?.vStopV) ? sweepRange!.vStopV! : vdd;
+  const sweepVStop =
+    Math.abs(sweepVStopRaw - sweepVStart) < 1e-4
+      ? sweepVStart + Math.max(0.1, vdd)
+      : sweepVStopRaw;
+  const spanV = sweepVStop - sweepVStart;
+  const effectiveSteps =
+    sweepRange?.vStepV && sweepRange.vStepV > 1e-5
+      ? Math.max(2, Math.min(2000, Math.round(Math.abs(spanV) / sweepRange.vStepV)))
+      : Math.max(10, Math.min(400, numSteps));
+
   const points: DcSweepPoint[] = [];
   let prevVoltages: Record<string, number> | undefined;
 
-  for (let i = 0; i <= numSteps; i++) {
-    const vIn = Number(((vdd * i) / numSteps).toFixed(4));
+  for (let i = 0; i <= effectiveSteps; i++) {
+    const vIn = Number((sweepVStart + (spanV * i) / effectiveSteps).toFixed(4));
     const fixed: Record<string, number> = {};
     for (const inName of inputNets) {
       if (inName === actualSweepInput) {
@@ -1497,50 +1553,95 @@ export function runSpiceDcSweep(
 }
 
 /**
- * Evaluates trapezoidal / pulse input voltage at time tNs for the given input index.
- * Input 0 toggles with period basePeriodNs, Input 1 with 2*basePeriodNs, etc.,
- * so multi-input gates (NAND2, NOR2, XOR2, MUX) automatically test all input combinations!
+ * Parses a SPICE PWL time-voltage string into sorted { tNs, v } pairs.
+ * Accepts flexible delimiters (spaces, commas, parentheses) and standard SPICE suffixes:
+ *   Time: f/p/ps/n/ns/u/us/m/ms/s (bare numbers default to ns)
+ *   Volt: mV/m/V (bare numbers default to V)
  */
-function evalPulseWave(
-  tNs: number,
+export function parsePwlSpec(
+  spec: string | undefined,
+  fallbackVdd = 1.8
+): Array<{ tNs: number; v: number }> {
+  const fallback = [
+    { tNs: 0, v: 0 },
+    { tNs: 0.4, v: 0 },
+    { tNs: 0.42, v: fallbackVdd },
+    { tNs: 1.4, v: fallbackVdd },
+    { tNs: 1.42, v: 0 },
+  ];
+  if (!spec || !spec.trim()) return fallback;
+  const cleaned = spec.replace(/[()]/g, ' ').replace(/,/g, ' ').trim();
+  const tokens = cleaned.split(/\s+/).filter(Boolean);
+  if (tokens.length < 2) return fallback;
+
+  const parseTimeNs = (tok: string): number => {
+    const m = /^([+-]?\d*\.?\d+(?:e[+-]?\d+)?)(fs|f|ps|p|ns|n|us|u|ms|m|s)?$/i.exec(tok);
+    if (!m) return NaN;
+    const val = parseFloat(m[1]);
+    const u = (m[2] || 'n').toLowerCase();
+    if (u === 'fs' || u === 'f') return val * 1e-6;
+    if (u === 'ps' || u === 'p') return val * 1e-3;
+    if (u === 'ns' || u === 'n') return val;
+    if (u === 'us' || u === 'u') return val * 1e3;
+    if (u === 'ms' || u === 'm') return val * 1e6;
+    if (u === 's') return val * 1e9;
+    return val;
+  };
+
+  const parseVolt = (tok: string): number => {
+    const m = /^([+-]?\d*\.?\d+(?:e[+-]?\d+)?)(mv|m|v)?$/i.exec(tok);
+    if (!m) return NaN;
+    const val = parseFloat(m[1]);
+    const u = (m[2] || 'v').toLowerCase();
+    if (u === 'mv' || u === 'm') return val * 1e-3;
+    return val;
+  };
+
+  const pairs: Array<{ tNs: number; v: number }> = [];
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const tNs = parseTimeNs(tokens[i]);
+    const v = parseVolt(tokens[i + 1]);
+    if (Number.isFinite(tNs) && Number.isFinite(v)) {
+      pairs.push({ tNs: Math.max(0, tNs), v });
+    }
+  }
+  if (pairs.length === 0) return fallback;
+  pairs.sort((a, b) => a.tNs - b.tNs);
+  return pairs;
+}
+
+/**
+ * Formats a human-readable & ngspice-valid SPICE source card for a given PinStimulusConfig
+ * so UI badges, Fast TS, and native ngspice-46 stay 100% synchronized!
+ */
+export function resolvePulseParams(
+  cfg: PinStimulusConfig,
   inputIdx: number,
   vdd: number,
   basePeriodNs: number,
-  riseTimeNs: number,
-  mode: 'clock' | 'high' | 'low' | 'invert_clock' = 'clock'
-): number {
-  if (mode === 'high') return vdd;
-  if (mode === 'low') return 0;
-
-  const period = basePeriodNs * Math.pow(2, inputIdx);
-  const half = period * 0.5;
-  const tr = Math.min(riseTimeNs, half * 0.25);
-  // Start Low for the first quarter-period so t=0 initial condition is clean
-  const delay = basePeriodNs * 0.2;
-  if (tNs < delay) {
-    return mode === 'invert_clock' ? vdd : 0;
-  }
-
-  const localT = (tNs - delay) % period;
-  let val = 0;
-  if (localT < tr) {
-    val = vdd * (localT / Math.max(1e-6, tr));
-  } else if (localT < half) {
-    val = vdd;
-  } else if (localT < half + tr) {
-    val = vdd * (1 - (localT - half) / Math.max(1e-6, tr));
-  } else {
-    val = 0;
-  }
-
-  return mode === 'invert_clock' ? vdd - val : val;
+  defaultRiseNs: number
+) {
+  const isInv = cfg.kind === 'invert_clock';
+  const vLow = cfg.vLowV ?? 0;
+  const vHigh = cfg.vHighV ?? vdd;
+  const v1 = isInv ? vHigh : vLow;
+  const v2 = isInv ? vLow : vHigh;
+  const perNs = Math.max(0.05, cfg.periodNs ?? basePeriodNs * Math.pow(2, inputIdx));
+  const trNs = Math.max(1e-4, cfg.risePs !== undefined ? cfg.risePs * 1e-3 : defaultRiseNs);
+  const tfNs = Math.max(1e-4, cfg.fallPs !== undefined ? cfg.fallPs * 1e-3 : trNs);
+  const defaultDelay = Number((perNs * 0.2).toFixed(4));
+  const tdNs = Math.max(0, cfg.delayNs ?? defaultDelay);
+  const defaultPw = Math.max(0.01, perNs * 0.5 - trNs);
+  const pwNs = Math.max(0.005, Math.min(perNs - trNs - tfNs * 0.5, cfg.pulseWidthNs ?? defaultPw));
+  return { v1, v2, vLow, vHigh, tdNs, trNs, tfNs, pwNs, perNs };
 }
 
 /**
  * Evaluates analog or digital pin voltage at time tNs from a full PinStimulusConfig
- * (supporting UNIT_STEP u(t-td), FALL_STEP, SIN, DC, PULSE, INV_PULSE, HIGH, LOW).
+ * supporting full SPICE PULSE(V1 V2 TD TR TF PW PER), SIN(VO VA FREQ TD THETA PHI),
+ * UNIT_STEP / FALL_STEP (V1 V2 TD TR/TF), PWL, DC, HIGH, and LOW.
  */
-function evalPinStimulusVoltage(
+export function evalPinStimulusVoltage(
   tNs: number,
   inputIdx: number,
   vdd: number,
@@ -1550,35 +1651,82 @@ function evalPinStimulusVoltage(
   durationNs = 4.0
 ): number {
   if (cfg.kind === 'dc') {
-    return Math.max(0, Math.min(vdd, cfg.dcV ?? vdd * 0.5));
+    return cfg.dcV ?? vdd * 0.5;
+  }
+  if (cfg.kind === 'high') return cfg.vHighV ?? vdd;
+  if (cfg.kind === 'low') return cfg.vLowV ?? 0;
+  if (cfg.kind === 'pwl') {
+    const pts = parsePwlSpec(cfg.pwlSpec, vdd);
+    if (tNs <= pts[0].tNs) return pts[0].v;
+    const last = pts[pts.length - 1];
+    if (tNs >= last.tNs) return last.v;
+    for (let i = 1; i < pts.length; i++) {
+      if (tNs <= pts[i].tNs) {
+        const dt = pts[i].tNs - pts[i - 1].tNs;
+        if (dt <= 1e-9) return pts[i].v;
+        const frac = (tNs - pts[i - 1].tNs) / dt;
+        return pts[i - 1].v + frac * (pts[i].v - pts[i - 1].v);
+      }
+    }
+    return last.v;
   }
   if (cfg.kind === 'sine') {
     const dcV = cfg.dcV ?? vdd * 0.5;
     const ampV = (cfg.ampMv ?? 20) * 1e-3;
-    const freqMHz = Math.max(0.01, cfg.freqMHz ?? 10);
+    const freqMHz = Math.max(1e-4, cfg.freqMHz ?? 10);
+    const tdNs = Math.max(0, cfg.delayNs ?? 0);
+    const thetaPerUs = Math.max(0, cfg.dampingPerUs ?? 0);
     const phaseRad = ((cfg.phaseDeg ?? 0) * Math.PI) / 180;
-    const v = dcV + ampV * Math.sin(2 * Math.PI * freqMHz * 1e-3 * tNs + phaseRad);
-    return Math.max(0, Math.min(vdd, v));
+    if (tNs < tdNs) {
+      return dcV + ampV * Math.sin(phaseRad);
+    }
+    const dtNs = tNs - tdNs;
+    const damp = thetaPerUs > 0 ? Math.exp(-thetaPerUs * (dtNs * 1e-3)) : 1;
+    return dcV + ampV * damp * Math.sin(2 * Math.PI * freqMHz * 1e-3 * dtNs + phaseRad);
   }
   if (cfg.kind === 'unit_step' || cfg.kind === 'fall_step') {
-    const td = cfg.stepDelayNs ?? Math.max(0.05, Math.min(durationNs * 0.18, 0.35)) + inputIdx * Math.min(0.3, durationNs * 0.15);
-    const tr = Math.max(1e-4, riseTimeNs);
+    const vLow = cfg.vLowV ?? 0;
+    const vHigh = cfg.vHighV ?? vdd;
+    const td =
+      cfg.stepDelayNs ??
+      cfg.delayNs ??
+      Math.max(0.05, Math.min(durationNs * 0.18, 0.35)) +
+        inputIdx * Math.min(0.3, durationNs * 0.15);
+    const edgeNs = Math.max(
+      1e-4,
+      cfg.kind === 'unit_step'
+        ? cfg.risePs !== undefined
+          ? cfg.risePs * 1e-3
+          : riseTimeNs
+        : cfg.fallPs !== undefined
+        ? cfg.fallPs * 1e-3
+        : cfg.risePs !== undefined
+        ? cfg.risePs * 1e-3
+        : riseTimeNs
+    );
     let frac = 0;
     if (tNs <= td) frac = 0;
-    else if (tNs >= td + tr) frac = 1;
-    else frac = (tNs - td) / tr;
-    return cfg.kind === 'unit_step' ? vdd * frac : vdd * (1 - frac);
+    else if (tNs >= td + edgeNs) frac = 1;
+    else frac = (tNs - td) / edgeNs;
+    return cfg.kind === 'unit_step'
+      ? vLow + (vHigh - vLow) * frac
+      : vHigh - (vHigh - vLow) * frac;
   }
-  if (cfg.kind === 'high') return vdd;
-  if (cfg.kind === 'low') return 0;
-  return evalPulseWave(
-    tNs,
-    inputIdx,
-    vdd,
-    basePeriodNs,
-    riseTimeNs,
-    cfg.kind === 'invert_clock' ? 'invert_clock' : 'clock'
-  );
+
+  // Standard SPICE PULSE(V1 V2 TD TR TF PW PER) — exact piecewise trapezoidal waveform!
+  const p = resolvePulseParams(cfg, inputIdx, vdd, basePeriodNs, riseTimeNs);
+  if (tNs < p.tdNs) return p.v1;
+  const localT = (tNs - p.tdNs) % p.perNs;
+  if (localT < p.trNs) {
+    return p.v1 + (p.v2 - p.v1) * (localT / p.trNs);
+  }
+  if (localT < p.trNs + p.pwNs) {
+    return p.v2;
+  }
+  if (localT < p.trNs + p.pwNs + p.tfNs) {
+    return p.v2 + (p.v1 - p.v2) * ((localT - p.trNs - p.pwNs) / p.tfNs);
+  }
+  return p.v1;
 }
 
 interface FloatingCouplingCap {
@@ -1690,6 +1838,7 @@ function createTransientRunner(
       currentSources.push({
         node: inName,
         currentAmps: Math.max(0, cfg.currentUa ?? 40) * 1e-6,
+        direction: cfg.idcDirection ?? 'from_vdd',
       });
     } else {
       voltageDrivenInputs.push(inName);
@@ -1740,9 +1889,10 @@ function createTransientRunner(
     .map((n) => n.name)
     .filter((name) => !drivenSet.has(name));
 
+  const tStartNs = Math.max(0, Math.min(durationNs * 0.9, config.tStartNs ?? 0));
   const totalSteps = Math.min(
-    2400,
-    Math.max(80, Math.round((durationNs * 1000) / Math.max(0.5, stepPs)))
+    3000,
+    Math.max(2, Math.round((durationNs * 1000) / Math.max(0.2, stepPs)))
   );
   const dtSec = Math.max(1e-13, (durationNs * 1e-9) / totalSteps);
   const actualStepPs = Number(((dtSec * 1e12)).toFixed(2));
@@ -1906,11 +2056,11 @@ function createTransientRunner(
           stampRes(feedbackPair.outNode, feedbackPair.fbInNode, 1.0);
         }
 
-        // Constant DC current sources (IDC)
+        // Constant DC current sources (IDC: from_vdd injects +I, to_gnd sinks -I)
         for (const cs of currentSources) {
           const iN = nodeIdx.get(cs.node);
           if (iN !== undefined) {
-            rhs[iN] += cs.currentAmps;
+            rhs[iN] += cs.direction === 'to_gnd' ? -cs.currentAmps : cs.currentAmps;
           }
         }
 
@@ -2042,7 +2192,9 @@ function createTransientRunner(
         iddAmps += ev.idAmps;
       }
     }
-    for (const cs of currentSources) iddAmps += Math.max(0, cs.currentAmps);
+    for (const cs of currentSources) {
+      if (cs.direction !== 'to_gnd') iddAmps += Math.max(0, cs.currentAmps);
+    }
     for (const ld of externalVddLoads) {
       if (ld.resOhm > 0) {
         iddAmps += Math.max(0, (vdd - (voltages[ld.node] ?? 0)) / ld.resOhm);
@@ -2051,20 +2203,22 @@ function createTransientRunner(
 
     const iddUa = Number(Math.max(0, iddAmps * 1e6).toFixed(2));
     const powerUw = Number((iddUa * vdd).toFixed(2));
-    sumPowerUw += powerUw;
-    peakCurrentUa = Math.max(peakCurrentUa, iddUa);
+    if (tNs + 1e-6 >= tStartNs) {
+      sumPowerUw += powerUw;
+      peakCurrentUa = Math.max(peakCurrentUa, iddUa);
 
-    const snapV: Record<string, number> = {};
-    for (const [k, val] of Object.entries(voltages)) {
-      snapV[k] = Number(val.toFixed(5));
+      const snapV: Record<string, number> = {};
+      for (const [k, val] of Object.entries(voltages)) {
+        snapV[k] = Number(val.toFixed(5));
+      }
+
+      points.push({
+        timeNs: tNs,
+        nodeVoltages: snapV,
+        iddUa,
+        powerUw,
+      });
     }
-
-    points.push({
-      timeNs: tNs,
-      nodeVoltages: snapV,
-      iddUa,
-      powerUw,
-    });
     return tNs;
   };
 
@@ -2527,7 +2681,8 @@ export function runSpiceAcBodeAnalysis(
   customFixedBias?: Record<string, number>,
   targetOutputNet?: string,
   mnaOpts?: AnalogMnaOptions,
-  invInputNet?: string
+  invInputNet?: string,
+  freqRange?: FreqSweepRangeOptions
 ): AcBodeResult {
   const { inputNets, outputNets } = classifyCircuitNets(mosfets, nets);
   const actualIn = acInput || inputNets[0] || nets[0]?.name || 'IN';
@@ -2799,13 +2954,19 @@ export function runSpiceAcBodeAnalysis(
     return { magDb, phaseDeg };
   };
 
-  // Sweep 10 Hz -> 10 GHz (covers low-frequency Miller/RC dominant poles AND multi-GHz transit frequencies!)
-  const fMinExp = 1; // 10 Hz
-  const fMaxExp = 10; // 10 GHz
+  // Sweep frequency range (default 10 Hz -> 10 GHz, or custom Pro fStartHz..fStopHz & ptsPerDec!)
+  const fStartHz = Math.max(0.1, freqRange?.fStartHz ?? 10);
+  const fStopHz = Math.max(fStartHz * 10, freqRange?.fStopHz ?? 1e10);
+  const fMinExp = Math.log10(fStartHz);
+  const fMaxExp = Math.log10(fStopHz);
+  const decades = Math.max(0.5, fMaxExp - fMinExp);
+  const effectivePts = freqRange?.ptsPerDec
+    ? Math.max(16, Math.min(320, Math.round(decades * freqRange.ptsPerDec) + 1))
+    : numPoints;
   const points: AcBodePoint[] = [];
 
-  for (let i = 0; i < numPoints; i++) {
-    const exp = fMinExp + ((fMaxExp - fMinExp) * i) / Math.max(1, numPoints - 1);
+  for (let i = 0; i < effectivePts; i++) {
+    const exp = fMinExp + ((fMaxExp - fMinExp) * i) / Math.max(1, effectivePts - 1);
     const freqHz = Math.pow(10, exp);
     const post = evalTransferAtFreq(freqHz, true);
     const pre = evalTransferAtFreq(freqHz, false);
