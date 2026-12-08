@@ -18,11 +18,17 @@
 
 import React, { useEffect, useRef, useState, useMemo, useCallback } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   Camera,
+  ChevronDown,
+  ChevronUp,
   Crosshair,
   Eye,
+  Flame,
   Layers,
   LogOut,
+  Navigation,
   RotateCcw,
   Sparkles,
   Zap,
@@ -997,6 +1003,44 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
     nearViaLayer: string | null;
   }>({ surface: 'WAFER', netName: null, altUm: '0.00', nearViaLayer: null });
 
+  const [viewportInfo, setViewportInfo] = useState<{
+    vw: number;
+    vh: number;
+    isCoarse: boolean;
+  }>(() => ({
+    vw: typeof window !== 'undefined' ? window.innerWidth : 1440,
+    vh: typeof window !== 'undefined' ? window.innerHeight : 900,
+    isCoarse:
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0
+        : false,
+  }));
+  const [mobileInfoOpen, setMobileInfoOpen] = useState(false);
+  const [touchJetActive, setTouchJetActive] = useState(false);
+  const [touchDescActive, setTouchDescActive] = useState(false);
+
+  useEffect(() => {
+    const syncViewport = () => {
+      setViewportInfo({
+        vw: window.innerWidth,
+        vh: window.innerHeight,
+        isCoarse:
+          (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches) ||
+          navigator.maxTouchPoints > 0,
+      });
+    };
+    window.addEventListener('resize', syncViewport);
+    window.addEventListener('orientationchange', syncViewport);
+    return () => {
+      window.removeEventListener('resize', syncViewport);
+      window.removeEventListener('orientationchange', syncViewport);
+    };
+  }, []);
+
+  const isCompactHud = viewportInfo.vw < 1024 || viewportInfo.vh < 540;
+  const isShortLandscape = viewportInfo.vh < 500;
+  const showTouchControls = isCompactHud || viewportInfo.isCoarse;
+
   useEffect(() => {
     const id = requestAnimationFrame(() => setOverlayVisible(true));
     return () => cancelAnimationFrame(id);
@@ -1278,6 +1322,43 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
     lastY: 0,
     moved: false,
   });
+  // Multi-touch mobile gamepad & viewport gesture refs (zero 60 FPS React re-render overhead!)
+  const joyKnobRef = useRef<HTMLDivElement | null>(null);
+  const touchJoyRef = useRef<{
+    active: boolean;
+    pointerId: number | null;
+    cx: number;
+    cy: number;
+    maxR: number;
+    dx: number;
+    dy: number;
+  }>({ active: false, pointerId: null, cx: 0, cy: 0, maxR: 36, dx: 0, dy: 0 });
+  const touchHoldRef = useRef<{ jetpack: boolean; descend: boolean }>({
+    jetpack: false,
+    descend: false,
+  });
+  const touchOrbitRef = useRef<{
+    mode: 'none' | 'orbit' | 'pinch';
+    id1: number | null;
+    id2: number | null;
+    lastX: number;
+    lastY: number;
+    startX: number;
+    startY: number;
+    moved: boolean;
+    lastPinchDist: number;
+  }>({
+    mode: 'none',
+    id1: null,
+    id2: null,
+    lastX: 0,
+    lastY: 0,
+    startX: 0,
+    startY: 0,
+    moved: false,
+    lastPinchDist: 0,
+  });
+  const lastVpRef = useRef<Float32Array | null>(null);
 
   const liveRef = useRef({
     boxes,
@@ -1946,8 +2027,8 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
       elapsed += dt;
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const cssW = window.innerWidth;
-      const cssH = window.innerHeight;
+      const cssW = glCanvas.clientWidth || window.innerWidth;
+      const cssH = glCanvas.clientHeight || window.innerHeight;
       const pixW = Math.round(cssW * dpr);
       const pixH = Math.round(cssH * dpr);
       if (glCanvas.width !== pixW || glCanvas.height !== pixH) {
@@ -2120,7 +2201,7 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
           fovDeg = (c.camMode === 'iso' ? 48 : 62) + Math.sin(u * Math.PI) * 7.5;
           diveSpeedLines = Math.sin(u * Math.PI) * 0.45;
 
-          if (keys.has(' ') && u > 0.25) {
+          if ((keys.has(' ') || touchHoldRef.current.jetpack) && u > 0.25) {
             c.grapple.active = false;
             c.vy = 7.8;
           } else if (u >= 1) {
@@ -2140,6 +2221,13 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
           if (keys.has('s') || keys.has('arrowdown')) { mx -= fx; mz -= fz; }
           if (keys.has('d') || keys.has('arrowright')) { mx += rx; mz += rz; }
           if (keys.has('a') || keys.has('arrowleft')) { mx -= rx; mz -= rz; }
+          const tj = touchJoyRef.current;
+          if (tj.active && (Math.abs(tj.dx) > 0.08 || Math.abs(tj.dy) > 0.08)) {
+            const forwardMag = -tj.dy;
+            const strafeMag = tj.dx;
+            mx += fx * forwardMag + rx * strafeMag;
+            mz += fz * forwardMag + rz * strafeMag;
+          }
           mLen = Math.hypot(mx, mz);
 
           const prevFeetY = c.y - EYE_HEIGHT;
@@ -2170,8 +2258,9 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
           if (mLen > 0) {
             const nx = mx / mLen;
             const nz = mz / mLen;
-            const dxMove = nx * moveSpeed * dt;
-            const dzMove = nz * moveSpeed * dt;
+            const analogScale = Math.min(1, mLen);
+            const dxMove = nx * moveSpeed * analogScale * dt;
+            const dzMove = nz * moveSpeed * analogScale * dt;
             if (!hitsHorizontalWall(c.x + dxMove, c.z)) c.x += dxMove;
             if (!hitsHorizontalWall(c.x, c.z + dzMove)) c.z += dzMove;
 
@@ -2180,7 +2269,7 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
             c.charYaw = lerpAngle(c.charYaw, desiredCharYaw, dt * 13);
             c.moveBlend = Math.min(1, c.moveBlend + dt * 9);
             if (c.grounded) {
-              c.walkPhase += dt * (sprint > 1 ? 14.5 : 10.5);
+              c.walkPhase += dt * (sprint > 1 ? 14.5 : 10.5) * Math.max(0.45, analogScale);
             }
           } else {
             c.moveBlend = Math.max(0, c.moveBlend - dt * 10);
@@ -2191,8 +2280,10 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
           c.x = Math.max(-maxBound, Math.min(maxBound, c.x));
           c.z = Math.max(-maxBound, Math.min(maxBound, c.z));
 
-          // Gravity + Platformer Jump + Hold-Space Twin Ion Jetpack!
-          if (keys.has(' ')) {
+          // Gravity + Platformer Jump + Hold-Space / Touch-Hold Twin Ion Jetpack!
+          const jumpHeld = keys.has(' ') || touchHoldRef.current.jetpack;
+          const descHeld = keys.has('c') || touchHoldRef.current.descend;
+          if (jumpHeld) {
             if (c.grounded && c.vy <= 0.1) {
               c.vy = 8.6; // Crisp Mario-style jump onto Poly / nearby ledges!
               c.grounded = false;
@@ -2200,7 +2291,7 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
               c.vy = Math.min(9.6, c.vy + 24.5 * dt); // Smooth Twin Ion Jetpack boost!
               c.jetpacking = true;
             }
-          } else if (keys.has('c')) {
+          } else if (descHeld) {
             c.vy = Math.max(-13, c.vy - 26 * dt);
           } else {
             c.vy -= 19.2 * dt; // Crisp platformer gravity — walk off Metal edges to drop down!
@@ -2572,6 +2663,9 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
         dynLines.push(lm.wx, 0.06, lm.wz, col[0], col[1], col[2], pulse, lm.wx, 20, lm.wz, col[0], col[1], col[2], 0.04);
       }
 
+      // Store latest View-Projection matrix for instant mobile touch tap-to-pick!
+      lastVpRef.current = vp;
+
       // Mouse-cursor (3RD/ISO) or Center-reticle (1ST) 3D Aiming for Grapple Lock & Target Picking!
       let aimedTarget: TargetInfo | null = null;
       let grappleHit: GrappleHit | null = null;
@@ -2780,10 +2874,11 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
             hctx.restore();
           }
 
-          // Compact Sleek Top-Right Radar Minimap
-          const mmSize = 112;
-          const mmX = cssW - mmSize - 16;
-          const mmY = 60;
+          // Compact Sleek Top-Right Radar Minimap (hidden on phones so zero HUD overlap!)
+          if (cssW >= 768 && cssH >= 540) {
+          const mmSize = cssW >= 1024 ? 112 : 78;
+          const mmX = cssW - mmSize - 14;
+          const mmY = cssW >= 1024 ? 60 : 108;
           hctx.save();
           hctx.fillStyle = 'rgba(2, 10, 24, 0.80)';
           hctx.strokeStyle = 'rgba(0, 240, 255, 0.36)';
@@ -2830,6 +2925,7 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
           hctx.arc(pxMm, pyMm, 3.2, 0, Math.PI * 2);
           hctx.fill();
           hctx.restore();
+          }
         }
 
         // Cinema letterbox bars during 2D -> 3D Dive-In & Exit Ascension
@@ -2887,10 +2983,130 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
       ? 'text-rose-200 border-rose-400/50 bg-rose-950/60'
       : 'text-slate-200 border-slate-600/60 bg-slate-900/75';
 
+  // Touch tap-to-pick helper: finds nearest 3D port beacon or MOSFET under tapped finger
+  const pickTargetAtScreenPos = useCallback(
+    (clientX: number, clientY: number) => {
+      const c = camRef.current;
+      const vp = lastVpRef.current;
+      const canvas = hudCanvasRef.current;
+      if (c.phase !== 'active' || !vp || !canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const sx = clientX - rect.left;
+      const sy = clientY - rect.top;
+      const cssW = rect.width || window.innerWidth;
+      const cssH = rect.height || window.innerHeight;
+      let best: TargetInfo | null = null;
+      let bestDist = 52; // generous finger-friendly hit radius
+      for (const t of liveRef.current.targets) {
+        const sp = projectWorldToScreen(vp, t.wx, t.wy, t.wz, cssW, cssH);
+        if (!sp.visible || sp.w > 110) continue;
+        const d = Math.hypot(sp.sx - sx, sp.sy - sy);
+        if (d < bestDist) {
+          bestDist = d;
+          best = t;
+        }
+      }
+      if (!best) return;
+      if (best.canToggleInput && best.netName && onToggleSimInput) {
+        flipInputTarget(best);
+      } else {
+        setPinnedTarget(best);
+        c.actionPulse = 0.85;
+        showHudToast(`🔬 ${best.title} — ${best.subtitle}`);
+      }
+    },
+    [flipInputTarget, onToggleSimInput, showHudToast]
+  );
+
+  // Virtual Analog Thumbstick handlers (supports simultaneous multi-touch + desktop pointer!)
+  const updateJoystickKnob = useCallback((dxNorm: number, dyNorm: number, maxR: number) => {
+    if (joyKnobRef.current) {
+      joyKnobRef.current.style.transform = `translate3d(${(dxNorm * maxR).toFixed(1)}px, ${(dyNorm * maxR).toFixed(1)}px, 0)`;
+    }
+  }, []);
+
+  const resetJoystick = useCallback(() => {
+    touchJoyRef.current.active = false;
+    touchJoyRef.current.pointerId = null;
+    touchJoyRef.current.dx = 0;
+    touchJoyRef.current.dy = 0;
+    updateJoystickKnob(0, 0, 0);
+  }, [updateJoystickKnob]);
+
+  const handleJoystickDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      e.stopPropagation();
+      if (camRef.current.phase !== 'active') return;
+      const rect = e.currentTarget.getBoundingClientRect();
+      const cx = rect.left + rect.width * 0.5;
+      const cy = rect.top + rect.height * 0.5;
+      const maxR = Math.max(24, rect.width * 0.34);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        /* ignore unsupported capture */
+      }
+      const rx = e.clientX - cx;
+      const ry = e.clientY - cy;
+      const dist = Math.hypot(rx, ry);
+      const clamped = Math.min(maxR, dist);
+      const dx = dist > 1 ? (rx / dist) * (clamped / maxR) : 0;
+      const dy = dist > 1 ? (ry / dist) * (clamped / maxR) : 0;
+      touchJoyRef.current = { active: true, pointerId: e.pointerId, cx, cy, maxR, dx, dy };
+      updateJoystickKnob(dx, dy, maxR);
+    },
+    [updateJoystickKnob]
+  );
+
+  const handleJoystickMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const tj = touchJoyRef.current;
+      if (!tj.active || tj.pointerId !== e.pointerId) return;
+      e.stopPropagation();
+      const rx = e.clientX - tj.cx;
+      const ry = e.clientY - tj.cy;
+      const dist = Math.hypot(rx, ry);
+      const clamped = Math.min(tj.maxR, dist);
+      const dx = dist > 1 ? (rx / dist) * (clamped / tj.maxR) : 0;
+      const dy = dist > 1 ? (ry / dist) * (clamped / tj.maxR) : 0;
+      tj.dx = dx;
+      tj.dy = dy;
+      updateJoystickKnob(dx, dy, tj.maxR);
+    },
+    [updateJoystickKnob]
+  );
+
+  const handleJoystickUp = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (touchJoyRef.current.pointerId !== e.pointerId) return;
+      e.stopPropagation();
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        /* ignore */
+      }
+      resetJoystick();
+    },
+    [resetJoystick]
+  );
+
+  // Clean up any held touch controls if phase exits
+  useEffect(() => {
+    if (phaseLabel !== 'active') {
+      resetJoystick();
+      touchHoldRef.current.jetpack = false;
+      touchHoldRef.current.descend = false;
+      setTouchJetActive(false);
+      setTouchDescActive(false);
+    }
+  }, [phaseLabel, resetJoystick]);
+
+  const isAirborneHud = hudStatus.surface === 'JETPACK' || hudStatus.surface === 'JUMP';
+
   return (
     <div
       data-testid="silicon-walk-fpv-overlay"
-      className={`fixed inset-0 z-[95] select-none overflow-hidden transition-opacity duration-300 ${
+      className={`fixed inset-0 h-[100dvh] w-screen z-[95] select-none touch-none overflow-hidden transition-opacity duration-300 ${
         overlayVisible && phaseLabel !== 'exiting' ? 'opacity-100' : phaseLabel === 'exiting' ? 'opacity-95' : 'opacity-0'
       }`}
       style={{
@@ -2899,12 +3115,12 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
       }}
     >
       {/* Hardware WebGL2 3D Viewport */}
-      <canvas ref={glCanvasRef} className="absolute inset-0 w-full h-full block" />
+      <canvas ref={glCanvasRef} className="absolute inset-0 w-full h-full block touch-none" />
 
-      {/* Interactive 2D HUD Layer (Drag-Orbit + Click Inspect + Right-Click Grapple) */}
+      {/* Interactive 2D HUD Layer (Mouse Orbit/Inspect + Multi-Touch Orbit / Pinch-Zoom / Tap-Pick!) */}
       <canvas
         ref={hudCanvasRef}
-        className={`absolute inset-0 w-full h-full block ${camMode === '1st' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'}`}
+        className={`absolute inset-0 w-full h-full block touch-none ${camMode === '1st' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'}`}
         onMouseDown={(e) => {
           if (e.button === 2) {
             e.preventDefault();
@@ -2913,6 +3129,94 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
           }
           if (e.button !== 0 || camRef.current.phase !== 'active') return;
           dragLookRef.current = { active: true, lastX: e.clientX, lastY: e.clientY, moved: false };
+        }}
+        onTouchStart={(e) => {
+          const c = camRef.current;
+          if (c.phase !== 'active') return;
+          const touches = e.targetTouches;
+          if (touches.length === 1) {
+            const t = touches[0];
+            touchOrbitRef.current = {
+              mode: 'orbit',
+              id1: t.identifier,
+              id2: null,
+              lastX: t.clientX,
+              lastY: t.clientY,
+              startX: t.clientX,
+              startY: t.clientY,
+              moved: false,
+              lastPinchDist: 0,
+            };
+            mouseRef.current = { x: t.clientX, y: t.clientY, inside: true };
+          } else if (touches.length >= 2) {
+            const t1 = touches[0];
+            const t2 = touches[1];
+            touchOrbitRef.current = {
+              mode: 'pinch',
+              id1: t1.identifier,
+              id2: t2.identifier,
+              lastX: (t1.clientX + t2.clientX) * 0.5,
+              lastY: (t1.clientY + t2.clientY) * 0.5,
+              startX: t1.clientX,
+              startY: t1.clientY,
+              moved: true,
+              lastPinchDist: Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY),
+            };
+          }
+        }}
+        onTouchMove={(e) => {
+          const c = camRef.current;
+          if (c.phase !== 'active') return;
+          const touches = e.targetTouches;
+          const tr = touchOrbitRef.current;
+          if (touches.length >= 2) {
+            const t1 = touches[0];
+            const t2 = touches[1];
+            const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+            if (tr.mode === 'pinch' && tr.lastPinchDist > 4 && c.camMode !== '1st') {
+              const delta = dist - tr.lastPinchDist;
+              c.targetCamDist = Math.max(4.5, Math.min(28, c.targetCamDist - delta * 0.045));
+            }
+            tr.mode = 'pinch';
+            tr.lastPinchDist = dist;
+            tr.moved = true;
+          } else if (touches.length === 1 && tr.mode === 'orbit') {
+            const t = touches[0];
+            const dx = t.clientX - tr.lastX;
+            const dy = t.clientY - tr.lastY;
+            if (Math.hypot(t.clientX - tr.startX, t.clientY - tr.startY) > 8) {
+              tr.moved = true;
+            }
+            tr.lastX = t.clientX;
+            tr.lastY = t.clientY;
+            c.yaw -= dx * 0.0064;
+            const maxPitch = c.camMode === '1st' ? 1.32 : -0.05;
+            const minPitch = c.camMode === '1st' ? -1.32 : -1.25;
+            c.pitch = Math.max(minPitch, Math.min(maxPitch, c.pitch - dy * 0.0052));
+          }
+        }}
+        onTouchEnd={(e) => {
+          const tr = touchOrbitRef.current;
+          const touches = e.targetTouches;
+          if (touches.length === 0) {
+            if (tr.mode === 'orbit' && !tr.moved) {
+              pickTargetAtScreenPos(tr.startX, tr.startY);
+            }
+            tr.mode = 'none';
+            tr.id1 = null;
+            tr.id2 = null;
+          } else if (touches.length === 1) {
+            const t = touches[0];
+            tr.mode = 'orbit';
+            tr.id1 = t.identifier;
+            tr.id2 = null;
+            tr.lastX = t.clientX;
+            tr.lastY = t.clientY;
+            tr.moved = true;
+          }
+        }}
+        onTouchCancel={() => {
+          touchOrbitRef.current.mode = 'none';
         }}
         onClick={() => {
           const c = camRef.current;
@@ -2935,7 +3239,7 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
             }
             return;
           }
-          if (c.camMode === '1st' && document.pointerLockElement !== hudCanvasRef.current) {
+          if (c.camMode === '1st' && !viewportInfo.isCoarse && document.pointerLockElement !== hudCanvasRef.current) {
             try {
               hudCanvasRef.current?.requestPointerLock?.();
             } catch {
@@ -2955,257 +3259,661 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
       {/* Clean Minimalist HUD (shown after 1.95s cinematic dive-in completes) */}
       {phaseLabel === 'active' && (
         <>
-          {/* Top-Left Sleek Die & Live Standing-Layer Telemetry Card */}
-          <div className="absolute top-3.5 left-4 z-10 w-[268px] sm:w-[295px]">
-            <div className="px-3 py-2.5 rounded-2xl border border-cyan-400/35 bg-slate-950/78 backdrop-blur-md shadow-2xl space-y-2">
-              <div className="flex items-center justify-between gap-2 text-[10px] font-mono font-bold tracking-wider uppercase">
-                <span className="flex items-center gap-1.5 text-cyan-300 whitespace-nowrap">
-                  <Eye className="w-3.5 h-3.5 shrink-0" />
-                  {cellName} · 3D
-                </span>
-                <div className="flex items-center gap-1 text-[9.5px] shrink-0">
-                  <span className="px-1.5 py-0.5 rounded bg-slate-800/90 text-emerald-300 border border-emerald-500/30">
-                    {mosfets.length} MOS
+          {/* ================= MOBILE & COMPACT UNIFIED NON-OVERLAPPING TOP HUD ================= */}
+          {isCompactHud ? (
+            <div
+              data-testid="silicon-walk-mobile-hud"
+              className="pointer-events-none absolute top-0 inset-x-0 z-20 flex flex-col gap-1.5"
+              style={{
+                paddingTop: 'max(8px, env(safe-area-inset-top))',
+                paddingLeft: 'max(8px, env(safe-area-inset-left))',
+                paddingRight: 'max(8px, env(safe-area-inset-right))',
+              }}
+            >
+              {/* Row 1: Compact Die/Surface Toggle Pill + Reset + Exit (ZERO overlap!) */}
+              <div className="flex items-center justify-between gap-1.5 min-w-0">
+                <button
+                  type="button"
+                  data-testid="silicon-walk-mobile-info-btn"
+                  onClick={() => setMobileInfoOpen((v) => !v)}
+                  className="pointer-events-auto flex items-center gap-1.5 min-w-0 max-w-[66vw] px-2.5 py-1.5 rounded-xl bg-slate-950/85 border border-cyan-400/40 backdrop-blur-md shadow-lg text-left"
+                >
+                  <Eye className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
+                  <span className="font-mono font-bold text-[10.5px] text-cyan-100 truncate">
+                    {cellName}
                   </span>
                   <span
-                    className={`px-1.5 py-0.5 rounded border ${
-                      drcViolations.length === 0
-                        ? 'bg-emerald-950/80 text-emerald-300 border-emerald-500/40'
-                        : 'bg-rose-950/80 text-rose-300 border-rose-500/40'
-                    }`}
+                    data-testid="silicon-walk-surface-pill"
+                    className={`px-1.5 py-0.5 rounded-md border font-mono text-[9.5px] font-bold shrink-0 ${surfaceAccent}`}
                   >
-                    {drcViolations.length === 0 ? '0 DRC ✓' : `${drcViolations.length} DRC`}
+                    {hudStatus.surface}
+                    {hudStatus.altUm !== '0.00' ? ` +${hudStatus.altUm}µm` : ''}
                   </span>
+                  {mobileInfoOpen ? (
+                    <ChevronUp className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  )}
+                </button>
+
+                <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    data-testid="silicon-walk-reset-btn"
+                    onClick={resetExplorerPosition}
+                    title={lang === 'en' ? 'Reset position (R)' : 'Konumu sıfırla (R)'}
+                    className="p-2 rounded-xl bg-slate-950/85 active:bg-slate-800 border border-slate-700 text-slate-200 backdrop-blur-md shadow"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="silicon-walk-exit-btn"
+                    onClick={triggerCinematicExit}
+                    className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-rose-600/95 active:bg-rose-500 border border-rose-400/70 text-white text-[11px] font-bold shadow-lg"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span>{lang === 'en' ? 'Exit' : 'Çık'}</span>
+                  </button>
                 </div>
               </div>
 
-              {/* Live Standing Surface + Net + Voltage + Altitude Strip */}
+              {/* Row 2: Single-Line Horizontally Scrollable Action Ribbon (Cam · Volt · X-Ray · Tour · Flip Pins) */}
               <div
-                data-testid="silicon-walk-surface-pill"
-                className={`px-2.5 py-1.5 rounded-xl border font-mono text-[10.5px] flex items-center justify-between gap-2 ${surfaceAccent}`}
+                data-testid="silicon-walk-mobile-toolbar"
+                className="pointer-events-auto flex items-center gap-1 overflow-x-auto pb-0.5"
+                style={{ scrollbarWidth: 'none' }}
               >
-                <span className="font-bold truncate">
-                  {hudStatus.surface}
-                  {hudStatus.netName ? ` · ${hudStatus.netName}` : ''}
-                  {hudStatus.netName && simResult?.nodeVoltages?.[hudStatus.netName] !== undefined
-                    ? ` · ${simResult.nodeVoltages[hudStatus.netName].toFixed(2)}V`
-                    : ''}
-                </span>
-                <span className="text-[10px] opacity-80 shrink-0">+{hudStatus.altUm} µm</span>
-              </div>
-
-              {/* Compact Thermal-Electric Voltage Legend Bar in Live Voltage Mode */}
-              {colorMode === 'voltage' && (
-                <div
-                  data-testid="silicon-walk-voltage-legend"
-                  className="px-2 py-1 rounded-lg bg-slate-900/80 border border-slate-700/70 space-y-1"
-                >
-                  <div className="flex items-center justify-between text-[9px] font-mono font-bold">
-                    <span className="text-sky-300">0.0V (LOW)</span>
-                    <span className="text-amber-300">{((tech.defaultVdd ?? 1.8) * 0.5).toFixed(1)}V</span>
-                    <span className="text-orange-400">{(tech.defaultVdd ?? 1.8).toFixed(1)}V (HIGH ⚡)</span>
-                  </div>
-                  <div
-                    className="h-1.5 w-full rounded-full"
-                    style={{
-                      background:
-                        'linear-gradient(90deg, #247ab8 0%, #2eb0c4 32%, #f8c42d 58%, #ff8224 80%, #ff4729 100%)',
-                    }}
-                  />
-                </div>
-              )}
-
-              {/* Compact Pinned / Inspected Device or Port Readout */}
-              {displayedInspect && (
-                <div className="px-2.5 py-1.5 rounded-xl bg-slate-900/75 border border-slate-700/70">
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-[11px] font-bold text-white truncate">{displayedInspect.title}</span>
-                    <span
-                      className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-slate-950/80 border shrink-0"
-                      style={{ color: displayedInspect.color, borderColor: `${displayedInspect.color}66` }}
-                    >
-                      {displayedInspect.kind === 'mosfet'
-                        ? 'MOSFET'
-                        : displayedInspect.kind === 'drc'
-                        ? 'DRC'
-                        : displayedInspect.layer.toUpperCase()}
-                    </span>
-                  </div>
-                  <div className="text-[10px] font-mono text-cyan-200 mt-0.5 truncate">
-                    {displayedInspect.subtitle}
-                  </div>
-                </div>
-              )}
-
-              {/* Contextual 1-Click Via Lift Button whenever engineer is right beside a Contact/Via! */}
-              {hudStatus.nearViaLayer && (
-                <button
-                  type="button"
-                  onClick={triggerViaLift}
-                  className="w-full py-1.5 px-2.5 rounded-xl bg-emerald-500/25 hover:bg-emerald-500/40 border border-emerald-400/70 text-emerald-100 font-mono font-bold text-[10.5px] transition cursor-pointer"
-                >
-                  {lang === 'en'
-                    ? `▲ Ride Via Lift → ${hudStatus.nearViaLayer} (E)`
-                    : `▲ Via Asansörü → ${hudStatus.nearViaLayer} (E)`}
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Top-Center Apple/Nintendo-Clean Pill Toolbar (Camera Modes · X-Ray · Tour · Flip) */}
-          <div className="absolute top-3.5 left-1/2 -translate-x-1/2 z-10 flex items-center gap-1.5 px-2 py-1.5 rounded-2xl bg-slate-950/82 border border-cyan-400/35 backdrop-blur-md shadow-2xl">
-            {/* Segmented Camera Switcher (V): 3RD / ISO / 1ST */}
-            <div className="flex items-center bg-slate-900/90 rounded-xl p-0.5 border border-slate-700/70">
-              <Camera className="w-3.5 h-3.5 text-cyan-400 mx-1.5 shrink-0 hidden sm:block" />
-              {(['3rd', 'iso', '1st'] as const).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  data-testid={`silicon-walk-cam-${m}`}
-                  onClick={() => applyCameraMode(m)}
-                  className={`px-2 py-1 rounded-lg text-[10px] font-mono font-bold uppercase transition cursor-pointer ${
-                    camMode === m
-                      ? 'bg-cyan-500 text-slate-950 shadow'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                  title={lang === 'en' ? 'Switch camera mode (V)' : 'Kamera açısını değiştir (V)'}
-                >
-                  {m}
-                </button>
-              ))}
-            </div>
-
-            <button
-              type="button"
-              data-testid="silicon-walk-color-mode-btn"
-              onClick={toggleColorMode}
-              className={`px-2.5 py-1.5 rounded-xl text-[10px] font-mono font-bold border transition cursor-pointer flex items-center gap-1 ${
-                colorMode === 'voltage'
-                  ? 'bg-orange-500/25 border-orange-400/75 text-orange-100 shadow-[0_0_12px_rgba(255,95,31,0.35)]'
-                  : 'bg-slate-900/80 hover:bg-slate-800 border-slate-700 text-slate-200'
-              }`}
-              title={
-                lang === 'en'
-                  ? 'Toggle 3D Live Voltage Heatmap vs PDK Layer Colors (H)'
-                  : '3B Canlı Gerilim Isı Haritası / PDK Katman Renkleri (H)'
-              }
-            >
-              <Zap className={`w-3 h-3 shrink-0 ${colorMode === 'voltage' ? 'text-orange-300' : 'text-cyan-300'}`} />
-              <span>
-                {colorMode === 'voltage'
-                  ? lang === 'en'
-                    ? 'Volt'
-                    : 'Gerilim'
-                  : lang === 'en'
-                  ? 'Layers'
-                  : 'Katman'}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              data-testid="silicon-walk-xray-btn"
-              onClick={cycleXRayMode}
-              className={`px-2 py-1.5 rounded-xl text-[10px] font-mono font-bold border transition cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0 ${
-                xrayMode !== 'all'
-                  ? 'bg-fuchsia-500/30 border-fuchsia-400 text-fuchsia-100'
-                  : 'bg-slate-900/80 hover:bg-slate-800 border-slate-700 text-slate-200'
-              }`}
-              title={lang === 'en' ? 'X-Ray Stack Slicer: ALL / FEOL / BEOL (X)' : 'X-Ray Katman Kesiti (X)'}
-            >
-              <Layers className="w-3 h-3 shrink-0" />
-              <span>{xrayMode === 'all' ? 'X-Ray' : xrayMode.toUpperCase()}</span>
-            </button>
-
-            <button
-              type="button"
-              data-testid="silicon-walk-tour-btn"
-              onClick={cycleLandmarkTour}
-              className="px-2 py-1.5 rounded-xl text-[10px] font-mono font-bold bg-slate-900/80 hover:bg-slate-800 border border-slate-700 text-cyan-200 transition cursor-pointer whitespace-nowrap shrink-0"
-              title={lang === 'en' ? 'Look toward next MOSFET / Port landmark (Q)' : 'Sonraki Transistör / Porta dön (Q)'}
-            >
-              {lang === 'en' ? 'Tour (Q)' : 'Tur (Q)'}
-            </button>
-
-            {toggleableInputs.length > 0 && onToggleSimInput && (
-              <div className="flex items-center gap-1 shrink-0">
-                {toggleableInputs.slice(0, 3).map((inp, idx) => {
-                  const vddVal = tech.defaultVdd ?? 1.8;
-                  const curV = inp.nodeVoltage ?? 0;
-                  const isHi = curV >= vddVal * 0.5;
-                  return (
+                <div className="flex items-center bg-slate-950/85 rounded-xl p-0.5 border border-cyan-400/30 backdrop-blur-md shrink-0">
+                  {(['3rd', 'iso', '1st'] as const).map((m) => (
                     <button
-                      key={inp.id}
+                      key={m}
                       type="button"
-                      data-testid={idx === 0 ? 'silicon-walk-pulse-btn' : `silicon-walk-pulse-${inp.netName}`}
-                      onClick={() => flipInputTarget(inp)}
-                      className={`px-2 py-1.5 rounded-xl text-[10px] font-mono font-bold border transition cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0 ${
-                        isHi
-                          ? 'bg-orange-500/30 hover:bg-orange-500/45 border-orange-400 text-orange-100 shadow-[0_0_14px_rgba(255,77,46,0.45)]'
-                          : 'bg-sky-950/85 hover:bg-sky-900/80 border-sky-400/60 text-sky-200'
+                      data-testid={`silicon-walk-cam-${m}`}
+                      onClick={() => applyCameraMode(m)}
+                      className={`px-2 py-1 rounded-lg text-[10px] font-mono font-bold uppercase transition ${
+                        camMode === m
+                          ? 'bg-cyan-500 text-slate-950 shadow'
+                          : 'text-slate-300'
                       }`}
-                      title={
-                        lang === 'en'
-                          ? `Flip ${inp.netName} (${curV.toFixed(1)}V → ${(isHi ? 0 : vddVal).toFixed(1)}V) [E]`
-                          : `${inp.netName} Değiştir (${curV.toFixed(1)}V → ${(isHi ? 0 : vddVal).toFixed(1)}V) [E]`
-                      }
                     >
-                      <Zap className={`w-3 h-3 shrink-0 ${isHi ? 'text-orange-300' : 'text-sky-300'}`} />
-                      <span>
-                        {inp.netName} {curV.toFixed(1)}V
-                      </span>
+                      {m}
                     </button>
-                  );
-                })}
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="silicon-walk-color-mode-btn"
+                  onClick={toggleColorMode}
+                  className={`px-2 py-1.5 rounded-xl text-[10px] font-mono font-bold border flex items-center gap-1 shrink-0 whitespace-nowrap backdrop-blur-md ${
+                    colorMode === 'voltage'
+                      ? 'bg-orange-500/25 border-orange-400/75 text-orange-100'
+                      : 'bg-slate-950/85 border-slate-700 text-slate-200'
+                  }`}
+                >
+                  <Zap className={`w-3 h-3 shrink-0 ${colorMode === 'voltage' ? 'text-orange-300' : 'text-cyan-300'}`} />
+                  <span>
+                    {colorMode === 'voltage'
+                      ? lang === 'en' ? 'Volt' : 'Gerilim'
+                      : lang === 'en' ? 'Layers' : 'Katman'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="silicon-walk-xray-btn"
+                  onClick={cycleXRayMode}
+                  className={`px-2 py-1.5 rounded-xl text-[10px] font-mono font-bold border flex items-center gap-1 shrink-0 whitespace-nowrap backdrop-blur-md ${
+                    xrayMode !== 'all'
+                      ? 'bg-fuchsia-500/30 border-fuchsia-400 text-fuchsia-100'
+                      : 'bg-slate-950/85 border-slate-700 text-slate-200'
+                  }`}
+                >
+                  <Layers className="w-3 h-3 shrink-0" />
+                  <span>{xrayMode === 'all' ? 'X-Ray' : xrayMode.toUpperCase()}</span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="silicon-walk-tour-btn"
+                  onClick={cycleLandmarkTour}
+                  className="px-2 py-1.5 rounded-xl text-[10px] font-mono font-bold bg-slate-950/85 border border-slate-700 text-cyan-200 shrink-0 whitespace-nowrap backdrop-blur-md"
+                >
+                  {lang === 'en' ? 'Tour' : 'Tur'}
+                </button>
+
+                {toggleableInputs.length > 0 && onToggleSimInput &&
+                  toggleableInputs.slice(0, 3).map((inp, idx) => {
+                    const vddVal = tech.defaultVdd ?? 1.8;
+                    const curV = inp.nodeVoltage ?? 0;
+                    const isHi = curV >= vddVal * 0.5;
+                    return (
+                      <button
+                        key={inp.id}
+                        type="button"
+                        data-testid={idx === 0 ? 'silicon-walk-pulse-btn' : `silicon-walk-pulse-${inp.netName}`}
+                        onClick={() => flipInputTarget(inp)}
+                        className={`px-2 py-1.5 rounded-xl text-[10px] font-mono font-bold border flex items-center gap-1 shrink-0 whitespace-nowrap backdrop-blur-md ${
+                          isHi
+                            ? 'bg-orange-500/30 border-orange-400 text-orange-100'
+                            : 'bg-sky-950/85 border-sky-400/60 text-sky-200'
+                        }`}
+                      >
+                        <Zap className={`w-3 h-3 shrink-0 ${isHi ? 'text-orange-300' : 'text-sky-300'}`} />
+                        <span>{inp.netName} {curV.toFixed(1)}V</span>
+                      </button>
+                    );
+                  })}
               </div>
-            )}
-          </div>
 
-          {/* Top-Right Reset & Exit */}
-          <div className="absolute top-3.5 right-4 z-10 flex items-center gap-2">
-            <button
-              type="button"
-              onClick={resetExplorerPosition}
-              title={lang === 'en' ? 'Reset position (R)' : 'Konumu sıfırla (R)'}
-              className="p-2 rounded-xl bg-slate-950/85 hover:bg-slate-800 border border-slate-700 text-slate-200 transition cursor-pointer backdrop-blur-md"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              data-testid="silicon-walk-exit-btn"
-              onClick={triggerCinematicExit}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-600/90 hover:bg-rose-500 border border-rose-400/70 text-white text-xs font-bold shadow-lg transition cursor-pointer"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>{lang === 'en' ? 'Exit 3D' : '2B’ye Dön'}</span>
-            </button>
-          </div>
+              {/* Optional Expandable Telemetry Drawer (ONLY open when user taps Info pill!) */}
+              {mobileInfoOpen && (
+                <div
+                  data-testid="silicon-walk-mobile-info-card"
+                  className="pointer-events-auto w-full max-w-[320px] px-3 py-2 rounded-2xl border border-cyan-400/35 bg-slate-950/92 backdrop-blur-md shadow-2xl space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[10px] font-mono font-bold">
+                    <span className="text-slate-300">
+                      {hudStatus.netName
+                        ? `${hudStatus.surface} · ${hudStatus.netName}${
+                            simResult?.nodeVoltages?.[hudStatus.netName] !== undefined
+                              ? ` (${simResult.nodeVoltages[hudStatus.netName].toFixed(2)}V)`
+                              : ''
+                          }`
+                        : `${hudStatus.surface} · +${hudStatus.altUm} µm`}
+                    </span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-emerald-300 border border-emerald-500/30">
+                        {mosfets.length} MOS
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded border ${
+                          drcViolations.length === 0
+                            ? 'bg-emerald-950/80 text-emerald-300 border-emerald-500/40'
+                            : 'bg-rose-950/80 text-rose-300 border-rose-500/40'
+                        }`}
+                      >
+                        {drcViolations.length === 0 ? '0 DRC ✓' : `${drcViolations.length} DRC`}
+                      </span>
+                    </div>
+                  </div>
+                  {colorMode === 'voltage' && (
+                    <div data-testid="silicon-walk-voltage-legend" className="space-y-1">
+                      <div className="flex items-center justify-between text-[9px] font-mono font-bold">
+                        <span className="text-sky-300">0.0V (LOW)</span>
+                        <span className="text-amber-300">{((tech.defaultVdd ?? 1.8) * 0.5).toFixed(1)}V</span>
+                        <span className="text-orange-400">{(tech.defaultVdd ?? 1.8).toFixed(1)}V (HIGH ⚡)</span>
+                      </div>
+                      <div
+                        className="h-1.5 w-full rounded-full"
+                        style={{
+                          background:
+                            'linear-gradient(90deg, #247ab8 0%, #2eb0c4 32%, #f8c42d 58%, #ff8224 80%, #ff4729 100%)',
+                        }}
+                      />
+                    </div>
+                  )}
+                  {displayedInspect && (
+                    <div className="px-2 py-1 rounded-lg bg-slate-900/90 border border-slate-700/70">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[10.5px] font-bold text-white truncate">{displayedInspect.title}</span>
+                        <span
+                          className="text-[8.5px] font-mono uppercase px-1 py-0.5 rounded bg-slate-950 border shrink-0"
+                          style={{ color: displayedInspect.color, borderColor: `${displayedInspect.color}66` }}
+                        >
+                          {displayedInspect.kind === 'mosfet'
+                            ? 'MOSFET'
+                            : displayedInspect.kind === 'drc'
+                            ? 'DRC'
+                            : displayedInspect.layer.toUpperCase()}
+                        </span>
+                      </div>
+                      <div className="text-[9.5px] font-mono text-cyan-200 truncate">
+                        {displayedInspect.subtitle}
+                      </div>
+                    </div>
+                  )}
+                  <div className="text-[9px] font-mono text-slate-400">
+                    {lang === 'en'
+                      ? 'Drag sky to orbit · Pinch to zoom · Tap pins to flip'
+                      : 'Döndürmek için kaydır · İki parmak yakınlaştır · Pinlere dokun'}
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              {/* ================= DESKTOP 3-ZONE WIDE HUD (>= 1024px) ================= */}
+              {/* Top-Left Sleek Die & Live Standing-Layer Telemetry Card */}
+              <div className="absolute top-3.5 left-4 z-10 w-[268px] xl:w-[295px]">
+                <div className="px-3 py-2.5 rounded-2xl border border-cyan-400/35 bg-slate-950/78 backdrop-blur-md shadow-2xl space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-[10px] font-mono font-bold tracking-wider uppercase">
+                    <span className="flex items-center gap-1.5 text-cyan-300 whitespace-nowrap">
+                      <Eye className="w-3.5 h-3.5 shrink-0" />
+                      {cellName} · 3D
+                    </span>
+                    <div className="flex items-center gap-1 text-[9.5px] shrink-0">
+                      <span className="px-1.5 py-0.5 rounded bg-slate-800/90 text-emerald-300 border border-emerald-500/30">
+                        {mosfets.length} MOS
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded border ${
+                          drcViolations.length === 0
+                            ? 'bg-emerald-950/80 text-emerald-300 border-emerald-500/40'
+                            : 'bg-rose-950/80 text-rose-300 border-rose-500/40'
+                        }`}
+                      >
+                        {drcViolations.length === 0 ? '0 DRC ✓' : `${drcViolations.length} DRC`}
+                      </span>
+                    </div>
+                  </div>
 
-          {/* Floating Toast Feedback */}
+                  {/* Live Standing Surface + Net + Voltage + Altitude Strip */}
+                  <div
+                    data-testid="silicon-walk-surface-pill"
+                    className={`px-2.5 py-1.5 rounded-xl border font-mono text-[10.5px] flex items-center justify-between gap-2 ${surfaceAccent}`}
+                  >
+                    <span className="font-bold truncate">
+                      {hudStatus.surface}
+                      {hudStatus.netName ? ` · ${hudStatus.netName}` : ''}
+                      {hudStatus.netName && simResult?.nodeVoltages?.[hudStatus.netName] !== undefined
+                        ? ` · ${simResult.nodeVoltages[hudStatus.netName].toFixed(2)}V`
+                        : ''}
+                    </span>
+                    <span className="text-[10px] opacity-80 shrink-0">+{hudStatus.altUm} µm</span>
+                  </div>
+
+                  {/* Compact Thermal-Electric Voltage Legend Bar in Live Voltage Mode */}
+                  {colorMode === 'voltage' && (
+                    <div
+                      data-testid="silicon-walk-voltage-legend"
+                      className="px-2 py-1 rounded-lg bg-slate-900/80 border border-slate-700/70 space-y-1"
+                    >
+                      <div className="flex items-center justify-between text-[9px] font-mono font-bold">
+                        <span className="text-sky-300">0.0V (LOW)</span>
+                        <span className="text-amber-300">{((tech.defaultVdd ?? 1.8) * 0.5).toFixed(1)}V</span>
+                        <span className="text-orange-400">{(tech.defaultVdd ?? 1.8).toFixed(1)}V (HIGH ⚡)</span>
+                      </div>
+                      <div
+                        className="h-1.5 w-full rounded-full"
+                        style={{
+                          background:
+                            'linear-gradient(90deg, #247ab8 0%, #2eb0c4 32%, #f8c42d 58%, #ff8224 80%, #ff4729 100%)',
+                        }}
+                      />
+                    </div>
+                  )}
+
+                  {/* Compact Pinned / Inspected Device or Port Readout */}
+                  {displayedInspect && (
+                    <div className="px-2.5 py-1.5 rounded-xl bg-slate-900/75 border border-slate-700/70">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[11px] font-bold text-white truncate">{displayedInspect.title}</span>
+                        <span
+                          className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded bg-slate-950/80 border shrink-0"
+                          style={{ color: displayedInspect.color, borderColor: `${displayedInspect.color}66` }}
+                        >
+                          {displayedInspect.kind === 'mosfet'
+                            ? 'MOSFET'
+                            : displayedInspect.kind === 'drc'
+                            ? 'DRC'
+                            : displayedInspect.layer.toUpperCase()}
+                        </span>
+                      </div>
+                      <div className="text-[10px] font-mono text-cyan-200 mt-0.5 truncate">
+                        {displayedInspect.subtitle}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Contextual 1-Click Via Lift Button whenever engineer is right beside a Contact/Via! */}
+                  {hudStatus.nearViaLayer && (
+                    <button
+                      type="button"
+                      onClick={triggerViaLift}
+                      className="w-full py-1.5 px-2.5 rounded-xl bg-emerald-500/25 hover:bg-emerald-500/40 border border-emerald-400/70 text-emerald-100 font-mono font-bold text-[10.5px] transition cursor-pointer"
+                    >
+                      {lang === 'en'
+                        ? `▲ Ride Via Lift → ${hudStatus.nearViaLayer} (E)`
+                        : `▲ Via Asansörü → ${hudStatus.nearViaLayer} (E)`}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Top-Center Apple/Nintendo-Clean Pill Toolbar (Camera Modes · X-Ray · Tour · Flip) */}
+              <div className="absolute top-3.5 left-1/2 -translate-x-1/2 z-10 flex items-center gap-1.5 px-2 py-1.5 rounded-2xl bg-slate-950/82 border border-cyan-400/35 backdrop-blur-md shadow-2xl">
+                {/* Segmented Camera Switcher (V): 3RD / ISO / 1ST */}
+                <div className="flex items-center bg-slate-900/90 rounded-xl p-0.5 border border-slate-700/70">
+                  <Camera className="w-3.5 h-3.5 text-cyan-400 mx-1.5 shrink-0" />
+                  {(['3rd', 'iso', '1st'] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      data-testid={`silicon-walk-cam-${m}`}
+                      onClick={() => applyCameraMode(m)}
+                      className={`px-2 py-1 rounded-lg text-[10px] font-mono font-bold uppercase transition cursor-pointer ${
+                        camMode === m
+                          ? 'bg-cyan-500 text-slate-950 shadow'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                      title={lang === 'en' ? 'Switch camera mode (V)' : 'Kamera açısını değiştir (V)'}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="silicon-walk-color-mode-btn"
+                  onClick={toggleColorMode}
+                  className={`px-2.5 py-1.5 rounded-xl text-[10px] font-mono font-bold border transition cursor-pointer flex items-center gap-1 ${
+                    colorMode === 'voltage'
+                      ? 'bg-orange-500/25 border-orange-400/75 text-orange-100 shadow-[0_0_12px_rgba(255,95,31,0.35)]'
+                      : 'bg-slate-900/80 hover:bg-slate-800 border-slate-700 text-slate-200'
+                  }`}
+                  title={
+                    lang === 'en'
+                      ? 'Toggle 3D Live Voltage Heatmap vs PDK Layer Colors (H)'
+                      : '3B Canlı Gerilim Isı Haritası / PDK Katman Renkleri (H)'
+                  }
+                >
+                  <Zap className={`w-3 h-3 shrink-0 ${colorMode === 'voltage' ? 'text-orange-300' : 'text-cyan-300'}`} />
+                  <span>
+                    {colorMode === 'voltage'
+                      ? lang === 'en'
+                        ? 'Volt'
+                        : 'Gerilim'
+                      : lang === 'en'
+                      ? 'Layers'
+                      : 'Katman'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="silicon-walk-xray-btn"
+                  onClick={cycleXRayMode}
+                  className={`px-2 py-1.5 rounded-xl text-[10px] font-mono font-bold border transition cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                    xrayMode !== 'all'
+                      ? 'bg-fuchsia-500/30 border-fuchsia-400 text-fuchsia-100'
+                      : 'bg-slate-900/80 hover:bg-slate-800 border-slate-700 text-slate-200'
+                  }`}
+                  title={lang === 'en' ? 'X-Ray Stack Slicer: ALL / FEOL / BEOL (X)' : 'X-Ray Katman Kesiti (X)'}
+                >
+                  <Layers className="w-3 h-3 shrink-0" />
+                  <span>{xrayMode === 'all' ? 'X-Ray' : xrayMode.toUpperCase()}</span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="silicon-walk-tour-btn"
+                  onClick={cycleLandmarkTour}
+                  className="px-2 py-1.5 rounded-xl text-[10px] font-mono font-bold bg-slate-900/80 hover:bg-slate-800 border border-slate-700 text-cyan-200 transition cursor-pointer whitespace-nowrap shrink-0"
+                  title={lang === 'en' ? 'Look toward next MOSFET / Port landmark (Q)' : 'Sonraki Transistör / Porta dön (Q)'}
+                >
+                  {lang === 'en' ? 'Tour (Q)' : 'Tur (Q)'}
+                </button>
+
+                {toggleableInputs.length > 0 && onToggleSimInput && (
+                  <div className="flex items-center gap-1 shrink-0">
+                    {toggleableInputs.slice(0, 3).map((inp, idx) => {
+                      const vddVal = tech.defaultVdd ?? 1.8;
+                      const curV = inp.nodeVoltage ?? 0;
+                      const isHi = curV >= vddVal * 0.5;
+                      return (
+                        <button
+                          key={inp.id}
+                          type="button"
+                          data-testid={idx === 0 ? 'silicon-walk-pulse-btn' : `silicon-walk-pulse-${inp.netName}`}
+                          onClick={() => flipInputTarget(inp)}
+                          className={`px-2 py-1.5 rounded-xl text-[10px] font-mono font-bold border transition cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                            isHi
+                              ? 'bg-orange-500/30 hover:bg-orange-500/45 border-orange-400 text-orange-100 shadow-[0_0_14px_rgba(255,77,46,0.45)]'
+                              : 'bg-sky-950/85 hover:bg-sky-900/80 border-sky-400/60 text-sky-200'
+                          }`}
+                          title={
+                            lang === 'en'
+                              ? `Flip ${inp.netName} (${curV.toFixed(1)}V → ${(isHi ? 0 : vddVal).toFixed(1)}V) [E]`
+                              : `${inp.netName} Değiştir (${curV.toFixed(1)}V → ${(isHi ? 0 : vddVal).toFixed(1)}V) [E]`
+                          }
+                        >
+                          <Zap className={`w-3 h-3 shrink-0 ${isHi ? 'text-orange-300' : 'text-sky-300'}`} />
+                          <span>
+                            {inp.netName} {curV.toFixed(1)}V
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Top-Right Reset & Exit */}
+              <div className="absolute top-3.5 right-4 z-10 flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="silicon-walk-reset-btn"
+                  onClick={resetExplorerPosition}
+                  title={lang === 'en' ? 'Reset position (R)' : 'Konumu sıfırla (R)'}
+                  className="p-2 rounded-xl bg-slate-950/85 hover:bg-slate-800 border border-slate-700 text-slate-200 transition cursor-pointer backdrop-blur-md"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  data-testid="silicon-walk-exit-btn"
+                  onClick={triggerCinematicExit}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-600/90 hover:bg-rose-500 border border-rose-400/70 text-white text-xs font-bold shadow-lg transition cursor-pointer"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>{lang === 'en' ? 'Exit 3D' : '2B’ye Dön'}</span>
+                </button>
+              </div>
+            </>
+          )}
+
+          {/* Floating Toast Feedback (cleanly below top bar on both mobile & desktop!) */}
           {missionToast && (
-            <div className="pointer-events-none absolute top-16 left-1/2 -translate-x-1/2 z-20 px-4 py-1.5 rounded-xl bg-slate-950/92 border border-cyan-400/65 text-cyan-100 text-xs font-bold shadow-[0_0_24px_rgba(0,240,255,0.3)] flex items-center gap-2">
+            <div
+              className={`pointer-events-none absolute left-1/2 -translate-x-1/2 z-20 max-w-[92vw] px-3.5 py-1.5 rounded-xl bg-slate-950/92 border border-cyan-400/65 text-cyan-100 text-[11px] sm:text-xs font-bold shadow-[0_0_24px_rgba(0,240,255,0.3)] flex items-center gap-1.5 ${
+                isCompactHud ? 'top-[94px]' : 'top-16'
+              }`}
+            >
               <Sparkles className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
-              <span>{missionToast}</span>
+              <span className="truncate">{missionToast}</span>
             </div>
           )}
 
-          {/* Bottom-Center Single-Line Translucent Controls Pill */}
-          <div className="pointer-events-none absolute bottom-3.5 left-1/2 -translate-x-1/2 z-10 px-4 py-1.5 rounded-full bg-slate-950/76 border border-cyan-400/25 backdrop-blur-md text-[10.5px] font-mono text-slate-300 whitespace-nowrap shadow-xl hidden md:flex items-center gap-2.5">
-            <span><b className="text-cyan-300">WASD</b> {lang === 'en' ? 'Move' : 'Yürü'}</span>
-            <span className="opacity-35">·</span>
-            <span><b className="text-amber-300">Space</b> {lang === 'en' ? 'Jump / Hold Jetpack' : 'Zıpla / Basılı Jetpack'}</span>
-            <span className="opacity-35">·</span>
-            <span><b className="text-emerald-300">F / R-Click</b> {lang === 'en' ? 'Grapple' : 'Kanca'}</span>
-            <span className="opacity-35">·</span>
-            <span><b className="text-emerald-300">E</b> {lang === 'en' ? 'Via Lift / Flip' : 'Via Asansörü / Sinyal'}</span>
-            <span className="opacity-35">·</span>
-            <span><b className="text-cyan-300">Drag</b> {lang === 'en' ? 'Orbit' : 'Döndür'}</span>
-            <span className="opacity-35">·</span>
-            <span><b className="text-cyan-300">V</b> {lang === 'en' ? '3RD/ISO/1ST' : 'Kamera'}</span>
-            <span className="opacity-35">·</span>
-            <span><b className="text-orange-300">H</b> {lang === 'en' ? 'Volt/Layers' : 'Gerilim/Katman'}</span>
-          </div>
+          {/* ================= FLOATING MULTI-TOUCH GAMEPAD (MOBILE / TABLET) ================= */}
+          {showTouchControls && (
+            <div
+              data-testid="silicon-walk-touch-controls"
+              className="pointer-events-none absolute bottom-0 inset-x-0 z-20 flex items-end justify-between"
+              style={{
+                paddingBottom: 'max(14px, env(safe-area-inset-bottom))',
+                paddingLeft: 'max(14px, env(safe-area-inset-left))',
+                paddingRight: 'max(14px, env(safe-area-inset-right))',
+              }}
+            >
+              {/* Bottom-Left 360° Analog Virtual Thumbstick */}
+              <div className="pointer-events-auto flex flex-col items-center gap-1">
+                <div
+                  data-testid="silicon-walk-joystick"
+                  onPointerDown={handleJoystickDown}
+                  onPointerMove={handleJoystickMove}
+                  onPointerUp={handleJoystickUp}
+                  onPointerCancel={handleJoystickUp}
+                  onLostPointerCapture={resetJoystick}
+                  onContextMenu={(e) => e.preventDefault()}
+                  className={`relative rounded-full border border-cyan-400/45 bg-slate-950/62 backdrop-blur-md shadow-[0_0_26px_rgba(0,220,255,0.18)] flex items-center justify-center touch-none select-none ${
+                    isShortLandscape ? 'w-[88px] h-[88px]' : 'w-[108px] h-[108px]'
+                  }`}
+                >
+                  {/* Subtle inner deadzone ring + cardinal cues */}
+                  <div className="pointer-events-none absolute inset-3 rounded-full border border-cyan-400/20" />
+                  <span className="pointer-events-none absolute top-1.5 text-[8px] font-mono font-bold text-cyan-300/60">▲</span>
+                  <span className="pointer-events-none absolute bottom-1.5 text-[8px] font-mono font-bold text-cyan-300/60">▼</span>
+                  <span className="pointer-events-none absolute left-2 text-[8px] font-mono font-bold text-cyan-300/60">◀</span>
+                  <span className="pointer-events-none absolute right-2 text-[8px] font-mono font-bold text-cyan-300/60">▶</span>
+                  {/* Draggable Glowing Thumb Puck */}
+                  <div
+                    ref={joyKnobRef}
+                    className={`pointer-events-none rounded-full bg-gradient-to-br from-cyan-300 to-sky-500 border-2 border-white/85 shadow-[0_0_16px_rgba(56,189,248,0.75)] flex items-center justify-center ${
+                      isShortLandscape ? 'w-9 h-9' : 'w-11 h-11'
+                    }`}
+                  >
+                    <Navigation className="w-4 h-4 text-slate-950" />
+                  </div>
+                </div>
+                {!isShortLandscape && (
+                  <span className="text-[9px] font-mono font-bold tracking-wider uppercase text-cyan-200/80 bg-slate-950/70 px-2 py-0.5 rounded-full border border-cyan-400/25">
+                    {lang === 'en' ? 'Move · Drag Sky to Look' : 'Yürü · Kaydırıp Bak'}
+                  </span>
+                )}
+              </div>
+
+              {/* Bottom-Center Contextual Via Lift Prompt on Mobile */}
+              {hudStatus.nearViaLayer && (
+                <button
+                  type="button"
+                  data-testid="silicon-walk-touch-vialift"
+                  onClick={triggerViaLift}
+                  className="pointer-events-auto mb-2 px-3 py-2 rounded-2xl bg-emerald-500/35 active:bg-emerald-500/55 border border-emerald-400 text-emerald-100 font-mono font-bold text-[11px] shadow-xl backdrop-blur-md"
+                >
+                  ▲ {lang === 'en' ? `Via → ${hudStatus.nearViaLayer}` : `Via → ${hudStatus.nearViaLayer}`}
+                </button>
+              )}
+
+              {/* Bottom-Right Ergonomic Action Cluster (Grapple · Flip/Down · Big Jetpack Hold) */}
+              <div className="pointer-events-auto flex items-end gap-2">
+                <div className="flex flex-col gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="silicon-walk-touch-grapple"
+                    onClick={fireGrappleHook}
+                    className={`rounded-2xl bg-emerald-950/80 active:bg-emerald-700/80 border border-emerald-400/65 text-emerald-100 font-mono font-bold shadow-lg backdrop-blur-md flex items-center justify-center gap-1 touch-none ${
+                      isShortLandscape ? 'px-2.5 py-2 text-[10px]' : 'px-3 py-2.5 text-[10.5px]'
+                    }`}
+                  >
+                    <span>🪝</span>
+                    <span>{lang === 'en' ? 'Hook' : 'Kanca'}</span>
+                  </button>
+
+                  {isAirborneHud ? (
+                    <button
+                      type="button"
+                      data-testid="silicon-walk-touch-descend"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        try { e.currentTarget.setPointerCapture(e.pointerId); } catch {}
+                        touchHoldRef.current.descend = true;
+                        setTouchDescActive(true);
+                      }}
+                      onPointerUp={(e) => {
+                        e.stopPropagation();
+                        touchHoldRef.current.descend = false;
+                        setTouchDescActive(false);
+                      }}
+                      onPointerCancel={() => {
+                        touchHoldRef.current.descend = false;
+                        setTouchDescActive(false);
+                      }}
+                      onLostPointerCapture={() => {
+                        touchHoldRef.current.descend = false;
+                        setTouchDescActive(false);
+                      }}
+                      onContextMenu={(e) => e.preventDefault()}
+                      className={`rounded-2xl border font-mono font-bold shadow-lg backdrop-blur-md flex items-center justify-center gap-1 touch-none ${
+                        touchDescActive
+                          ? 'bg-sky-500 border-sky-200 text-slate-950 scale-95'
+                          : 'bg-slate-950/80 border-sky-400/60 text-sky-200'
+                      } ${isShortLandscape ? 'px-2.5 py-2 text-[10px]' : 'px-3 py-2.5 text-[10.5px]'}`}
+                    >
+                      <ArrowDown className="w-3.5 h-3.5" />
+                      <span>{lang === 'en' ? 'Down' : 'İn'}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="silicon-walk-touch-action"
+                      onClick={() => {
+                        if (hudStatus.nearViaLayer) triggerViaLift();
+                        else triggerSignalFlip();
+                      }}
+                      className={`rounded-2xl bg-orange-950/80 active:bg-orange-600/70 border border-orange-400/65 text-orange-100 font-mono font-bold shadow-lg backdrop-blur-md flex items-center justify-center gap-1 touch-none ${
+                        isShortLandscape ? 'px-2.5 py-2 text-[10px]' : 'px-3 py-2.5 text-[10.5px]'
+                      }`}
+                    >
+                      <Zap className="w-3.5 h-3.5 text-orange-300" />
+                      <span>{lang === 'en' ? 'Flip' : 'Çevir'}</span>
+                    </button>
+                  )}
+                </div>
+
+                {/* Primary Hero Hold Button: Tap = Jump · Hold = Twin Ion Jetpack! */}
+                <button
+                  type="button"
+                  data-testid="silicon-walk-touch-jetpack"
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    try { e.currentTarget.setPointerCapture(e.pointerId); } catch {}
+                    touchHoldRef.current.jetpack = true;
+                    setTouchJetActive(true);
+                  }}
+                  onPointerUp={(e) => {
+                    e.stopPropagation();
+                    touchHoldRef.current.jetpack = false;
+                    setTouchJetActive(false);
+                  }}
+                  onPointerCancel={() => {
+                    touchHoldRef.current.jetpack = false;
+                    setTouchJetActive(false);
+                  }}
+                  onLostPointerCapture={() => {
+                    touchHoldRef.current.jetpack = false;
+                    setTouchJetActive(false);
+                  }}
+                  onContextMenu={(e) => e.preventDefault()}
+                  className={`rounded-full border-2 font-mono font-bold shadow-[0_0_24px_rgba(245,158,11,0.35)] backdrop-blur-md flex flex-col items-center justify-center leading-none transition-transform touch-none select-none ${
+                    touchJetActive
+                      ? 'bg-amber-400 border-white text-slate-950 scale-95 shadow-[0_0_32px_rgba(251,191,36,0.8)]'
+                      : 'bg-gradient-to-b from-amber-500/85 to-orange-600/90 border-amber-300/85 text-white'
+                  } ${isShortLandscape ? 'w-[60px] h-[60px]' : 'w-[72px] h-[72px]'}`}
+                >
+                  {touchJetActive ? (
+                    <Flame className="w-6 h-6" />
+                  ) : (
+                    <ArrowUp className="w-6 h-6" />
+                  )}
+                  <span className="text-[9px] mt-0.5 uppercase tracking-wide">
+                    {lang === 'en' ? 'Jet' : 'Uç'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Bottom-Center Desktop Keyboard Hint Pill (strictly desktop >= 1024px without touch controls!) */}
+          {!showTouchControls && (
+            <div className="pointer-events-none absolute bottom-3.5 left-1/2 -translate-x-1/2 z-10 px-4 py-1.5 rounded-full bg-slate-950/76 border border-cyan-400/25 backdrop-blur-md text-[10.5px] font-mono text-slate-300 whitespace-nowrap shadow-xl flex items-center gap-2.5">
+              <span><b className="text-cyan-300">WASD</b> {lang === 'en' ? 'Move' : 'Yürü'}</span>
+              <span className="opacity-35">·</span>
+              <span><b className="text-amber-300">Space</b> {lang === 'en' ? 'Jump / Hold Jetpack' : 'Zıpla / Basılı Jetpack'}</span>
+              <span className="opacity-35">·</span>
+              <span><b className="text-emerald-300">F / R-Click</b> {lang === 'en' ? 'Grapple' : 'Kanca'}</span>
+              <span className="opacity-35">·</span>
+              <span><b className="text-emerald-300">E</b> {lang === 'en' ? 'Via Lift / Flip' : 'Via Asansörü / Sinyal'}</span>
+              <span className="opacity-35">·</span>
+              <span><b className="text-cyan-300">Drag</b> {lang === 'en' ? 'Orbit' : 'Döndür'}</span>
+              <span className="opacity-35">·</span>
+              <span><b className="text-cyan-300">V</b> {lang === 'en' ? '3RD/ISO/1ST' : 'Kamera'}</span>
+              <span className="opacity-35">·</span>
+              <span><b className="text-orange-300">H</b> {lang === 'en' ? 'Volt/Layers' : 'Gerilim/Katman'}</span>
+            </div>
+          )}
         </>
       )}
     </div>

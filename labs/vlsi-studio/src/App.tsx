@@ -7607,6 +7607,7 @@ export function App() {
                     </button>
                     <button
                       type="button"
+                      data-testid="mobile-menu-explorer-3d-btn"
                       onClick={() => {
                         setIsMobileMenuOpen(false);
                         setIsSiliconWalkOpen(true);
