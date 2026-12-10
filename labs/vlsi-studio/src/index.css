@@ -1,5 +1,11 @@
 @import "tailwindcss";
 
+/* Precision EDA Instrument Typography — IBM Plex Sans (UI) + JetBrains Mono (Coordinates / SPICE / Telemetry) */
+@theme {
+  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
 /* ============================================================================
    VLSI Studio Smart Theme Engine (Tailwind v4 CSS Custom Properties)
    Themes re-skin UI chrome (panels, toolbars, accents, scrollbars) while
@@ -231,35 +237,77 @@
   --color-sky-950: #e0f2fe;
   --color-sky-900: #bae6fd;
   --color-sky-800: #7dd3fc;
+  --color-sky-700: #0369a1;
   --color-sky-600: #0284c7;
   --color-sky-500: #0284c7;
   --color-sky-400: #0369a1;
   --color-sky-300: #0369a1;
   --color-sky-200: #075985;
+  --color-sky-100: #0c4a6e;
   --color-emerald-950: #ecfdf5;
   --color-emerald-900: #d1fae5;
   --color-emerald-400: #059669;
   --color-emerald-300: #047857;
   --color-emerald-200: #065f46;
+  --color-emerald-100: #064e3b;
   --color-amber-950: #fffbeb;
-  --color-amber-400: #d97706;
-  --color-amber-300: #b45309;
-  --color-amber-200: #92400e;
+  --color-amber-900: #fef3c7;
+  --color-amber-400: #b45309;
+  --color-amber-300: #92400e;
+  --color-amber-200: #78350f;
+  --color-amber-100: #451a03;
+  --color-orange-950: #fff7ed;
+  --color-orange-900: #ffedd5;
+  --color-orange-400: #c2410c;
+  --color-orange-300: #9a3412;
+  --color-orange-200: #7c2d12;
+  --color-orange-100: #431407;
   --color-rose-950: #fff1f2;
+  --color-rose-900: #ffe4e6;
   --color-rose-400: #e11d48;
   --color-rose-300: #be123c;
   --color-rose-200: #9f1239;
+  --color-rose-100: #881337;
   --color-fuchsia-950: #fdf4ff;
+  --color-fuchsia-900: #fae8ff;
   --color-fuchsia-400: #c026d3;
   --color-fuchsia-300: #a21caf;
   --color-fuchsia-200: #86198f;
+  --color-fuchsia-100: #701a75;
+  --color-indigo-950: #eef2ff;
+  --color-indigo-900: #e0e7ff;
+  --color-indigo-800: #c7d2fe;
+  --color-indigo-400: #4f46e5;
+  --color-indigo-300: #4338ca;
+  --color-indigo-200: #3730a3;
+  --color-indigo-100: #312e81;
+  --color-violet-950: #f5f3ff;
+  --color-violet-900: #ede9fe;
+  --color-violet-400: #7c3aed;
+  --color-violet-300: #6d28d9;
+  --color-violet-200: #5b21b6;
+  --color-violet-100: #4c1d95;
+  --color-purple-950: #faf5ff;
+  --color-purple-900: #f3e8ff;
+  --color-purple-400: #9333ea;
+  --color-purple-300: #7e22ce;
+  --color-purple-200: #6b21a8;
+  --color-purple-100: #581c87;
   --color-cyan-950: #ecfeff;
+  --color-cyan-900: #cffafe;
   --color-cyan-400: #0891b2;
   --color-cyan-300: #0e7490;
+  --color-cyan-200: #155e75;
+  --color-cyan-100: #164e63;
   --color-red-950: #fef2f2;
+  --color-red-900: #fee2e2;
   --color-red-300: #b91c1c;
+  --color-red-200: #991b1b;
+  --color-red-100: #7f1d1d;
+  --color-teal-950: #f0fdfa;
   --color-teal-300: #0f766e;
   --color-teal-200: #115e59;
+  --color-teal-100: #134e4a;
 }
 
 /* 11. Sakura Blush (Light) — Airy Cherry-Blossom Porcelain & Rose-Berry Accent */
@@ -280,38 +328,76 @@
   --color-sky-950: #fce7f3;
   --color-sky-900: #fbcfe8;
   --color-sky-800: #f9a8d4;
+  --color-sky-700: #be185d;
   --color-sky-600: #db2777;
   --color-sky-500: #db2777;
   --color-sky-400: #be185d;
   --color-sky-300: #9d174d;
   --color-sky-200: #831843;
+  --color-sky-100: #500724;
   --color-indigo-950: #fdf2f8;
+  --color-indigo-900: #fce7f3;
   --color-indigo-400: #c026d3;
   --color-indigo-300: #a21caf;
+  --color-indigo-200: #86198f;
+  --color-indigo-100: #701a75;
+  --color-violet-950: #fdf4ff;
+  --color-violet-900: #fae8ff;
+  --color-violet-400: #9333ea;
+  --color-violet-300: #7e22ce;
+  --color-violet-200: #6b21a8;
+  --color-violet-100: #581c87;
+  --color-purple-950: #fdf4ff;
+  --color-purple-900: #fae8ff;
+  --color-purple-400: #9333ea;
+  --color-purple-300: #7e22ce;
+  --color-purple-200: #6b21a8;
+  --color-purple-100: #581c87;
   --color-emerald-950: #ecfdf5;
   --color-emerald-900: #d1fae5;
   --color-emerald-400: #059669;
   --color-emerald-300: #047857;
   --color-emerald-200: #065f46;
+  --color-emerald-100: #064e3b;
   --color-amber-950: #fffbeb;
-  --color-amber-400: #d97706;
-  --color-amber-300: #b45309;
-  --color-amber-200: #92400e;
+  --color-amber-900: #fef3c7;
+  --color-amber-400: #b45309;
+  --color-amber-300: #92400e;
+  --color-amber-200: #78350f;
+  --color-amber-100: #451a03;
+  --color-orange-950: #fff7ed;
+  --color-orange-900: #ffedd5;
+  --color-orange-400: #c2410c;
+  --color-orange-300: #9a3412;
+  --color-orange-200: #7c2d12;
+  --color-orange-100: #431407;
   --color-rose-950: #fff1f2;
+  --color-rose-900: #ffe4e6;
   --color-rose-400: #e11d48;
   --color-rose-300: #be123c;
   --color-rose-200: #9f1239;
+  --color-rose-100: #881337;
   --color-fuchsia-950: #fdf4ff;
+  --color-fuchsia-900: #fae8ff;
   --color-fuchsia-400: #c026d3;
   --color-fuchsia-300: #a21caf;
   --color-fuchsia-200: #86198f;
+  --color-fuchsia-100: #701a75;
   --color-cyan-950: #ecfeff;
+  --color-cyan-900: #cffafe;
   --color-cyan-400: #0891b2;
   --color-cyan-300: #0e7490;
+  --color-cyan-200: #155e75;
+  --color-cyan-100: #164e63;
   --color-red-950: #fef2f2;
+  --color-red-900: #fee2e2;
   --color-red-300: #b91c1c;
+  --color-red-200: #991b1b;
+  --color-red-100: #7f1d1d;
+  --color-teal-950: #f0fdfa;
   --color-teal-300: #0f766e;
   --color-teal-200: #115e59;
+  --color-teal-100: #134e4a;
 }
 
 /* 12. Lavender Atelier (Light) — Soft Wisteria Porcelain & Royal Iris Accent */
@@ -332,35 +418,76 @@
   --color-sky-950: #ede9fe;
   --color-sky-900: #ddd6fe;
   --color-sky-800: #c4b5fd;
+  --color-sky-700: #6d28d9;
   --color-sky-600: #7c3aed;
   --color-sky-500: #7c3aed;
   --color-sky-400: #6d28d9;
   --color-sky-300: #5b21b6;
   --color-sky-200: #4c1d95;
+  --color-sky-100: #2e1065;
+  --color-indigo-950: #eef2ff;
+  --color-indigo-900: #e0e7ff;
+  --color-indigo-400: #4f46e5;
+  --color-indigo-300: #4338ca;
+  --color-indigo-200: #3730a3;
+  --color-indigo-100: #312e81;
+  --color-violet-950: #f5f3ff;
+  --color-violet-900: #ede9fe;
+  --color-violet-400: #7c3aed;
+  --color-violet-300: #6d28d9;
+  --color-violet-200: #5b21b6;
+  --color-violet-100: #4c1d95;
+  --color-purple-950: #faf5ff;
+  --color-purple-900: #f3e8ff;
+  --color-purple-400: #9333ea;
+  --color-purple-300: #7e22ce;
+  --color-purple-200: #6b21a8;
+  --color-purple-100: #581c87;
   --color-emerald-950: #ecfdf5;
   --color-emerald-900: #d1fae5;
   --color-emerald-400: #059669;
   --color-emerald-300: #047857;
   --color-emerald-200: #065f46;
+  --color-emerald-100: #064e3b;
   --color-amber-950: #fffbeb;
-  --color-amber-400: #d97706;
-  --color-amber-300: #b45309;
-  --color-amber-200: #92400e;
+  --color-amber-900: #fef3c7;
+  --color-amber-400: #b45309;
+  --color-amber-300: #92400e;
+  --color-amber-200: #78350f;
+  --color-amber-100: #451a03;
+  --color-orange-950: #fff7ed;
+  --color-orange-900: #ffedd5;
+  --color-orange-400: #c2410c;
+  --color-orange-300: #9a3412;
+  --color-orange-200: #7c2d12;
+  --color-orange-100: #431407;
   --color-rose-950: #fff1f2;
+  --color-rose-900: #ffe4e6;
   --color-rose-400: #e11d48;
   --color-rose-300: #be123c;
   --color-rose-200: #9f1239;
+  --color-rose-100: #881337;
   --color-fuchsia-950: #fdf4ff;
+  --color-fuchsia-900: #fae8ff;
   --color-fuchsia-400: #c026d3;
   --color-fuchsia-300: #a21caf;
   --color-fuchsia-200: #86198f;
+  --color-fuchsia-100: #701a75;
   --color-cyan-950: #ecfeff;
+  --color-cyan-900: #cffafe;
   --color-cyan-400: #0891b2;
   --color-cyan-300: #0e7490;
+  --color-cyan-200: #155e75;
+  --color-cyan-100: #164e63;
   --color-red-950: #fef2f2;
+  --color-red-900: #fee2e2;
   --color-red-300: #b91c1c;
+  --color-red-200: #991b1b;
+  --color-red-100: #7f1d1d;
+  --color-teal-950: #f0fdfa;
   --color-teal-300: #0f766e;
   --color-teal-200: #115e59;
+  --color-teal-100: #134e4a;
 }
 
 [data-theme-mode="light"],
@@ -370,12 +497,139 @@
 }
 
 /* Keep light-mode typography razor-sharp while preserving white text inside colored accent pills/buttons */
-[data-theme-mode="light"] .text-white:not([class*="bg-sky-6"]):not([class*="bg-sky-5"]):not([class*="bg-emerald-6"]):not([class*="bg-rose-6"]):not([class*="bg-amber-6"]):not([class*="bg-indigo-6"]):not([class*="bg-fuchsia-6"]):not([class*="bg-cyan-6"]):not([class*="bg-violet-6"]):not([class*="bg-teal-6"]):not([class*="bg-red-6"]):not([class*="from-"]):not([class*="bg-black"]) {
+[data-theme-mode="light"] .text-white:not([class*="bg-sky-7"]):not([class*="bg-sky-6"]):not([class*="bg-sky-5"]):not([class*="bg-emerald-7"]):not([class*="bg-emerald-6"]):not([class*="bg-rose-7"]):not([class*="bg-rose-6"]):not([class*="bg-amber-7"]):not([class*="bg-amber-6"]):not([class*="bg-indigo-7"]):not([class*="bg-indigo-6"]):not([class*="bg-fuchsia-7"]):not([class*="bg-fuchsia-6"]):not([class*="bg-cyan-7"]):not([class*="bg-cyan-6"]):not([class*="bg-violet-7"]):not([class*="bg-violet-6"]):not([class*="bg-teal-7"]):not([class*="bg-teal-6"]):not([class*="bg-red-7"]):not([class*="bg-red-6"]):not([class*="from-"]):not([class*="bg-black"]) {
   color: var(--color-slate-100);
 }
 
 [data-theme-mode="light"] svg .text-white {
   color: #ffffff;
+}
+
+/* Browser surfaces: themed selection, caret & universal WCAG 2.4.7 keyboard focus-visible rings */
+::selection {
+  background-color: color-mix(in srgb, var(--color-sky-500, #0ea5e9) 32%, transparent);
+  color: inherit;
+}
+
+input,
+textarea,
+select {
+  caret-color: var(--color-sky-400, #38bdf8);
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[role="button"]:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--color-sky-400, #38bdf8);
+  outline-offset: 2px;
+}
+
+.vlsi-tab-fade-r {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent 100%);
+}
+
+/* ============================================================================
+   Precision EDA Instrument Surfaces & Optical Typography (Operate Craft Layer)
+   Theme-aware depth ladder across all 12 dark & light themes without touching
+   CMOS physical mask colors.
+   ============================================================================ */
+body {
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+.font-mono,
+code,
+pre,
+kbd {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+
+p {
+  text-wrap: pretty;
+}
+
+.vlsi-chrome-header {
+  background-color: var(--color-slate-900);
+  box-shadow:
+    inset 0 -1px 0 color-mix(in srgb, var(--color-slate-700) 50%, transparent),
+    0 1px 0 rgba(0, 0, 0, 0.28);
+}
+
+.vlsi-tool-group {
+  background-color: color-mix(in srgb, var(--color-slate-950) 82%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-slate-700) 55%, transparent);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.32);
+}
+
+.vlsi-instrument-pill {
+  background-color: color-mix(in srgb, var(--color-slate-900) 90%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-slate-700) 75%, transparent);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 6px 20px -6px rgba(0, 0, 0, 0.48);
+}
+
+.vlsi-statusbar {
+  background-color: var(--color-slate-900);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--color-slate-700) 45%, transparent);
+}
+
+.vlsi-kbd-cap {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.35);
+}
+
+[data-theme-mode="light"] .vlsi-chrome-header {
+  box-shadow:
+    inset 0 -1px 0 color-mix(in srgb, var(--color-slate-700) 70%, transparent),
+    0 1px 3px rgba(15, 23, 42, 0.05);
+}
+
+[data-theme-mode="light"] .vlsi-tool-group {
+  background-color: color-mix(in srgb, var(--color-slate-950) 90%, transparent);
+  border-color: color-mix(in srgb, var(--color-slate-700) 85%, transparent);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.06);
+}
+
+[data-theme-mode="light"] .vlsi-instrument-pill {
+  background-color: color-mix(in srgb, var(--color-slate-900) 94%, transparent);
+  border-color: color-mix(in srgb, var(--color-slate-700) 90%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.85),
+    0 6px 18px -6px rgba(15, 23, 42, 0.14);
+}
+
+[data-theme-mode="light"] .vlsi-statusbar {
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--color-slate-700) 75%, transparent);
+}
+
+[data-theme-mode="light"] .vlsi-kbd-cap {
+  box-shadow: inset 0 -1px 0 rgba(15, 23, 42, 0.12);
+}
+
+/* Instant synchronous theme switch (zero dark/light color-transition lag) */
+html[data-theme-switching="true"] *,
+html[data-theme-switching="true"] *::before,
+html[data-theme-switching="true"] *::after {
+  transition: none !important;
 }
 
 * {

@@ -545,23 +545,18 @@ export const VlsiTextbookModal: React.FC<VlsiTextbookModalProps> = ({
       <div
         className={`${
           isDocked ? 'px-3 py-2' : 'px-5 py-3'
-        } border-b border-slate-800 flex items-center justify-between gap-2 shrink-0 bg-gradient-to-r from-rose-950/35 via-slate-900 to-sky-950/35`}
+        } border-b border-slate-800 flex items-center justify-between gap-2 shrink-0 vlsi-chrome-header`}
       >
         <div className="flex items-center gap-2 min-w-0">
           <div
             className={`${
               isDocked ? 'w-6 h-6' : 'w-8 h-8'
-            } rounded-lg bg-sky-600/20 border border-sky-500/40 flex items-center justify-center shrink-0`}
+            } rounded-lg bg-rose-700 border border-rose-500/40 flex items-center justify-center shadow-sm shrink-0`}
           >
-            <BookOpen className={`${isDocked ? 'w-3.5 h-3.5' : 'w-4 h-4'} text-sky-400`} />
+            <BookOpen className={`${isDocked ? 'w-3.5 h-3.5' : 'w-4 h-4'} text-white`} />
           </div>
           <div className="min-w-0">
-            {!isDocked && (
-              <div className="text-[10px] font-mono uppercase tracking-widest font-bold text-sky-400">
-                EEENHUB VLSI 101 → Tape-Out · Step-by-Step Interactive Guide
-              </div>
-            )}
-            <h2 className={`font-extrabold truncate ${isDocked ? 'text-xs' : 'text-sm sm:text-base'}`}>
+            <h2 className={`font-bold tracking-tight truncate ${isDocked ? 'text-xs' : 'text-sm sm:text-base'}`}>
               {lang === 'tr'
                 ? isDocked
                   ? 'VLSI 101 Ders Kitabı'
@@ -1094,7 +1089,10 @@ export const VlsiTextbookModal: React.FC<VlsiTextbookModalProps> = ({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-4">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="VLSI 101 Interactive Textbook" className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-4">
       {innerContent}
     </div>
   );

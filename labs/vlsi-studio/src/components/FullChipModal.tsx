@@ -1460,12 +1460,15 @@ export const FullChipModal: React.FC<FullChipModalProps> = ({
   }, [chipPins]);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-1.5 sm:p-3">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Full-Chip Packaging & PCB Studio" className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-1.5 sm:p-3">
       <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-7xl h-[94dvh] sm:h-[93dvh] flex flex-col shadow-2xl overflow-hidden vlsi-safe-bottom">
         {/* Top Header */}
-        <div className="px-3 sm:px-4 py-2 sm:py-2.5 bg-slate-950 border-b border-slate-800 flex items-center justify-between gap-2 sm:gap-3 shrink-0 flex-wrap">
+        <div className="px-3 sm:px-4 py-2 sm:py-2.5 vlsi-chrome-header border-b border-slate-800 flex items-center justify-between gap-2 sm:gap-3 shrink-0 flex-wrap">
           <div className="flex items-center gap-2 min-w-0">
-            <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-gradient-to-br from-amber-500 to-orange-600 flex items-center justify-center shadow shrink-0">
+            <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-amber-600 border border-amber-400/40 flex items-center justify-center shadow-sm shrink-0">
               <Cpu className="w-4 h-4 text-white" />
             </div>
             <div className="min-w-0">
@@ -2075,12 +2078,26 @@ export const FullChipModal: React.FC<FullChipModalProps> = ({
                   return (
                     <div
                       key={pin.pinNumber}
+                      role="button"
+                      tabIndex={0}
+                      aria-pressed={selectedPin === pin.pinNumber}
                       onClick={() => {
                         setSelectedPin((prev) =>
                           prev === pin.pinNumber ? null : pin.pinNumber
                         );
                         if (canToggle && onToggleSimInput) {
                           onToggleSimInput(pin.name);
+                        }
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                          e.preventDefault();
+                          setSelectedPin((prev) =>
+                            prev === pin.pinNumber ? null : pin.pinNumber
+                          );
+                          if (canToggle && onToggleSimInput) {
+                            onToggleSimInput(pin.name);
+                          }
                         }
                       }}
                       className={`flex items-center justify-between px-2 py-1.5 rounded-lg border cursor-pointer transition font-mono text-[10.5px] ${

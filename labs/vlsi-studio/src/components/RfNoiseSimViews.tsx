@@ -2058,7 +2058,15 @@ export const NoiseSimView: React.FC<NoiseSimViewProps> = ({
             return (
               <div
                 key={dev.id}
+                role={isMos ? 'button' : undefined}
+                tabIndex={isMos ? 0 : undefined}
                 onClick={() => isMos && onSelectMosfet && onSelectMosfet(dev.id)}
+                onKeyDown={(e) => {
+                  if (isMos && onSelectMosfet && e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                    e.preventDefault();
+                    onSelectMosfet(dev.id);
+                  }
+                }}
                 className={`p-1.5 rounded-lg bg-slate-900/80 border border-slate-800/90 space-y-1 ${
                   isMos ? 'cursor-pointer hover:border-sky-500/50 transition' : ''
                 }`}

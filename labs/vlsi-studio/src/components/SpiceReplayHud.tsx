@@ -161,9 +161,9 @@ export const SpiceReplayHud: React.FC<SpiceReplayHudProps> = ({
               <span className="text-slate-500 font-normal">/ {formatReplayTime(totalEndNs)}</span>
             </span>
             <span
-              className={`font-mono text-[10px] sm:text-[10.5px] font-bold px-1.5 py-0.5 rounded border whitespace-nowrap transition ${
+              className={`font-mono tabular-nums text-[10px] sm:text-[10.5px] font-bold px-1.5 py-0.5 rounded border whitespace-nowrap transition ${
                 isPowerSpikeNow
-                  ? 'bg-rose-500/25 border-rose-400/70 text-rose-200 shadow-[0_0_10px_rgba(244,63,94,0.45)]'
+                  ? 'bg-rose-500/20 border-rose-400/70 text-rose-200'
                   : 'bg-slate-900/90 border-slate-800 text-rose-300'
               }`}
               title={lang === 'en' ? 'Instantaneous supply current & dynamic power' : 'Anlık besleme akımı ve güç'}
@@ -245,8 +245,8 @@ export const SpiceReplayHud: React.FC<SpiceReplayHudProps> = ({
                 className={`w-2 h-2 rounded-full ${
                   options.showCurrentParticles
                     ? options.electronFlow
-                      ? 'bg-cyan-300 shadow-[0_0_6px_#22d3ee]'
-                      : 'bg-yellow-300 shadow-[0_0_6px_#fde047]'
+                      ? 'bg-cyan-300'
+                      : 'bg-yellow-300'
                     : 'bg-slate-600'
                 }`}
               />

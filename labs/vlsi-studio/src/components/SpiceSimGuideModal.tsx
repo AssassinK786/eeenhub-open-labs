@@ -520,6 +520,9 @@ export const SpiceSimGuideModal: React.FC<SpiceSimGuideModalProps> = ({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="SPICE Simulator Guide"
       data-testid="spice-guide-modal"
       className="fixed inset-0 z-[120] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5"
       onMouseDown={(e) => {

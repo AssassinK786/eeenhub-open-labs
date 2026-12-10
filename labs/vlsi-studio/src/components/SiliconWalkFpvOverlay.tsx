@@ -3134,6 +3134,9 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="3D Silicon Explorer"
       data-testid="silicon-walk-fpv-overlay"
       className={`fixed inset-0 h-[100dvh] w-screen z-[95] select-none touch-none overflow-hidden transition-opacity duration-300 ${
         overlayVisible && phaseLabel !== 'exiting' ? 'opacity-100' : phaseLabel === 'exiting' ? 'opacity-95' : 'opacity-0'

@@ -246,12 +246,15 @@ export const PCellModal: React.FC<PCellModalProps> = ({
   ];
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Parametric PDK Cell Generator" className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
       <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-5xl max-h-[92dvh] sm:max-h-[90dvh] flex flex-col shadow-2xl overflow-hidden text-xs text-slate-200 vlsi-safe-bottom">
         {/* Header */}
-        <div className="px-5 py-3.5 bg-slate-950 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
+        <div className="px-5 py-3.5 vlsi-chrome-header border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-fuchsia-500 to-indigo-600 flex items-center justify-center shadow">
+            <div className="w-8 h-8 rounded-lg bg-fuchsia-700 border border-fuchsia-500/40 flex items-center justify-center shadow-sm">
               <Sparkles className="w-4 h-4 text-white" />
             </div>
             <div>
@@ -1069,7 +1072,7 @@ export const PCellModal: React.FC<PCellModalProps> = ({
                 onStartPlacePCell(result.cell);
                 onClose();
               }}
-              className="px-4 py-1.5 rounded-lg bg-gradient-to-r from-fuchsia-600 to-indigo-600 hover:from-fuchsia-500 hover:to-indigo-500 text-white font-bold shadow flex items-center gap-1.5"
+              className="px-4 py-1.5 rounded-lg bg-fuchsia-700 hover:bg-fuchsia-600 border border-fuchsia-500/40 text-white font-bold shadow-sm flex items-center gap-1.5 transition cursor-pointer"
             >
               <MousePointerClick className="w-3.5 h-3.5" />
               <span>

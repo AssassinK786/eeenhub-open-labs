@@ -1,4 +1,4 @@
-# VLSI Studio (`v1.8.1`)
+# VLSI Studio (`v1.8.2`)
 
 Part of **[EEENHUB Open Web Labs](https://github.com/baykalsarioglu/eeenhub-open-labs)** — developed at the **Department of Electrical & Electronics Engineering, Istanbul Bilgi University** ([eeenhub.com/vlsi](https://eeenhub.com/vlsi/)).
 
@@ -13,8 +13,9 @@ npm run verify:all  # Run 10,041 workflow, chaos, tapeout, hierarchy, PCell, rep
 npm run build       # Typecheck & build static bundle into dist/
 ```
 
-## Key Highlights (`v1.8.1`)
+## Key Highlights (`v1.8.2`)
 
+- **Precision EDA Instrument UI, IBM Plex Sans + JetBrains Mono, Instant Theme Switching & 43% Lighter Load (`v1.8.2`):** Cohesive precision-instrument redesign across the main canvas workspace, SPICE/RF/Noise workbench, Pro Full-Screen Oscilloscope, Schematic Composer (updated component palette & zero-clipping `1280px`/`1440px` headers), and all 15 studio modals — featuring IBM Plex Sans + JetBrains Mono with universal `tabular-nums`, calm neutral toolbar chrome with focused single primary CTAs, flush hairline inspector tabs, single-frame synchronous Dark ↔ Light Paper theme switching with full WCAG AA contrast across all 12 themes, on-demand lazy code-splitting (`-43%` initial JS bundle, `-19 KB` CSS), and full dialog ARIA & keyboard focus-visible accessibility.
 - **60 FPS 3-Tier LOD Engine, Precomputed `O(N)` Geometry Cache & Clean CMP Dummy-Fill Isolation (`v1.8.1`):** Automatic 3-tier Level-of-Detail (`LOD 0 / 1 / 2`) with live canvas badge, coordinate-hashed `O(N)` seam-free edge precomputation, `WeakMap` hatch pattern GPU cache, viewport frustum culling, Macro Cell LOD proxies, adaptive major grid, `O(1)` batched selection, clean electrical netlist isolation for floating CMP dummy tiles (with preserved short detection), and `O(N)` spatial DRC/Sign-Off (`1,800+` dummy tiles at locked 60 FPS; `10,041` automated checks across 10 suites).
 - **3D Silicon Walk Explorer + Mobile Multi-Touch Gamepad (`v1.8.1`):** First/third-person jetpack explorer right inside your live 3D CMOS wafer — real-fab procedural textures, high-contrast calibrated layer/voltage shading, glowing clickable port beacons (`0V ↔ VDD` voltage flipping + shockwave rings), live moving golden current sparks on HIGH traces, live pinned node/MOSFET inspection card, safe plaza spawn on large dies, and a zero-overlap `100dvh` mobile HUD with `360°` analog thumbstick & multi-touch orbit/pinch-zoom.
 - **Replay SPICE on Silicon (`v1.8.0`):** Animate real `ngspice-46 + KLU · BSIM4.8.2` `.TRAN` branch currents (`0.01%` KCL parity), Manhattan trace carrier particles, MOSFET channel pinch-off, and capacitor E-fields directly on the live 2D mask layout.

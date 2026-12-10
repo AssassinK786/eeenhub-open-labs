@@ -6,7 +6,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![EEENHUB Portal](https://img.shields.io/badge/EEENHUB_Portal-eeenhub.com-8b1e2d)](https://eeenhub.com/)
-[![VLSI Studio v1.8.1](https://img.shields.io/badge/VLSI_Studio-v1.8.1_Live-0284c7)](https://eeenhub.com/vlsi/)
+[![VLSI Studio v1.8.2](https://img.shields.io/badge/VLSI_Studio-v1.8.2_Live-0284c7)](https://eeenhub.com/vlsi/)
 [![EM Studio v1.3.0](https://img.shields.io/badge/EM_Studio-v1.3.0_Live-e11d48)](https://eeenhub.com/em/)
 [![FEM Studio v1.0.0](https://img.shields.io/badge/FEM_Studio-v1.0.0_Live-7c3aed)](https://eeenhub.com/fem/)
 [![100% Client-Side](https://img.shields.io/badge/Runtime-100%25_Client--Side_Browser-10b981)](SECURITY.md)
@@ -71,17 +71,22 @@ Created by **Assoc. Prof. Baykal Sarıoğlu** · **[eeenhub.com](https://eeenhub
 
 | Lab | Version | Live Browser Demo | Source Directory | Core Capabilities |
 | :--- | :---: | :---: | :--- | :--- |
-| **VLSI Studio** | `v1.8.1` | [**Launch ↗**](https://eeenhub.com/vlsi/) | [`labs/vlsi-studio/`](labs/vlsi-studio/) | CMOS IC Layout + **60 FPS 3-Tier LOD Engine & Precomputed O(N) Geometry Cache + Clean CMP Dummy-Fill Net Isolation**, **3D Silicon Walk Jetpack Explorer (Live Voltage Flip, Spark Flow & Zero-Overlap Mobile Analog Gamepad)**, **Replay SPICE on Silicon (`ngspice-46 BSIM4.8.2` Exact Branch Currents & Channel Pinch-Off, 0.01% KCL Parity)**, **Cleanroom Fab Time-Machine, 2D FFT 193nm DUV Litho + Auto-OPC & FIB-SEM Die Microscope**, **Enterable Hierarchical Block Schematics & Live Parametric PCells (1st-Click LVS-Clean Sync ECO)**, **Foundry Same-Well Latch-Up & Floating N-Well Halos, Multi-Layer M1–M6 CMP Dummy Fill & Bilingual `(?)` Physics Rule Guides**, **Internet `.cir`/`.subckt` Importer + Always-Visible `.AC` Bias + Mouse Zoom Oscilloscope**, Zero-Dead-Knob `.TRAN`/`.DC` Step Engine, Magnetic Smart Pin Auto-Via Routing, 9-Mode BSIM4 Pro SPICE + `gm/Id` PDK Lab, Unified Lab Modes (Zen / Shannon 1937 / Neon / Storm / Arcade), 12 Themes, GDSII, 3D Packaging & 8-Ch VLSI 101 Textbook (10,041 checks across 10 suites) |
+| **VLSI Studio** | `v1.8.2` | [**Launch ↗**](https://eeenhub.com/vlsi/) | [`labs/vlsi-studio/`](labs/vlsi-studio/) | CMOS IC Layout + **Precision EDA Instrument UI Redesign (`IBM Plex Sans` + `JetBrains Mono`, Single-Frame Sync Theme Switching, Unified 15-Modal Chrome & `-43%` Lighter Initial Load)**, **60 FPS 3-Tier LOD Engine & Precomputed O(N) Geometry Cache + Clean CMP Dummy-Fill Net Isolation**, **3D Silicon Walk Jetpack Explorer (Live Voltage Flip, Spark Flow & Zero-Overlap Mobile Analog Gamepad)**, **Replay SPICE on Silicon (`ngspice-46 BSIM4.8.2` Exact Branch Currents & Channel Pinch-Off, 0.01% KCL Parity)**, **Cleanroom Fab Time-Machine, 2D FFT 193nm DUV Litho + Auto-OPC & FIB-SEM Die Microscope**, **Enterable Hierarchical Block Schematics & Live Parametric PCells (1st-Click LVS-Clean Sync ECO)**, **Foundry Same-Well Latch-Up & Floating N-Well Halos, Multi-Layer M1–M6 CMP Dummy Fill & Bilingual `(?)` Physics Rule Guides**, **Internet `.cir`/`.subckt` Importer + Always-Visible `.AC` Bias + Mouse Zoom Oscilloscope**, Zero-Dead-Knob `.TRAN`/`.DC` Step Engine, Magnetic Smart Pin Auto-Via Routing, 9-Mode BSIM4 Pro SPICE + `gm/Id` PDK Lab, Unified Lab Modes (Zen / Shannon 1937 / Neon / Storm / Arcade), 12 Themes, GDSII, 3D Packaging & 8-Ch VLSI 101 Textbook (10,041 checks across 10 suites) |
 | **EM Studio** | `v1.3.0` | [**Launch ↗**](https://eeenhub.com/em/) | [`labs/em-studio/`](labs/em-studio/) | Hardware WebGL2 GPU 2D TMz/TEz & Web-Worker 3D Maxwell FDTD (CPML), **PCB Cross-Coupling / Crosstalk Workbench** (KiCad/EasyEDA Gerber RS-274X, Kirschning–Jansen + 1D Telegrapher FDTD mV `NEXT`/`FEXT` Oscilloscope, 2D Cross-Section E-Field Lines, 4-Port S-Params, 2L vs 4L Compare), 4 Real-FDTD Design Labs, 24/24 Shape/Port/Probe Anatomy Guides, Draggable Ports/Probes, 50 Ω VNA ($S_{11}/S_{21}$ + Smith Chart + `.s1p`/`.s2p`), 8-Ch EM 101 Textbook (20/20 Vitest benchmarks) |
 | **FEM Studio** | `v1.0.0` | [**Launch ↗**](https://eeenhub.com/fem/) | [`labs/fem-studio/`](labs/fem-studio/) | Unstructured Bowyer–Watson Delaunay P1/P2 (6-node LST) 2D Multiphysics FEM (6 Modules: Electrostatics, Magnetostatics, Thermal, Coupled $\sigma(T)$ Joule Heating, Structural, Modal Eigenfrequency), Zienkiewicz–Zhu Adaptive Refinement, True 3D Volumetric `H8-IM` MEMS & `.STL`/`.OBJ` Lab (Micromirror, Cantilever, Heatsink), WebGL2 GPU, 16 Curated Labs, ParaView `.vtk` Export, 8-Ch FEM 101 Textbook (20/20 Vitest benchmarks) |
 
 ---
 
-## 1. VLSI Studio (`v1.8.1`)
+## 1. VLSI Studio (`v1.8.2`)
 
 > **Live Demo:** **[eeenhub.com/vlsi](https://eeenhub.com/vlsi/)** · **Source:** [`labs/vlsi-studio/`](labs/vlsi-studio/)
 
 A browser-based CMOS IC layout, schematic, verification, and RF/analog simulation studio built from first principles:
+
+- **Precision EDA Instrument UI Overhaul, `IBM Plex Sans` + `JetBrains Mono`, Single-Frame Theme Switching & 43% Lighter Initial Load (`v1.8.2`):**
+  - **Unified Precision-Instrument Workspace & All 15 Studio Modals:** Upgraded the entire studio to **IBM Plex Sans + JetBrains Mono** with universal `tabular-nums` (jitter-free coordinates, zoom readouts, MOSFET `W/L`, and SPICE telemetry), calm neutral CAD chrome with focused single primary CTAs, flush hairline inspector tabs, a 3-cell Active PDK spec strip, an active mask swatch in the status footer, redesigned Schematic Composer component cards (`1280px` / `1440px` zero-clipping headers), and cohesive instrument headers across the Pro SPICE Oscilloscope, 3D Stack, Fab Time-Machine, 193nm Litho/OPC, Microscope/FIB-SEM, JEDEC Package, PCell, RTL→GDSII, and Textbook views.
+  - **Instant Synchronous Theme Switching & Daylight Accessibility:** Single-frame Dark ↔ Light Paper switching (`0 ms` color-transition lag) with complete WCAG AA contrast tokens across all 12 themes (`light-paper`, `sakura-blush`, `lavender-atelier`) while strictly preserving physical CMOS mask colors, universal modal dialog ARIA (`role="dialog" aria-modal="true"`), and global `:focus-visible` keyboard navigation.
+  - **On-Demand Modal Code-Splitting (`-43%` Initial JS):** Lazy-loaded 16 heavy studio modals and the SPICE workbench on demand (`2.57 MB → 1.47 MB`, `438 KB` gzipped initial chunk; `-19 KB` leaner CSS).
 
 - **60 FPS 3-Tier LOD Rendering Engine, Precomputed `O(N)` Geometry Cache, Clean CMP Dummy-Fill Net Isolation & 3D Mobile Gamepad (`v1.8.1`):**
   - **Automatic 3-Tier Level-of-Detail (`LOD 0 / 1 / 2`) & `O(N)` Edge Cache:** Replaces per-frame `O(N²)` seam-cutting, per-frame hierarchy flattening, and per-frame GPU hatch pattern creation with coordinate-hashed `O(N)` seam-free perimeter precomputation, `WeakMap` hatch pattern caching, zero-allocation viewport frustum culling, Macro Cell LOD proxies, adaptive major grid scaling, and `O(1)` batched selection — delivering locked 60 FPS pan, zoom, and 900-shape selection even with **1,800+ CMP dummy fill tiles** on screen.
@@ -216,7 +221,7 @@ A browser-based unstructured-mesh 2D Multiphysics & 3D Volumetric MEMS Finite El
 
 Each lab inside `labs/` is a completely self-contained **React + TypeScript + Vite** static web app (requires Node.js 18+):
 
-### Run VLSI Studio (`v1.8.1`) locally
+### Run VLSI Studio (`v1.8.2`) locally
 ```bash
 cd labs/vlsi-studio
 npm install
@@ -259,7 +264,7 @@ eeenhub-open-labs/
 ├── SECURITY.md             # 100% client-side privacy & zero-telemetry statement
 ├── docs/screenshots/       # Santralİstanbul campus & VLSI / EM / FEM preview plates
 └── labs/
-    ├── vlsi-studio/        # VLSI Studio v1.8.1 (60 FPS 3-Tier LOD Engine & Clean Dummy Fill, 3D Silicon Walk + Mobile Gamepad, Replay SPICE on Silicon, Fab/DUV Litho+OPC/FIB-SEM, Hierarchical Blocks & Live PCells, Foundry Latch-Up/M1-M6 Dummy Fill & (?) Guides, BSIM4 Pro SPICE, 10,041 checks)
+    ├── vlsi-studio/        # VLSI Studio v1.8.2 (Precision EDA Instrument UI + -43% Lazy Load, 60 FPS 3-Tier LOD Engine & Clean Dummy Fill, 3D Silicon Walk + Mobile Gamepad, Replay SPICE on Silicon, Fab/DUV Litho+OPC/FIB-SEM, Hierarchical Blocks & Live PCells, Foundry Latch-Up/M1-M6 Dummy Fill & (?) Guides, BSIM4 Pro SPICE, 10,041 checks)
     ├── em-studio/          # EM Studio v1.3.0 (WebGL2 2D & Worker 3D FDTD, PCB Crosstalk / Gerber SI, 4 Design Labs, VNA)
     └── fem-studio/         # FEM Studio v1.0.0 (2D P1/P2 Multiphysics FEM & 3D H8-IM MEMS / .STL/.OBJ Lab)
 ```

@@ -2338,18 +2338,21 @@ export const FabProcessModal: React.FC<FabProcessModalProps> = ({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Cleanroom Fab Process Animator"
       data-testid="fab-process-modal"
       className="fixed inset-0 z-[92] bg-slate-950/88 backdrop-blur-md flex items-center justify-center p-2 sm:p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-6xl max-h-[94dvh] rounded-2xl bg-slate-900 border border-amber-400/40 shadow-[0_24px_75px_rgba(0,0,0,0.82)] flex flex-col overflow-hidden text-slate-100"
+        className="w-full max-w-6xl max-h-[94dvh] rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl flex flex-col overflow-hidden text-slate-100"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top Header (Always locks Close button cleanly at top-right on 390px phones!) */}
-        <div className="px-3 sm:px-4 py-2.5 sm:py-3 border-b border-slate-800 bg-gradient-to-r from-amber-950/60 via-slate-900 to-cyan-950/55 flex items-center justify-between gap-2.5">
+        <div className="px-3 sm:px-4 py-2.5 sm:py-3 border-b border-slate-800 vlsi-chrome-header flex items-center justify-between gap-2.5">
           <div className="flex items-center gap-2.5 min-w-0 flex-1">
-            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-br from-amber-400 via-orange-500 to-cyan-400 text-slate-950 flex items-center justify-center shadow-lg shrink-0">
+            <div className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-amber-600 border border-amber-400/40 text-white flex items-center justify-center shadow-sm shrink-0">
               <Factory className="w-4 h-4 sm:w-5 sm:h-5" />
             </div>
             <div className="min-w-0 flex-1">

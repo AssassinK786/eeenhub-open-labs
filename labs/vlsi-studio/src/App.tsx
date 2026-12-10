@@ -63,24 +63,10 @@ import {
 } from './engine/arcadeFx';
 import { buildDaVinciCodexPosterSvg } from './engine/daVinciCodex';
 import { EditorTool, LayoutCanvas } from './components/LayoutCanvas';
-import { TechFileModal } from './components/TechFileModal';
-import { Layout3DModal } from './components/Layout3DModal';
-import { SiliconWalkFpvOverlay } from './components/SiliconWalkFpvOverlay';
-import { ShannonStoryModal } from './components/ShannonStoryModal';
-import { LithoSimModal } from './components/LithoSimModal';
-import { MicroscopePhotoModal } from './components/MicroscopePhotoModal';
-import { FabProcessModal } from './components/FabProcessModal';
 import { SchematicTab } from './components/SchematicTab';
-import { FullChipModal } from './components/FullChipModal';
-import { SpiceAnalysisMode, SpiceSimTab } from './components/SpiceSimTab';
-import {
-  TextbookViewMode,
-  VlsiTextbookModal,
-} from './components/VlsiTextbookModal';
+import type { SpiceAnalysisMode } from './components/SpiceSimTab';
+import type { TextbookViewMode } from './components/VlsiTextbookModal';
 import { VlsiTextbookAction } from './data/vlsiTextbook';
-import { SubcircuitLibraryModal } from './components/SubcircuitLibraryModal';
-import { GdsImportModal } from './components/GdsImportModal';
-import { PCellModal } from './components/PCellModal';
 import { PdkDeviceMenuPopover } from './components/PdkDeviceMenuPopover';
 import { LvsTab } from './components/LvsTab';
 import { SpiceToLayoutTab } from './components/SpiceToLayoutTab';
@@ -91,10 +77,57 @@ import {
   resolveVerificationGuide,
 } from './data/verificationGuides';
 import { CrossSectionDrawer } from './components/CrossSectionDrawer';
-import { RtlSynthModal } from './components/RtlSynthModal';
-import { LabReportModal } from './components/LabReportModal';
 import { WhatsNewModal, WhatsNewToast } from './components/WhatsNewModal';
-import { SettingsModal } from './components/SettingsModal';
+
+// Code-split heavy on-demand modals & SPICE simulator tab so initial layout boot stays fast & lean
+const TechFileModal = React.lazy(() =>
+  import('./components/TechFileModal').then((m) => ({ default: m.TechFileModal }))
+);
+const Layout3DModal = React.lazy(() =>
+  import('./components/Layout3DModal').then((m) => ({ default: m.Layout3DModal }))
+);
+const SiliconWalkFpvOverlay = React.lazy(() =>
+  import('./components/SiliconWalkFpvOverlay').then((m) => ({ default: m.SiliconWalkFpvOverlay }))
+);
+const ShannonStoryModal = React.lazy(() =>
+  import('./components/ShannonStoryModal').then((m) => ({ default: m.ShannonStoryModal }))
+);
+const LithoSimModal = React.lazy(() =>
+  import('./components/LithoSimModal').then((m) => ({ default: m.LithoSimModal }))
+);
+const MicroscopePhotoModal = React.lazy(() =>
+  import('./components/MicroscopePhotoModal').then((m) => ({ default: m.MicroscopePhotoModal }))
+);
+const FabProcessModal = React.lazy(() =>
+  import('./components/FabProcessModal').then((m) => ({ default: m.FabProcessModal }))
+);
+const FullChipModal = React.lazy(() =>
+  import('./components/FullChipModal').then((m) => ({ default: m.FullChipModal }))
+);
+const SpiceSimTab = React.lazy(() =>
+  import('./components/SpiceSimTab').then((m) => ({ default: m.SpiceSimTab }))
+);
+const VlsiTextbookModal = React.lazy(() =>
+  import('./components/VlsiTextbookModal').then((m) => ({ default: m.VlsiTextbookModal }))
+);
+const SubcircuitLibraryModal = React.lazy(() =>
+  import('./components/SubcircuitLibraryModal').then((m) => ({ default: m.SubcircuitLibraryModal }))
+);
+const GdsImportModal = React.lazy(() =>
+  import('./components/GdsImportModal').then((m) => ({ default: m.GdsImportModal }))
+);
+const PCellModal = React.lazy(() =>
+  import('./components/PCellModal').then((m) => ({ default: m.PCellModal }))
+);
+const RtlSynthModal = React.lazy(() =>
+  import('./components/RtlSynthModal').then((m) => ({ default: m.RtlSynthModal }))
+);
+const LabReportModal = React.lazy(() =>
+  import('./components/LabReportModal').then((m) => ({ default: m.LabReportModal }))
+);
+const SettingsModal = React.lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
 import { APP_VERSION, SEEN_VERSION_STORAGE_KEY } from './data/releaseNotes';
 import {
   APP_THEMES,
@@ -477,14 +510,28 @@ export function App() {
   }, [uiAnimationsEnabled]);
 
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', themeId);
-    document.documentElement.setAttribute('data-theme-mode', isLightTheme(themeId) ? 'light' : 'dark');
+    const root = document.documentElement;
+    root.setAttribute('data-theme-switching', 'true');
+    root.setAttribute('data-theme', themeId);
+    root.setAttribute('data-theme-mode', isLightTheme(themeId) ? 'light' : 'dark');
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        root.removeAttribute('data-theme-switching');
+      });
+    });
     try {
       localStorage.setItem(THEME_STORAGE_KEY, themeId);
       localStorage.setItem(EEENHUB_SUITE_THEME_KEY, themeId);
     } catch {
       // ignore
     }
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+      root.removeAttribute('data-theme-switching');
+    };
   }, [themeId]);
 
   useEffect(() => {
@@ -3477,25 +3524,25 @@ export function App() {
         }`}
       >
       <header
-        className={`min-h-12 px-2 py-1.5 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-1 shrink-0 relative z-30 ${
+        className={`min-h-12 px-2 py-1.5 vlsi-chrome-header border-b border-slate-800/90 flex items-center justify-between gap-1 shrink-0 relative z-30 max-w-full ${
           isClean ? 'overflow-visible' : 'overflow-x-auto'
         }`}
       >
         {/* Left: Brand & Example Selector */}
         <div className="flex items-center gap-1.5 shrink-0">
           <div className="flex items-center gap-1.5 shrink-0">
-            <div className="w-6.5 h-6.5 rounded-lg bg-gradient-to-br from-sky-500 to-indigo-600 flex items-center justify-center shadow-md shadow-sky-900/40 shrink-0">
+            <div className="w-6.5 h-6.5 rounded-lg bg-sky-700 border border-sky-500/40 flex items-center justify-center shadow-sm shrink-0">
               <Cpu className="w-3.5 h-3.5 text-white" />
             </div>
             <div>
               <div className="flex items-center gap-1">
-                <span className="font-bold text-xs tracking-tight text-white whitespace-nowrap">
+                <span className="font-bold text-[12.5px] tracking-tight text-white whitespace-nowrap">
                   VLSI Studio
                 </span>
                 <button
                   type="button"
                   onClick={openWhatsNew}
-                  className="relative hidden 2xl:inline-flex items-center gap-1 text-[9px] px-1 py-0.5 rounded bg-fuchsia-500/20 hover:bg-fuchsia-500/35 text-fuchsia-300 border border-fuchsia-500/40 font-semibold font-mono transition cursor-pointer"
+                  className="relative hidden 2xl:inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-slate-800/90 hover:bg-slate-700 text-sky-300 border border-slate-700 font-semibold font-mono transition cursor-pointer"
                   title={
                     lang === 'en'
                       ? `What's New in v${APP_VERSION}`
@@ -3583,9 +3630,9 @@ export function App() {
                   : 'Yeni Boş Devre — boş tuvalden yeni proje başlat'
               }
               aria-label={lang === 'en' ? 'New Blank Circuit' : 'Yeni Boş Devre'}
-              className="flex items-center gap-1 bg-slate-800 hover:bg-emerald-600/25 border border-slate-700 hover:border-emerald-500/60 rounded-lg px-1.5 py-1 text-[11px] font-semibold text-emerald-300 hover:text-emerald-200 transition shrink-0"
+              className="flex items-center gap-1 bg-slate-800/80 hover:bg-slate-700/90 border border-slate-700/85 hover:border-slate-600 rounded-lg px-1.5 py-1 text-[11px] font-semibold text-slate-200 hover:text-white transition shrink-0"
             >
-              <FilePlus2 className="w-3.5 h-3.5 shrink-0" />
+              <FilePlus2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               <span className="hidden 2xl:inline">
                 {lang === 'en' ? 'New' : 'Yeni'}
               </span>
@@ -3594,7 +3641,7 @@ export function App() {
         </div>
 
         {/* Center: Drawing Tools + History + Primary Views */}
-        <div className="flex items-center gap-0.5 bg-slate-950/90 p-1 rounded-lg border border-slate-800 shrink-0">
+        <div className="flex items-center gap-0.5 vlsi-tool-group p-1 rounded-lg shrink-0">
           {(
             [
               {
@@ -3729,7 +3776,7 @@ export function App() {
                   else setActiveTool(t.id);
                 }}
                 title={t.tip}
-                className={`flex items-center gap-1 px-1.5 2xl:px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition ${
+                className={`flex items-center gap-1 px-1 2xl:px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition ${
                   isAct
                     ? 'bg-sky-600 text-white shadow'
                     : 'text-slate-300 hover:bg-slate-800 hover:text-white'
@@ -3794,9 +3841,9 @@ export function App() {
                 ? 'Open Full-Screen Schematic Composer (Draw MOSFET/R/C/Source Schematics, ERC & Push to Layout)'
                 : 'Tam Ekran Şema Editörünü Aç (MOSFET/R/C/Kaynak Şema Çizimi, ERC ve Layout’a Aktarım)'
             }
-            className="flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-bold bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/45 whitespace-nowrap transition"
+            className="flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border border-slate-700/85 hover:border-emerald-500/50 whitespace-nowrap transition cursor-pointer"
           >
-            <Waypoints className="w-3.5 h-3.5 shrink-0" />
+            <Waypoints className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
             <span>{lang === 'en' ? 'Schematic' : 'Şema'}</span>
           </button>
 
@@ -3804,6 +3851,8 @@ export function App() {
           <button
             type="button"
             data-testid="toolbar-pdk-insert-btn"
+            aria-haspopup="menu"
+            aria-expanded={isPdkMenuOpen}
             onClick={() => {
               setIsFileMenuOpen(false);
               setIsBuildMenuOpen(false);
@@ -3817,16 +3866,16 @@ export function App() {
                 ? `Quick-Insert Active PDK Devices (${tech.name}): NMOS, PMOS, High-R Poly Resistor, MIM/MOM Cap & Taps (Shortcut: A)`
                 : `Aktif PDK Elemanlarını Hızlı Ekle (${tech.name}): NMOS, PMOS, High-R Poly Direnç, MIM/MOM Kapasitör ve Tap (Kısayol: A)`
             }
-            className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-bold border whitespace-nowrap transition cursor-pointer ${
+            className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
               isPdkMenuOpen || placingCell
-                ? 'bg-fuchsia-600 border-fuchsia-300 text-white shadow-[0_0_12px_rgba(217,70,239,0.45)]'
-                : 'bg-fuchsia-600/20 hover:bg-fuchsia-600 text-fuchsia-200 hover:text-white border-fuchsia-500/50'
+                ? 'bg-sky-600 border-sky-400 text-white shadow-sm'
+                : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-fuchsia-500/50'
             }`}
           >
-            <Plus className="w-3.5 h-3.5 shrink-0" />
+            <Plus className={`w-3.5 h-3.5 shrink-0 ${isPdkMenuOpen || placingCell ? 'text-white' : 'text-fuchsia-400'}`} />
             <span>PDK</span>
             <ChevronDown
-              className={`w-3 h-3 opacity-80 transition-transform ${
+              className={`w-3 h-3 opacity-75 transition-transform ${
                 isPdkMenuOpen ? 'rotate-180' : ''
               }`}
             />
@@ -3836,6 +3885,9 @@ export function App() {
             /* Clean UI (Default): Unified Industrial Generators & Synthesis Menu */
             <div ref={buildMenuRef} className="relative">
               <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={isBuildMenuOpen}
                 onClick={() => {
                   setIsPdkMenuOpen(false);
                   setIsBuildMenuOpen((v) => !v);
@@ -3992,6 +4044,8 @@ export function App() {
             <button
               type="button"
               data-testid="toolbar-3d-menu-btn"
+              aria-haspopup="menu"
+              aria-expanded={is3DMenuOpen}
               onClick={() => {
                 setIsFileMenuOpen(false);
                 setIsBuildMenuOpen(false);
@@ -4004,13 +4058,13 @@ export function App() {
                   ? '3D Silicon Stack & Interactive Silicon Explorer 3D'
                   : '3B Silikon Yığını ve Etkileşimli Silikon Keşfi 3B'
               }
-              className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
+              className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
                 is3DMenuOpen || is3DModalOpen || isSiliconWalkOpen
-                  ? 'bg-sky-600 text-white border-sky-400 shadow'
-                  : 'bg-slate-800/90 hover:bg-sky-600 text-sky-300 hover:text-white border-slate-700 hover:border-sky-400'
+                  ? 'bg-sky-600 text-white border-sky-400 shadow-sm'
+                  : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-sky-500/50'
               }`}
             >
-              <Box className="w-3.5 h-3.5 shrink-0" />
+              <Box className={`w-3.5 h-3.5 shrink-0 ${is3DMenuOpen || is3DModalOpen || isSiliconWalkOpen ? 'text-white' : 'text-sky-400'}`} />
               <span>{lang === 'en' ? '3D' : '3B'}</span>
               <ChevronDown
                 className={`w-3 h-3 opacity-80 transition-transform ${
@@ -4061,7 +4115,7 @@ export function App() {
                     setIs3DMenuOpen(false);
                     setIsSiliconWalkOpen(true);
                   }}
-                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-cyan-400/50 hover:border-cyan-300 bg-gradient-to-r from-cyan-950/80 via-slate-950/90 to-indigo-950/80 text-left transition cursor-pointer"
+                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-sky-500/45 hover:border-sky-400 bg-slate-950/90 hover:bg-slate-800/80 text-left transition cursor-pointer"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
                     <div className="w-7 h-7 rounded-lg bg-cyan-400/20 border border-cyan-400/45 text-cyan-300 flex items-center justify-center shrink-0">
@@ -4097,6 +4151,8 @@ export function App() {
             <button
               type="button"
               data-testid="toolbar-fab-menu-btn"
+              aria-haspopup="menu"
+              aria-expanded={isFabMenuOpen}
               onClick={() => {
                 setIsFileMenuOpen(false);
                 setIsBuildMenuOpen(false);
@@ -4111,11 +4167,11 @@ export function App() {
               }
               className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
                 isFabMenuOpen || isFabProcessOpen || isLithoSimOpen || isMicroscopeOpen || isFullChipModalOpen
-                  ? 'bg-amber-500 text-slate-950 border-amber-300 shadow'
-                  : 'bg-slate-800/90 hover:bg-amber-600 text-amber-300 hover:text-white border-slate-700 hover:border-amber-400'
+                  ? 'bg-amber-600 text-white border-amber-400 shadow-sm'
+                  : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-amber-500/50'
               }`}
             >
-              <Factory className="w-3.5 h-3.5 shrink-0" />
+              <Factory className={`w-3.5 h-3.5 shrink-0 ${isFabMenuOpen || isFabProcessOpen || isLithoSimOpen || isMicroscopeOpen || isFullChipModalOpen ? 'text-white' : 'text-amber-400'}`} />
               <span>{lang === 'en' ? 'Fab' : 'Fabrika'}</span>
               <ChevronDown
                 className={`w-3 h-3 opacity-80 transition-transform ${
@@ -4141,14 +4197,14 @@ export function App() {
                     setIsFabMenuOpen(false);
                     setIsFabProcessOpen(true);
                   }}
-                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-amber-400/50 hover:border-amber-300 bg-gradient-to-r from-amber-950/75 via-slate-950/90 to-orange-950/55 text-left transition cursor-pointer"
+                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-slate-800 hover:border-amber-400/60 bg-slate-950/85 hover:bg-slate-800/80 text-left transition cursor-pointer"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-7 h-7 rounded-lg bg-amber-500/20 border border-amber-400/40 text-amber-300 flex items-center justify-center shrink-0">
+                    <div className="w-7 h-7 rounded-lg bg-amber-500/15 border border-amber-400/35 text-amber-300 flex items-center justify-center shrink-0">
                       <Factory className="w-4 h-4" />
                     </div>
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-amber-100 leading-tight">
+                      <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-slate-100 leading-tight">
                         <span>{lang === 'en' ? 'Fab Time-Machine' : 'Fabrika Zaman Makinesi'}</span>
                         <span className="px-1 rounded bg-slate-800 text-[9px] font-mono text-amber-300">
                           ⇧P
@@ -4161,7 +4217,7 @@ export function App() {
                       </div>
                     </div>
                   </div>
-                  <span className="px-2 py-0.5 rounded-md bg-amber-400 text-slate-950 font-bold text-[10px] shrink-0">
+                  <span className="px-2 py-0.5 rounded-md bg-amber-600 text-white font-bold text-[10px] shrink-0">
                     {lang === 'en' ? 'Play' : 'Oynat'}
                   </span>
                 </button>
@@ -4174,16 +4230,16 @@ export function App() {
                     setIsFabMenuOpen(false);
                     setIsLithoSimOpen(true);
                   }}
-                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-fuchsia-400/45 hover:border-fuchsia-300 bg-gradient-to-r from-fuchsia-950/70 via-slate-950/90 to-amber-950/45 text-left transition cursor-pointer"
+                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-slate-800 hover:border-fuchsia-400/60 bg-slate-950/85 hover:bg-slate-800/80 text-left transition cursor-pointer"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-7 h-7 rounded-lg bg-fuchsia-500/20 border border-fuchsia-400/40 text-fuchsia-300 flex items-center justify-center shrink-0">
+                    <div className="w-7 h-7 rounded-lg bg-fuchsia-500/15 border border-fuchsia-400/35 text-fuchsia-300 flex items-center justify-center shrink-0">
                       <Sun className="w-4 h-4" />
                     </div>
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-fuchsia-100 leading-tight">
+                      <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-slate-100 leading-tight">
                         <span>{lang === 'en' ? '193nm Litho & OPC' : '193nm Litografi & OPC'}</span>
-                        <span className="px-1 rounded bg-fuchsia-500/25 border border-fuchsia-400/45 text-[8.5px] font-mono text-fuchsia-200">
+                        <span className="px-1 rounded bg-fuchsia-500/20 border border-fuchsia-400/40 text-[8.5px] font-mono text-fuchsia-300">
                           FFT
                         </span>
                         <span className="px-1 rounded bg-slate-800 text-[9px] font-mono text-fuchsia-300">
@@ -4207,14 +4263,14 @@ export function App() {
                     setIsFabMenuOpen(false);
                     setIsMicroscopeOpen(true);
                   }}
-                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-emerald-400/45 hover:border-emerald-300 bg-gradient-to-r from-emerald-950/70 via-slate-950/90 to-cyan-950/55 text-left transition cursor-pointer"
+                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-slate-800 hover:border-emerald-400/60 bg-slate-950/85 hover:bg-slate-800/80 text-left transition cursor-pointer"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-7 h-7 rounded-lg bg-emerald-500/20 border border-emerald-400/40 text-emerald-300 flex items-center justify-center shrink-0">
+                    <div className="w-7 h-7 rounded-lg bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 flex items-center justify-center shrink-0">
                       <Microscope className="w-4 h-4" />
                     </div>
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-emerald-100 leading-tight">
+                      <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-slate-100 leading-tight">
                         <span>{lang === 'en' ? 'Microscope & FIB-SEM' : 'Mikroskop & FIB-SEM'}</span>
                         <span className="px-1 rounded bg-slate-800 text-[9px] font-mono text-emerald-300">
                           ⇧M
@@ -4268,13 +4324,13 @@ export function App() {
                 ? 'Open Interactive VLSI 101 → Tape-Out Side-by-Side Textbook (8 Chapters)'
                 : 'Etkileşimli VLSI 101 → Tape-Out Yan Yana Ders Kitabını Aç (8 Bölüm)'
             }
-            className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-bold border whitespace-nowrap transition ${
+            className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
               isTextbookOpen
-                ? 'bg-rose-600 text-white border-rose-400 shadow'
-                : 'bg-rose-950/75 hover:bg-rose-600 text-rose-200 hover:text-white border-rose-500/50'
+                ? 'bg-rose-600 text-white border-rose-400 shadow-sm'
+                : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-rose-500/50'
             }`}
           >
-            <BookOpen className="w-3.5 h-3.5 shrink-0" />
+            <BookOpen className={`w-3.5 h-3.5 shrink-0 ${isTextbookOpen ? 'text-white' : 'text-rose-400'}`} />
             <span>{lang === 'en' ? 'Book' : 'Kitap'}</span>
           </button>
         </div>
@@ -4285,8 +4341,11 @@ export function App() {
             /* ---- CLEAN UI MODE: Unified File & Tools Dropdown ---- */
             <div ref={fileMenuRef} className="relative">
               <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={isFileMenuOpen}
                 onClick={() => setIsFileMenuOpen((v) => !v)}
-                className={`flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold transition whitespace-nowrap ${
+                className={`flex items-center gap-1 px-1.5 py-1 rounded-lg border text-[11px] font-semibold transition whitespace-nowrap ${
                   isFileMenuOpen
                     ? 'bg-sky-600 border-sky-400 text-white'
                     : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-100'
@@ -4625,7 +4684,7 @@ export function App() {
                 ? 'Generate Printable Classroom Lab Sign-Off Certificate (PDF/HTML) or 1-Click Shareable Circuit URL'
                 : 'Yazdırılabilir Lab Onay Sertifikası (PDF/HTML) veya 1-Tık Paylaşım Linki Oluştur'
             }
-            className="flex items-center gap-1 px-1.5 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 border border-amber-500/45 text-[11px] font-bold text-amber-200 whitespace-nowrap shrink-0 transition"
+            className="flex items-center gap-1 px-1.5 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700/90 border border-slate-700/85 hover:border-amber-500/50 text-[11px] font-semibold text-slate-100 hover:text-white whitespace-nowrap shrink-0 transition cursor-pointer"
           >
             <Share2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span className="hidden 2xl:inline">{lang === 'en' ? 'Share' : 'Paylaş'}</span>
@@ -4678,6 +4737,8 @@ export function App() {
                 <button
                   type="button"
                   data-testid="toolbar-modes-menu-btn"
+                  aria-haspopup="menu"
+                  aria-expanded={isModesMenuOpen}
                   onMouseDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
@@ -4691,10 +4752,10 @@ export function App() {
                   }}
                   className={`flex items-center gap-1 px-1.5 py-1 rounded-lg border text-[11px] font-semibold shrink-0 transition ${
                     isModesMenuOpen || hasActiveMode
-                      ? 'bg-gradient-to-r from-indigo-600/25 via-cyan-500/20 to-fuchsia-600/25 border-cyan-400/75 text-white ring-1 ring-cyan-400/45 shadow-[0_0_16px_rgba(34,211,238,0.32)]'
+                      ? 'bg-sky-700 border-sky-400 text-white shadow-sm'
                       : isTipHighlighted
-                      ? 'bg-indigo-600/35 border-indigo-400 text-indigo-100 ring-2 ring-indigo-400/70 shadow-[0_0_16px_rgba(129,140,248,0.45)]'
-                      : 'bg-slate-800/90 hover:bg-slate-700/90 border-slate-700 hover:border-indigo-400/60 text-slate-200 hover:text-white'
+                      ? 'bg-sky-700/35 border-sky-400 text-sky-100 ring-2 ring-sky-400/60'
+                      : 'bg-slate-800/90 hover:bg-slate-700/90 border-slate-700 hover:border-sky-400/60 text-slate-200 hover:text-white'
                   }`}
                   title={
                     lang === 'en'
@@ -4717,7 +4778,7 @@ export function App() {
                         : 'text-indigo-300'
                     }`}
                   />
-                  <span className="hidden xl:inline">{lang === 'en' ? 'Modes' : 'Modlar'}</span>
+                  <span className="hidden 2xl:inline">{lang === 'en' ? 'Modes' : 'Modlar'}</span>
                   <ChevronDown
                     className={`w-3 h-3 text-slate-400 transition-transform ${
                       isModesMenuOpen ? 'rotate-180 text-white' : ''
@@ -4735,18 +4796,18 @@ export function App() {
               !isModesMenuOpen && (
                 <div
                   role="status"
-                  className="absolute top-11 right-0 z-40 w-[328px] rounded-2xl bg-slate-900/96 border border-indigo-400/65 shadow-[0_16px_42px_rgba(0,0,0,0.58),0_0_0_1px_rgba(129,140,248,0.2)] backdrop-blur-xl text-left overflow-visible origin-top-right vlsi-popover-in"
+                  className="absolute top-11 right-0 z-40 w-[328px] rounded-2xl bg-slate-900/96 border border-slate-700 shadow-2xl backdrop-blur-xl text-left overflow-visible origin-top-right vlsi-popover-in"
                 >
                   {/* Upward Pointer Caret aimed straight at the Modes button */}
                   <div
                     aria-hidden="true"
-                    className="absolute -top-1.5 right-6 w-3 h-3 rotate-45 bg-slate-900 border-l border-t border-indigo-400/65"
+                    className="absolute -top-1.5 right-6 w-3 h-3 rotate-45 bg-slate-900 border-l border-t border-slate-700"
                   />
 
                   <div className="relative p-3.5 space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex items-center gap-2">
-                        <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-indigo-500 via-amber-500 to-fuchsia-500 flex items-center justify-center shadow-md shrink-0">
+                        <div className="w-7 h-7 rounded-lg bg-sky-700 border border-sky-500/50 flex items-center justify-center shadow-sm shrink-0">
                           <Sparkles className="w-3.5 h-3.5 text-white" />
                         </div>
                         <div>
@@ -4819,7 +4880,7 @@ export function App() {
                           dismissModesTip();
                           setIsModesMenuOpen(true);
                         }}
-                        className="flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-fuchsia-500 hover:from-indigo-400 hover:to-fuchsia-400 text-white text-[11px] font-bold shadow-lg shadow-indigo-500/20 transition cursor-pointer"
+                        className="flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-700 hover:bg-sky-600 text-white text-[11px] font-bold shadow-sm transition cursor-pointer"
                       >
                         <span>{lang === 'en' ? 'Open Modes Menu' : 'Modlar Menüsünü Aç'}</span>
                       </button>
@@ -4900,14 +4961,22 @@ export function App() {
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* ---------- SIDE-BY-SIDE VLSI TEXTBOOK (DOCKED LEFT — KEEPS CANVAS + SPICE VISIBLE!) ---------- */}
         {!isZenMode && isTextbookOpen && textbookViewMode === 'dock-left' && (
-          <VlsiTextbookModal
-            lang={lang}
-            viewMode={textbookViewMode}
-            onChangeViewMode={setTextbookViewMode}
-            onClose={() => setIsTextbookOpen(false)}
-            onExecuteAction={handleExecuteTextbookAction}
-            justLaunchedActionId={justLaunchedTextbookActionId}
-          />
+          <React.Suspense
+            fallback={
+              <div className="w-[430px] shrink-0 bg-slate-900 border-r border-slate-800 flex items-center justify-center text-xs text-slate-400">
+                {lang === 'en' ? 'Loading VLSI 101 Textbook…' : 'VLSI 101 Ders Kitabı Yükleniyor…'}
+              </div>
+            }
+          >
+            <VlsiTextbookModal
+              lang={lang}
+              viewMode={textbookViewMode}
+              onChangeViewMode={setTextbookViewMode}
+              onClose={() => setIsTextbookOpen(false)}
+              onExecuteAction={handleExecuteTextbookAction}
+              justLaunchedActionId={justLaunchedTextbookActionId}
+            />
+          </React.Suspense>
         )}
 
         {/* ---------- LEFT SIDEBAR: ACTIVE PDK, LAYER PALETTE & LABELS ---------- */}
@@ -4964,10 +5033,16 @@ export function App() {
                 </option>
               )}
             </select>
-            <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 px-0.5">
-              <span>1λ={Math.round(tech.lambdaUm * 1000)}nm</span>
-              <span className="text-emerald-400">VDD={spiceOptions.vddVoltage}V</span>
-              <span className="text-sky-300">{tech.maxMetalLayers ?? 6}M</span>
+            <div className="grid grid-cols-3 gap-1 pt-0.5 text-[10px] font-mono tabular-nums">
+              <div className="rounded-md bg-slate-900/90 border border-slate-800 px-1.5 py-0.5 text-center text-slate-300 truncate">
+                1λ={Math.round(tech.lambdaUm * 1000)}nm
+              </div>
+              <div className="rounded-md bg-slate-900/90 border border-slate-800 px-1.5 py-0.5 text-center text-emerald-400 font-semibold truncate">
+                {spiceOptions.vddVoltage}V
+              </div>
+              <div className="rounded-md bg-slate-900/90 border border-slate-800 px-1.5 py-0.5 text-center text-sky-300 font-semibold truncate">
+                {tech.maxMetalLayers ?? 6}M
+              </div>
             </div>
           </div>
 
@@ -5051,23 +5126,34 @@ export function App() {
                 const isVis = visibleLayers[lid] !== false;
                 const boxCnt = usedLayerCounts.get(lid) ?? 0;
 
+                const activateLayerRow = () => {
+                  setActiveLayer(lid);
+                  if (
+                    activeTool !== 'draw' &&
+                    activeTool !== 'label' &&
+                    !(
+                      activeTool === 'wire' &&
+                      (lid === 'poly' ||
+                        lid === 'ndiff' ||
+                        lid === 'pdiff' ||
+                        lid.startsWith('metal'))
+                    )
+                  ) {
+                    setActiveTool('draw');
+                  }
+                };
+
                 return (
                   <div
                     key={lid}
-                    onClick={() => {
-                      setActiveLayer(lid);
-                      if (
-                        activeTool !== 'draw' &&
-                        activeTool !== 'label' &&
-                        !(
-                          activeTool === 'wire' &&
-                          (lid === 'poly' ||
-                            lid === 'ndiff' ||
-                            lid === 'pdiff' ||
-                            lid.startsWith('metal'))
-                        )
-                      ) {
-                        setActiveTool('draw');
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={isSelected}
+                    onClick={activateLayerRow}
+                    onKeyDown={(e) => {
+                      if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault();
+                        activateLayerRow();
                       }
                     }}
                     title={`${getLayerDisplayName(l, lang)}${l.pdkLayerName ? ` [${l.pdkLayerName}]` : ''}${typeof l.gdsLayer === 'number' ? ` · GDS ${l.gdsLayer}/${l.gdsDatatype ?? 0}` : ''} • min:${l.minWidthLambda}λ (${(
@@ -5075,11 +5161,17 @@ export function App() {
                     ).toFixed(3)}µm) • space:${l.minSpacingLambda}λ`}
                     className={`group flex items-center justify-between px-2 py-1.5 rounded-lg cursor-pointer border transition ${
                       isSelected
-                        ? 'bg-slate-800 border-sky-500/80 shadow-sm'
-                        : 'bg-slate-900/40 border-transparent hover:bg-slate-800/60'
+                        ? 'bg-sky-500/12 border-sky-500/70 shadow-xs'
+                        : 'bg-slate-900/40 border-transparent hover:bg-slate-800/70 hover:border-slate-700/60'
                     }`}
                   >
                     <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        aria-hidden="true"
+                        className={`w-0.5 h-3.5 rounded-full shrink-0 transition-opacity ${
+                          isSelected ? 'bg-sky-400 opacity-100' : 'opacity-0'
+                        }`}
+                      />
                       <span
                         className="w-3.5 h-3.5 rounded shrink-0 border shadow-inner flex items-center justify-center text-[9px] font-bold"
                         style={{
@@ -5136,7 +5228,13 @@ export function App() {
                         </button>
                       )}
                       {l.shortcut && soloLayerId !== lid ? (
-                        <span className="w-[18px] h-[18px] inline-flex items-center justify-center text-[10px] font-mono rounded bg-slate-800/90 text-slate-400 group-hover:hidden shrink-0">
+                        <span
+                          className={`w-[18px] h-[18px] inline-flex items-center justify-center text-[10px] vlsi-kbd-cap rounded border group-hover:hidden shrink-0 ${
+                            isSelected
+                              ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
+                              : 'bg-slate-800/90 border-slate-700/80 text-slate-400'
+                          }`}
+                        >
                           {l.shortcut}
                         </span>
                       ) : null}
@@ -5148,7 +5246,7 @@ export function App() {
                         }}
                         className={`w-[18px] h-[18px] items-center justify-center rounded text-[10px] font-extrabold font-mono transition cursor-pointer shrink-0 ${
                           soloLayerId === lid
-                            ? 'inline-flex bg-amber-500 text-slate-950 shadow-[0_0_8px_rgba(245,158,11,0.5)]'
+                            ? 'inline-flex bg-amber-500 text-slate-950 shadow-sm'
                             : 'hidden group-hover:inline-flex bg-slate-800 hover:bg-amber-500/30 border border-slate-700 hover:border-amber-400/70 text-amber-300'
                         }`}
                         title={
@@ -5257,7 +5355,8 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => setSecondaryLayersOpen((v) => !v)}
-                      className="w-full flex items-center justify-between px-1.5 py-1 rounded-md hover:bg-slate-800/60 text-[10px] font-bold uppercase tracking-wider text-fuchsia-300/90 transition"
+                      aria-expanded={secondaryLayersOpen}
+                      className="w-full flex items-center justify-between px-1.5 py-1 rounded-md hover:bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-300 transition"
                     >
                       <span className="flex items-center gap-1 min-w-0 truncate">
                         {secondaryLayersOpen ? (
@@ -5286,7 +5385,8 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => setTertiaryLayersOpen((v) => !v)}
-                      className="w-full flex items-center justify-between px-1.5 py-1 rounded-md hover:bg-slate-800/60 text-[10px] font-bold uppercase tracking-wider text-teal-300/90 transition"
+                      aria-expanded={tertiaryLayersOpen}
+                      className="w-full flex items-center justify-between px-1.5 py-1 rounded-md hover:bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-300 transition"
                     >
                       <span className="flex items-center gap-1 min-w-0 truncate">
                         {tertiaryLayersOpen ? (
@@ -5449,9 +5549,19 @@ export function App() {
                     return (
                       <div
                         key={inst.id}
+                        role="button"
+                        tabIndex={0}
+                        aria-pressed={isSel}
                         onClick={() => {
                           setActiveTool('select');
                           setSelectedInstanceId(inst.id);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                            e.preventDefault();
+                            setActiveTool('select');
+                            setSelectedInstanceId(inst.id);
+                          }
                         }}
                         className={`flex items-center justify-between gap-1 px-2 py-1 rounded border text-[11px] cursor-pointer transition ${
                           isSel
@@ -5577,11 +5687,21 @@ export function App() {
                   labels.map((lbl) => (
                     <div
                       key={lbl.id}
+                      role="button"
+                      tabIndex={0}
                       onClick={() =>
                         setHighlightedNetId((prev) =>
                           prev === lbl.text ? null : lbl.text
                         )
                       }
+                      onKeyDown={(e) => {
+                        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                          e.preventDefault();
+                          setHighlightedNetId((prev) =>
+                            prev === lbl.text ? null : lbl.text
+                          );
+                        }
+                      }}
                       className="flex items-center justify-between px-2 py-1 rounded bg-slate-800/80 hover:bg-slate-800 border border-slate-700/60 text-xs cursor-pointer"
                     >
                       <div className="flex items-center gap-1.5 truncate">
@@ -5966,7 +6086,7 @@ export function App() {
                 >
                   <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
                     <div className="flex items-center gap-2 min-w-0">
-                      <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-indigo-500 via-amber-500 to-fuchsia-500 flex items-center justify-center shrink-0 shadow">
+                      <div className="w-6 h-6 rounded-lg bg-sky-700 border border-sky-500/50 flex items-center justify-center shrink-0 shadow-sm">
                         <Sparkles className="w-3.5 h-3.5 text-white" />
                       </div>
                       <div className="truncate">
@@ -6166,7 +6286,7 @@ export function App() {
                           <Activity className="w-4 h-4" />
                         </div>
                         <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-amber-100 leading-tight">
+                          <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-slate-100 leading-tight">
                             <span>
                               {lang === 'en' ? 'Replay SPICE on Silicon' : 'Silikonda SPICE Oynat'}
                             </span>
@@ -6993,7 +7113,7 @@ export function App() {
           {isMobileViewport && !placingCell && (
           <div
             aria-hidden={!isZenMode}
-            className={`absolute vlsi-top-safe left-2 z-20 flex items-center gap-1 px-1.5 py-1 rounded-full bg-slate-900/90 border border-slate-700/65 shadow-2xl backdrop-blur-md max-w-[calc(100vw-116px)] zen-hud-item ${
+            className={`absolute vlsi-top-safe left-2 z-20 flex items-center gap-0.5 px-1.5 py-1 rounded-full bg-slate-900/90 border border-slate-700/65 shadow-2xl backdrop-blur-md max-w-[calc(100vw-118px)] zen-hud-item ${
               isZenMode
                 ? 'zen-hud-enter-1 opacity-100 translate-y-0 translate-x-0 scale-100 pointer-events-auto'
                 : 'zen-hud-leave opacity-0 -translate-y-4 -translate-x-2 scale-95 pointer-events-none'
@@ -7003,7 +7123,7 @@ export function App() {
                   value={currentExampleId}
                   onChange={(e) => handleLoadExample(e.target.value)}
                   aria-label={lang === 'en' ? 'Select circuit preset' : 'Devre örneği seç'}
-                  className="bg-transparent text-[11px] font-semibold text-slate-100 pl-1.5 pr-1 py-0.5 max-w-[102px] sm:max-w-[140px] truncate focus:outline-none"
+                  className="bg-transparent text-[11px] font-semibold text-slate-100 pl-1.5 pr-0.5 py-1 min-h-[30px] min-w-0 flex-1 max-w-[96px] sm:max-w-[148px] truncate rounded-full focus-visible:ring-2 focus-visible:ring-sky-400"
                 >
                   {currentExampleId === 'custom' && (
                     <option value="custom" disabled className="bg-slate-900">
@@ -7021,9 +7141,9 @@ export function App() {
                   onClick={handleNewBlankCircuit}
                   title={lang === 'en' ? 'New Blank Circuit' : 'Yeni Boş Devre'}
                   aria-label={lang === 'en' ? 'New Blank Circuit' : 'Yeni Boş Devre'}
-                  className="p-1.5 rounded-full text-emerald-300 hover:text-white hover:bg-slate-800/90 transition shrink-0"
+                  className="min-w-[30px] min-h-[30px] inline-flex items-center justify-center rounded-full text-emerald-300 hover:text-white hover:bg-slate-800/90 transition shrink-0"
                 >
-                  <FilePlus2 className="w-3.5 h-3.5" />
+                  <FilePlus2 className="w-4 h-4" />
                 </button>
                 <div className="w-px h-3.5 bg-slate-700/80 shrink-0" />
                 <button
@@ -7034,13 +7154,15 @@ export function App() {
                     setIsMobileLayersOpen((v) => !v);
                   }}
                   title={lang === 'en' ? 'Layers & Active PDK' : 'Katmanlar & Aktif PDK'}
-                  className={`p-1.5 rounded-full transition shrink-0 ${
+                  aria-label={lang === 'en' ? 'Layers & Active PDK' : 'Katmanlar & Aktif PDK'}
+                  aria-expanded={isMobileLayersOpen}
+                  className={`min-w-[30px] min-h-[30px] inline-flex items-center justify-center rounded-full transition shrink-0 ${
                     isMobileLayersOpen
-                      ? 'bg-sky-500 text-white'
+                      ? 'bg-sky-600 text-white'
                       : 'text-sky-300 hover:text-white hover:bg-slate-800/90'
                   }`}
                 >
-                  <Layers className="w-3.5 h-3.5" />
+                  <Layers className="w-4 h-4" />
                 </button>
                 <button
                   type="button"
@@ -7053,13 +7175,14 @@ export function App() {
                     setIsMobileInspectorOpen((v) => !v);
                   }}
                   title={lang === 'en' ? 'SPICE Simulator / LVS / DRC' : 'SPICE Simülatör / LVS / DRC'}
-                  className={`flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] font-bold transition shrink-0 ${
+                  aria-expanded={isMobileInspectorOpen}
+                  className={`flex items-center gap-1 px-2.5 min-h-[30px] rounded-full text-[11px] font-bold transition shrink-0 ${
                     isMobileInspectorOpen
                       ? 'bg-emerald-500 text-slate-950'
                       : 'bg-slate-800/90 text-slate-100 hover:text-white'
                   }`}
                 >
-                  <Activity className={`w-3 h-3 ${isMobileInspectorOpen ? 'text-slate-950' : 'text-emerald-400'}`} />
+                  <Activity className={`w-3.5 h-3.5 ${isMobileInspectorOpen ? 'text-slate-950' : 'text-emerald-400'}`} />
                   <span>SPICE</span>
                 </button>
               </div>
@@ -7127,26 +7250,34 @@ export function App() {
                           }
                         }}
                         onDoubleClick={() => handleSoloLayer(lid)}
+                        aria-label={getLayerDisplayName(lDef, lang)}
+                        aria-pressed={isAct}
                         title={`${getLayerDisplayName(lDef, lang)}${lDef.pdkLayerName ? ` (${lDef.pdkLayerName})` : ''}${lDef.shortcut ? ` [${lDef.shortcut.toUpperCase()}]` : ''} · ${lang === 'en' ? 'Double-click: Solo layer' : 'Çift tık: Sadece bu katman'}`}
-                        className={`group relative w-5 h-5 sm:w-4 sm:h-4 shrink-0 rounded-full border border-slate-500/45 transition-all duration-150 ${
+                        className={`group relative w-7 h-7 sm:w-5 sm:h-5 shrink-0 rounded-full inline-flex items-center justify-center transition-transform duration-150 ${
                           animateBloom ? 'zen-bead-bloom' : ''
-                        } ${
-                          isSolo
-                            ? 'scale-125 ring-2 ring-amber-400 border-transparent shadow-lg'
-                            : isAct
-                            ? 'scale-125 ring-2 ring-slate-100 border-transparent shadow-lg'
-                            : isVis
-                            ? 'opacity-85 hover:opacity-100 hover:scale-110'
-                            : 'opacity-25 hover:opacity-75'
                         }`}
-                        style={{
-                          backgroundColor: lDef.color,
-                          boxShadow: isAct ? `0 0 10px ${lDef.color}` : undefined,
-                          ...(animateBloom
+                        style={
+                          animateBloom
                             ? { animationDelay: `${250 + Math.min(idx, 20) * 24}ms` }
-                            : {}),
-                        }}
-                      />
+                            : undefined
+                        }
+                      >
+                        <span
+                          className={`block w-4 h-4 sm:w-3.5 sm:h-3.5 rounded-full border border-slate-500/45 transition-all duration-150 ${
+                            isSolo
+                              ? 'scale-125 ring-2 ring-amber-400 border-transparent shadow-lg'
+                              : isAct
+                              ? 'scale-125 ring-2 ring-slate-100 border-transparent shadow-lg'
+                              : isVis
+                              ? 'opacity-85 group-hover:opacity-100 group-hover:scale-110'
+                              : 'opacity-25 group-hover:opacity-75'
+                          }`}
+                          style={{
+                            backgroundColor: lDef.color,
+                            boxShadow: isAct ? `0 0 10px ${lDef.color}` : undefined,
+                          }}
+                        />
+                      </button>
                     );
                   };
                   return (
@@ -7160,6 +7291,15 @@ export function App() {
                       <button
                         type="button"
                         onClick={() => setZenExtraLayersOpen((v) => !v)}
+                        aria-label={
+                          showExtras
+                            ? lang === 'en'
+                              ? 'Hide Secondary & Custom PDK Masks'
+                              : 'İkincil & Özel PDK Maskelerini Gizle'
+                            : lang === 'en'
+                            ? `Show Device, Analog & Custom PDK Masks (+${extraBeads.length})`
+                            : `Cihaz, Analog & Özel PDK Maskelerini Göster (+${extraBeads.length})`
+                        }
                         title={
                           showExtras
                             ? lang === 'en'
@@ -7169,7 +7309,7 @@ export function App() {
                             ? `Show Device, Analog & Custom PDK Masks (+${extraBeads.length})`
                             : `Cihaz, Analog & Özel PDK Maskelerini Göster (+${extraBeads.length})`
                         }
-                        className="w-5 h-5 sm:w-4 sm:h-4 shrink-0 rounded-full bg-slate-800/90 hover:bg-slate-700 border border-slate-600/80 text-slate-300 hover:text-white flex items-center justify-center text-[10px] font-bold transition"
+                        className="w-7 h-7 sm:w-5 sm:h-5 shrink-0 rounded-full bg-slate-800/90 hover:bg-slate-700 border border-slate-600/80 text-slate-300 hover:text-white flex items-center justify-center text-xs font-bold transition"
                       >
                         {showExtras ? '−' : '+'}
                       </button>
@@ -7209,9 +7349,9 @@ export function App() {
                       type="button"
                       onClick={() => setActiveTool(id)}
                       title={tip}
-                      className={`${mobile ? 'inline-flex' : 'hidden sm:inline-flex'} p-2 sm:p-1.5 rounded-full transition ${
+                      className={`${mobile ? 'inline-flex' : 'hidden sm:inline-flex'} min-w-[34px] min-h-[36px] sm:min-w-0 sm:min-h-0 items-center justify-center p-2 sm:p-1.5 rounded-full transition ${
                         on
-                          ? 'bg-sky-500/90 text-white shadow'
+                          ? 'bg-sky-600 text-white shadow'
                           : 'text-slate-300 hover:text-white hover:bg-slate-800/80'
                       }`}
                     >
@@ -7234,10 +7374,10 @@ export function App() {
                       ? 'Add PDK Device (NMOS, PMOS, High-R Resistor, MIM/MOM Cap, Tap — Shortcut: A)'
                       : 'PDK Elemanı Ekle (NMOS, PMOS, Direnç, MIM/MOM Kapasitör, Tap — Kısayol: A)'
                   }
-                  className={`inline-flex items-center gap-1 p-2 sm:px-2 sm:py-1 rounded-full transition cursor-pointer ${
+                  className={`inline-flex items-center justify-center gap-1 min-w-[34px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-2 sm:px-2 sm:py-1 rounded-full transition cursor-pointer ${
                     isPdkMenuOpen || placingCell
-                      ? 'bg-fuchsia-500 text-white shadow-[0_0_12px_rgba(217,70,239,0.55)]'
-                      : 'bg-fuchsia-600/25 text-fuchsia-200 hover:bg-fuchsia-600 hover:text-white border border-fuchsia-400/45'
+                      ? 'bg-sky-600 text-white shadow'
+                      : 'bg-sky-600/20 text-sky-200 hover:bg-sky-600 hover:text-white border border-sky-400/45'
                   }`}
                 >
                   <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
@@ -7251,7 +7391,7 @@ export function App() {
                   onClick={handleUndo}
                   disabled={past.length === 0}
                   title={lang === 'en' ? 'Undo (Ctrl+Z)' : 'Geri Al (Ctrl+Z)'}
-                  className="p-2 sm:p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 disabled:opacity-25 transition"
+                  className="min-w-[34px] min-h-[36px] sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center p-2 sm:p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 disabled:opacity-25 transition"
                 >
                   <Undo2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                 </button>
@@ -7282,16 +7422,16 @@ export function App() {
                       ? 'Lab Modes — Zen, Shannon, Da Vinci, Neon Grid, Storm & Leaves, Arcade FX'
                       : 'Stüdyo Modları — Zen, Shannon, Da Vinci, Neon Izgara, Yağmur & Fırtına, Arcade FX'
                   }
-                  className={`flex items-center gap-1 px-2 py-1.5 sm:px-2 sm:py-1 rounded-full transition ${
+                  className={`flex items-center justify-center gap-1 min-w-[34px] min-h-[36px] sm:min-w-0 sm:min-h-0 px-2 py-1.5 sm:px-2 sm:py-1 rounded-full transition ${
                     isModesMenuOpen ||
                     isShannonMode ||
                     isDaVinciMode ||
                     isNeonGridMode ||
                     isStormMode ||
                     arcadeSettings.enabled
-                      ? 'bg-fuchsia-500/22 text-white ring-1 ring-fuchsia-400/65 shadow'
+                      ? 'bg-sky-700 text-white ring-1 ring-sky-400/65 shadow'
                       : isMobileViewport && showModesTip && !isWelcomeOpen && !isAnyModalOpen
-                      ? 'bg-indigo-600/40 text-white ring-2 ring-indigo-400/80 shadow-[0_0_16px_rgba(129,140,248,0.55)] animate-pulse'
+                      ? 'bg-sky-700/45 text-white ring-2 ring-sky-400/80 animate-pulse'
                       : 'text-slate-300 hover:text-white hover:bg-slate-800/80'
                   }`}
                 >
@@ -7318,7 +7458,7 @@ export function App() {
                   type="button"
                   onClick={() => setFitRequestKey((k) => k + 1)}
                   title={lang === 'en' ? 'Fit Canvas (F)' : 'Tuvale Sığdır (F)'}
-                  className="p-2 sm:p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
+                  className="min-w-[34px] min-h-[36px] sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center p-2 sm:p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
                 >
                   <Maximize2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                 </button>
@@ -7331,7 +7471,7 @@ export function App() {
                     setThemeId((cur) => (isLightTheme(cur) ? lastDarkThemeRef.current : lastLightThemeRef.current))
                   }
                   title={lang === 'en' ? 'Quick Light / Dark Toggle' : 'Hızlı Aydınlık / Koyu Geçişi'}
-                  className="p-2 sm:p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
+                  className="min-w-[34px] min-h-[36px] sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center p-2 sm:p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
                 >
                   {isCurrentThemeLight ? (
                     <Moon className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-indigo-400" />
@@ -7352,14 +7492,14 @@ export function App() {
               {/* Top-Right Quiet Whisper Status & Menu/Exit Pill (hidden on mobile while placing so Placing bar has full width) */}
               <div
                 aria-hidden={!isZenMode}
-                className={`${placingCell && isMobileViewport ? 'hidden' : 'flex'} absolute vlsi-top-safe right-2 sm:top-3.5 sm:right-3.5 z-20 items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1.5 rounded-full bg-slate-900/90 sm:bg-slate-900/50 hover:bg-slate-900/90 border border-slate-700/60 sm:border-slate-700/45 shadow-xl backdrop-blur-md text-[11px] text-slate-300 zen-hud-item ${
+                className={`${placingCell && isMobileViewport ? 'hidden' : 'flex'} absolute vlsi-top-safe right-2 sm:top-3.5 sm:right-3.5 z-20 items-center gap-1 sm:gap-2 px-1.5 sm:px-2.5 py-1 rounded-full bg-slate-900/90 sm:bg-slate-900/50 hover:bg-slate-900/90 border border-slate-700/60 sm:border-slate-700/45 shadow-xl backdrop-blur-md text-[11px] text-slate-300 zen-hud-item ${
                   isZenMode
                     ? 'zen-hud-enter-3 opacity-95 sm:opacity-60 hover:opacity-100 translate-y-0 translate-x-0 scale-100 pointer-events-auto'
                     : 'zen-hud-leave opacity-0 -translate-y-4 translate-x-3 scale-95 pointer-events-none'
                 }`}
               >
                 <span
-                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                  className="hidden sm:block w-2.5 h-2.5 rounded-full shrink-0"
                   style={{ backgroundColor: tech.layers[activeLayer]?.color }}
                   title={getLayerDisplayName(tech.layers[activeLayer], lang)}
                 />
@@ -7383,7 +7523,12 @@ export function App() {
                       setIsRightPanelOpen(true);
                     }
                   }}
-                  className="p-0.5 rounded-full hover:bg-slate-800 transition"
+                  aria-label={
+                    extraction.drcViolations.length === 0
+                      ? 'DRC: 0'
+                      : `DRC: ${extraction.drcViolations.length}`
+                  }
+                  className="min-w-[28px] min-h-[30px] inline-flex items-center justify-center rounded-full hover:bg-slate-800 transition"
                   title={
                     extraction.drcViolations.length === 0
                       ? 'DRC: 0'
@@ -7391,7 +7536,7 @@ export function App() {
                   }
                 >
                   <span
-                    className={`block w-2 h-2 rounded-full shrink-0 ${
+                    className={`block w-2.5 h-2.5 rounded-full shrink-0 ${
                       extraction.drcViolations.length === 0 &&
                       signoffHardErrorCount === 0 &&
                       lvsReport.status !== 'fail'
@@ -7415,7 +7560,8 @@ export function App() {
                       setIsZenMode(false);
                     }
                   }}
-                  className="flex items-center gap-1 pl-1.5 ml-0.5 border-l border-slate-700/70 text-slate-100 hover:text-white font-semibold transition"
+                  aria-expanded={isMobileViewport ? isMobileMenuOpen : undefined}
+                  className="flex items-center gap-1 pl-1.5 pr-1 min-h-[30px] border-l border-slate-700/70 text-slate-100 hover:text-white font-semibold transition"
                   title={
                     isMobileViewport
                       ? lang === 'en'
@@ -7469,7 +7615,7 @@ export function App() {
                     dismissModesTip();
                     setIsModesMenuOpen(true);
                   }}
-                  className="px-2 py-0.5 rounded-lg bg-gradient-to-r from-indigo-500 to-fuchsia-500 text-white font-bold text-[10.5px] shrink-0"
+                  className="px-2 py-0.5 rounded-lg bg-sky-700 hover:bg-sky-600 text-white font-bold text-[11px] shrink-0"
                 >
                   {lang === 'en' ? 'Open' : 'Aç'}
                 </button>
@@ -7908,12 +8054,25 @@ export function App() {
                     return (
                       <div
                         key={lid}
+                        role="button"
+                        tabIndex={0}
+                        aria-pressed={isSel}
                         onClick={() => {
                           setActiveLayer(lid);
                           if (activeTool === 'select' || activeTool === 'erase') {
                             setActiveTool('draw');
                           }
                           setIsMobileLayersOpen(false);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                            e.preventDefault();
+                            setActiveLayer(lid);
+                            if (activeTool === 'select' || activeTool === 'erase') {
+                              setActiveTool('draw');
+                            }
+                            setIsMobileLayersOpen(false);
+                          }
                         }}
                         className={`flex items-center justify-between px-2.5 py-2 rounded-xl border transition ${
                           isSel
@@ -8002,14 +8161,22 @@ export function App() {
 
         {/* ---------- SIDE-BY-SIDE VLSI TEXTBOOK (DOCKED RIGHT — KEEPS LAYER PALETTE + CANVAS VISIBLE!) ---------- */}
         {isTextbookOpen && textbookViewMode === 'dock-right' && (
-          <VlsiTextbookModal
-            lang={lang}
-            viewMode={textbookViewMode}
-            onChangeViewMode={setTextbookViewMode}
-            onClose={() => setIsTextbookOpen(false)}
-            onExecuteAction={handleExecuteTextbookAction}
-            justLaunchedActionId={justLaunchedTextbookActionId}
-          />
+          <React.Suspense
+            fallback={
+              <div className="w-[430px] shrink-0 bg-slate-900 border-l border-slate-800 flex items-center justify-center text-xs text-slate-400">
+                {lang === 'en' ? 'Loading VLSI 101 Textbook…' : 'VLSI 101 Ders Kitabı Yükleniyor…'}
+              </div>
+            }
+          >
+            <VlsiTextbookModal
+              lang={lang}
+              viewMode={textbookViewMode}
+              onChangeViewMode={setTextbookViewMode}
+              onClose={() => setIsTextbookOpen(false)}
+              onExecuteAction={handleExecuteTextbookAction}
+              justLaunchedActionId={justLaunchedTextbookActionId}
+            />
+          </React.Suspense>
         )}
 
         {/* ---------- RIGHT SIDEBAR: SPICE NETLIST, MOSFETS, NETS, DRC, SIM (Desktop curtain; 2-Stage Bottom Sheet on Portrait Phone; Right Sheet on Landscape Phone!) ---------- */}
@@ -8029,7 +8196,7 @@ export function App() {
                   ? 'fixed inset-y-0 right-0 z-40 w-[64vw] max-w-[460px] bg-slate-900 border-l border-slate-700 flex flex-col shadow-2xl vlsi-drawer-right-in vlsi-safe-bottom'
                   : `fixed inset-x-0 bottom-0 z-40 ${
                       mobileInspectorExpanded ? 'h-[92dvh]' : 'h-[62dvh]'
-                    } bg-slate-900 border-t-2 border-sky-500/60 rounded-t-2xl flex flex-col shadow-[0_-18px_50px_rgba(0,0,0,0.75)] transition-[height] duration-200 ease-out vlsi-sheet-up-in vlsi-safe-bottom`
+                    } bg-slate-900 border-t border-slate-700 rounded-t-2xl flex flex-col shadow-[0_-18px_50px_rgba(0,0,0,0.75)] transition-[height] duration-200 ease-out vlsi-sheet-up-in vlsi-safe-bottom`
                 : `zen-chrome-side bg-slate-900 flex flex-col shrink-0 overflow-hidden ${
                     showRightSidebar
                       ? 'zen-exiting w-[435px] xl:w-[455px] border-l border-slate-800 opacity-100'
@@ -8047,7 +8214,13 @@ export function App() {
             }
           >
           {isMobileViewport && (
-            <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-800 bg-slate-950/90 rounded-t-2xl shrink-0">
+            <div className="bg-slate-950/90 border-b border-slate-800 rounded-t-2xl shrink-0">
+              {!isLandscapePhone && (
+                <div className="flex justify-center pt-1.5">
+                  <span className="w-9 h-1 rounded-full bg-slate-600/80" aria-hidden="true" />
+                </div>
+              )}
+              <div className="flex items-center justify-between gap-2 px-3 py-1.5">
               <span className="text-xs font-bold text-slate-100 flex items-center gap-1.5 truncate">
                 <Activity className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                 <span className="truncate">
@@ -8059,7 +8232,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => setMobileInspectorExpanded((v) => !v)}
-                    className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-[11px] font-bold"
+                    className="flex items-center gap-1 px-2.5 min-h-[30px] rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-[11px] font-bold"
                     title={mobileInspectorExpanded ? 'Split View' : 'Full Height'}
                   >
                     {mobileInspectorExpanded ? (
@@ -8078,20 +8251,21 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => setIsMobileInspectorOpen(false)}
-                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold"
+                  className="flex items-center gap-1 px-2.5 min-h-[30px] rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold"
                 >
                   <X className="w-3.5 h-3.5" />
                   <span>{lang === 'en' ? 'Close' : 'Kapat'}</span>
                 </button>
               </div>
+              </div>
             </div>
           )}
-          {/* Right Panel Navigation Tabs (Horizontally scrollable readable pills on Mobile; 7-col grid on Desktop!) */}
+          {/* Right Panel Navigation Tabs (Horizontally scrollable readable pills on Mobile; 7-col flush hairline tabs on Desktop!) */}
           <div
             className={
               isMobileViewport
-                ? 'flex items-center gap-1 overflow-x-auto vlsi-no-scrollbar border-b border-slate-800 bg-slate-950/75 px-2 py-1.5 shrink-0'
-                : 'grid grid-cols-7 border-b border-slate-800 bg-slate-950/60 px-1 pt-1.5 gap-0.5 shrink-0'
+                ? 'flex items-center gap-1 overflow-x-auto vlsi-no-scrollbar vlsi-tab-fade-r border-b border-slate-800 bg-slate-950/75 px-2 pr-6 py-1.5 shrink-0'
+                : 'grid grid-cols-7 border-b border-slate-800 bg-slate-950/70 shrink-0'
             }
           >
             <button
@@ -8103,10 +8277,10 @@ export function App() {
                         ? 'bg-sky-500/20 border-sky-400 text-sky-300'
                         : 'bg-slate-900 border-slate-800 text-slate-400'
                     }`
-                  : `flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                  : `flex items-center justify-center gap-1 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer ${
                       rightTab === 'spice'
                         ? 'border-sky-400 text-sky-400 bg-slate-900'
-                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                        : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
                     }`
               }
             >
@@ -8123,10 +8297,10 @@ export function App() {
                         ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
                         : 'bg-slate-900 border-slate-800 text-slate-300'
                     }`
-                  : `order-last flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                  : `order-last flex items-center justify-center gap-1 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer ${
                       rightTab === 'sim'
                         ? 'border-emerald-400 text-emerald-400 bg-slate-900'
-                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                        : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
                     }`
               }
               title={
@@ -8148,10 +8322,10 @@ export function App() {
                         ? 'bg-amber-500/20 border-amber-400 text-amber-300'
                         : 'bg-slate-900 border-slate-800 text-slate-400'
                     }`
-                  : `flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                  : `flex items-center justify-center gap-0.5 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer ${
                       rightTab === 'schematic'
                         ? 'border-amber-400 text-amber-300 bg-slate-900'
-                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                        : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
                     }`
               }
               title={
@@ -8172,10 +8346,10 @@ export function App() {
                         ? 'bg-fuchsia-500/20 border-fuchsia-400 text-fuchsia-300'
                         : 'bg-slate-900 border-slate-800 text-slate-400'
                     }`
-                  : `flex items-center justify-center gap-1 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                  : `flex items-center justify-center gap-1 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer ${
                       rightTab === 'lvs'
                         ? 'border-fuchsia-400 text-fuchsia-300 bg-slate-900'
-                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                        : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
                     }`
               }
               title={
@@ -8205,10 +8379,10 @@ export function App() {
                         ? 'bg-sky-500/20 border-sky-400 text-sky-300'
                         : 'bg-slate-900 border-slate-800 text-slate-400'
                     }`
-                  : `flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                  : `flex items-center justify-center gap-0.5 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer tabular-nums ${
                       rightTab === 'mosfets'
                         ? 'border-sky-400 text-sky-400 bg-slate-900'
-                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                        : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
                     }`
               }
             >
@@ -8224,10 +8398,10 @@ export function App() {
                         ? 'bg-sky-500/20 border-sky-400 text-sky-300'
                         : 'bg-slate-900 border-slate-800 text-slate-400'
                     }`
-                  : `flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                  : `flex items-center justify-center gap-0.5 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer tabular-nums ${
                       rightTab === 'nets'
                         ? 'border-sky-400 text-sky-400 bg-slate-900'
-                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                        : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
                     }`
               }
             >
@@ -8247,14 +8421,14 @@ export function App() {
                         ? 'bg-rose-950/60 border-rose-500/60 text-rose-300'
                         : 'bg-slate-900 border-slate-800 text-slate-400'
                     }`
-                  : `flex items-center justify-center gap-1 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                  : `flex items-center justify-center gap-1 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer tabular-nums ${
                       rightTab === 'drc'
                         ? 'border-sky-400 text-sky-400 bg-slate-900'
                         : extraction.drcViolations.length > 0 || signoffHardErrorCount > 0
-                        ? 'border-transparent text-rose-300 hover:text-rose-200'
+                        ? 'border-transparent text-rose-300 hover:text-rose-200 hover:bg-slate-900/45'
                         : signoffWarnCount > 0
-                        ? 'border-transparent text-amber-300 hover:text-amber-200'
-                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                        ? 'border-transparent text-amber-300 hover:text-amber-200 hover:bg-slate-900/45'
+                        : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
                     }`
               }
             >
@@ -8311,13 +8485,13 @@ export function App() {
           {rightTab === 'spice' && (
             <div className="flex-1 flex flex-col min-h-0">
               {/* Crisp 2-Way Mode Switcher: Export vs. Generate */}
-              <div className="px-3.5 pt-3 pb-2 border-b border-slate-800/80 bg-slate-950/40 shrink-0">
-                <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-950 border border-slate-800">
+              <div className="px-3.5 pt-3 pb-2.5 border-b border-slate-800/80 bg-slate-950/35 shrink-0">
+                <div className="grid grid-cols-2 gap-1 p-1 rounded-xl vlsi-tool-group">
                   <button
                     onClick={() => setSpiceSubTab('export')}
-                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
                       spiceSubTab === 'export'
-                        ? 'bg-sky-600 text-white shadow'
+                        ? 'bg-sky-600 text-white shadow-sm'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
@@ -8328,9 +8502,9 @@ export function App() {
                   </button>
                   <button
                     onClick={() => setSpiceSubTab('generate')}
-                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
                       spiceSubTab === 'generate'
-                        ? 'bg-emerald-600 text-white shadow'
+                        ? 'bg-emerald-700 text-white shadow-sm'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
@@ -8511,22 +8685,22 @@ export function App() {
                 </div>
               </div>
 
-              {/* Action Buttons */}
-              <div className="flex items-center gap-2">
+              {/* Action Buttons (Secondary export strip so Run SPICE Simulator owns primary CTA focus) */}
+              <div className="flex items-center gap-1.5">
                 <button
                   onClick={copySpiceToClipboard}
-                  className="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-semibold text-slate-100 transition"
+                  className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/90 text-xs font-semibold text-slate-100 transition cursor-pointer"
                 >
                   {copiedSpice ? (
                     <>
-                      <Check className="w-4 h-4 text-emerald-400" />
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
                       <span className="text-emerald-300">
                         {lang === 'en' ? 'Copied!' : 'Kopyalandı!'}
                       </span>
                     </>
                   ) : (
                     <>
-                      <Copy className="w-4 h-4 text-sky-400" />
+                      <Copy className="w-3.5 h-3.5 text-sky-400" />
                       <span>{lang === 'en' ? 'Copy' : 'Kopyala'}</span>
                     </>
                   )}
@@ -8536,15 +8710,15 @@ export function App() {
                   onClick={() =>
                     downloadTextFile(`${cellName.toLowerCase()}.cir`, spiceNetlist)
                   }
-                  className="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-semibold text-white shadow transition"
+                  className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/90 text-xs font-semibold text-slate-100 transition cursor-pointer"
                   title={
                     lang === 'en'
                       ? 'Download standard SPICE .cir netlist file'
                       : 'Standart SPICE simülatörleri için .cir dosyası indir'
                   }
                 >
-                  <Download className="w-4 h-4" />
-                  <span>.cir (SPICE)</span>
+                  <Download className="w-3.5 h-3.5 text-sky-400" />
+                  <span>.cir</span>
                 </button>
 
                 <button
@@ -8554,24 +8728,24 @@ export function App() {
                       spiceNetlist
                     )
                   }
-                  className="flex items-center justify-center gap-1 py-2 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white shadow transition"
+                  className="flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/90 text-xs font-semibold text-slate-100 transition cursor-pointer"
                   title={
                     lang === 'en'
                       ? 'Download .spice netlist for ngspice / standard SPICE'
                       : 'ngspice / standart SPICE uyumlu .spice indir'
                   }
                 >
-                  <Download className="w-4 h-4" />
+                  <Download className="w-3.5 h-3.5 text-emerald-400" />
                   <span>.spice</span>
                 </button>
               </div>
 
-              {/* Quick Launch Built-in SPICE Simulator Banner */}
+              {/* Primary CTA: Launch Built-in SPICE Simulator */}
               <button
                 onClick={() => setRightTab('sim')}
-                className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-lg bg-gradient-to-r from-emerald-600 to-sky-600 hover:from-emerald-500 hover:to-sky-500 text-xs font-bold text-white shadow-md shadow-emerald-950/50 transition"
+                className="w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-lg bg-emerald-700 hover:bg-emerald-600 border border-emerald-500/40 text-xs font-bold text-white shadow-sm transition cursor-pointer"
               >
-                <Activity className="w-4 h-4" />
+                <Activity className="w-4 h-4 shrink-0" />
                 <span>
                   {lang === 'en'
                     ? 'Run Built-in SPICE Simulator (.TRAN / .DC / .OP)'
@@ -8580,18 +8754,18 @@ export function App() {
               </button>
 
               {/* Live SPICE Code Area */}
-              <div className="flex-1 flex flex-col min-h-0">
-                <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1">
-                  <span>
+              <div className="flex-1 flex flex-col min-h-0 rounded-xl border border-slate-800 bg-slate-950 overflow-hidden">
+                <div className="flex items-center justify-between px-3 py-1.5 bg-slate-900/75 border-b border-slate-800 text-[11px] text-slate-400 shrink-0">
+                  <span className="font-semibold text-slate-300">
                     {lang === 'en'
-                      ? 'Live Extracted SPICE Netlist:'
-                      : 'Canlı Çıkarılan SPICE Netlist:'}
+                      ? 'Live Extracted SPICE Netlist'
+                      : 'Canlı Çıkarılan SPICE Netlist'}
                   </span>
-                  <span className="font-mono text-sky-400">
+                  <span className="font-mono text-sky-400 tabular-nums">
                     1λ = {tech.lambdaUm} µm
                   </span>
                 </div>
-                <pre className="flex-1 bg-slate-950 border border-slate-800 rounded-lg p-3 text-xs font-mono text-emerald-300 overflow-auto leading-relaxed select-text">
+                <pre className="flex-1 p-3 text-xs font-mono text-emerald-300 overflow-auto leading-relaxed select-text">
                   {spiceNetlist}
                 </pre>
               </div>
@@ -8742,7 +8916,16 @@ export function App() {
                 return (
                   <div
                     key={net.id}
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={isSel}
                     onClick={() => setHighlightedNetId(isSel ? null : net.id)}
+                    onKeyDown={(e) => {
+                      if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault();
+                        setHighlightedNetId(isSel ? null : net.id);
+                      }
+                    }}
                     className={`p-2.5 rounded-lg border cursor-pointer transition text-xs ${
                       isSel
                         ? 'bg-sky-950/60 border-sky-400'
@@ -9190,7 +9373,15 @@ export function App() {
                         return (
                           <div
                             key={v.id}
+                            role="button"
+                            tabIndex={0}
                             onClick={() => triggerFocusRect(v.bbox)}
+                            onKeyDown={(e) => {
+                              if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                                e.preventDefault();
+                                triggerFocusRect(v.bbox);
+                              }
+                            }}
                             onMouseEnter={() => setHighlightedDrcId(v.id)}
                             onMouseLeave={() => setHighlightedDrcId(null)}
                             className={`p-3 rounded-lg border text-xs cursor-pointer transition space-y-1.5 ${
@@ -9284,39 +9475,47 @@ export function App() {
 
           {/* TAB 5: BUILT-IN ANALOG SPICE SIMULATOR (.TRAN, .DC, .OP) */}
           {rightTab === 'sim' && (
-            <SpiceSimTab
-              lang={lang}
-              cellName={cellName}
-              mosfets={extraction.mosfets}
-              nets={extraction.nets}
-              passives={extraction.passives}
-              tech={tech}
-              vddVoltage={spiceOptions.vddVoltage}
-              simInputMap={simInputMap}
-              onToggleSimInput={(netName) =>
-                setSimInputMap((prev) => ({
-                  ...prev,
-                  [netName]: !prev[netName],
-                }))
+            <React.Suspense
+              fallback={
+                <div className="flex-1 flex items-center justify-center p-6 text-xs text-slate-400">
+                  {lang === 'en' ? 'Loading Pro SPICE Workbench…' : 'Pro SPICE Laboratuvarı Yükleniyor…'}
+                </div>
               }
-              highlightedNetId={highlightedNetId}
-              highlightedMosfetId={highlightedMosfetId}
-              onSelectNet={setHighlightedNetId}
-              onSelectMosfet={setHighlightedMosfetId}
-              requestedModeSignal={requestedSpiceModeSignal}
-              importedSpiceSourcesSignal={importedSpiceSourcesSignal}
-              circuitSignature={liveCircuitSignature}
-              suspendSimulations={isHeavyFullscreenViewOpen}
-              annotateOpOnLayout={annotateOpOnLayout}
-              onToggleAnnotateOpOnLayout={() => setAnnotateOpOnLayout((v) => !v)}
-              onLatestOpResult={setLatestOpResult}
-              isSiliconReplayActive={isSpiceReplayActive}
-              siliconReplayTimeNs={spiceReplayFrame?.timeNs ?? null}
-              onStartSiliconReplay={handleStartSiliconReplay}
-              onStopSiliconReplay={handleStopSiliconReplay}
-              onSeekSiliconReplayTimeNs={handleSeekSiliconReplayTimeNs}
-              onLatestTranResult={handleLatestTranResult}
-            />
+            >
+              <SpiceSimTab
+                lang={lang}
+                cellName={cellName}
+                mosfets={extraction.mosfets}
+                nets={extraction.nets}
+                passives={extraction.passives}
+                tech={tech}
+                vddVoltage={spiceOptions.vddVoltage}
+                simInputMap={simInputMap}
+                onToggleSimInput={(netName) =>
+                  setSimInputMap((prev) => ({
+                    ...prev,
+                    [netName]: !prev[netName],
+                  }))
+                }
+                highlightedNetId={highlightedNetId}
+                highlightedMosfetId={highlightedMosfetId}
+                onSelectNet={setHighlightedNetId}
+                onSelectMosfet={setHighlightedMosfetId}
+                requestedModeSignal={requestedSpiceModeSignal}
+                importedSpiceSourcesSignal={importedSpiceSourcesSignal}
+                circuitSignature={liveCircuitSignature}
+                suspendSimulations={isHeavyFullscreenViewOpen}
+                annotateOpOnLayout={annotateOpOnLayout}
+                onToggleAnnotateOpOnLayout={() => setAnnotateOpOnLayout((v) => !v)}
+                onLatestOpResult={setLatestOpResult}
+                isSiliconReplayActive={isSpiceReplayActive}
+                siliconReplayTimeNs={spiceReplayFrame?.timeNs ?? null}
+                onStartSiliconReplay={handleStartSiliconReplay}
+                onStopSiliconReplay={handleStopSiliconReplay}
+                onSeekSiliconReplayTimeNs={handleSeekSiliconReplayTimeNs}
+                onLatestTranResult={handleLatestTranResult}
+              />
+            </React.Suspense>
           )}
           </div>
         </aside>
@@ -9333,26 +9532,36 @@ export function App() {
             : 'zen-exiting max-h-9 opacity-100 translate-y-0'
         }`}
       >
-      <footer className="h-7 px-3 bg-slate-900 border-t border-slate-800 flex items-center justify-between gap-3 text-[10.5px] text-slate-300 shrink-0 overflow-hidden">
+      <footer className="h-7.5 px-3 vlsi-statusbar border-t border-slate-800/90 flex items-center justify-between gap-3 text-[11px] text-slate-300 shrink-0 overflow-hidden">
         <div className="flex items-center gap-2 min-w-0 overflow-hidden">
-          <span className="font-mono text-sky-400 font-semibold whitespace-nowrap">
+          <span className="font-mono tabular-nums text-sky-400 font-semibold whitespace-nowrap">
             {cursorPos.x}λ, {cursorPos.y}λ ({(cursorPos.x * tech.lambdaUm).toFixed(2)},{' '}
             {(cursorPos.y * tech.lambdaUm).toFixed(2)}µm)
           </span>
-          <span className="text-slate-600 shrink-0">|</span>
-          <span className="truncate font-semibold text-white">
-            {getLayerDisplayName(tech.layers[activeLayer], lang)}
+          <span className="h-3 w-px bg-slate-700/80 shrink-0" aria-hidden="true" />
+          <span className="inline-flex items-center gap-1.5 min-w-0">
+            <span
+              className="w-2.5 h-2.5 rounded-[3px] border shrink-0"
+              style={{
+                backgroundColor: tech.layers[activeLayer]?.color,
+                borderColor: tech.layers[activeLayer]?.borderColor,
+              }}
+              aria-hidden="true"
+            />
+            <span className="truncate font-semibold text-white">
+              {getLayerDisplayName(tech.layers[activeLayer], lang)}
+            </span>
           </span>
-          <span className="text-slate-600 shrink-0">|</span>
-          <span className="text-emerald-400 font-semibold whitespace-nowrap">
+          <span className="h-3 w-px bg-slate-700/80 shrink-0" aria-hidden="true" />
+          <span className="font-mono tabular-nums text-emerald-400 font-semibold whitespace-nowrap">
             {extraction.mosfets.length} MOS
           </span>
           {(extraction.passives?.length ?? 0) > 0 && (
-            <span className="text-amber-300 font-semibold whitespace-nowrap">
+            <span className="font-mono tabular-nums text-amber-300 font-semibold whitespace-nowrap">
               {extraction.passives!.length} R/C
             </span>
           )}
-          <span className="text-sky-400 font-semibold whitespace-nowrap">
+          <span className="font-mono tabular-nums text-sky-400 font-semibold whitespace-nowrap">
             {extraction.nets.length} {lang === 'en' ? 'Nets' : 'Düğ'}
           </span>
           <button
@@ -9365,9 +9574,9 @@ export function App() {
                   : 'drc'
               );
             }}
-            className={`flex items-center gap-1 px-1.5 py-0.2 rounded font-semibold whitespace-nowrap cursor-pointer ${
+            className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md font-mono tabular-nums text-[10.5px] font-semibold whitespace-nowrap cursor-pointer transition ${
               extraction.drcViolations.length === 0 && signoffHardErrorCount === 0
-                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 hover:bg-emerald-500/25'
                 : 'bg-red-500/20 text-red-300 border border-red-500/40 animate-pulse'
             }`}
           >
@@ -9401,10 +9610,10 @@ export function App() {
                   setDrcSubTab('signoff');
                   if (signoffHardErrorCount > 0) setSignoffHeatmapMode('latchup');
                 }}
-                className={`flex items-center gap-1 px-1.5 py-0.2 rounded font-semibold whitespace-nowrap cursor-pointer ${
+                className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md font-mono tabular-nums text-[10.5px] font-semibold whitespace-nowrap cursor-pointer transition ${
                   signoffHardErrorCount > 0
                     ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40 animate-pulse'
-                    : 'bg-amber-500/20 text-amber-200 border border-amber-500/40'
+                    : 'bg-amber-500/15 text-amber-200 border border-amber-500/40 hover:bg-amber-500/25'
                 }`}
                 title={
                   lang === 'en'
@@ -9429,9 +9638,9 @@ export function App() {
               setIsRightPanelOpen(true);
               setRightTab('lvs');
             }}
-            className={`flex items-center gap-1 px-1.5 py-0.2 rounded font-semibold whitespace-nowrap cursor-pointer ${
+            className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md font-mono tabular-nums text-[10.5px] font-semibold whitespace-nowrap cursor-pointer transition ${
               lvsReport.status === 'pass'
-                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 hover:bg-emerald-500/25'
                 : lvsReport.status === 'fail'
                 ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
                 : 'bg-slate-800 text-slate-400 border border-slate-700'
@@ -9454,9 +9663,9 @@ export function App() {
           {flylines.length > 0 && (
             <button
               onClick={() => setShowFlylines((v) => !v)}
-              className={`flex items-center gap-1 px-1.5 py-0.2 rounded font-semibold whitespace-nowrap cursor-pointer border transition ${
+              className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md font-mono tabular-nums text-[10.5px] font-semibold whitespace-nowrap cursor-pointer border transition ${
                 showFlylines
-                  ? 'bg-amber-500/20 text-amber-200 border-amber-400/50'
+                  ? 'bg-amber-500/15 text-amber-200 border-amber-400/50'
                   : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-amber-200'
               }`}
               title={
@@ -9756,6 +9965,16 @@ export function App() {
         </div>
       )}
 
+      {/* ==================== LAZY-LOADED ON-DEMAND STUDIO MODALS ==================== */}
+      <React.Suspense
+        fallback={
+          <div className="fixed inset-0 z-[95] flex items-center justify-center bg-slate-950/60 backdrop-blur-sm pointer-events-none">
+            <div className="px-4 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-xs font-semibold text-slate-200 shadow-2xl">
+              {lang === 'en' ? 'Loading studio module…' : 'Stüdyo modülü yükleniyor…'}
+            </div>
+          </div>
+        }
+      >
       {/* ==================== TECH FILE MODAL ==================== */}
       {isTechModalOpen && (
         <TechFileModal
@@ -10274,10 +10493,16 @@ export function App() {
           justLaunchedActionId={justLaunchedTextbookActionId}
         />
       )}
+      </React.Suspense>
 
       {/* ==================== STUDENT QUICK GUIDE & ABOUT MODAL ==================== */}
       {isHelpOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="VLSI Studio Quick Guide & About"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+        >
           <div className="bg-slate-900 border border-slate-700 rounded-xl max-w-2xl w-full p-6 space-y-4 text-xs text-slate-200 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div>

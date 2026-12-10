@@ -99,12 +99,12 @@ export const PdkDeviceMenuPopover: React.FC<PdkDeviceMenuPopoverProps> = ({
             e.stopPropagation();
           }
         }}
-        className={`${containerClass} bg-slate-900/98 border border-fuchsia-400/55 shadow-[0_24px_65px_rgba(0,0,0,0.82)] backdrop-blur-xl text-xs text-slate-100 flex flex-col overflow-hidden vlsi-popover-in`}
+        className={`${containerClass} bg-slate-900/98 border border-slate-700 shadow-2xl backdrop-blur-xl text-xs text-slate-100 flex flex-col overflow-hidden vlsi-popover-in`}
       >
         {/* Header */}
         <div className="px-3 py-2.5 bg-slate-950/90 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
-            <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-fuchsia-500 to-indigo-600 flex items-center justify-center shrink-0 shadow">
+            <div className="w-7 h-7 rounded-lg bg-fuchsia-700 border border-fuchsia-500/40 flex items-center justify-center shrink-0 shadow-sm">
               <Cpu className="w-3.5 h-3.5 text-white" />
             </div>
             <div className="min-w-0">

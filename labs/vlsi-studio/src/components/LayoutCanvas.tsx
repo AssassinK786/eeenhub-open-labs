@@ -10338,7 +10338,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             tabIndex={zenMode ? -1 : 0}
             aria-hidden={zenMode}
             onClick={() => onOpenTechModal?.()}
-            className={`flex items-center gap-1.5 bg-slate-900/90 hover:bg-slate-800/95 border border-sky-500/35 rounded-lg px-2 py-1 shadow-lg text-[11px] text-slate-200 backdrop-blur-sm transition-all duration-300 ease-out max-w-[195px] 2xl:max-w-[350px] overflow-hidden ${
+            className={`flex items-center gap-1.5 vlsi-instrument-pill hover:border-sky-400/60 rounded-lg px-2.5 py-1.5 text-[11px] text-slate-200 transition-all duration-300 ease-out max-w-[205px] 2xl:max-w-[360px] overflow-hidden cursor-pointer ${
               zenMode
                 ? 'opacity-0 -translate-y-2.5 scale-95 pointer-events-none'
                 : 'opacity-100 translate-y-0 scale-100 pointer-events-auto'
@@ -10349,19 +10349,19 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                 : `${tech.name} • 1λ=${lambdaNm}nm • Lmin=${minGateNm}nm • VDD=${activeVdd}V${layoutDieBounds ? ` • Alan: ${diePhysicalW}×${diePhysicalH}µm` : ''} — Teknoloji/DRC için tıklayın`
             }
           >
-            <span className="inline-block w-2 h-2 rounded-full bg-sky-400 shrink-0" />
-            <span className="font-bold text-sky-300 truncate max-w-[95px] 2xl:max-w-[130px]">{tech.name}</span>
+            <span className="inline-block w-1.5 h-1.5 rounded-full bg-sky-400 shrink-0" />
+            <span className="font-semibold text-slate-100 truncate max-w-[98px] 2xl:max-w-[138px]">{tech.name}</span>
             <span className="text-slate-600 shrink-0">·</span>
-            <span className="font-mono text-slate-300 whitespace-nowrap shrink-0">
+            <span className="font-mono tabular-nums text-sky-300 whitespace-nowrap shrink-0">
               1λ={lambdaNm}nm
             </span>
-            <span className="font-mono text-emerald-300 whitespace-nowrap shrink-0 hidden 2xl:inline">
+            <span className="font-mono tabular-nums text-emerald-400 whitespace-nowrap shrink-0 hidden 2xl:inline">
               {activeVdd}V
             </span>
             {layoutDieBounds && (
               <>
                 <span className="text-slate-600 shrink-0 hidden 2xl:inline">·</span>
-                <span className="font-mono text-slate-300 whitespace-nowrap shrink-0 hidden 2xl:inline">
+                <span className="font-mono tabular-nums text-slate-300 whitespace-nowrap shrink-0 hidden 2xl:inline">
                   {diePhysicalW}×{diePhysicalH}µm
                 </span>
               </>
@@ -10708,7 +10708,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       {/* Top-Right Zoom, Fit, Paste & Merge Controls (smoothly dissolves in Zen Mode) */}
       <div
         aria-hidden={zenMode}
-        className={`absolute top-3 right-3 flex items-center gap-1 bg-slate-900/90 border border-slate-700/80 rounded-lg px-2 py-1 shadow-lg text-[11px] text-slate-200 backdrop-blur-sm z-10 transition-all duration-300 ease-out ${
+        className={`absolute top-3 right-3 flex items-center gap-1 vlsi-instrument-pill rounded-lg px-1.5 py-1 text-[11px] text-slate-200 z-10 transition-all duration-300 ease-out ${
           zenMode
             ? 'opacity-0 -translate-y-2.5 scale-95 pointer-events-none'
             : 'opacity-100 translate-y-0 scale-100'
@@ -10718,7 +10718,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           <>
             <button
               onClick={() => handlePasteClipboard(false)}
-              className="flex items-center gap-1 px-2 py-1 rounded bg-sky-600/90 hover:bg-sky-500 text-white font-semibold"
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-sky-600 hover:bg-sky-500 text-white font-semibold transition cursor-pointer"
               title={
                 lang === 'en'
                   ? `Paste ${clipboard.boxes.length} copied box(es) (Ctrl+V)`
@@ -10728,15 +10728,15 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
               <ClipboardPaste className="w-3.5 h-3.5" />
               <span>{lang === 'en' ? 'Paste' : 'Yapıştır'}</span>
             </button>
-            <div className="h-4 w-px bg-slate-700 mx-0.5" />
+            <div className="h-4 w-px bg-slate-700/80 mx-0.5" />
           </>
         )}
         <button
           onClick={() => handleInsertMultiViaArray(true)}
-          className={`px-2 py-1 rounded font-semibold inline-flex items-center gap-1 transition ${
+          className={`px-2 py-1 rounded-md font-semibold inline-flex items-center gap-1 border transition cursor-pointer ${
             viaArrayMode
-              ? 'bg-amber-500 text-slate-950 shadow-lg ring-2 ring-amber-300 animate-pulse'
-              : 'bg-indigo-700/80 hover:bg-indigo-600 text-white'
+              ? 'bg-amber-500 text-slate-950 border-amber-300 shadow-sm'
+              : 'bg-slate-800/85 hover:bg-slate-700 border-slate-700/80 hover:border-amber-400/50 text-slate-100'
           }`}
           title={
             lang === 'en'
@@ -10744,7 +10744,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
               : 'Akıllı Çoklu Via Dizisi (Kısayol: O) — etkileşimli Via Dizisi modunu açar (veya kesişim üzerinde O tuşuna basın)'
           }
         >
-          <Sparkles className={`w-3 h-3 ${viaArrayMode ? 'text-slate-950' : 'text-amber-300'}`} />
+          <Sparkles className={`w-3 h-3 ${viaArrayMode ? 'text-slate-950' : 'text-amber-400'}`} />
           <span>
             {viaArrayMode
               ? lang === 'en'
@@ -10761,7 +10761,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
               setPersistentRulers([]);
               setRulerRect(null);
             }}
-            className="px-2 py-1 rounded bg-amber-600/25 hover:bg-amber-600/40 border border-amber-400/60 text-amber-200 font-semibold"
+            className="px-2 py-1 rounded-md bg-amber-600/20 hover:bg-amber-600/35 border border-amber-400/50 text-amber-200 font-semibold transition cursor-pointer"
             title={
               lang === 'en'
                 ? 'Clear all persistent rulers (Shift+K)'
@@ -10780,7 +10780,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                 hierarchyDisplayMode === 'expanded' ? 'bbox' : 'expanded'
               )
             }
-            className="px-2 py-1 rounded bg-cyan-950/90 hover:bg-cyan-900 border border-cyan-500/50 text-cyan-200 font-semibold"
+            className="px-2 py-1 rounded-md bg-slate-800/85 hover:bg-slate-700 border border-slate-700/80 hover:border-cyan-400/50 text-cyan-300 font-mono font-semibold transition cursor-pointer"
             title={
               lang === 'en'
                 ? 'Toggle Hierarchy Display: Expanded (Shift+F) vs. Bounding Boxes Only (Ctrl+F)'
@@ -10792,7 +10792,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         )}
         <button
           onClick={handleMergeSameLayer}
-          className="px-2 py-1 rounded bg-emerald-600/90 hover:bg-emerald-500 text-white font-semibold whitespace-nowrap"
+          className="px-2 py-1 rounded-md bg-slate-800/85 hover:bg-slate-700 border border-slate-700/80 hover:border-emerald-500/50 text-emerald-300 font-semibold whitespace-nowrap transition cursor-pointer"
           title={
             lang === 'en'
               ? 'Merge intersecting/touching rectangles on the same layer (Shortcut: M)'
@@ -10801,7 +10801,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         >
           {lang === 'en' ? 'Merge' : 'Birleştir'}
         </button>
-        <div className="h-4 w-px bg-slate-700 mx-0.5" />
+        <div className="h-4 w-px bg-slate-700/80 mx-0.5" />
         <button
           onClick={() =>
             setZoom((z) => {
@@ -10809,12 +10809,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
               return Math.min(60, next >= 4 ? Math.round(next) : Number(next.toFixed(2)));
             })
           }
-          className="px-1.5 py-1 rounded bg-slate-800 hover:bg-slate-700 font-semibold"
+          className="w-6 h-6 inline-flex items-center justify-center rounded-md bg-slate-800/85 hover:bg-slate-700 border border-slate-700/70 font-semibold text-slate-100 transition cursor-pointer"
           title={lang === 'en' ? 'Zoom In (Scroll Wheel)' : 'Yakınlaştır (Mouse Tekerleği)'}
+          aria-label={lang === 'en' ? 'Zoom In' : 'Yakınlaştır'}
         >
           +
         </button>
-        <span className="px-1 font-mono text-sky-400 whitespace-nowrap">
+        <span className="min-w-[38px] text-center px-1 font-mono tabular-nums text-sky-400 font-semibold whitespace-nowrap">
           {zoom >= 4 ? Math.round(zoom) : zoom >= 1 ? zoom.toFixed(1) : zoom.toFixed(2)}px
         </span>
         {activeLodTier > 0 &&
@@ -10826,7 +10827,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                   ? `Smart Level-of-Detail (LOD ${activeLodTier}) active for 60 FPS rendering (${layerRenderCache.totalBoxCount + instanceRenderCache.totalInstanceBoxes} shapes)`
                   : `60 FPS için Akıllı Detay Seviyesi (LOD ${activeLodTier}) aktif (${layerRenderCache.totalBoxCount + instanceRenderCache.totalInstanceBoxes} şekil)`
               }
-              className="px-1.5 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/45 text-[9.5px] font-mono font-bold text-emerald-300 whitespace-nowrap"
+              className="px-1.5 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/45 text-[10px] font-mono tabular-nums font-bold text-emerald-300 whitespace-nowrap"
             >
               LOD {activeLodTier}
             </span>
@@ -10841,15 +10842,16 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
               );
             })
           }
-          className="px-1.5 py-1 rounded bg-slate-800 hover:bg-slate-700 font-semibold"
+          className="w-6 h-6 inline-flex items-center justify-center rounded-md bg-slate-800/85 hover:bg-slate-700 border border-slate-700/70 font-semibold text-slate-100 transition cursor-pointer"
           title={lang === 'en' ? 'Zoom Out (Scroll Wheel)' : 'Uzaklaştır (Mouse Tekerleği)'}
+          aria-label={lang === 'en' ? 'Zoom Out' : 'Uzaklaştır'}
         >
-          -
+          −
         </button>
-        <div className="h-4 w-px bg-slate-700 mx-0.5" />
+        <div className="h-4 w-px bg-slate-700/80 mx-0.5" />
         <button
           onClick={fitViewToLayout}
-          className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 whitespace-nowrap"
+          className="px-2 py-1 rounded-md bg-slate-800/85 hover:bg-slate-700 border border-slate-700/70 text-slate-100 font-semibold whitespace-nowrap transition cursor-pointer"
           title={
             lang === 'en'
               ? 'Fit layout to screen (Shortcut: F)'
@@ -10956,10 +10958,10 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                 type="button"
                 data-testid="edit-pcell-btn"
                 onClick={() => setIsPCellEditorOpen((v) => !v)}
-                className={`shrink-0 flex items-center gap-1 px-2.5 py-1.5 rounded-xl font-bold shadow-md transition ${
+                className={`shrink-0 flex items-center gap-1 px-2.5 py-1.5 rounded-xl font-bold shadow-sm transition ${
                   isPCellEditorOpen
-                    ? 'bg-fuchsia-500 text-white'
-                    : 'bg-gradient-to-r from-fuchsia-600 to-indigo-600 text-white'
+                    ? 'bg-fuchsia-600 text-white'
+                    : 'bg-fuchsia-700 hover:bg-fuchsia-600 text-white'
                 }`}
               >
                 <Sliders className="w-3.5 h-3.5" />
@@ -11188,10 +11190,10 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                     type="button"
                     data-testid="edit-pcell-btn"
                     onClick={() => setIsPCellEditorOpen((v) => !v)}
-                    className={`flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-bold shadow transition cursor-pointer ${
+                    className={`flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-bold shadow-sm transition cursor-pointer ${
                       isPCellEditorOpen
-                        ? 'bg-fuchsia-500 text-white ring-2 ring-fuchsia-300/60'
-                        : 'bg-gradient-to-r from-fuchsia-600 to-indigo-600 hover:from-fuchsia-500 hover:to-indigo-500 text-white'
+                        ? 'bg-fuchsia-600 text-white ring-2 ring-fuchsia-300/60'
+                        : 'bg-fuchsia-700 hover:bg-fuchsia-600 text-white'
                     }`}
                     title={
                       lang === 'en'
@@ -11272,7 +11274,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                           : `${lName} (W=${info.width}λ) yolundan devam ediliyor`
                       );
                     }}
-                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-[11px] font-bold shadow"
+                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-600 text-white text-[11px] font-bold shadow-sm transition cursor-pointer"
                     title={
                       lang === 'en'
                         ? 'Extend / continue routing from this selected shape using its exact layer, width & centerline (Shortcut: W)'
@@ -12131,10 +12133,10 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                   type="button"
                   data-testid="edit-pcell-btn"
                   onClick={() => setIsPCellEditorOpen((v) => !v)}
-                  className={`shrink-0 flex items-center gap-1 px-2.5 py-1 rounded-lg font-bold text-[11px] shadow transition cursor-pointer ${
+                  className={`shrink-0 flex items-center gap-1 px-2.5 py-1 rounded-lg font-bold text-[11px] shadow-sm transition cursor-pointer ${
                     isPCellEditorOpen
-                      ? 'bg-fuchsia-500 text-white ring-2 ring-fuchsia-300/70'
-                      : 'bg-gradient-to-r from-fuchsia-600 to-indigo-600 hover:from-fuchsia-500 hover:to-indigo-500 text-white'
+                      ? 'bg-fuchsia-600 text-white ring-2 ring-fuchsia-300/70'
+                      : 'bg-fuchsia-700 hover:bg-fuchsia-600 text-white'
                   }`}
                   title={
                     lang === 'en'

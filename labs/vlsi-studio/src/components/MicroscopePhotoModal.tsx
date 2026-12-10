@@ -949,18 +949,21 @@ export const MicroscopePhotoModal: React.FC<MicroscopePhotoModalProps> = ({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Optical & FIB-SEM Die Microscope"
       data-testid="microscope-photo-modal"
       className="fixed inset-0 z-[92] bg-slate-950/88 backdrop-blur-md flex items-center justify-center p-2 sm:p-4"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-6xl max-h-[94dvh] rounded-2xl bg-slate-900 border border-emerald-500/40 shadow-[0_24px_70px_rgba(0,0,0,0.82)] flex flex-col overflow-hidden text-slate-100"
+        className="w-full max-w-6xl max-h-[94dvh] rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl flex flex-col overflow-hidden text-slate-100"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-4 py-3 border-b border-slate-800 bg-gradient-to-r from-emerald-950/65 via-slate-900 to-slate-900 flex items-center justify-between gap-3 flex-wrap">
+        <div className="px-4 py-3 border-b border-slate-800 vlsi-chrome-header flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-400 to-cyan-500 text-slate-950 flex items-center justify-center shadow-lg shrink-0">
+            <div className="w-9 h-9 rounded-xl bg-emerald-700 border border-emerald-500/40 text-white flex items-center justify-center shadow-sm shrink-0">
               <Microscope className="w-5 h-5" />
             </div>
             <div>

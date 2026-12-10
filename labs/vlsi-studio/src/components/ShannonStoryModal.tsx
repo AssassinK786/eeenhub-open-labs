@@ -206,18 +206,21 @@ export const ShannonStoryModal: React.FC<ShannonStoryModalProps> = ({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Claude Shannon 1937 Switch View"
       data-testid="shannon-story-modal"
       className="fixed inset-0 z-[92] bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl max-h-[88dvh] overflow-y-auto rounded-2xl bg-slate-900 border border-amber-400/45 shadow-[0_24px_64px_rgba(0,0,0,0.72),0_0_32px_rgba(251,191,36,0.14)] text-slate-100"
+        className="w-full max-w-2xl max-h-[88dvh] overflow-y-auto rounded-2xl bg-slate-900 border border-slate-700 shadow-2xl text-slate-100"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header — Vintage 1937 MIT Thesis Meets Modern CMOS */}
-        <div className="px-5 py-4 border-b border-slate-800 bg-gradient-to-r from-amber-950/55 via-slate-900 to-emerald-950/35 flex items-start justify-between gap-3">
+        <div className="px-5 py-4 border-b border-slate-800 vlsi-chrome-header flex items-start justify-between gap-3">
           <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-amber-400 to-emerald-500 text-slate-950 flex items-center justify-center shadow-lg shrink-0 mt-0.5">
+            <div className="w-10 h-10 rounded-xl bg-amber-600 border border-amber-400/40 text-white flex items-center justify-center shadow-sm shrink-0 mt-0.5">
               <ToggleRight className="w-5 h-5" />
             </div>
             <div>
@@ -306,7 +309,7 @@ export const ShannonStoryModal: React.FC<ShannonStoryModalProps> = ({
             {primaryOut && truthAnalysis.formula ? (
               <>
                 {/* Synthesized Boolean Equation */}
-                <div className="px-3.5 py-2.5 rounded-xl bg-gradient-to-r from-cyan-950/70 to-indigo-950/50 border border-cyan-400/40 flex items-center justify-between gap-3 flex-wrap">
+                <div className="px-3.5 py-2.5 rounded-xl bg-slate-900 border border-cyan-500/40 flex items-center justify-between gap-3 flex-wrap">
                   <div className="text-[10.5px] text-slate-400 uppercase font-mono">
                     {lang === 'en' ? 'Extracted Boolean Function' : 'Çıkarılan Boole Fonksiyonu'}
                   </div>

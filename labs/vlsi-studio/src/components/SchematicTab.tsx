@@ -1195,28 +1195,28 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
       {onOpenSchematicEditor && (
         <button
           onClick={onOpenSchematicEditor}
-          className="w-full p-3 rounded-xl bg-gradient-to-r from-emerald-950/80 via-slate-900 to-teal-950/80 hover:from-emerald-900/80 hover:to-teal-900/80 border border-emerald-500/45 text-left flex items-center justify-between gap-2.5 transition shadow-lg group shrink-0"
+          className="w-full p-3 rounded-xl bg-slate-950/90 hover:bg-slate-800/85 border border-slate-700/90 hover:border-emerald-500/60 text-left flex items-center justify-between gap-2.5 transition shadow-sm group shrink-0 cursor-pointer"
         >
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-lg bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center shrink-0 group-hover:bg-emerald-500/30 transition">
-              <Waypoints className="w-4 h-4 text-emerald-300" />
+            <div className="w-8 h-8 rounded-lg bg-emerald-700 border border-emerald-500/40 flex items-center justify-center shrink-0 transition">
+              <Waypoints className="w-4 h-4 text-white" />
             </div>
             <div className="min-w-0">
-              <div className="font-bold text-emerald-200 text-xs flex items-center gap-1.5">
+              <div className="font-bold text-slate-100 text-xs flex items-center gap-1.5">
                 <span>
                   {lang === 'en'
                     ? 'Open Full-Screen Schematic Composer'
                     : 'Tam Ekran Şema Editörünü Aç'}
                 </span>
               </div>
-              <div className="text-[10.5px] text-slate-300 truncate">
+              <div className="text-[10.5px] text-slate-400 truncate">
                 {lang === 'en'
                   ? 'Draw CMOS schematics (FET, R, C, Sources, ERC) → Push to Layout'
                   : 'CMOS şema çiz (MOSFET, R, C, Kaynak, ERC) → Layout’a aktar'}
               </div>
             </div>
           </div>
-          <Maximize2 className="w-4 h-4 text-emerald-300 shrink-0 group-hover:scale-110 transition" />
+          <Maximize2 className="w-4 h-4 text-emerald-400 shrink-0 group-hover:scale-110 transition" />
         </button>
       )}
 

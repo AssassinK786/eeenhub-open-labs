@@ -488,7 +488,7 @@ export function generateLabSignoffReportHtml(
   .fail { color: #dc2626; border-color: #fca5a5; background: #fef2f2; }
   .warn { color: #d97706; border-color: #fcd34d; background: #fffbeb; }
   .meta { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px 14px; font-size: 12px; margin-bottom: 14px; background: #f8fafc; padding: 12px 14px; border-radius: 10px; border: 1px solid #e2e8f0; }
-  .notes { font-size: 12px; line-height: 1.55; background: #f8fafc; border-left: 3px solid ${pal.primary}; padding: 10px 14px; border-radius: 0 8px 8px 0; color: #334155; }
+  .notes { font-size: 12px; line-height: 1.55; background: #f8fafc; border: 1px solid #cbd5e1; padding: 10px 14px; border-radius: 8px; color: #334155; }
   table { width: 100%; border-collapse: collapse; font-size: 11px; font-family: monospace; margin-top: 8px; }
   th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; }
   th { background: #f1f5f9; font-weight: 700; }

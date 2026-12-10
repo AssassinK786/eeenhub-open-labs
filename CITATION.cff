@@ -7,7 +7,7 @@ authors:
     given-names: "Baykal"
     affiliation: "Department of Electrical & Electronics Engineering, Istanbul Bilgi University"
     email: "baykal.sarioglu@bilgi.edu.tr"
-version: "2026.9"
+version: "2026.10"
 date-released: "2026-12-10"
 license: Apache-2.0
 url: "https://eeenhub.com/"
@@ -16,7 +16,9 @@ abstract: >
   EEENHUB Open Web Labs is a collection of zero-install, 100% client-side
   educational engineering studios developed at the Department of Electrical &
   Electronics Engineering, Istanbul Bilgi University. The suite includes
-  VLSI Studio v1.8.1 (CMOS IC layout with 60 FPS 3-tier LOD rendering engine,
+  VLSI Studio v1.8.2 (precision EDA instrument UI with IBM Plex Sans + JetBrains
+  Mono typography, instant synchronous Dark/Light theme switching, 43% lighter
+  lazy-loaded initial bundle, CMOS IC layout with 60 FPS 3-tier LOD rendering engine,
   precomputed O(N) geometry cache, clean CMP dummy-fill electrical net isolation,
   3D Silicon Walk jetpack explorer with zero-overlap mobile multi-touch gamepad,
   Replay SPICE on Silicon with exact ngspice-46 BSIM4.8.2 branch-current parity,

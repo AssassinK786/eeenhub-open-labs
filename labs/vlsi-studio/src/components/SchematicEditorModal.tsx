@@ -4607,12 +4607,15 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 h-[100dvh] z-50 bg-slate-950 flex flex-col text-xs text-slate-200 select-none overflow-hidden">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="CMOS Schematic Composer" className="fixed inset-0 h-[100dvh] z-50 bg-slate-950 flex flex-col text-xs text-slate-200 select-none overflow-hidden">
       {/* ==================== TOP INDUSTRIAL SCHEMATIC TOOLBAR ==================== */}
       {isCompactSchematic ? (
-        <header className="min-h-11 px-2 py-1.5 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-1.5 shrink-0 relative z-30">
+        <header className="min-h-11 px-2 py-1.5 vlsi-chrome-header border-b border-slate-800 flex items-center justify-between gap-1.5 shrink-0 relative z-30">
           <div className="flex items-center gap-1.5 min-w-0 shrink">
-            <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center shadow shrink-0">
+            <div className="w-7 h-7 rounded-lg bg-emerald-700 border border-emerald-500/40 flex items-center justify-center shadow-sm shrink-0">
               <Waypoints className="w-3.5 h-3.5 text-white" />
             </div>
             <input
@@ -4833,12 +4836,12 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
           </div>
         </header>
       ) : (
-      <header className="h-12 px-2.5 xl:px-4 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
-        <div className="flex items-center gap-2 min-w-0 shrink">
-          <div className="w-7 h-7 xl:w-8 xl:h-8 rounded-lg bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center shadow shrink-0">
+      <header className="h-12 px-2.5 xl:px-4 vlsi-chrome-header border-b border-slate-800 flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
+        <div className="flex items-center gap-2 shrink-0">
+          <div className="w-7 h-7 xl:w-8 xl:h-8 rounded-lg bg-emerald-700 border border-emerald-500/40 flex items-center justify-center shadow-sm shrink-0">
             <Waypoints className="w-4 h-4 text-white" />
           </div>
-          <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             <span className="hidden 2xl:inline font-bold text-sm text-white whitespace-nowrap">
               {lang === 'en' ? 'Schematic Composer' : 'Şema Editörü (Composer)'}
             </span>
@@ -4846,7 +4849,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
               type="text"
               value={cellName}
               onChange={(e) => setCellName(e.target.value.toUpperCase())}
-              className="bg-slate-950 border border-slate-700 rounded-md px-2 py-1 font-mono text-xs font-bold text-emerald-300 w-24 xl:w-32 2xl:w-36 focus:outline-none focus:border-emerald-400"
+              className="bg-slate-950 border border-slate-700 rounded-md px-2 py-1 font-mono text-xs font-bold text-emerald-300 w-28 xl:w-32 2xl:w-36 focus:outline-none focus:border-emerald-400"
               title={lang === 'en' ? 'Schematic Cell Name' : 'Şema Hücre Adı'}
             />
             <span className="hidden 2xl:inline text-[10.5px] font-mono text-slate-400 bg-slate-950 px-2 py-0.5 rounded border border-slate-800 whitespace-nowrap truncate max-w-[180px]">
@@ -4856,7 +4859,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
         </div>
 
         {/* Center Editing Tools */}
-        <div className="flex items-center gap-1 bg-slate-950 p-1 rounded-lg border border-slate-800 shrink-0">
+        <div className="flex items-center gap-1 vlsi-tool-group p-1 rounded-lg shrink-0">
           <button
             onClick={() => {
               setTool('select');
@@ -4890,9 +4893,9 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
           </button>
           <button
             onClick={() => setRubberBandWires((r) => !r)}
-            className={`px-2 py-1 rounded-md font-bold text-[10.5px] flex items-center gap-1 whitespace-nowrap shrink-0 transition border ${
+            className={`px-2 py-1 rounded-md font-semibold text-[10.5px] flex items-center gap-1 whitespace-nowrap shrink-0 transition border cursor-pointer ${
               rubberBandWires
-                ? 'bg-emerald-950/80 border-emerald-500/60 text-emerald-300'
+                ? 'bg-slate-800/90 border-emerald-500/55 text-emerald-300'
                 : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
             }`}
             title={
@@ -4906,14 +4909,14 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
           <button
             onClick={handleAutoTidy}
             disabled={comps.length === 0}
-            className="px-2 py-1 rounded-md font-bold text-[10.5px] flex items-center gap-1 whitespace-nowrap shrink-0 transition border bg-fuchsia-950/70 hover:bg-fuchsia-900/70 border-fuchsia-500/50 text-fuchsia-200 disabled:opacity-30"
+            className="px-2 py-1 rounded-md font-semibold text-[10.5px] flex items-center gap-1 whitespace-nowrap shrink-0 transition border bg-slate-800/85 hover:bg-slate-700 border-slate-700 hover:border-fuchsia-500/50 text-slate-100 disabled:opacity-30 cursor-pointer"
             title={
               lang === 'en'
                 ? 'Topology-Aware Auto-Tidy: auto-faces Current Mirrors, Diff Pairs, 5T OTA / Miller Op-Amp, 6T SRAM & CMOS Gates cleanly (Undoable with Ctrl+Z)'
                 : 'Topoloji Odaklı Oto-Düzen: Akım Aynaları, Fark Çiftleri, 5T OTA / Miller Op-Amp, 6T SRAM ve CMOS Kapılarını karşılıklı ve çakışmasız dizer (Ctrl+Z ile geri alınır)'
             }
           >
-            <Sparkles className="w-3 h-3 text-fuchsia-300 shrink-0" />
+            <Sparkles className="w-3 h-3 text-fuchsia-400 shrink-0" />
             <span>{lang === 'en' ? 'Auto-Tidy' : 'Oto-Düzen'}</span>
           </button>
 
@@ -5027,10 +5030,10 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             <button
               onClick={() => setShowLayoutSyncPrompt(true)}
               data-testid="sync-from-layout-btn"
-              className={`px-2.5 py-1.5 rounded-lg font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 border transition ${
+              className={`px-2.5 py-1.5 rounded-lg font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 border transition cursor-pointer ${
                 hasUnsyncedLayoutChanges
-                  ? 'bg-teal-600/25 hover:bg-teal-600/40 border-teal-400/70 text-teal-100 shadow shadow-teal-950/50'
-                  : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-teal-300'
+                  ? 'bg-teal-700/25 hover:bg-teal-700/40 border-teal-400/70 text-teal-100 shadow-sm'
+                  : 'bg-slate-800/85 hover:bg-slate-700 border-slate-700/85 hover:border-teal-500/50 text-slate-100'
               }`}
               title={
                 lang === 'en'
@@ -5038,10 +5041,10 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                   : 'Layout’taki MOSFET, Direnç ve Kapasitör değişikliklerini Şematiğe aktar'
               }
             >
-              <Sparkles className="w-3.5 h-3.5 text-teal-300 shrink-0" />
+              <Sparkles className="w-3.5 h-3.5 text-teal-400 shrink-0" />
               <span>{lang === 'en' ? 'From Layout' : 'Layout’tan Al'}</span>
               {layoutDiff.totalAddedSymbolCount > 0 || layoutDiff.removedCompIds.length > 0 ? (
-                <span className="px-1.5 py-0.2 rounded-full bg-amber-400 text-slate-950 text-[10px] font-extrabold font-mono leading-tight">
+                <span className="px-1.5 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[10px] font-extrabold font-mono tabular-nums leading-tight">
                   {[
                     layoutDiff.totalAddedSymbolCount > 0 ? `+${layoutDiff.totalAddedSymbolCount}` : '',
                     layoutDiff.removedCompIds.length > 0 ? `-${layoutDiff.removedCompIds.length}` : '',
@@ -5056,39 +5059,39 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
           )}
           <button
             onClick={handleExportSvg}
-            className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-semibold flex items-center gap-1 shrink-0"
+            className="px-2 py-1.5 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/85 hover:border-sky-500/50 text-slate-100 font-semibold flex items-center gap-1 shrink-0 transition cursor-pointer"
             title={
               lang === 'en'
                 ? 'Export print-ready Black-on-White IEEE Vector SVG (auto-cropped)'
                 : 'Baskıya hazır Beyaz Üzerine Siyah IEEE Vektör SVG indir (otomatik kırpılmış)'
             }
           >
-            <Download className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">SVG</span>
+            <Download className="w-3.5 h-3.5 text-sky-400" />
+            <span className="hidden 2xl:inline">SVG</span>
           </button>
           <button
             onClick={handleExportPng}
-            className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-indigo-300 font-semibold flex items-center gap-1 shrink-0"
+            className="px-2 py-1.5 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/85 hover:border-indigo-500/50 text-slate-100 font-semibold flex items-center gap-1 shrink-0 transition cursor-pointer"
             title={
               lang === 'en'
                 ? 'Export print-ready 3× HiDPI Black-on-White PNG image (auto-cropped)'
                 : 'Baskıya hazır yüksek çözünürlüklü (3× HiDPI) PNG görseli indir'
             }
           >
-            <Download className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">PNG</span>
+            <Download className="w-3.5 h-3.5 text-indigo-400" />
+            <span className="hidden 2xl:inline">PNG</span>
           </button>
           <button
             onClick={handleExportCir}
-            className="px-2 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-emerald-300 font-semibold flex items-center gap-1 shrink-0"
+            className="px-2 py-1.5 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/85 hover:border-emerald-500/50 text-slate-100 font-semibold flex items-center gap-1 shrink-0 transition cursor-pointer"
             title={lang === 'en' ? 'Download SPICE .cir netlist' : 'SPICE .cir netlist indir'}
           >
-            <Download className="w-3.5 h-3.5" />
-            <span className="hidden xl:inline">.cir</span>
+            <Download className="w-3.5 h-3.5 text-emerald-400" />
+            <span className="hidden 2xl:inline">.cir</span>
           </button>
           <button
             onClick={handleRequestSwitchToLayout}
-            className="px-2.5 xl:px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow transition relative"
+            className="px-2.5 2xl:px-3 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-600 border border-sky-500/40 text-white font-bold flex items-center gap-1.5 whitespace-nowrap shrink-0 shadow-sm transition relative cursor-pointer"
             title={
               lang === 'en'
                 ? 'Close Schematic Composer and switch back to Layout View'
@@ -5096,10 +5099,10 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             }
           >
             <Layers className="w-3.5 h-3.5 shrink-0" />
-            <span className="hidden xl:inline">
+            <span className="hidden 2xl:inline">
               {lang === 'en' ? 'Switch to Layout View' : 'Layout Görünümüne Dön'}
             </span>
-            <span className="xl:hidden">
+            <span className="2xl:hidden">
               {lang === 'en' ? 'Layout' : 'Layout'}
             </span>
             {hasUnsyncedChanges && (
@@ -5160,31 +5163,45 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             <div className="grid grid-cols-2 gap-1.5">
               <button
                 onClick={() => startPlaceComponent('pmos')}
-                className={`p-2 rounded-lg border font-bold text-left transition ${
+                className={`p-2 rounded-lg border font-semibold text-left transition cursor-pointer ${
                   tool === 'place' && placingKind === 'pmos'
-                    ? 'bg-orange-600 text-white border-orange-300 shadow'
-                    : 'bg-orange-950/40 hover:bg-orange-900/50 text-orange-200 border-orange-500/40'
+                    ? 'bg-orange-600 text-white border-orange-300 shadow-sm'
+                    : 'bg-slate-950/85 hover:bg-slate-800 text-slate-100 border-slate-800 hover:border-orange-400/60'
                 }`}
               >
-                <div className="flex items-center justify-between">
-                  <span>PMOS</span>
-                  <span className="text-[9px] font-mono opacity-75">P</span>
+                <div className="flex items-center justify-between gap-1">
+                  <span className="inline-flex items-center gap-1.5 font-bold">
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${tool === 'place' && placingKind === 'pmos' ? 'bg-white' : 'bg-orange-400'}`} />
+                    <span>PMOS</span>
+                  </span>
+                  <span className={`w-4 h-4 inline-flex items-center justify-center text-[9.5px] rounded border vlsi-kbd-cap ${
+                    tool === 'place' && placingKind === 'pmos'
+                      ? 'bg-orange-700 border-orange-300/60 text-white'
+                      : 'bg-slate-800 border-slate-700 text-slate-300'
+                  }`}>P</span>
                 </div>
-                <div className="text-[9.5px] font-normal opacity-80">4-Term FET</div>
+                <div className={`text-[9.5px] font-mono mt-0.5 ${tool === 'place' && placingKind === 'pmos' ? 'text-orange-100' : 'text-slate-400'}`}>4-Term FET</div>
               </button>
               <button
                 onClick={() => startPlaceComponent('nmos')}
-                className={`p-2 rounded-lg border font-bold text-left transition ${
+                className={`p-2 rounded-lg border font-semibold text-left transition cursor-pointer ${
                   tool === 'place' && placingKind === 'nmos'
-                    ? 'bg-emerald-600 text-white border-emerald-300 shadow'
-                    : 'bg-emerald-950/40 hover:bg-emerald-900/50 text-emerald-200 border-emerald-500/40'
+                    ? 'bg-emerald-700 text-white border-emerald-400 shadow-sm'
+                    : 'bg-slate-950/85 hover:bg-slate-800 text-slate-100 border-slate-800 hover:border-emerald-400/60'
                 }`}
               >
-                <div className="flex items-center justify-between">
-                  <span>NMOS</span>
-                  <span className="text-[9px] font-mono opacity-75">N</span>
+                <div className="flex items-center justify-between gap-1">
+                  <span className="inline-flex items-center gap-1.5 font-bold">
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${tool === 'place' && placingKind === 'nmos' ? 'bg-white' : 'bg-emerald-400'}`} />
+                    <span>NMOS</span>
+                  </span>
+                  <span className={`w-4 h-4 inline-flex items-center justify-center text-[9.5px] rounded border vlsi-kbd-cap ${
+                    tool === 'place' && placingKind === 'nmos'
+                      ? 'bg-emerald-800 border-emerald-400/60 text-white'
+                      : 'bg-slate-800 border-slate-700 text-slate-300'
+                  }`}>N</span>
                 </div>
-                <div className="text-[9.5px] font-normal opacity-80">4-Term FET</div>
+                <div className={`text-[9.5px] font-mono mt-0.5 ${tool === 'place' && placingKind === 'nmos' ? 'text-emerald-100' : 'text-slate-400'}`}>4-Term FET</div>
               </button>
             </div>
           </div>
@@ -5206,14 +5223,14 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                 <button
                   key={item.kind}
                   onClick={() => startPlaceComponent(item.kind)}
-                  className={`p-2 rounded-lg border text-left transition ${
+                  className={`p-2 rounded-lg border text-left transition cursor-pointer ${
                     tool === 'place' && placingKind === item.kind
-                      ? 'bg-sky-600 text-white border-sky-300'
-                      : 'bg-slate-950 hover:bg-slate-800 text-slate-200 border-slate-800'
+                      ? 'bg-sky-700 text-white border-sky-400 shadow-sm'
+                      : 'bg-slate-950/85 hover:bg-slate-800 text-slate-100 border-slate-800 hover:border-sky-500/50'
                   }`}
                 >
-                  <div className="font-bold text-[11px]">{item.label}</div>
-                  <div className="text-[9.5px] text-slate-400 font-mono">{item.sub}</div>
+                  <div className="font-semibold text-[11px]">{item.label}</div>
+                  <div className={`text-[9.5px] font-mono ${tool === 'place' && placingKind === item.kind ? 'text-sky-100' : 'text-slate-400'}`}>{item.sub}</div>
                 </button>
               ))}
             </div>
@@ -5227,23 +5244,23 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             <div className="grid grid-cols-2 gap-1.5">
               {(
                 [
-                  { kind: 'vdd', label: 'VDD Rail', cls: 'text-rose-300 border-rose-500/35 bg-rose-950/30' },
-                  { kind: 'gnd', label: 'GND', cls: 'text-blue-300 border-blue-500/35 bg-blue-950/30' },
-                  { kind: 'port_in', label: 'Input Port', cls: 'text-sky-300 border-sky-500/35 bg-sky-950/30' },
-                  { kind: 'port_out', label: 'Output Port', cls: 'text-purple-300 border-purple-500/35 bg-purple-950/30' },
-                  { kind: 'net_label', label: 'Net Label', cls: 'text-emerald-300 border-emerald-500/35 bg-emerald-950/30 col-span-2' },
+                  { kind: 'vdd', label: 'VDD Rail', dot: 'bg-rose-400', hoverBorder: 'hover:border-rose-400/60', span: '' },
+                  { kind: 'gnd', label: 'GND', dot: 'bg-sky-400', hoverBorder: 'hover:border-sky-400/60', span: '' },
+                  { kind: 'port_in', label: 'Input Port', dot: 'bg-cyan-400', hoverBorder: 'hover:border-cyan-400/60', span: '' },
+                  { kind: 'port_out', label: 'Output Port', dot: 'bg-purple-400', hoverBorder: 'hover:border-purple-400/60', span: '' },
+                  { kind: 'net_label', label: 'Net Label', dot: 'bg-emerald-400', hoverBorder: 'hover:border-emerald-400/60', span: 'col-span-2' },
                 ] as const
               ).map((item) => (
                 <button
                   key={item.kind}
                   onClick={() => startPlaceComponent(item.kind)}
-                  className={`px-2 py-1.5 rounded-lg border font-bold text-[11px] flex items-center justify-center gap-1 transition ${
+                  className={`px-2 py-1.5 rounded-lg border font-semibold text-[11px] flex items-center justify-center gap-1.5 transition cursor-pointer ${item.span} ${
                     tool === 'place' && placingKind === item.kind
-                      ? 'bg-amber-500 text-slate-950 border-amber-300'
-                      : `${item.cls} hover:brightness-125`
+                      ? 'bg-amber-500 text-slate-950 border-amber-300 shadow-sm'
+                      : `bg-slate-950/85 hover:bg-slate-800 border-slate-800 ${item.hoverBorder} text-slate-100`
                   }`}
                 >
-                  <Plus className="w-3 h-3" />
+                  <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${tool === 'place' && placingKind === item.kind ? 'bg-slate-950' : item.dot}`} />
                   <span>{item.label}</span>
                 </button>
               ))}
@@ -6637,7 +6654,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                         onClick={() => {
                           if (master) handleDescendIntoSubcell(master.id, selectedComp.id, selectedComp.name);
                         }}
-                        className="w-full py-2 px-3 rounded-lg bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 disabled:opacity-40 text-white font-bold text-[11px] flex items-center justify-center gap-1.5 shadow transition"
+                        className="w-full py-2 px-3 rounded-lg bg-sky-700 hover:bg-sky-600 disabled:opacity-40 text-white font-bold text-[11px] flex items-center justify-center gap-1.5 shadow transition"
                       >
                         <Box className="w-3.5 h-3.5 shrink-0" />
                         <span>
@@ -6907,8 +6924,8 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
           </div>
 
           {/* 4. Live SPICE Netlist (Hierarchical .subckt/X + Flat Toggle) */}
-          <div className="space-y-1 flex-1 flex flex-col min-h-[110px]">
-            <div className="flex items-center justify-between gap-1 text-[10px]">
+          <div className="flex-1 flex flex-col min-h-[116px] rounded-xl border border-slate-800 bg-slate-950 overflow-hidden">
+            <div className="flex items-center justify-between gap-1 px-2.5 py-1.5 bg-slate-900/75 border-b border-slate-800 text-[10px] shrink-0">
               <span className="font-bold uppercase tracking-wider text-emerald-400 truncate">
                 {lang === 'en' ? 'Live SPICE Netlist' : 'Canlı SPICE Netlist'}
               </span>
@@ -6919,7 +6936,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                       type="button"
                       data-testid="spice-mode-hier"
                       onClick={() => setSpiceViewMode('hier')}
-                      className={`px-1.5 py-0.5 rounded font-bold transition ${
+                      className={`px-1.5 py-0.5 rounded font-bold transition cursor-pointer ${
                         spiceViewMode === 'hier'
                           ? 'bg-violet-600 text-white'
                           : 'text-slate-400 hover:text-slate-200'
@@ -6931,9 +6948,9 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                       type="button"
                       data-testid="spice-mode-flat"
                       onClick={() => setSpiceViewMode('flat')}
-                      className={`px-1.5 py-0.5 rounded font-bold transition ${
+                      className={`px-1.5 py-0.5 rounded font-bold transition cursor-pointer ${
                         spiceViewMode === 'flat'
-                          ? 'bg-emerald-600 text-white'
+                          ? 'bg-emerald-700 text-white'
                           : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
@@ -6951,7 +6968,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                     setCopiedSpice(true);
                     setTimeout(() => setCopiedSpice(false), 1800);
                   }}
-                  className="text-sky-300 hover:text-white flex items-center gap-1"
+                  className="text-sky-300 hover:text-white flex items-center gap-1 cursor-pointer"
                 >
                   {copiedSpice ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
                   <span>{copiedSpice ? 'Copied' : 'Copy'}</span>
@@ -6960,7 +6977,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             </div>
             <pre
               data-testid="live-spice-pre"
-              className="flex-1 p-2.5 rounded-lg bg-slate-950 border border-slate-800 font-mono text-[10px] text-emerald-200 overflow-auto leading-relaxed select-text"
+              className="flex-1 p-2.5 font-mono text-[10px] text-emerald-200 overflow-auto leading-relaxed select-text"
             >
               {analysis.hasHierarchy && spiceViewMode === 'flat'
                 ? analysis.flatSpiceText
@@ -6978,7 +6995,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                   onAppendSchematicDevices(topAnalysis.flatSpiceText, rootSheet.cellName);
                   onClose();
                 }}
-                className="w-full py-2.5 px-3 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-40 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-lg shadow-emerald-950/60"
+                className="w-full py-2.5 px-3 rounded-xl bg-emerald-700 hover:bg-emerald-600 border border-emerald-500/40 disabled:opacity-40 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm transition cursor-pointer"
                 title={
                   lang === 'en'
                     ? 'Non-destructive ECO: keeps your existing layout & routing, adds new devices, removes deleted devices, and updates resized passives!'
@@ -6996,10 +7013,10 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             <button
               disabled={topAnalysis.deviceCount === 0}
               onClick={() => handleRequestFullLayoutPush(true)}
-              className={`w-full py-2 px-3 rounded-xl disabled:opacity-40 font-bold text-[11px] flex items-center justify-center gap-1.5 transition ${
+              className={`w-full py-2 px-3 rounded-xl disabled:opacity-40 font-bold text-[11px] flex items-center justify-center gap-1.5 transition cursor-pointer ${
                 hasExistingLayout
-                  ? 'bg-slate-800 hover:bg-slate-700 border border-emerald-500/40 text-emerald-200'
-                  : 'bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white shadow-lg shadow-emerald-950/60'
+                  ? 'bg-slate-800 hover:bg-slate-700 border border-slate-700 hover:border-emerald-500/50 text-emerald-300'
+                  : 'bg-emerald-700 hover:bg-emerald-600 border border-emerald-500/40 text-white shadow-sm'
               }`}
             >
               <Wand2 className="w-3.5 h-3.5" />

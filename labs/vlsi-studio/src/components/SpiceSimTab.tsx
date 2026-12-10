@@ -4450,16 +4450,16 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden text-xs">
       {/* Calm 2-Row Electronics Bench Header (Row 1: 4 Core Analyses + More ▾ + Run + Scope | Row 2: Engine/Corner/CSV Pill + VDD + OP + .cir) */}
-      <div className="px-2.5 py-2 bg-slate-950/90 border-b border-slate-800 space-y-1.5 shrink-0">
+      <div className="px-2.5 py-2 bg-slate-950/80 border-b border-slate-800 space-y-1.5 shrink-0">
         {/* ROW 1: Classic SPICE Modes (.TRAN · .DC · .AC · .OP + Grouped More ▾) & Primary Actions */}
         <div className="flex items-center justify-between gap-1.5">
-          <div className="flex items-center gap-0.5 bg-slate-900 p-0.5 rounded-lg border border-slate-800 min-w-0">
+          <div className="flex items-center gap-0.5 vlsi-tool-group p-0.5 rounded-lg min-w-0">
             {(
               [
-                { id: 'tran', label: '.TRAN', activeCls: 'bg-sky-600 text-white shadow' },
-                { id: 'dc', label: '.DC', activeCls: 'bg-amber-500 text-slate-950 shadow' },
-                { id: 'ac', label: '.AC', activeCls: 'bg-fuchsia-600 text-white shadow' },
-                { id: 'op', label: '.OP', activeCls: 'bg-emerald-600 text-white shadow' },
+                { id: 'tran', label: '.TRAN', activeCls: 'bg-sky-600 text-white shadow-sm' },
+                { id: 'dc', label: '.DC', activeCls: 'bg-amber-500 text-slate-950 shadow-sm' },
+                { id: 'ac', label: '.AC', activeCls: 'bg-fuchsia-600 text-white shadow-sm' },
+                { id: 'op', label: '.OP', activeCls: 'bg-emerald-700 text-white shadow-sm' },
               ] as const
             ).map((tab) => (
               <button
@@ -4470,7 +4470,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   setAnalysisMode(tab.id);
                   setShowMoreModesMenu(false);
                 }}
-                className={`px-2 py-1 rounded-md text-[10.5px] font-bold transition cursor-pointer ${
+                className={`px-2 py-1 rounded-md text-[10.5px] font-semibold font-mono transition cursor-pointer ${
                   analysisMode === tab.id
                     ? tab.activeCls
                     : 'text-slate-400 hover:text-white'
@@ -4483,12 +4483,12 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             {/* Grouped Advanced Modes Dropdown (RF & Noise · Sign-Off · PDK Device Lab) */}
             {(() => {
               const advMeta: Record<string, { label: string; activeCls: string }> = {
-                sparam: { label: 'S-Param', activeCls: 'bg-cyan-600 text-white shadow' },
-                zparam: { label: 'Z-Param', activeCls: 'bg-indigo-600 text-white shadow' },
-                noise: { label: '.NOISE', activeCls: 'bg-teal-600 text-white shadow' },
-                pvt: { label: 'PVT', activeCls: 'bg-rose-600 text-white shadow' },
-                mc: { label: '.MC', activeCls: 'bg-violet-600 text-white shadow' },
-                gmid: { label: 'gm/Id', activeCls: 'bg-gradient-to-r from-emerald-500 to-sky-500 text-slate-950 shadow' },
+                sparam: { label: 'S-Param', activeCls: 'bg-cyan-600 text-white shadow-sm' },
+                zparam: { label: 'Z-Param', activeCls: 'bg-indigo-600 text-white shadow-sm' },
+                noise: { label: '.NOISE', activeCls: 'bg-teal-600 text-white shadow-sm' },
+                pvt: { label: 'PVT', activeCls: 'bg-rose-600 text-white shadow-sm' },
+                mc: { label: '.MC', activeCls: 'bg-violet-600 text-white shadow-sm' },
+                gmid: { label: 'gm/Id', activeCls: 'bg-teal-600 text-white shadow-sm' },
               };
               const activeAdv = advMeta[analysisMode];
               return (
@@ -4645,16 +4645,16 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             })()}
           </div>
 
-          {/* Primary Actions: Single Run + Full-Screen Scope */}
+          {/* Primary Actions: Single Run CTA + Neutral Scope & Guide Controls */}
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
               data-testid="spice-run-btn"
               onClick={handleRunSimulation}
-              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10.5px] font-bold shadow transition cursor-pointer ${
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10.5px] font-bold shadow-sm border transition cursor-pointer ${
                 isLayoutDirty
-                  ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 ring-2 ring-amber-400/50'
-                  : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                  ? 'bg-amber-500 hover:bg-amber-400 border-amber-300 text-slate-950'
+                  : 'bg-emerald-700 hover:bg-emerald-600 border-emerald-500/40 text-white'
               }`}
               title={
                 lang === 'en'
@@ -4673,21 +4673,21 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
               type="button"
               data-testid="spice-open-scope-btn"
               onClick={() => setIsFullModalOpen(true)}
-              className="flex items-center gap-1 px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-[10.5px] font-bold text-white shadow cursor-pointer"
+              className="flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/85 hover:border-sky-500/50 text-[10.5px] font-semibold text-slate-100 hover:text-white transition cursor-pointer"
               title={
                 lang === 'en'
                   ? 'Open Full-Screen SPICE Oscilloscope & Analysis Lab'
                   : 'Tam Ekran SPICE Osiloskop ve Analiz Laboratuvarını Aç'
               }
             >
-              <Maximize2 className="w-3 h-3" />
+              <Maximize2 className="w-3 h-3 text-sky-400" />
               <span>{lang === 'en' ? 'Scope' : 'Ekran'}</span>
             </button>
             <button
               type="button"
               data-testid="spice-guide-btn"
               onClick={() => setShowSimGuide(true)}
-              className="p-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-slate-400 hover:text-sky-300 transition cursor-pointer"
+              className="p-1 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/85 text-slate-300 hover:text-sky-300 transition cursor-pointer"
               title={
                 lang === 'en'
                   ? 'SPICE & RF Simulation Guide — what each analysis & parameter means'
@@ -5025,7 +5025,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
               </div>
               <div className="w-full h-1 rounded-full bg-slate-800 overflow-hidden">
                 <div
-                  className="h-full bg-gradient-to-r from-emerald-400 via-sky-400 to-cyan-300 transition-all duration-200"
+                  className="h-full bg-emerald-500 transition-all duration-200"
                   style={{
                     width: `${Math.max(
                       20,
@@ -5139,10 +5139,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       <button
                         type="button"
                         onClick={() => setShowProbePicker((v) => !v)}
-                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border transition cursor-pointer ${
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold border transition cursor-pointer ${
                           showProbePicker
-                            ? 'bg-emerald-600 border-emerald-400 text-white shadow'
-                            : 'bg-emerald-950/70 hover:bg-emerald-900/70 border-emerald-500/50 text-emerald-300'
+                            ? 'bg-emerald-700 border-emerald-500 text-white shadow-sm'
+                            : 'bg-slate-800/85 hover:bg-slate-700 border-slate-700 hover:border-emerald-500/50 text-emerald-300'
                         }`}
                         title={
                           lang === 'en'
@@ -5171,12 +5171,12 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                               });
                             }
                           }}
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-extrabold border transition ${
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold border transition ${
                             isSiliconReplayActive
-                              ? 'bg-amber-400 border-amber-200 text-slate-950 shadow-[0_0_12px_rgba(251,191,36,0.6)] cursor-pointer'
+                              ? 'bg-amber-500 border-amber-300 text-slate-950 shadow-sm cursor-pointer'
                               : hasValidFreshTran
-                              ? 'bg-gradient-to-r from-amber-500/20 to-orange-500/20 hover:from-amber-400 hover:to-orange-400 border-amber-400/60 text-amber-200 hover:text-slate-950 cursor-pointer'
-                              : 'bg-slate-900/80 border-amber-500/30 text-amber-300/60 opacity-65 cursor-not-allowed'
+                              ? 'bg-slate-800/85 hover:bg-slate-700 border-slate-700 hover:border-amber-400/60 text-amber-300 hover:text-amber-200 cursor-pointer'
+                              : 'bg-slate-900/80 border-slate-800 text-slate-500 opacity-65 cursor-not-allowed'
                           }`}
                           title={
                             isLayoutDirty
@@ -6338,7 +6338,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                                     });
                                   }
                                 }}
-                                className="w-12 bg-transparent text-amber-200 font-mono font-bold text-[11px] text-right focus:outline-none"
+                                className="w-12 bg-transparent text-amber-200 font-mono font-bold text-[11px] text-right rounded focus-visible:ring-2 focus-visible:ring-sky-400"
                               />
                               <span className="text-[10px] font-mono text-amber-300/80 ml-0.5">V</span>
                             </div>
@@ -6377,7 +6377,16 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       return (
                         <div
                           key={n.id}
+                          role="button"
+                          tabIndex={0}
+                          aria-pressed={isSel}
                           onClick={() => onSelectNet(isSel ? null : n.id)}
+                          onKeyDown={(e) => {
+                            if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                              e.preventDefault();
+                              onSelectNet(isSel ? null : n.id);
+                            }
+                          }}
                           className={`p-2 rounded-lg border cursor-pointer transition font-mono ${
                             isSel
                               ? 'bg-sky-950/70 border-sky-400'
@@ -6425,7 +6434,16 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       return (
                         <div
                           key={m.id}
+                          role="button"
+                          tabIndex={0}
+                          aria-pressed={isSel}
                           onClick={() => onSelectMosfet(isSel ? null : m.id)}
+                          onKeyDown={(e) => {
+                            if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                              e.preventDefault();
+                              onSelectMosfet(isSel ? null : m.id);
+                            }
+                          }}
                           className={`p-2.5 rounded-lg border cursor-pointer transition font-mono text-[11px] space-y-1 ${
                             isSel
                               ? 'bg-slate-800 border-amber-400'
@@ -7376,7 +7394,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   </div>
                   <div className="w-48 mx-auto h-1.5 rounded-full bg-slate-800 overflow-hidden">
                     <div
-                      className="h-full bg-gradient-to-r from-emerald-400 to-sky-400 transition-all duration-300"
+                      className="h-full bg-emerald-500 transition-all duration-300"
                       style={{ width: `${Math.max(20, ngWorkerStatus.pct || 50)}%` }}
                     />
                   </div>
@@ -7411,8 +7429,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
           { id: 'noise', label: '.NOISE', activeCls: 'bg-teal-600 text-white' },
           { id: 'pvt', label: 'PVT', activeCls: 'bg-rose-600 text-white' },
           { id: 'mc', label: '.MC', activeCls: 'bg-violet-600 text-white' },
-          { id: 'op', label: '.OP', activeCls: 'bg-emerald-600 text-white' },
-          { id: 'gmid', label: 'gm/Id', activeCls: 'bg-gradient-to-r from-emerald-500 to-sky-500 text-slate-950' },
+          { id: 'op', label: '.OP', activeCls: 'bg-emerald-700 text-white' },
+          { id: 'gmid', label: 'gm/Id', activeCls: 'bg-teal-600 text-white' },
         ];
 
         // Reusable Widescreen Bode Renderer inside Pro Scope (with Port Bar + Hover Crosshair + C1/C2 Dual Cursors!)
@@ -8457,24 +8475,27 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
         const scopeModalNode = (
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="SPICE Oscilloscope & Analyzer"
             data-testid="pro-spice-scope-modal"
-            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/85 backdrop-blur-sm p-0 sm:p-2 lg:p-3"
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 backdrop-blur-sm p-0 sm:p-2 lg:p-3"
           >
             <div className="bg-slate-900 border-0 sm:border border-slate-700/90 rounded-none sm:rounded-2xl w-screen sm:w-[98vw] max-w-[1880px] h-[100dvh] sm:h-[95dvh] flex flex-col shadow-2xl overflow-hidden vlsi-safe-bottom">
               {/* Pro Benchtop Header Bar (Row 1: Identity + Engine + Corner/Temp + Actions) */}
-              <div className="px-2.5 sm:px-4 py-2 bg-slate-950 border-b border-slate-800 space-y-2 shrink-0">
+              <div className="px-2.5 sm:px-4 py-2 vlsi-chrome-header border-b border-slate-800 space-y-2 shrink-0">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   {/* Left: Title + VDD + Active Engine Switcher */}
                   <div className="flex items-center gap-2 min-w-0">
-                    <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-emerald-500 to-sky-600 flex items-center justify-center shadow shrink-0">
+                    <div className="w-7 h-7 rounded-lg bg-emerald-700 border border-emerald-500/40 flex items-center justify-center shadow-sm shrink-0">
                       <Activity className="w-4 h-4 text-white" />
                     </div>
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 flex-wrap">
-                        <h2 className="text-xs sm:text-sm font-extrabold text-white truncate max-w-[150px] sm:max-w-[260px]">
+                        <h2 className="text-xs sm:text-sm font-bold tracking-tight text-white truncate max-w-[150px] sm:max-w-[260px]">
                           {simCellName}
                         </h2>
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 font-mono whitespace-nowrap">
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-sky-300 border border-slate-700 font-mono tabular-nums whitespace-nowrap">
                           {simVdd}V
                         </span>
                         {activeNgArtifact?.deckLabel?.startsWith('User PDK:') && (
@@ -8486,32 +8507,32 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     </div>
 
                     {/* Inline Pro Engine Switcher right inside Scope Header (BSIM4 Primary + Quick Preview) */}
-                    <div className="hidden md:flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-900 border border-slate-800 ml-1">
+                    <div className="hidden md:flex items-center gap-0.5 p-0.5 rounded-lg vlsi-tool-group ml-1">
                       <button
                         type="button"
                         data-testid="scope-engine-ngspice"
                         onClick={() => handleSelectEngine('ngspice')}
-                        className={`flex items-center gap-1 px-2 py-1 rounded text-[10.5px] font-bold transition cursor-pointer ${
+                        className={`flex items-center gap-1 px-2 py-1 rounded text-[10.5px] font-semibold transition cursor-pointer ${
                           simEngine === 'ngspice'
-                            ? 'bg-gradient-to-r from-emerald-600 to-teal-600 text-white shadow'
-                            : 'text-emerald-300/80 hover:text-emerald-200'
+                            ? 'bg-emerald-700 text-white shadow-sm'
+                            : 'text-slate-300 hover:text-white'
                         }`}
                       >
                         {simEngine === 'ngspice' && (ngRunning || ngWorkerStatus.state === 'loading') ? (
                           <Loader2 className="w-3 h-3 animate-spin" />
                         ) : (
-                          <Sparkles className="w-3 h-3" />
+                          <Sparkles className={`w-3 h-3 ${simEngine === 'ngspice' ? 'text-white' : 'text-emerald-400'}`} />
                         )}
                         <span>BSIM4.8 · ngspice-46</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => handleSelectEngine('fast')}
-                        className={`flex items-center gap-1 px-2 py-1 rounded text-[10.5px] font-bold transition cursor-pointer ${
-                          simEngine === 'fast' ? 'bg-sky-600 text-white shadow' : 'text-slate-400 hover:text-white'
+                        className={`flex items-center gap-1 px-2 py-1 rounded text-[10.5px] font-semibold transition cursor-pointer ${
+                          simEngine === 'fast' ? 'bg-sky-600 text-white shadow-sm' : 'text-slate-400 hover:text-white'
                         }`}
                       >
-                        <Zap className="w-3 h-3" />
+                        <Zap className={`w-3 h-3 ${simEngine === 'fast' ? 'text-white' : 'text-sky-400'}`} />
                         <span>{lang === 'en' ? 'Quick Preview' : 'Hızlı'}</span>
                       </button>
                     </div>
@@ -8558,10 +8579,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     <button
                       type="button"
                       onClick={handleRunSimulation}
-                      className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold shadow transition cursor-pointer ${
+                      className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold shadow-sm border transition cursor-pointer ${
                         isLayoutDirty
-                          ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
-                          : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                          ? 'bg-amber-500 hover:bg-amber-400 border-amber-300 text-slate-950'
+                          : 'bg-emerald-700 hover:bg-emerald-600 border-emerald-500/40 text-white'
                       }`}
                     >
                       {isSimulatingTran || ngRunning ? (
@@ -8575,10 +8596,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     <button
                       type="button"
                       onClick={handleExportCsv}
-                      className="px-2 sm:px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-emerald-300 flex items-center gap-1 cursor-pointer"
+                      className="px-2 sm:px-2.5 py-1.5 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/85 text-[11px] font-semibold text-slate-100 flex items-center gap-1 transition cursor-pointer"
                       title={lang === 'en' ? 'Export CSV' : 'CSV Dışa Aktar'}
                     >
-                      <Download className="w-3.5 h-3.5" />
+                      <Download className="w-3.5 h-3.5 text-emerald-400" />
                       <span className="hidden sm:inline">CSV</span>
                     </button>
 
@@ -8587,14 +8608,14 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       type="button"
                       data-testid="scope-toggle-inspector"
                       onClick={() => setShowScopeInspector((v) => !v)}
-                      className={`hidden lg:flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold transition cursor-pointer ${
+                      className={`hidden lg:flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold transition cursor-pointer ${
                         showScopeInspector
-                          ? 'bg-slate-800 border-slate-600 text-sky-300 hover:bg-slate-700'
+                          ? 'bg-slate-800/85 border-slate-700/85 text-slate-100 hover:bg-slate-700'
                           : 'bg-sky-600/20 border-sky-400/50 text-sky-200 hover:bg-sky-600/30'
                       }`}
                       title={lang === 'en' ? 'Toggle right measurement inspector (100% full-width plot)' : 'Sağ ölçüm panelini aç/kapat (%100 tam ekran grafik)'}
                     >
-                      {showScopeInspector ? <PanelRightClose className="w-3.5 h-3.5" /> : <PanelRightOpen className="w-3.5 h-3.5" />}
+                      {showScopeInspector ? <PanelRightClose className="w-3.5 h-3.5 text-sky-400" /> : <PanelRightOpen className="w-3.5 h-3.5 text-sky-400" />}
                       <span>{showScopeInspector ? (lang === 'en' ? 'Wide' : 'Geniş') : (lang === 'en' ? 'Panel' : 'Panel')}</span>
                     </button>
 
@@ -8602,7 +8623,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       type="button"
                       data-testid="scope-guide-btn"
                       onClick={() => setShowSimGuide(true)}
-                      className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 hover:text-sky-300 transition cursor-pointer"
+                      className="p-1.5 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/85 text-slate-300 hover:text-sky-300 transition cursor-pointer"
                       title={
                         lang === 'en'
                           ? 'SPICE & RF Simulation Guide — what each analysis & parameter means'
@@ -8617,7 +8638,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       type="button"
                       data-testid="scope-close-btn"
                       onClick={() => setIsFullModalOpen(false)}
-                      className="px-2 sm:px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-[11px] font-bold text-white flex items-center gap-1 cursor-pointer"
+                      className="px-2 sm:px-2.5 py-1.5 rounded-lg bg-slate-800/85 hover:bg-rose-600 border border-slate-700/85 hover:border-rose-500 text-[11px] font-semibold text-slate-100 hover:text-white flex items-center gap-1 transition cursor-pointer"
                     >
                       <X className="w-3.5 h-3.5" />
                       <span className="hidden sm:inline">{lang === 'en' ? 'Close' : 'Kapat'}</span>
@@ -8627,15 +8648,15 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
                 {/* Row 2: All 10 SPICE Modes Strip (Horizontal Scroll on Phone, Full Bar on PC) */}
                 <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-lg border border-slate-800 overflow-x-auto vlsi-no-scrollbar w-full">
+                  <div className="flex items-center gap-1 vlsi-tool-group p-1 rounded-lg overflow-x-auto vlsi-no-scrollbar w-full">
                     {scopeModes.map((m) => (
                       <button
                         key={m.id}
                         type="button"
                         data-testid={`scope-mode-${m.id}`}
                         onClick={() => setAnalysisMode(m.id)}
-                        className={`shrink-0 px-2.5 py-1 rounded-md text-[11px] font-bold transition cursor-pointer ${
-                          analysisMode === m.id ? `${m.activeCls} shadow` : 'text-slate-400 hover:text-white'
+                        className={`shrink-0 px-2.5 py-1 rounded-md text-[11px] font-semibold font-mono transition cursor-pointer ${
+                          analysisMode === m.id ? `${m.activeCls} shadow-sm` : 'text-slate-400 hover:text-white'
                         }`}
                       >
                         {m.label}
@@ -8673,7 +8694,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                         </div>
                         <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
                           <div
-                            className="h-full bg-gradient-to-r from-emerald-400 via-sky-400 to-cyan-300 transition-all duration-200"
+                            className="h-full bg-emerald-500 transition-all duration-200"
                             style={{ width: `${Math.max(18, scopeBusyPct)}%` }}
                           />
                         </div>
@@ -8748,7 +8769,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                           <select
                             value={activeTranInput}
                             onChange={(e) => setSelectedTranInput(e.target.value)}
-                            className="bg-transparent text-amber-300 font-mono font-bold focus:outline-none"
+                            className="bg-transparent text-amber-300 font-mono font-bold rounded focus-visible:ring-2 focus-visible:ring-sky-400"
                           >
                             {allProbeCandidates
                               .filter((p) => p.role !== 'PWR')
@@ -8762,7 +8783,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                           <select
                             value={activeTranOutput}
                             onChange={(e) => setSelectedTranOutput(e.target.value)}
-                            className="bg-transparent text-sky-300 font-mono font-bold focus:outline-none"
+                            className="bg-transparent text-sky-300 font-mono font-bold rounded focus-visible:ring-2 focus-visible:ring-sky-400"
                           >
                             {allProbeCandidates
                               .filter((p) => p.role !== 'PWR')

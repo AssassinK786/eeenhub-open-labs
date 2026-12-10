@@ -109,8 +109,8 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
   return (
     <div className="flex-1 overflow-y-auto p-3.5 space-y-3 text-xs">
       {/* Intro Banner */}
-      <div className="p-3 rounded-xl bg-gradient-to-br from-emerald-950/60 via-slate-900 to-indigo-950/60 border border-emerald-500/35 space-y-1">
-        <div className="flex items-center gap-2 font-bold text-sm text-emerald-200">
+      <div className="p-3 rounded-xl bg-slate-950/85 border border-slate-800 space-y-1">
+        <div className="flex items-center gap-2 font-bold text-sm text-slate-100">
           <Wand2 className="w-4 h-4 text-emerald-400 shrink-0" />
           <span>
             {lang === 'en'
@@ -118,7 +118,7 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
               : 'SPICE → Layout Devre Üretici'}
           </span>
         </div>
-        <p className="text-[11px] text-slate-300 leading-snug">
+        <p className="text-[11px] text-slate-400 leading-snug">
           {lang === 'en'
             ? 'Pick a circuit or paste a SPICE netlist below, then either auto-route it in 1 click or place transistors to practice manual routing with live guides.'
             : 'Aşağıdan hazır bir devre seçin veya kendi SPICE netlistinizi yapıştırın; ister 1 tıkla otomatik bağlatın, ister kılavuz çizgileriyle kendiniz çizin.'}
@@ -273,7 +273,7 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
             onGenerateSdlLayout(refDevices, true, matchedTemplate?.cellName, refPassives)
           }
           disabled={totalRefCount === 0}
-          className="w-full text-left p-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-40 text-white shadow-md shadow-emerald-950/60 transition group"
+          className="w-full text-left p-2.5 rounded-xl bg-emerald-700 hover:bg-emerald-600 border border-emerald-500/40 disabled:opacity-40 text-white shadow-sm transition group cursor-pointer"
         >
           <div className="flex items-center justify-between gap-2">
             <span className="font-bold text-xs flex items-center gap-1.5">

@@ -264,12 +264,15 @@ export const SubcircuitLibraryModal: React.FC<SubcircuitLibraryModalProps> = ({
       : [...customCells, ...builtinCells];
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Subcircuit Cell Library" className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
       <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-4xl max-h-[90dvh] sm:max-h-[88dvh] flex flex-col shadow-2xl overflow-hidden text-xs text-slate-200 vlsi-safe-bottom">
         {/* Header */}
-        <div className="px-4 py-3 bg-slate-950 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
+        <div className="px-4 py-3 vlsi-chrome-header border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-gradient-to-br from-cyan-500 to-indigo-600 flex items-center justify-center shadow">
+            <div className="w-8 h-8 rounded-lg bg-sky-700 border border-sky-500/40 flex items-center justify-center shadow-sm">
               <Layers className="w-4 h-4 text-white" />
             </div>
             <div>
@@ -521,7 +524,7 @@ export const SubcircuitLibraryModal: React.FC<SubcircuitLibraryModalProps> = ({
                           onStartPlaceCell(cell);
                           onClose();
                         }}
-                        className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg bg-gradient-to-r from-cyan-600 to-sky-600 hover:from-cyan-500 hover:to-sky-500 text-white font-bold text-[11px] shadow transition"
+                        className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg bg-sky-700 hover:bg-sky-600 border border-sky-500/40 text-white font-bold text-[11px] shadow-sm transition cursor-pointer"
                       >
                         <MousePointerClick className="w-3.5 h-3.5" />
                         <span>

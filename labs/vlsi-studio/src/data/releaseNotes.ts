@@ -28,9 +28,50 @@ export interface ReleaseEntry {
 
 export const RELEASE_NOTES: ReleaseEntry[] = [
   {
-    version: '1.8.1',
+    version: '1.8.2',
     dateEn: 'Latest Release',
     dateTr: 'Son Sürüm',
+    headlineEn:
+      'Precision EDA Instrument UI Overhaul, IBM Plex Sans + JetBrains Mono Typography, Instant Synchronous Theme Switching, 43% Lighter Initial Load & Full Modal Polish',
+    headlineTr:
+      'Hassas EDA Enstrüman Arayüz Yenilemesi, IBM Plex Sans + JetBrains Mono Tipografi, Anlık Senkron Tema Geçişi, %43 Daha Hafif İlk Yükleme & Tüm Modallarda Bütünleşik Cila',
+    highlights: [
+      {
+        tagEn: 'Instrument UI',
+        tagTr: 'Enstrüman Arayüzü',
+        titleEn: 'IBM Plex Sans + JetBrains Mono Typography, Tabular Numerals & Calm CAD Chrome',
+        titleTr: 'IBM Plex Sans + JetBrains Mono Tipografi, Sabit Genişlikli Sayılar & Sade CAD Şeridi',
+        detailEn:
+          'Upgraded typography across the entire studio to IBM Plex Sans + JetBrains Mono with universal tabular-nums so coordinates, zoom readouts, MOSFET W/L ratios, and SPICE telemetry never jitter. Unified top toolbars, floating glass canvas HUD capsules, flush hairline inspector tabs, 3-cell Active PDK spec strip, active mask swatch in the status footer, and all 15 studio modals (Pro SPICE Scope, Schematic Composer, 3D Stack, Fab Time-Machine, Litho/OPC, Microscope, JEDEC Package, PCells, RTL→GDSII, Textbook) under one cohesive precision-instrument visual language.',
+        detailTr:
+          'Tüm stüdyo tipografisi tam Türkçe destekli IBM Plex Sans + JetBrains Mono ve tabular-nums ile yenilendi; imleç koordinatları, zoom ve SPICE okumaları artık hiç titremeden hizalanıyor. Üst araç çubuğu, tuval HUD kapsülleri, düz alt-çizgili sekmeler, 3 bölmeli Aktif PDK şeridi, alt çubuk katman göstergesi ve tüm 15 modal (Pro SPICE Osiloskop, Şema Editörü, 3B, Fabrika, Litografi, Mikroskop, JEDEC Paket, PCell, RTL→GDSII, Ders Kitabı) tek bir tutarlı enstrüman tasarım dilinde birleştirildi.',
+      },
+      {
+        tagEn: 'Instant Themes',
+        tagTr: 'Anlık Temalar',
+        titleEn: 'Single-Frame Synchronous Dark ↔ Light Paper Switching & Complete Daylight Contrast',
+        titleTr: 'Tek Karede Senkron Koyu ↔ Aydınlık Kağıt Geçişi & Tam Sınıf Projektörü Kontrastı',
+        detailEn:
+          'Added synchronous single-frame theme switching (zero dark/light color transition lag), completed WCAG AA contrast tokens across all 12 themes (including Industrial Paper Light, Sakura Blush & Lavender Atelier) while strictly preserving physical CMOS mask colors, redesigned the Schematic Composer component palette, and tuned 1280px laptop, 1440px desktop, and 390px mobile headers for zero clipping or overlap.',
+        detailTr:
+          'Koyu ↔ Aydınlık tema geçişi tek karede anlık ve gecikmesiz çalışacak şekilde güncellendi; fiziksel CMOS maske renkleri korunarak tüm 12 temada (Aydınlık Kağıt, Sakura, Lavender dahil) WCAG AA kontrast tokenları tamamlandı, Şema Editörü bileşen paleti yenilendi ve 1280px / 1440px / 390px ekranlarda sıfır taşma sağlandı.',
+      },
+      {
+        tagEn: '43% Lighter Load',
+        tagTr: '%43 Daha Hafif',
+        titleEn: 'On-Demand Modal Code-Splitting (-43% Initial JS) & Full Dialog Accessibility',
+        titleTr: 'İsteğe Bağlı Modal Parçalama (-%43 İlk JS) & Tam Klavye/Modal Erişilebilirliği',
+        detailEn:
+          'Code-split 16 heavy studio modals and the SPICE workbench on demand — cutting the initial main JS bundle by 43% (750 KB → 436 KB gzipped) and trimming CSS size by 19 KB — alongside universal modal dialog ARIA attributes, keyboard focus-visible rings, and motion-preference support.',
+        detailTr:
+          '16 büyük stüdyo modalı ve SPICE simülatörü isteğe bağlı yüklenecek şekilde bölünerek ilk JS açılış paketi %43 küçültüldü (750 KB → 436 KB gzip) ve CSS 19 KB hafifletildi; tüm modallara erişilebilirlik ARIA öznitelikleri ve klavye odak halkaları eklendi.',
+      },
+    ],
+  },
+  {
+    version: '1.8.1',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
     headlineEn:
       '60 FPS 3-Tier LOD Rendering Engine, Precomputed O(N) Geometry Cache, Clean CMP Dummy-Fill Net Isolation & 3D Silicon Explorer Mobile Gamepad Overhaul',
     headlineTr:

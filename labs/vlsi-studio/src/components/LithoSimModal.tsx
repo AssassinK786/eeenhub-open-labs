@@ -400,6 +400,9 @@ export const LithoSimModal: React.FC<LithoSimModalProps> = ({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="2D DUV Optical Lithography Simulator"
       data-testid="litho-sim-modal"
       className="fixed inset-0 z-[92] bg-slate-950/85 backdrop-blur-md flex items-center justify-center p-2 sm:p-4"
       onClick={onClose}
@@ -409,9 +412,9 @@ export const LithoSimModal: React.FC<LithoSimModalProps> = ({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Top Header */}
-        <div className="px-4 py-3 border-b border-slate-800 bg-gradient-to-r from-indigo-950/75 via-slate-900 to-cyan-950/55 flex items-center justify-between gap-3 flex-wrap">
+        <div className="px-4 py-3 border-b border-slate-800 bg-slate-950/90 flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-fuchsia-500 via-cyan-400 to-amber-400 text-slate-950 flex items-center justify-center shadow-lg shrink-0">
+            <div className="w-9 h-9 rounded-xl bg-sky-700 border border-sky-500/50 text-white flex items-center justify-center shadow shrink-0">
               <Sun className="w-5 h-5" />
             </div>
             <div>
@@ -591,7 +594,7 @@ export const LithoSimModal: React.FC<LithoSimModalProps> = ({
                 </div>
 
                 {/* 3 Interactive 1-Click Experiments! */}
-                <div className="p-3.5 rounded-xl bg-gradient-to-r from-cyan-950/60 via-slate-900 to-amber-950/40 border border-cyan-500/35 space-y-2">
+                <div className="p-3.5 rounded-xl bg-slate-900 border border-slate-700 space-y-2">
                   <div className="font-bold text-cyan-200 text-xs">
                     {lang === 'en'
                       ? 'Try These 3 Instant Fab Experiments:'
@@ -680,7 +683,7 @@ export const LithoSimModal: React.FC<LithoSimModalProps> = ({
               </button>
             </div>
             {/* View Mode Selector Bar */}
-            <div className="flex items-center gap-1.5 bg-slate-900/90 border border-slate-800 p-1 rounded-xl flex-wrap justify-center">
+            <div className="flex items-center gap-1 vlsi-tool-group p-1 rounded-xl flex-wrap justify-center">
               {(
                 [
                   { id: 'split' as const, en: 'Split Wipe (Mask | Aerial)', tr: 'Bölünmüş Perde (Maske | Optik)' },
@@ -706,7 +709,7 @@ export const LithoSimModal: React.FC<LithoSimModalProps> = ({
             </div>
 
             {/* Interactive Wafer Canvas */}
-            <div className="relative w-full max-w-[540px] aspect-square rounded-2xl overflow-hidden border border-cyan-500/35 shadow-[0_0_40px_rgba(6,182,212,0.16)] bg-slate-950">
+            <div className="relative w-full max-w-[540px] aspect-square rounded-2xl overflow-hidden border border-slate-700 shadow-2xl bg-slate-950">
               <canvas
                 ref={canvasRef}
                 data-testid="litho-sim-canvas"
@@ -822,7 +825,7 @@ export const LithoSimModal: React.FC<LithoSimModalProps> = ({
             </div>
 
             {/* 3. 1-Click Auto-OPC Toggle (Hero Feature!) */}
-            <div className="p-3 rounded-xl bg-gradient-to-br from-amber-500/15 via-slate-950 to-emerald-500/10 border border-amber-400/45 space-y-2">
+            <div className="p-3 rounded-xl bg-slate-950/90 border border-amber-500/40 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <div className="font-bold text-amber-300 flex items-center gap-1.5 text-xs">
@@ -843,10 +846,10 @@ export const LithoSimModal: React.FC<LithoSimModalProps> = ({
                   type="button"
                   data-testid="litho-opc-toggle-btn"
                   onClick={() => setApplyOpc((v) => !v)}
-                  className={`px-3 py-1.5 rounded-lg font-mono font-extrabold text-[11px] border transition cursor-pointer shrink-0 ${
+                  className={`px-3 py-1.5 rounded-lg font-mono font-bold text-[11px] border transition cursor-pointer shrink-0 ${
                     applyOpc
-                      ? 'bg-amber-400 text-slate-950 border-amber-300 shadow-[0_0_16px_rgba(251,191,36,0.45)]'
-                      : 'bg-slate-900 text-amber-200 border-amber-500/50 hover:bg-amber-500/20'
+                      ? 'bg-amber-500 text-slate-950 border-amber-300 shadow-sm'
+                      : 'bg-slate-800 hover:bg-slate-700 text-amber-300 border-slate-700 hover:border-amber-400/60'
                   }`}
                 >
                   {applyOpc ? 'OPC ON ✓' : lang === 'en' ? 'Apply OPC' : 'OPC Uygula'}
