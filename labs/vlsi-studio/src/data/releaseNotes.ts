@@ -28,9 +28,50 @@ export interface ReleaseEntry {
 
 export const RELEASE_NOTES: ReleaseEntry[] = [
   {
-    version: '1.8.0',
+    version: '1.8.1',
     dateEn: 'Latest Release',
     dateTr: 'Son Sürüm',
+    headlineEn:
+      '60 FPS 3-Tier LOD Rendering Engine, Precomputed O(N) Geometry Cache, Clean CMP Dummy-Fill Net Isolation & 3D Silicon Explorer Mobile Gamepad Overhaul',
+    headlineTr:
+      '60 FPS 3 Katmanlı LOD Çizim Motoru, Ön-Hesaplamalı O(N) Geometri Önbelleği, Temiz CMP Dummy-Fill Ağ İzolasyonu & 3B Silisyum Gezgini Mobil Oyun Kumandası',
+    highlights: [
+      {
+        tagEn: '60 FPS LOD Engine',
+        tagTr: '60 FPS LOD Motoru',
+        titleEn: 'Automatic 3-Tier Level-of-Detail (LOD 0 / 1 / 2) & O(N) Precomputed Edge Cache',
+        titleTr: 'Otomatik 3 Katmanlı Detay Seviyesi (LOD 0 / 1 / 2) & O(N) Kenar Önbelleği',
+        detailEn:
+          'Replaced per-frame O(N²) edge-merging, per-frame hierarchy flattening, and per-frame CanvasPattern GPU allocations with a precomputed O(N) edge cache, WeakMap hatch pattern cache, zero-allocation viewport frustum culling, Macro Cell LOD proxies, adaptive major grid scaling, and O(1) batched multi-selection — keeping pan, zoom, and 900+ shape selection buttery smooth at 60 FPS even with 1,800+ CMP dummy tiles.',
+        detailTr:
+          'Her karede çalışan O(N²) kenar birleştirme, hiyerarşi düzleştirme ve CanvasPattern GPU tahsisleri yerine ön-hesaplamalı O(N) kenar önbelleği, WeakMap tarama deseni önbelleği, görünüm alanı kırpması, Makro Hücre LOD, adaptif ızgara ve O(1) toplu seçim eklendi — 1.800+ CMP dummy karoda bile akıcı 60 FPS pan/zoom.',
+      },
+      {
+        tagEn: 'Clean Dummy Fill',
+        tagTr: 'Temiz Dummy Fill',
+        titleEn: 'Isolated Floating CMP Dummy-Fill Nets & O(N) Spatial DRC / Sign-Off',
+        titleTr: 'İzole Yüzen CMP Dummy-Fill Düğümleri & O(N) Uzamsal DRC / Sign-Off',
+        detailEn:
+          'Clean, unlabeled floating CMP dummy-fill tiles no longer bloat the extracted electrical netlist (e.g., 1,800 M1+M2 dummy tiles keep net count clean instead of adding 1,800 bogus nets), while preserving full short-circuit detection if any dummy tile touches active metal/vias, plus O(N) spatial-hashed DRC spacing, CMP density sweep-line, and dummy fill generation.',
+        detailTr:
+          'Temiz ve etiketsiz yüzen CMP dummy-fill karoları artık elektriksel düğüm (Net) listesini şişirmez; buna karşın aktif metal/via ile temas eden olası kısa devreleri yakalamaya devam eder. DRC boşluk kontrolü, CMP yoğunluk hesabı ve dummy-fill üretimi O(N) uzamsal ızgaraya taşındı.',
+      },
+      {
+        tagEn: '3D Mobile Explorer',
+        tagTr: '3B Mobil Gezgin',
+        titleEn: 'Zero-Overlap 100dvh Mobile HUD, 360° Analog Thumbstick & Multi-Touch Orbit',
+        titleTr: 'Çakışmasız 100dvh Mobil Arayüz, 360° Analog Kumanda & Çoklu Dokunma',
+        detailEn:
+          'Rebuilt the 3D Silicon Explorer mobile overlay with a clean 2-row 100dvh HUD, 360° virtual analog thumbstick, multi-touch drag-to-orbit, 2-finger pinch-zoom, tap-to-flip port beacons, and hold-to-Jetpack / Down / Grapple / Flip action buttons across portrait and landscape phones.',
+        detailTr:
+          '3B Silisyum Gezgini mobil arayüzü 2 satırlı çakışmasız 100dvh HUD, 360° sanal analog kol, çoklu dokunmatik kamera çevirme, iki parmak yakınlaştırma ve basılı tutarak Jetpack / İniş / Kanca / Voltaj Çevirme kontrolleriyle yenilendi.',
+      },
+    ],
+  },
+  {
+    version: '1.8.0',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
     headlineEn:
       '3D Silicon Walk Explorer, Replay SPICE on Silicon (BSIM4 Branch Currents), Cleanroom Fab / DUV Litho / SEM Studio, Hierarchical Block Schematics, Live PDK PCells, Internet SPICE Import & Foundry Latch-Up / ERC Guides',
     headlineTr:

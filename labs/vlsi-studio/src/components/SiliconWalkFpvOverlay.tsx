@@ -727,17 +727,20 @@ function buildCleanroomEngineerMesh(
     ? -0.14 * moveBlend
     : Math.max(-0.22, Math.min(0.18, -vy * 0.02));
 
-  const leftLegPitch = grounded ? stride : thrustActive ? 0.32 : vy > 0 ? -0.35 : 0.25;
-  const rightLegPitch = grounded ? -stride : thrustActive ? 0.18 : vy > 0 ? 0.28 : -0.18;
-  const leftArmPitch = grounded ? -stride * 0.85 : thrustActive ? 0.45 : -0.55;
+  const leftLegPitch = grounded ? stride : thrustActive ? -0.28 : vy > 0 ? 0.30 : -0.18;
+  const rightLegPitch = grounded ? -stride : thrustActive ? -0.14 : vy > 0 ? -0.22 : 0.20;
+  // NOTE: Limbs hang down from shoulder/hip pivots (py = y - pivY < 0), and character faces -Z.
+  // Under pz1 = py * sin(pitch) + pz * cos(pitch), POSITIVE pitch swings the limb FORWARD (-Z),
+  // while NEGATIVE pitch swings the limb BACKWARD (+Z).
+  const leftArmPitch = grounded ? -stride * 0.85 : thrustActive ? -0.38 : 0.45;
   const rightArmPitch =
     grappling || actionPulse > 0.1
-      ? -1.35 // Raises right arm forward to fire Grapple Hook / Logic Probe!
+      ? 1.35 // Raises right arm FORWARD (-Z) to fire Grapple Hook / Voltage Logic Probe!
       : grounded
       ? stride * 0.85
       : thrustActive
-      ? 0.35
-      : -0.55;
+      ? -0.32
+      : 0.45;
 
   const yBase = feetY + runBounce + idleBreath;
 
@@ -953,15 +956,17 @@ function buildCleanroomEngineerMesh(
     }
   }
 
-  // Approximate world-space position of right-hand Grapple Emitter
+  // Exact world-space tip of right-hand Grapple / Voltage Probe Emitter (matches +1.35 rad forward pose!)
   const fx = -Math.sin(charYaw);
   const fz = -Math.cos(charYaw);
   const rx = Math.cos(charYaw);
   const rz = -Math.sin(charYaw);
+  const forwardReach = grappling || actionPulse > 0.1 ? 0.58 : 0.32;
+  const handHeight = grappling || actionPulse > 0.1 ? 1.05 : 0.62;
   return {
-    handX: px + rx * 0.34 + fx * 0.42,
-    handY: yBase + 1.05,
-    handZ: pz + rz * 0.34 + fz * 0.42,
+    handX: px + rx * 0.33 + fx * forwardReach,
+    handY: yBase + handHeight,
+    handZ: pz + rz * 0.33 + fz * forwardReach,
   };
 }
 
@@ -1747,6 +1752,12 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
       const vdd = liveRef.current.tech.defaultVdd ?? 1.8;
       const curV = liveRef.current.simResult?.nodeVoltages?.[targetInput.netName] ?? 0;
       const nextHigh = curV < vdd * 0.5;
+      // Rotate the explorer toward the flipped pin beacon so the raised right arm aims straight at it!
+      const dxToPin = targetInput.wx - c.x;
+      const dzToPin = targetInput.wz - c.z;
+      if (Math.hypot(dxToPin, dzToPin) > 0.35) {
+        c.charYaw = Math.atan2(-dxToPin, -dzToPin);
+      }
       c.actionPulse = 1.0;
       spawnFlipPulseAtTarget(targetInput, nextHigh);
       onToggleSimInput(targetInput.netName);
@@ -2629,7 +2640,7 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
         }
       }
 
-      // Expanding 3D Electric Shockwave Ring on Live Pin Voltage Flip!
+      // Expanding 3D Electric Shockwave Ring + Forward Hand-to-Beacon Probe Beam on Live Pin Voltage Flip!
       if (flipPulseRef.current.active) {
         const fp = flipPulseRef.current;
         fp.t += dt * 1.9;
@@ -2649,6 +2660,24 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
               dynLines.push(
                 fp.wx + Math.cos(a0) * rr, ry, fp.wz + Math.sin(a0) * rr, fp.rgb[0], fp.rgb[1], fp.rgb[2], alpha,
                 fp.wx + Math.cos(a1) * rr, ry, fp.wz + Math.sin(a1) * rr, fp.rgb[0], fp.rgb[1], fp.rgb[2], alpha
+              );
+            }
+          }
+          // Brief luminous logic-probe zap beam from the explorer's forward right hand to the flipped beacon!
+          if (fp.t < 0.58) {
+            const beamAlpha = (1 - fp.t / 0.58) * 0.95;
+            const bx0 = c.camMode === '1st' ? camX : handPos.handX;
+            const by0 = c.camMode === '1st' ? camY - 0.30 : handPos.handY;
+            const bz0 = c.camMode === '1st' ? camZ : handPos.handZ;
+            const bSegs = 10;
+            for (let s = 0; s < bSegs; s++) {
+              const t0 = s / bSegs;
+              const t1 = (s + 1) / bSegs;
+              const jit0 = Math.sin(t0 * Math.PI * 6 + elapsed * 42) * 0.06 * Math.sin(t0 * Math.PI);
+              const jit1 = Math.sin(t1 * Math.PI * 6 + elapsed * 42) * 0.06 * Math.sin(t1 * Math.PI);
+              dynLines.push(
+                bx0 + (fp.wx - bx0) * t0 + jit0, by0 + (fp.wy - by0) * t0, bz0 + (fp.wz - bz0) * t0, fp.rgb[0], fp.rgb[1], fp.rgb[2], beamAlpha,
+                bx0 + (fp.wx - bx0) * t1 + jit1, by0 + (fp.wy - by0) * t1, bz0 + (fp.wz - bz0) * t1, 1.0, 0.98, 0.9, beamAlpha
               );
             }
           }

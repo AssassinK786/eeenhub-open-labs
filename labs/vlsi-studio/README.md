@@ -1,4 +1,4 @@
-# VLSI Studio (`v1.8.0`)
+# VLSI Studio (`v1.8.1`)
 
 Part of **[EEENHUB Open Web Labs](https://github.com/baykalsarioglu/eeenhub-open-labs)** — developed at the **Department of Electrical & Electronics Engineering, Istanbul Bilgi University** ([eeenhub.com/vlsi](https://eeenhub.com/vlsi/)).
 
@@ -9,13 +9,14 @@ Part of **[EEENHUB Open Web Labs](https://github.com/baykalsarioglu/eeenhub-open
 ```bash
 npm install
 npm run dev         # Start local dev server
-npm run verify:all  # Run 10,031 workflow, chaos, tapeout, hierarchy, PCell, replay, PDK, UX-Pro, BSIM4 & adversarial SPICE checks
+npm run verify:all  # Run 10,041 workflow, chaos, tapeout, hierarchy, PCell, replay, PDK, UX-Pro, BSIM4 & adversarial SPICE checks
 npm run build       # Typecheck & build static bundle into dist/
 ```
 
-## Key Highlights (`v1.8.0`)
+## Key Highlights (`v1.8.1`)
 
-- **3D Silicon Walk Explorer (`v1.8.0`):** First/third-person jetpack explorer right inside your live 3D CMOS wafer — real-fab procedural textures, high-contrast calibrated layer/voltage shading, glowing clickable port beacons (`0V ↔ VDD` voltage flipping + shockwave rings), live moving golden current sparks on HIGH traces, live pinned node/MOSFET inspection card, and safe plaza spawn on large dies.
+- **60 FPS 3-Tier LOD Engine, Precomputed `O(N)` Geometry Cache & Clean CMP Dummy-Fill Isolation (`v1.8.1`):** Automatic 3-tier Level-of-Detail (`LOD 0 / 1 / 2`) with live canvas badge, coordinate-hashed `O(N)` seam-free edge precomputation, `WeakMap` hatch pattern GPU cache, viewport frustum culling, Macro Cell LOD proxies, adaptive major grid, `O(1)` batched selection, clean electrical netlist isolation for floating CMP dummy tiles (with preserved short detection), and `O(N)` spatial DRC/Sign-Off (`1,800+` dummy tiles at locked 60 FPS; `10,041` automated checks across 10 suites).
+- **3D Silicon Walk Explorer + Mobile Multi-Touch Gamepad (`v1.8.1`):** First/third-person jetpack explorer right inside your live 3D CMOS wafer — real-fab procedural textures, high-contrast calibrated layer/voltage shading, glowing clickable port beacons (`0V ↔ VDD` voltage flipping + shockwave rings), live moving golden current sparks on HIGH traces, live pinned node/MOSFET inspection card, safe plaza spawn on large dies, and a zero-overlap `100dvh` mobile HUD with `360°` analog thumbstick & multi-touch orbit/pinch-zoom.
 - **Replay SPICE on Silicon (`v1.8.0`):** Animate real `ngspice-46 + KLU · BSIM4.8.2` `.TRAN` branch currents (`0.01%` KCL parity), Manhattan trace carrier particles, MOSFET channel pinch-off, and capacitor E-fields directly on the live 2D mask layout.
 - **Cleanroom Fab Animator, 2D DUV Optical Lithography, Die SEM Microscope & JEDEC Package Studio (`v1.8.0`):** Step-by-step wafer process animation across any open PDK stack (`Sky130A`, `GF180MCU`, `IHP SG13G2`, `FreePDK45`, `SCMOS`), 2D DUV diffraction & resist contour simulator, optical/SEM die photomicrographs, and JEDEC wirebond blueprints.
 - **Enterable Hierarchical Block Schematics & Live Parametric PDK PCells (`v1.8.0`):** Multi-level enterable schematic subcell blocks (IC/gate/op-amp symbols) with live master propagation, Fork Master, and Hierarchical Layout SREF → Block Schematic reconstruction; double-click live PCell editing (`this` vs `all` scope) with clean instance-scoped pins (`:SRC`, `:IREF`, `:IOUT`) and 1st-click LVS-clean `Sync ECO`.

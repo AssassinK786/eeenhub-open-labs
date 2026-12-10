@@ -27,7 +27,18 @@
 import createNgspiceModule from '@o.z/ngspice-wasm';
 import { TECH_PRESETS } from '../src/data/defaultTech';
 import { EXAMPLE_CELLS } from '../src/data/exampleLayouts';
-import { extractLayout } from '../src/engine/extractor';
+import { extractLayout, subtractIntervals1D } from '../src/engine/extractor';
+import {
+  buildGroupBoundsCache,
+  buildInstanceRenderCache,
+  buildLayerRenderCache,
+  computeCanvasLodTier,
+  computeSeamFreeEdgesFast,
+  computeViewportWorldBounds,
+  isDummyFillBox,
+  isRectInViewport,
+  NormalizedRenderBox,
+} from '../src/engine/layoutRenderCache';
 import { flattenHierarchy, subcircuitToCellDefinition } from '../src/engine/hierarchyEngine';
 import {
   buildReferenceNetlistFromExtraction,
@@ -1882,6 +1893,237 @@ async function runSuite9_ZeroDeadKnobSpiceSensitivity(): Promise<void> {
 // MAIN RUNNER
 // ============================================================================
 
+// ============================================================================
+// SUITE 10: 60 FPS RENDER CACHE, O(N) SEAM PARITY, 3-TIER LOD & DUMMY ISOLATION
+// ============================================================================
+
+function runSuite10_LodRenderCacheAndDummyFillOptimization(): void {
+  console.log('\n[Suite 10] 60 FPS Render Cache, O(N) Seam Parity, 3-Tier LOD & Dummy Fill Isolation');
+
+  // 10.1 Exact bit-parity between O(N) computeSeamFreeEdgesFast and brute-force O(N^2) seam cutting
+  const testNormBoxes: NormalizedRenderBox[] = [
+    { id: 'b1', layer: 'metal1', x1: 0, y1: 0, x2: 10, y2: 4, w: 10, h: 4, isDummy: false },
+    { id: 'b2', layer: 'metal1', x1: 10, y1: 0, x2: 18, y2: 4, w: 8, h: 4, isDummy: false },
+    { id: 'b3', layer: 'metal1', x1: 4, y1: 4, x2: 14, y2: 10, w: 10, h: 6, isDummy: false },
+    { id: 'b4', layer: 'metal1', x1: 4, y1: 10, x2: 8, y2: 16, w: 4, h: 6, isDummy: false },
+    { id: 'b5', layer: 'metal1', x1: 10, y1: 10, x2: 14, y2: 16, w: 4, h: 6, isDummy: false },
+    { id: 'b6', layer: 'metal1', x1: 24, y1: 0, x2: 30, y2: 6, w: 6, h: 6, isDummy: false },
+  ];
+  const fastEdges = computeSeamFreeEdgesFast(testNormBoxes);
+  const bruteEdges: string[] = [];
+  for (let i = 0; i < testNormBoxes.length; i++) {
+    const nb = testNormBoxes[i];
+    const topCuts: Array<[number, number]> = [];
+    const botCuts: Array<[number, number]> = [];
+    const leftCuts: Array<[number, number]> = [];
+    const rightCuts: Array<[number, number]> = [];
+    for (let j = 0; j < testNormBoxes.length; j++) {
+      if (i === j) continue;
+      const ob = testNormBoxes[j];
+      if (ob.y1 === nb.y2) topCuts.push([Math.max(nb.x1, ob.x1), Math.min(nb.x2, ob.x2)]);
+      if (ob.y2 === nb.y1) botCuts.push([Math.max(nb.x1, ob.x1), Math.min(nb.x2, ob.x2)]);
+      if (ob.x2 === nb.x1) leftCuts.push([Math.max(nb.y1, ob.y1), Math.min(nb.y2, ob.y2)]);
+      if (ob.x1 === nb.x2) rightCuts.push([Math.max(nb.y1, ob.y1), Math.min(nb.y2, ob.y2)]);
+    }
+    for (const [a, b] of subtractIntervals1D(nb.x1, nb.x2, topCuts)) bruteEdges.push(`H:${a},${nb.y2},${b},${nb.y2}`);
+    for (const [a, b] of subtractIntervals1D(nb.x1, nb.x2, botCuts)) bruteEdges.push(`H:${a},${nb.y1},${b},${nb.y1}`);
+    for (const [a, b] of subtractIntervals1D(nb.y1, nb.y2, leftCuts)) bruteEdges.push(`V:${nb.x1},${a},${nb.x1},${b}`);
+    for (const [a, b] of subtractIntervals1D(nb.y1, nb.y2, rightCuts)) bruteEdges.push(`V:${nb.x2},${a},${nb.x2},${b}`);
+  }
+  const fastKeys = fastEdges
+    .map((e) => `${e.horiz ? 'H' : 'V'}:${e.x1},${e.y1},${e.x2},${e.y2}`)
+    .sort();
+  bruteEdges.sort();
+  check(
+    'S10.1:FastSeamFreeEdgesBitExactParity',
+    fastKeys.length === bruteEdges.length && fastKeys.every((k, idx) => k === bruteEdges[idx]),
+    `fast=${fastKeys.length} brute=${bruteEdges.length}`
+  );
+
+  // 10.2 3-Tier LOD selection & zero-allocation viewport frustum culling
+  check(
+    'S10.2:LodTierSelectionTransitions',
+    computeCanvasLodTier(12, 1800, 1200) === 0 &&
+      computeCanvasLodTier(4.5, 420, 369) === 1 &&
+      computeCanvasLodTier(1.5, 420, 369) === 2 &&
+      computeCanvasLodTier(2.8, 2200, 1500) === 2 &&
+      computeCanvasLodTier(6.5, 40, 0) === 0,
+    `tiers=[${computeCanvasLodTier(12, 1800, 1200)},${computeCanvasLodTier(4.5, 420, 369)},${computeCanvasLodTier(1.5, 420, 369)},${computeCanvasLodTier(2.8, 2200, 1500)},${computeCanvasLodTier(6.5, 40, 0)}]`
+  );
+  const vp = computeViewportWorldBounds(400, 300, 10, 1000, 600, 20);
+  check(
+    'S10.2:ViewportFrustumCulling',
+    isRectInViewport(0, 0, 10, 10, vp) === true &&
+      isRectInViewport(500, 500, 520, 520, vp) === false &&
+      isRectInViewport(-200, -200, -180, -180, vp) === false,
+    `vp=[${vp.minX.toFixed(1)}..${vp.maxX.toFixed(1)}, ${vp.minY.toFixed(1)}..${vp.maxY.toFixed(1)}]`
+  );
+
+  // 10.3 Heavy 2,000-shape Render Cache & Hierarchy Cache Speed Benchmark
+  const invCell = EXAMPLE_CELLS.find((c) => c.id === 'cmos_inverter') || EXAMPLE_CELLS[0];
+  const stressBoxes: LayoutBox[] = [...invCell.boxes];
+  for (let i = 0; i < 450; i++) {
+    const gx = (i % 30) * 14;
+    const gy = Math.floor(i / 30) * 14;
+    stressBoxes.push({
+      id: `reg-m1-${i}`,
+      layer: 'metal1',
+      x1: gx,
+      y1: gy,
+      x2: gx + 10,
+      y2: gy + 4,
+    });
+  }
+  for (let i = 0; i < 1500; i++) {
+    const gx = (i % 50) * 10;
+    const gy = Math.floor(i / 50) * 10;
+    stressBoxes.push({
+      id: `dummy-fill-metal2-t-${i}`,
+      layer: 'metal2',
+      x1: gx,
+      y1: gy,
+      x2: gx + 6,
+      y2: gy + 6,
+      groupId: 'dummy-fill-metal2-bench',
+      groupName: 'DUMMY_METAL2',
+    });
+  }
+  const { cellDef: invDef } = subcircuitToCellDefinition(invCell, {});
+  const cellLib = { [invDef.id]: invDef };
+  const stressInsts = Array.from({ length: 25 }, (_, i) => ({
+    id: `inst-inv-${i}`,
+    cellId: invDef.id,
+    name: `I_INV_${i}`,
+    x: (i % 5) * 40,
+    y: Math.floor(i / 5) * 50,
+  }));
+
+  const t0 = performance.now();
+  const rCache = buildLayerRenderCache(stressBoxes, sky130);
+  const iCache = buildInstanceRenderCache(stressInsts, cellLib, sky130, true);
+  const gCache = buildGroupBoundsCache(stressBoxes, stressInsts, cellLib);
+  const cacheMs = performance.now() - t0;
+
+  check(
+    'S10.3:RenderCacheSplits2000ShapesFast',
+    rCache.totalBoxCount === stressBoxes.length &&
+      rCache.dummyBoxCount === 1500 &&
+      (rCache.byLayer.get('metal2')?.dummyBoxes.length ?? 0) === 1500 &&
+      iCache.macros.length === 25 &&
+      iCache.totalInstanceBoxes === 25 * invDef.boxes.length &&
+      gCache.some((g) => g.groupId === 'dummy-fill-metal2-bench' && g.isDummyGroup) &&
+      cacheMs < 120,
+    `total=${rCache.totalBoxCount} dummy=${rCache.dummyBoxCount} instBoxes=${iCache.totalInstanceBoxes} time=${cacheMs.toFixed(2)}ms`
+  );
+
+  // 10.4 Clean Dummy-Fill Electrical Net Isolation (Dense-Grid <=160 AND Fast-Spatial >160!)
+  // 10.4A: Dense-Grid path (Inverter + M1 Dummy Fill)
+  const baseInvExt = extractLayout(invCell.boxes, invCell.labels, sky130, 'en');
+  const invPlusWide = [
+    ...invCell.boxes,
+    { id: 'far-m1-anchor', layer: 'metal1' as const, x1: 70, y1: 0, x2: 76, y2: 6 },
+  ];
+  const baseDenseExt = extractLayout(invPlusWide, invCell.labels, sky130, 'en');
+  const denseFill = generateDummyMetalFill(invPlusWide, sky130, 'metal1');
+  const denseBoxesWithFill = [...invPlusWide, ...denseFill];
+  check(
+    'S10.4A:DenseGridDummyFillGenerated',
+    denseFill.length >= 6 && denseBoxesWithFill.length <= 160 && denseFill.every(isDummyFillBox),
+    `fill=${denseFill.length} total=${denseBoxesWithFill.length}`
+  );
+  const extDenseWithFill = extractLayout(denseBoxesWithFill, invCell.labels, sky130, 'en');
+  const soDenseWithFill = runSignoffSuite(denseBoxesWithFill, extDenseWithFill, sky130, 'en');
+  const m1DensePct = soDenseWithFill.densitySummaries.find((d) => d.layer === 'metal1')?.globalDensityPct ?? 0;
+  check(
+    'S10.4A:DenseGridIsolatesFloatingDummyNetsAndPassesDrcCmp',
+    extDenseWithFill.nets.length === baseDenseExt.nets.length &&
+      extDenseWithFill.mosfets.length === baseInvExt.mosfets.length &&
+      extDenseWithFill.drcViolations.length === 0 &&
+      m1DensePct >= 20,
+    `nets=${extDenseWithFill.nets.length} (base=${baseDenseExt.nets.length}) drc=${extDenseWithFill.drcViolations.length} m1=${m1DensePct.toFixed(1)}%`
+  );
+
+  // 10.4B: Fast-Spatial path (Inverter + Current Mirror 1:4 + ~300-450 M2 Dummy Fill tiles)
+  const mirCell = generatePCell(
+    {
+      kind: 'current_mirror',
+      mosType: 'nmos',
+      wPerFingerLambda: 10,
+      lLambda: 2,
+      refFingers: 1,
+      outFingers: 4,
+      diodeConnected: true,
+      dummyGates: true,
+      guardRing: true,
+    } as AnyPCellParams,
+    sky130
+  ).cell;
+  const shiftedMirBoxes = mirCell.boxes.map((b, idx) => ({
+    ...b,
+    id: `mir-b-${idx}`,
+    x1: b.x1 + 120,
+    x2: b.x2 + 120,
+    y1: b.y1 + 60,
+    y2: b.y2 + 60,
+  }));
+  const shiftedMirLabels = mirCell.labels.map((l, idx) => ({
+    ...l,
+    id: `mir-l-${idx}`,
+    x: l.x + 120,
+    y: l.y + 60,
+  }));
+  const bigBaseBoxes = [...invCell.boxes, ...shiftedMirBoxes];
+  const bigBaseLabels = [...invCell.labels, ...shiftedMirLabels];
+  const bigBaseExt = extractLayout(bigBaseBoxes, bigBaseLabels, sky130, 'en');
+
+  const tFill0 = performance.now();
+  const m2Fill = generateDummyMetalFill(bigBaseBoxes, sky130, 'metal2');
+  const bigBoxesWithM2Fill = [...bigBaseBoxes, ...m2Fill];
+  const bigExtWithFill = extractLayout(bigBoxesWithM2Fill, bigBaseLabels, sky130, 'en');
+  const bigSoWithFill = runSignoffSuite(bigBoxesWithM2Fill, bigExtWithFill, sky130, 'en');
+  const fillPipelineMs = performance.now() - tFill0;
+
+  const m2Pct = bigSoWithFill.densitySummaries.find((d) => d.layer === 'metal2')?.globalDensityPct ?? 0;
+  check(
+    'S10.4B:FastSpatialDummyM2CleanNetsDrcZeroCmpPassAndFast',
+    m2Fill.length >= 150 &&
+      bigBoxesWithM2Fill.length > 200 &&
+      bigExtWithFill.nets.length === bigBaseExt.nets.length &&
+      bigExtWithFill.mosfets.length === bigBaseExt.mosfets.length &&
+      bigExtWithFill.drcViolations.filter((v) => v.severity === 'error').length === 0 &&
+      m2Pct >= 20 &&
+      fillPipelineMs < 200,
+    `m2Tiles=${m2Fill.length} nets=${bigExtWithFill.nets.length} (base=${bigBaseExt.nets.length}) drcErr=${bigExtWithFill.drcViolations.filter((v) => v.severity === 'error').length} m2=${m2Pct.toFixed(1)}% time=${fillPipelineMs.toFixed(1)}ms`
+  );
+
+  // 10.5 Safety Audit: A dummy-fill tile that accidentally bridges IN & OUT MUST still be caught as a short!
+  const inLbl = invCell.labels.find((l) => l.text === 'IN')!;
+  const outLbl = invCell.labels.find((l) => l.text === 'OUT')!;
+  const shortingDummy: LayoutBox = {
+    id: 'dummy-fill-metal1-short-test',
+    layer: 'metal1',
+    x1: Math.min(inLbl.x, outLbl.x) - 2,
+    y1: Math.min(inLbl.y, outLbl.y) - 2,
+    x2: Math.max(inLbl.x, outLbl.x) + 2,
+    y2: Math.max(inLbl.y, outLbl.y) + 2,
+    groupId: 'dummy-fill-metal1-short',
+    groupName: 'DUMMY_METAL1',
+  };
+  const denseShortExt = extractLayout([...invCell.boxes, shortingDummy], invCell.labels, sky130, 'en');
+  const spatialShortExt = extractLayout(
+    [...bigBoxesWithM2Fill, shortingDummy],
+    bigBaseLabels,
+    sky130,
+    'en'
+  );
+  check(
+    'S10.5:ShortingDummyTileNeverSilentlyIgnored',
+    (denseShortExt.shortedLabels?.length ?? 0) > 0 &&
+      (spatialShortExt.shortedLabels?.length ?? 0) > 0,
+    `denseShorts=${denseShortExt.shortedLabels?.length ?? 0} spatialShorts=${spatialShortExt.shortedLabels?.length ?? 0}`
+  );
+}
+
 async function main(): Promise<void> {
   console.log('======================================================================');
   console.log(' VLSI Studio — Label, Internet SPICE Bias & Scope Zoom Verification');
@@ -1896,6 +2138,7 @@ async function main(): Promise<void> {
   runSuite7_SiliconWalkVoltageContrast();
   runSuite8_PCellDropLatchUpErcSplitNetTorture();
   await runSuite9_ZeroDeadKnobSpiceSensitivity();
+  runSuite10_LodRenderCacheAndDummyFillOptimization();
 
   console.log('\n======================================================================');
   console.log(` TOTAL: ${totalPass} PASSED, ${totalFail} FAILED`);

@@ -6,7 +6,7 @@
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![EEENHUB Portal](https://img.shields.io/badge/EEENHUB_Portal-eeenhub.com-8b1e2d)](https://eeenhub.com/)
-[![VLSI Studio v1.8.0](https://img.shields.io/badge/VLSI_Studio-v1.8.0_Live-0284c7)](https://eeenhub.com/vlsi/)
+[![VLSI Studio v1.8.1](https://img.shields.io/badge/VLSI_Studio-v1.8.1_Live-0284c7)](https://eeenhub.com/vlsi/)
 [![EM Studio v1.3.0](https://img.shields.io/badge/EM_Studio-v1.3.0_Live-e11d48)](https://eeenhub.com/em/)
 [![FEM Studio v1.0.0](https://img.shields.io/badge/FEM_Studio-v1.0.0_Live-7c3aed)](https://eeenhub.com/fem/)
 [![100% Client-Side](https://img.shields.io/badge/Runtime-100%25_Client--Side_Browser-10b981)](SECURITY.md)
@@ -71,17 +71,22 @@ Created by **Assoc. Prof. Baykal Sarıoğlu** · **[eeenhub.com](https://eeenhub
 
 | Lab | Version | Live Browser Demo | Source Directory | Core Capabilities |
 | :--- | :---: | :---: | :--- | :--- |
-| **VLSI Studio** | `v1.8.0` | [**Launch ↗**](https://eeenhub.com/vlsi/) | [`labs/vlsi-studio/`](labs/vlsi-studio/) | CMOS IC Layout + **3D Silicon Walk Jetpack Explorer (Live Voltage Flip & Spark Flow)**, **Replay SPICE on Silicon (`ngspice-46 BSIM4.8.2` Exact Branch Currents & Channel Pinch-Off, 0.01% KCL Parity)**, **Cleanroom Fab Time-Machine, 2D FFT 193nm DUV Litho + Auto-OPC & FIB-SEM Die Microscope**, **Enterable Hierarchical Block Schematics & Live Parametric PCells (1st-Click LVS-Clean Sync ECO)**, **Foundry Same-Well Latch-Up & Floating N-Well Halos, Multi-Layer M1–M6 CMP Dummy Fill & Bilingual `(?)` Physics Rule Guides**, **Internet `.cir`/`.subckt` Importer + Always-Visible `.AC` Bias + Mouse Zoom Oscilloscope**, Zero-Dead-Knob `.TRAN`/`.DC` Step Engine, Magnetic Smart Pin Auto-Via Routing, 9-Mode BSIM4 Pro SPICE + `gm/Id` PDK Lab, Unified Lab Modes (Zen / Shannon 1937 / Neon / Storm / Arcade), 12 Themes, GDSII, 3D Packaging & 8-Ch VLSI 101 Textbook (10,033 checks across 10 suites) |
+| **VLSI Studio** | `v1.8.1` | [**Launch ↗**](https://eeenhub.com/vlsi/) | [`labs/vlsi-studio/`](labs/vlsi-studio/) | CMOS IC Layout + **60 FPS 3-Tier LOD Engine & Precomputed O(N) Geometry Cache + Clean CMP Dummy-Fill Net Isolation**, **3D Silicon Walk Jetpack Explorer (Live Voltage Flip, Spark Flow & Zero-Overlap Mobile Analog Gamepad)**, **Replay SPICE on Silicon (`ngspice-46 BSIM4.8.2` Exact Branch Currents & Channel Pinch-Off, 0.01% KCL Parity)**, **Cleanroom Fab Time-Machine, 2D FFT 193nm DUV Litho + Auto-OPC & FIB-SEM Die Microscope**, **Enterable Hierarchical Block Schematics & Live Parametric PCells (1st-Click LVS-Clean Sync ECO)**, **Foundry Same-Well Latch-Up & Floating N-Well Halos, Multi-Layer M1–M6 CMP Dummy Fill & Bilingual `(?)` Physics Rule Guides**, **Internet `.cir`/`.subckt` Importer + Always-Visible `.AC` Bias + Mouse Zoom Oscilloscope**, Zero-Dead-Knob `.TRAN`/`.DC` Step Engine, Magnetic Smart Pin Auto-Via Routing, 9-Mode BSIM4 Pro SPICE + `gm/Id` PDK Lab, Unified Lab Modes (Zen / Shannon 1937 / Neon / Storm / Arcade), 12 Themes, GDSII, 3D Packaging & 8-Ch VLSI 101 Textbook (10,041 checks across 10 suites) |
 | **EM Studio** | `v1.3.0` | [**Launch ↗**](https://eeenhub.com/em/) | [`labs/em-studio/`](labs/em-studio/) | Hardware WebGL2 GPU 2D TMz/TEz & Web-Worker 3D Maxwell FDTD (CPML), **PCB Cross-Coupling / Crosstalk Workbench** (KiCad/EasyEDA Gerber RS-274X, Kirschning–Jansen + 1D Telegrapher FDTD mV `NEXT`/`FEXT` Oscilloscope, 2D Cross-Section E-Field Lines, 4-Port S-Params, 2L vs 4L Compare), 4 Real-FDTD Design Labs, 24/24 Shape/Port/Probe Anatomy Guides, Draggable Ports/Probes, 50 Ω VNA ($S_{11}/S_{21}$ + Smith Chart + `.s1p`/`.s2p`), 8-Ch EM 101 Textbook (20/20 Vitest benchmarks) |
 | **FEM Studio** | `v1.0.0` | [**Launch ↗**](https://eeenhub.com/fem/) | [`labs/fem-studio/`](labs/fem-studio/) | Unstructured Bowyer–Watson Delaunay P1/P2 (6-node LST) 2D Multiphysics FEM (6 Modules: Electrostatics, Magnetostatics, Thermal, Coupled $\sigma(T)$ Joule Heating, Structural, Modal Eigenfrequency), Zienkiewicz–Zhu Adaptive Refinement, True 3D Volumetric `H8-IM` MEMS & `.STL`/`.OBJ` Lab (Micromirror, Cantilever, Heatsink), WebGL2 GPU, 16 Curated Labs, ParaView `.vtk` Export, 8-Ch FEM 101 Textbook (20/20 Vitest benchmarks) |
 
 ---
 
-## 1. VLSI Studio (`v1.8.0`)
+## 1. VLSI Studio (`v1.8.1`)
 
 > **Live Demo:** **[eeenhub.com/vlsi](https://eeenhub.com/vlsi/)** · **Source:** [`labs/vlsi-studio/`](labs/vlsi-studio/)
 
 A browser-based CMOS IC layout, schematic, verification, and RF/analog simulation studio built from first principles:
+
+- **60 FPS 3-Tier LOD Rendering Engine, Precomputed `O(N)` Geometry Cache, Clean CMP Dummy-Fill Net Isolation & 3D Mobile Gamepad (`v1.8.1`):**
+  - **Automatic 3-Tier Level-of-Detail (`LOD 0 / 1 / 2`) & `O(N)` Edge Cache:** Replaces per-frame `O(N²)` seam-cutting, per-frame hierarchy flattening, and per-frame GPU hatch pattern creation with coordinate-hashed `O(N)` seam-free perimeter precomputation, `WeakMap` hatch pattern caching, zero-allocation viewport frustum culling, Macro Cell LOD proxies, adaptive major grid scaling, and `O(1)` batched selection — delivering locked 60 FPS pan, zoom, and 900-shape selection even with **1,800+ CMP dummy fill tiles** on screen.
+  - **Clean CMP Dummy-Fill Isolation & `O(N)` Spatial DRC/Sign-Off:** Isolated floating CMP dummy fill tiles no longer bloat the extracted electrical netlist (zero bogus dummy nets while preserving 100% short-circuit detection if any tile bridges active metal/vias), backed by spatial-hashed DRC spacing, CMP union-area sweep-line, and dummy fill generation (`10,041` automated checks across 10 suites).
+  - **3D Silicon Explorer Mobile HUD & Multi-Touch Gamepad:** Rebuilt mobile overlay with a zero-overlap 2-row `100dvh` HUD, `360°` virtual analog thumbstick, multi-touch orbit + 2-finger pinch-zoom + tap-to-flip port beacons, and hold-to-Jetpack / Down / Grapple / Flip controls across portrait and landscape phones.
 
 - **3D Silicon Walk Explorer, Replay SPICE on Silicon, Virtual Fab / 193nm Litho+OPC / FIB-SEM, Hierarchical Block Schematics, Live PCells & Foundry Sign-Off Guides (`v1.8.0`):**
   - **3D Silicon Walk (`Shift+F`):** First/third-person & ISO 45° Twin-Ion Jetpack explorer directly on your live 3D CMOS die — click glowing port beacons to flip pin voltages (`0V ↔ VDD`) with electric shockwave rings and golden current sparks racing across active metal traces.
@@ -211,12 +216,12 @@ A browser-based unstructured-mesh 2D Multiphysics & 3D Volumetric MEMS Finite El
 
 Each lab inside `labs/` is a completely self-contained **React + TypeScript + Vite** static web app (requires Node.js 18+):
 
-### Run VLSI Studio (`v1.8.0`) locally
+### Run VLSI Studio (`v1.8.1`) locally
 ```bash
 cd labs/vlsi-studio
 npm install
 npm run dev
-npm run verify:all  # Run 10,033 workflow, chaos, tapeout, BSIM4 & sensitivity checks (10 suites)
+npm run verify:all  # Run 10,041 workflow, chaos, tapeout, BSIM4, sensitivity & LOD/dummy-fill checks (10 suites)
 ```
 
 ### Run EM Studio (`v1.3.0`) locally
@@ -254,7 +259,7 @@ eeenhub-open-labs/
 ├── SECURITY.md             # 100% client-side privacy & zero-telemetry statement
 ├── docs/screenshots/       # Santralİstanbul campus & VLSI / EM / FEM preview plates
 └── labs/
-    ├── vlsi-studio/        # VLSI Studio v1.8.0 (3D Silicon Walk, Replay SPICE on Silicon, Fab/DUV Litho+OPC/FIB-SEM, Hierarchical Blocks & Live PCells, Foundry Latch-Up/M1-M6 Dummy Fill & (?) Guides, BSIM4 Pro SPICE, 10,033 checks)
+    ├── vlsi-studio/        # VLSI Studio v1.8.1 (60 FPS 3-Tier LOD Engine & Clean Dummy Fill, 3D Silicon Walk + Mobile Gamepad, Replay SPICE on Silicon, Fab/DUV Litho+OPC/FIB-SEM, Hierarchical Blocks & Live PCells, Foundry Latch-Up/M1-M6 Dummy Fill & (?) Guides, BSIM4 Pro SPICE, 10,041 checks)
     ├── em-studio/          # EM Studio v1.3.0 (WebGL2 2D & Worker 3D FDTD, PCB Crosstalk / Gerber SI, 4 Design Labs, VNA)
     └── fem-studio/         # FEM Studio v1.0.0 (2D P1/P2 Multiphysics FEM & 3D H8-IM MEMS / .STL/.OBJ Lab)
 ```
@@ -270,7 +275,7 @@ If you use **VLSI Studio**, **EM Studio**, or **FEM Studio** in your university 
   author       = {Sar{\i}o{\u{g}}lu, Baykal},
   title        = {{EEENHUB Open Web Labs: Browser-Based VLSI Studio, EM \& RF Studio, and FEM Multiphysics Studio}},
   year         = {2026},
-  version      = {2026.5},
+  version      = {2026.9},
   publisher    = {Department of Electrical \& Electronics Engineering, Istanbul Bilgi University},
   url          = {https://eeenhub.com/},
   license      = {Apache-2.0}

@@ -125,24 +125,42 @@ function computeUnionAreaInWindow(rects: Rect[], win: Rect): number {
   }
   if (clipped.length === 0) return 0;
 
-  // Sweep-line along unique Y coordinates
+  // Sweep-line along unique Y coordinates with active-list early break (fast on 1,000+ dummy tiles!)
+  clipped.sort((a, b) => a.y1 - b.y1);
   const ySet = new Set<number>();
-  for (const r of clipped) {
-    ySet.add(r.y1);
-    ySet.add(r.y2);
+  for (let i = 0; i < clipped.length; i++) {
+    ySet.add(clipped[i].y1);
+    ySet.add(clipped[i].y2);
   }
   const ys = Array.from(ySet).sort((a, b) => a - b);
 
   let area = 0;
+  let active: Rect[] = [];
+  let ptr = 0;
   for (let i = 0; i < ys.length - 1; i++) {
     const yLo = ys[i];
     const yHi = ys[i + 1];
     const dy = yHi - yLo;
     if (dy <= 0) continue;
 
+    // Expire rectangles that ended at or before yLo and admit rectangles starting at or before yLo
+    if (active.length > 0) {
+      let write = 0;
+      for (let k = 0; k < active.length; k++) {
+        if (active[k].y2 > yLo) active[write++] = active[k];
+      }
+      active.length = write;
+    }
+    while (ptr < clipped.length && clipped[ptr].y1 <= yLo) {
+      if (clipped[ptr].y2 >= yHi) active.push(clipped[ptr]);
+      ptr++;
+    }
+    if (active.length === 0) continue;
+
     const xIntervals: Array<[number, number]> = [];
-    for (const r of clipped) {
-      if (r.y1 <= yLo && r.y2 >= yHi) {
+    for (let k = 0; k < active.length; k++) {
+      const r = active[k];
+      if (r.y2 >= yHi) {
         xIntervals.push([r.x1, r.x2]);
       }
     }
@@ -826,6 +844,73 @@ export function generateDummyMetalFill(
     .filter((b) => avoidSet.has(b.layer))
     .map(normalizeBoxCoords);
 
+  // Spatial hash index over avoidBoxes so fill generation stays O(N) even on 2,000+ shape chips!
+  const spCell = Math.max(16, pitch * 2);
+  const avoidGrid = new Map<string, Rect[]>();
+  const globalAvoid: Rect[] = [];
+  for (let i = 0; i < avoidBoxes.length; i++) {
+    const ab = avoidBoxes[i];
+    const gx1 = Math.floor((ab.x1 - keepout) / spCell);
+    const gx2 = Math.floor((ab.x2 + keepout) / spCell);
+    const gy1 = Math.floor((ab.y1 - keepout) / spCell);
+    const gy2 = Math.floor((ab.y2 + keepout) / spCell);
+    if ((gx2 - gx1 + 1) * (gy2 - gy1 + 1) > 200) {
+      globalAvoid.push(ab);
+      continue;
+    }
+    for (let gx = gx1; gx <= gx2; gx++) {
+      for (let gy = gy1; gy <= gy2; gy++) {
+        const k = `${gx},${gy}`;
+        let list = avoidGrid.get(k);
+        if (!list) {
+          list = [];
+          avoidGrid.set(k, list);
+        }
+        list.push(ab);
+      }
+    }
+  }
+
+  const isTileBlocked = (fx1: number, fy1: number, fx2: number, fy2: number): boolean => {
+    for (let i = 0; i < globalAvoid.length; i++) {
+      const ab = globalAvoid[i];
+      if (
+        !(
+          fx2 + keepout <= ab.x1 ||
+          fx1 - keepout >= ab.x2 ||
+          fy2 + keepout <= ab.y1 ||
+          fy1 - keepout >= ab.y2
+        )
+      ) {
+        return true;
+      }
+    }
+    const gx1 = Math.floor(fx1 / spCell);
+    const gx2 = Math.floor(fx2 / spCell);
+    const gy1 = Math.floor(fy1 / spCell);
+    const gy2 = Math.floor(fy2 / spCell);
+    for (let gx = gx1; gx <= gx2; gx++) {
+      for (let gy = gy1; gy <= gy2; gy++) {
+        const list = avoidGrid.get(`${gx},${gy}`);
+        if (!list) continue;
+        for (let i = 0; i < list.length; i++) {
+          const ab = list[i];
+          if (
+            !(
+              fx2 + keepout <= ab.x1 ||
+              fx1 - keepout >= ab.x2 ||
+              fy2 + keepout <= ab.y1 ||
+              fy1 - keepout >= ab.y2
+            )
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
   const fillBoxes: LayoutBox[] = [];
   const gid = `dummy-fill-${targetLayer}-${Date.now().toString(36)}`;
   let idx = 0;
@@ -837,16 +922,7 @@ export function generateDummyMetalFill(
       const fx2 = x + tileSize;
       const fy2 = y + tileSize;
 
-      const blocked = avoidBoxes.some(
-        (ab) =>
-          !(
-            fx2 + keepout <= ab.x1 ||
-            fx1 - keepout >= ab.x2 ||
-            fy2 + keepout <= ab.y1 ||
-            fy1 - keepout >= ab.y2
-          )
-      );
-      if (!blocked) {
+      if (!isTileBlocked(fx1, fy1, fx2, fy2)) {
         fillBoxes.push({
           id: `${gid}-${idx++}`,
           layer: targetLayer,

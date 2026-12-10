@@ -128,7 +128,6 @@ import {
   computeCellLocalBounds,
   computeInstanceBounds,
   findClickedArrayTile,
-  flattenHierarchy,
   invertTransform,
   transformPoint,
   transformRect,
@@ -142,8 +141,17 @@ import {
 import {
   findIntersectingSameLayerBoxIds,
   mergeSameLayerBoxes,
-  subtractIntervals1D,
 } from '../engine/extractor';
+import {
+  buildGroupBoundsCache,
+  buildInstanceRenderCache,
+  buildLayerRenderCache,
+  computeCanvasLodTier,
+  computeViewportWorldBounds,
+  getCachedHatchPattern,
+  isRectInViewport,
+  type RenderLodTier,
+} from '../engine/layoutRenderCache';
 import {
   alignSelection,
   ArrayLabelMode,
@@ -4028,73 +4036,58 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     }
   }, [activeTool, onMagicBoxChange]);
 
+  // Precomputed 60 FPS Geometry Caches & 3-Tier LOD (O(N) edge-hash seam removal, cached hierarchy & groups!)
+  const layerRenderCache = useMemo(
+    () => buildLayerRenderCache(boxes, tech),
+    [boxes, tech]
+  );
+
+  const instanceRenderCache = useMemo(
+    () =>
+      buildInstanceRenderCache(
+        instances,
+        cellLibrary,
+        tech,
+        hierarchyDisplayMode === 'expanded'
+      ),
+    [instances, cellLibrary, tech, hierarchyDisplayMode]
+  );
+
+  const groupBoundsCache = useMemo(
+    () => buildGroupBoundsCache(boxes, instances, cellLibrary),
+    [boxes, instances, cellLibrary]
+  );
+
+  const boxByIdMap = useMemo(() => {
+    const m = new Map<string, LayoutBox>();
+    for (let i = 0; i < boxes.length; i++) m.set(boxes[i].id, boxes[i]);
+    return m;
+  }, [boxes]);
+
+  const selectedBoxIdSet = useMemo(() => new Set(selectedBoxIds), [selectedBoxIds]);
+  const selectedInstIdSet = useMemo(() => new Set(selectedInstanceIds), [selectedInstanceIds]);
+
+  const activeLodTier: RenderLodTier = useMemo(
+    () =>
+      computeCanvasLodTier(
+        zoom,
+        layerRenderCache.totalBoxCount + instanceRenderCache.totalInstanceBoxes,
+        layerRenderCache.dummyBoxCount
+      ),
+    [
+      zoom,
+      layerRenderCache.totalBoxCount,
+      layerRenderCache.dummyBoxCount,
+      instanceRenderCache.totalInstanceBoxes,
+    ]
+  );
+
   const createHatchPattern = useCallback(
     (
       ctx: CanvasRenderingContext2D,
       color: string,
       patternType: string
-    ): CanvasPattern | string => {
-      const pCanvas = document.createElement('canvas');
-      pCanvas.width = 16;
-      pCanvas.height = 16;
-      const pCtx = pCanvas.getContext('2d');
-      if (!pCtx) return color;
-
-      pCtx.fillStyle = color + '44';
-      pCtx.fillRect(0, 0, 16, 16);
-
-      pCtx.strokeStyle = color;
-      pCtx.lineWidth = 1.5;
-
-      if (patternType === 'diag-right') {
-        pCtx.beginPath();
-        pCtx.moveTo(0, 16);
-        pCtx.lineTo(16, 0);
-        pCtx.moveTo(-8, 8);
-        pCtx.lineTo(8, -8);
-        pCtx.moveTo(8, 24);
-        pCtx.lineTo(24, 8);
-        pCtx.stroke();
-      } else if (patternType === 'diag-left') {
-        pCtx.beginPath();
-        pCtx.moveTo(0, 0);
-        pCtx.lineTo(16, 16);
-        pCtx.moveTo(-8, 8);
-        pCtx.lineTo(8, 24);
-        pCtx.moveTo(8, -8);
-        pCtx.lineTo(24, 8);
-        pCtx.stroke();
-      } else if (patternType === 'cross') {
-        pCtx.beginPath();
-        pCtx.moveTo(0, 16);
-        pCtx.lineTo(16, 0);
-        pCtx.moveTo(0, 0);
-        pCtx.lineTo(16, 16);
-        pCtx.stroke();
-      } else if (patternType === 'dots') {
-        pCtx.fillStyle = color;
-        pCtx.fillRect(3, 3, 3, 3);
-        pCtx.fillRect(11, 11, 3, 3);
-        pCtx.fillRect(3, 11, 2, 2);
-        pCtx.fillRect(11, 3, 2, 2);
-      } else if (patternType === 'well') {
-        pCtx.fillStyle = color + '28';
-        pCtx.fillRect(0, 0, 16, 16);
-        pCtx.strokeStyle = color + '88';
-        pCtx.lineWidth = 1;
-        pCtx.beginPath();
-        pCtx.moveTo(0, 8);
-        pCtx.lineTo(6, 8);
-        pCtx.moveTo(10, 8);
-        pCtx.lineTo(16, 8);
-        pCtx.stroke();
-      } else {
-        pCtx.fillStyle = color + '99';
-        pCtx.fillRect(0, 0, 16, 16);
-      }
-
-      return ctx.createPattern(pCanvas, 'repeat') || color;
-    },
+    ): CanvasPattern | string => getCachedHatchPattern(ctx, color, patternType),
     []
   );
 
@@ -4281,17 +4274,18 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         ctx.stroke();
       }
 
+      const majorStep = zoom < 1.2 ? 50 : zoom < 2.6 ? 25 : zoom < 5.5 ? 10 : 5;
+      const startMajorX = Math.ceil(minLambdaX / majorStep) * majorStep;
+      const startMajorY = Math.ceil(minLambdaY / majorStep) * majorStep;
       ctx.strokeStyle = cMajor;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      for (let lx = minLambdaX; lx <= maxLambdaX; lx++) {
-        if (lx % 5 !== 0) continue;
+      for (let lx = startMajorX; lx <= maxLambdaX; lx += majorStep) {
         const sx = Math.round(pan.x + lx * zoom) + 0.5;
         ctx.moveTo(sx, 0);
         ctx.lineTo(sx, height);
       }
-      for (let ly = minLambdaY; ly <= maxLambdaY; ly++) {
-        if (ly % 5 !== 0) continue;
+      for (let ly = startMajorY; ly <= maxLambdaY; ly += majorStep) {
         const sy = Math.round(pan.y - ly * zoom) + 0.5;
         ctx.moveTo(0, sy);
         ctx.lineTo(width, sy);
@@ -4312,11 +4306,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       if (showGridNumbers && zoom >= 11) {
         ctx.fillStyle = cGridText;
         ctx.font = '10px monospace';
-        for (let lx = minLambdaX; lx <= maxLambdaX; lx += 5) {
+        const labelStartX = Math.ceil(minLambdaX / 5) * 5;
+        const labelStartY = Math.ceil(minLambdaY / 5) * 5;
+        for (let lx = labelStartX; lx <= maxLambdaX; lx += 5) {
           const sx = pan.x + lx * zoom;
           ctx.fillText(`${lx}λ`, sx + 2, Math.min(height - 6, Math.max(14, oy + 12)));
         }
-        for (let ly = minLambdaY; ly <= maxLambdaY; ly += 5) {
+        for (let ly = labelStartY; ly <= maxLambdaY; ly += 5) {
           if (ly === 0) continue;
           const sy = pan.y - ly * zoom;
           ctx.fillText(`${ly}λ`, Math.min(width - 28, Math.max(4, ox + 4)), sy - 3);
@@ -4324,16 +4320,9 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       }
     }
 
-    const allRenderableLayers = Array.from(
-      new Set<LayerId>([
-        ...LAYER_ORDER,
-        ...Object.keys(tech.layers || {}),
-        ...boxes.map((b) => b.layer),
-      ])
-    );
-    const sortedLayers = allRenderableLayers.sort(
-      (a, b) => getLayerDefSafe(tech, a).zOrder - getLayerDefSafe(tech, b).zOrder
-    );
+    const vpWorld = computeViewportWorldBounds(pan.x, pan.y, zoom, width, height, 24);
+    const lodTier = activeLodTier;
+    const sortedLayers = layerRenderCache.sortedLayers;
 
     const patternsCache = new Map<LayerId, CanvasPattern | string>();
     for (const lid of sortedLayers) {
@@ -4348,82 +4337,171 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       for (const lid of sortedLayers) {
         if (visibleLayers[lid] === false) continue;
         const lDef = getLayerDefSafe(tech, lid);
-        const fillStyle = patternsCache.get(lid) || lDef.color;
-        for (const cb of dimmedContextBoxes) {
+        const fillStyle =
+          lodTier >= 2 ? lDef.color + '88' : patternsCache.get(lid) || lDef.color;
+        ctx.fillStyle = fillStyle;
+        ctx.strokeStyle = lDef.borderColor;
+        ctx.lineWidth = 0.8;
+        const strokeDimmed = lodTier < 2 && zoom >= 2.5;
+        if (strokeDimmed) ctx.beginPath();
+        for (let i = 0; i < dimmedContextBoxes.length; i++) {
+          const cb = dimmedContextBoxes[i];
           if (cb.layer !== lid) continue;
-          const x1 = Math.min(cb.x1, cb.x2);
-          const y1 = Math.min(cb.y1, cb.y2);
-          const x2 = Math.max(cb.x1, cb.x2);
-          const y2 = Math.max(cb.y1, cb.y2);
-          const p1 = lambdaToScreen(x1, y2);
-          const p2 = lambdaToScreen(x2, y1);
-          const sw = p2.sx - p1.sx;
-          const sh = p2.sy - p1.sy;
-          if (p2.sx < 0 || p1.sx > width || p2.sy < 0 || p1.sy > height) continue;
-          ctx.fillStyle = fillStyle;
-          ctx.fillRect(p1.sx, p1.sy, sw, sh);
-          ctx.strokeStyle = lDef.borderColor;
-          ctx.lineWidth = 0.8;
-          ctx.strokeRect(p1.sx, p1.sy, sw, sh);
+          const x1 = cb.x1 < cb.x2 ? cb.x1 : cb.x2;
+          const x2 = cb.x1 < cb.x2 ? cb.x2 : cb.x1;
+          const y1 = cb.y1 < cb.y2 ? cb.y1 : cb.y2;
+          const y2 = cb.y1 < cb.y2 ? cb.y2 : cb.y1;
+          if (!isRectInViewport(x1, y1, x2, y2, vpWorld)) continue;
+          const sx = pan.x + x1 * zoom;
+          const sy = pan.y - y2 * zoom;
+          const sw = (x2 - x1) * zoom;
+          const sh = (y2 - y1) * zoom;
+          if (lodTier >= 2 && sw < 0.75 && sh < 0.75) continue;
+          ctx.fillRect(sx, sy, sw, sh);
+          if (strokeDimmed && (sw >= 2.5 || sh >= 2.5)) {
+            ctx.rect(sx, sy, sw, sh);
+          }
         }
+        if (strokeDimmed) ctx.stroke();
       }
       ctx.restore();
     }
 
-    // 0B. Hierarchical Cell Instances (Expanded Shift+F Mode — drawn by layer before top-level geometry)
+    // 0B. Hierarchical Cell Instances (Precomputed Expanded Cache + Automatic Macro BBox LOD!)
     if (instances.length > 0 && hierarchyDisplayMode === 'expanded') {
-      const instFlat = flattenHierarchy([], [], instances, cellLibrary, 20000);
-      for (const lid of sortedLayers) {
-        if (visibleLayers[lid] === false) continue;
-        const lDef = getLayerDefSafe(tech, lid);
-        const fillStyle = patternsCache.get(lid) || lDef.color;
-        for (const ib of instFlat.boxes) {
-          if (ib.layer !== lid) continue;
-          const x1 = Math.min(ib.x1, ib.x2);
-          const y1 = Math.min(ib.y1, ib.y2);
-          const x2 = Math.max(ib.x1, ib.x2);
-          const y2 = Math.max(ib.y1, ib.y2);
-          const p1 = lambdaToScreen(x1, y2);
-          const p2 = lambdaToScreen(x2, y1);
-          const sw = p2.sx - p1.sx;
-          const sh = p2.sy - p1.sy;
-          if (p2.sx < 0 || p1.sx > width || p2.sy < 0 || p1.sy > height) continue;
-          ctx.save();
-          if (daVinciMode) {
-            if (shannonMode) ctx.globalAlpha *= 0.25;
-            if (lDef.pattern === 'contact-cut' || lDef.pattern === 'via-cut') {
-              drawDaVinciContactRivet(ctx, p1.sx, p1.sy, sw, sh, x1, y1, lDef.pattern === 'via-cut');
-            } else {
-              fillDaVinciMaskBox(ctx, p1.sx, p1.sy, sw, sh, lid, x1, y1, lDef.color);
-              const dvSt = getDaVinciLayerStyle(lid, lDef.color);
-              ctx.strokeStyle = dvSt.ink;
-              ctx.lineWidth = 1;
-              if (dvSt.dashed) ctx.setLineDash([5, 4]);
-              ctx.strokeRect(p1.sx, p1.sy, sw, sh);
-              ctx.setLineDash([]);
+      const visibleInstIdxSet = new Set<number>();
+      const macroCollapsedIdxSet = new Set<number>();
+
+      for (let i = 0; i < instanceRenderCache.macros.length; i++) {
+        const m = instanceRenderCache.macros[i];
+        if (!isRectInViewport(m.bounds.x1, m.bounds.y1, m.bounds.x2, m.bounds.y2, vpWorld)) {
+          continue;
+        }
+        visibleInstIdxSet.add(m.idx);
+        const screenMaxDim = Math.max(m.bounds.w * zoom, m.bounds.h * zoom);
+        if ((lodTier >= 2 || zoom < 1.8) && screenMaxDim < 44 && m.boxCount >= 16) {
+          macroCollapsedIdxSet.add(m.idx);
+        }
+      }
+
+      // Draw Macro Cell LOD proxies for tiny distant subcells (zero sub-pixel thrash!)
+      if (macroCollapsedIdxSet.size > 0) {
+        ctx.save();
+        for (let i = 0; i < instanceRenderCache.macros.length; i++) {
+          const m = instanceRenderCache.macros[i];
+          if (!macroCollapsedIdxSet.has(m.idx)) continue;
+          const sx = pan.x + m.bounds.x1 * zoom;
+          const sy = pan.y - m.bounds.y2 * zoom;
+          const sw = Math.max(2, m.bounds.w * zoom);
+          const sh = Math.max(2, m.bounds.h * zoom);
+          ctx.globalAlpha = shannonMode ? 0.16 : 0.34;
+          ctx.fillStyle = m.dominantColor;
+          ctx.fillRect(sx, sy, sw, sh);
+          ctx.globalAlpha = shannonMode ? 0.28 : 0.78;
+          ctx.strokeStyle = m.dominantColor;
+          ctx.lineWidth = 1.1;
+          ctx.strokeRect(sx, sy, sw, sh);
+          if (sw >= 24 && sh >= 12) {
+            ctx.fillStyle = isLightPaper ? '#0f172a' : '#e2e8f0';
+            ctx.font = 'bold 9px monospace';
+            const tag = m.inst.name.slice(0, 10);
+            ctx.fillText(tag, sx + 3, sy + Math.min(sh - 3, 10));
+          }
+        }
+        ctx.restore();
+      }
+
+      // Draw expanded per-layer instance geometry for visible non-collapsed instances
+      if (visibleInstIdxSet.size > macroCollapsedIdxSet.size) {
+        for (const lid of sortedLayers) {
+          if (visibleLayers[lid] === false) continue;
+          const layerInstBoxes = instanceRenderCache.byLayer.get(lid);
+          if (!layerInstBoxes || layerInstBoxes.length === 0) continue;
+          const lDef = getLayerDefSafe(tech, lid);
+          const fillStyle =
+            lodTier >= 2 ? lDef.color + '99' : patternsCache.get(lid) || lDef.color;
+
+          if (daVinciMode || isNeonGrid) {
+            for (let i = 0; i < layerInstBoxes.length; i++) {
+              const ib = layerInstBoxes[i];
+              if (!visibleInstIdxSet.has(ib.instIdx) || macroCollapsedIdxSet.has(ib.instIdx)) {
+                continue;
+              }
+              if (!isRectInViewport(ib.x1, ib.y1, ib.x2, ib.y2, vpWorld)) continue;
+              const sx = pan.x + ib.x1 * zoom;
+              const sy = pan.y - ib.y2 * zoom;
+              const sw = (ib.x2 - ib.x1) * zoom;
+              const sh = (ib.y2 - ib.y1) * zoom;
+              if (lodTier >= 2 && sw < 0.75 && sh < 0.75) continue;
+              ctx.save();
+              if (daVinciMode) {
+                if (shannonMode) ctx.globalAlpha *= 0.25;
+                if (lDef.pattern === 'contact-cut' || lDef.pattern === 'via-cut') {
+                  drawDaVinciContactRivet(ctx, sx, sy, sw, sh, ib.x1, ib.y1, lDef.pattern === 'via-cut');
+                } else {
+                  fillDaVinciMaskBox(ctx, sx, sy, sw, sh, lid, ib.x1, ib.y1, lDef.color);
+                  const dvSt = getDaVinciLayerStyle(lid, lDef.color);
+                  ctx.strokeStyle = dvSt.ink;
+                  ctx.lineWidth = 1;
+                  if (dvSt.dashed) ctx.setLineDash([5, 4]);
+                  ctx.strokeRect(sx, sy, sw, sh);
+                  ctx.setLineDash([]);
+                }
+              } else {
+                if (shannonMode) ctx.globalAlpha *= 0.25;
+                fillNeonGridMaskBox(ctx, sx, sy, sw, sh, lid, lDef.color);
+                const ngSt = getNeonGridLayerStyle(lid, lDef.color);
+                if (ngSt.dashed) ctx.setLineDash([5, 4]);
+                ctx.strokeStyle = ngSt.glow;
+                ctx.lineWidth = 3.2;
+                ctx.strokeRect(sx, sy, sw, sh);
+                ctx.strokeStyle = ngSt.core;
+                ctx.lineWidth = 1.1;
+                ctx.strokeRect(sx, sy, sw, sh);
+                ctx.setLineDash([]);
+              }
+              ctx.restore();
             }
-          } else if (isNeonGrid) {
-            if (shannonMode) ctx.globalAlpha *= 0.25;
-            fillNeonGridMaskBox(ctx, p1.sx, p1.sy, sw, sh, lid, lDef.color);
-            const ngSt = getNeonGridLayerStyle(lid, lDef.color);
-            if (ngSt.dashed) ctx.setLineDash([5, 4]);
-            ctx.strokeStyle = ngSt.glow;
-            ctx.lineWidth = 3.2;
-            ctx.strokeRect(p1.sx, p1.sy, sw, sh);
-            ctx.strokeStyle = ngSt.core;
-            ctx.lineWidth = 1.1;
-            ctx.strokeRect(p1.sx, p1.sy, sw, sh);
-            ctx.setLineDash([]);
           } else {
+            // Fast batched standard instance rendering (zero per-box ctx.save/restore!)
+            ctx.save();
             ctx.globalAlpha = shannonMode ? lDef.opacity * 0.28 : lDef.opacity;
             ctx.fillStyle = fillStyle;
-            ctx.fillRect(p1.sx, p1.sy, sw, sh);
-            ctx.globalAlpha = shannonMode ? 0.2 : Math.min(1, lDef.opacity + 0.25);
-            ctx.strokeStyle = lDef.borderColor;
-            ctx.lineWidth = 1;
-            ctx.strokeRect(p1.sx, p1.sy, sw, sh);
+            const doStroke = lodTier < 2 && zoom >= 2.2;
+            const visibleScreenRects: number[] = [];
+            for (let i = 0; i < layerInstBoxes.length; i++) {
+              const ib = layerInstBoxes[i];
+              if (!visibleInstIdxSet.has(ib.instIdx) || macroCollapsedIdxSet.has(ib.instIdx)) {
+                continue;
+              }
+              if (!isRectInViewport(ib.x1, ib.y1, ib.x2, ib.y2, vpWorld)) continue;
+              const sx = pan.x + ib.x1 * zoom;
+              const sy = pan.y - ib.y2 * zoom;
+              const sw = (ib.x2 - ib.x1) * zoom;
+              const sh = (ib.y2 - ib.y1) * zoom;
+              if (lodTier >= 2 && sw < 0.75 && sh < 0.75) continue;
+              ctx.fillRect(sx, sy, sw, sh);
+              if (doStroke && (sw >= 2.5 || sh >= 2.5)) {
+                visibleScreenRects.push(sx, sy, sw, sh);
+              }
+            }
+            if (visibleScreenRects.length > 0) {
+              ctx.globalAlpha = shannonMode ? 0.2 : Math.min(1, lDef.opacity + 0.25);
+              ctx.strokeStyle = lDef.borderColor;
+              ctx.lineWidth = 1;
+              ctx.beginPath();
+              for (let k = 0; k < visibleScreenRects.length; k += 4) {
+                ctx.rect(
+                  visibleScreenRects[k],
+                  visibleScreenRects[k + 1],
+                  visibleScreenRects[k + 2],
+                  visibleScreenRects[k + 3]
+                );
+              }
+              ctx.stroke();
+            }
+            ctx.restore();
           }
-          ctx.restore();
         }
       }
     }
@@ -4449,198 +4527,276 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       if (shannonMode && (lDef.pattern === 'contact-cut' || lDef.pattern === 'via-cut')) {
         continue;
       }
-      const layerBoxes = boxes.filter((b) => b.layer === lid);
-      if (layerBoxes.length === 0) continue;
+      const batch = layerRenderCache.byLayer.get(lid);
+      if (!batch) continue;
 
       if (lDef.pattern === 'contact-cut' || lDef.pattern === 'via-cut') {
-        for (const b of layerBoxes) {
-          const x1 = Math.min(b.x1, b.x2);
-          const y1 = Math.min(b.y1, b.y2);
-          const x2 = Math.max(b.x1, b.x2);
-          const y2 = Math.max(b.y1, b.y2);
-
-          const p1 = lambdaToScreen(x1, y2);
-          const p2 = lambdaToScreen(x2, y1);
-          const w = p2.sx - p1.sx;
-          const h = p2.sy - p1.sy;
-
-          if (daVinciMode) {
-            drawDaVinciContactRivet(
-              ctx,
-              p1.sx,
-              p1.sy,
-              w,
-              h,
-              x1,
-              y1,
-              lDef.pattern === 'via-cut'
-            );
-            continue;
-          }
-          if (isNeonGrid) {
-            fillNeonGridMaskBox(ctx, p1.sx, p1.sy, w, h, lid, lDef.color);
-            const ngSt = getNeonGridLayerStyle(lid, lDef.color);
-            ctx.strokeStyle = ngSt.glow;
-            ctx.lineWidth = 3.5;
-            ctx.strokeRect(p1.sx, p1.sy, w, h);
-            ctx.strokeStyle = ngSt.core;
-            ctx.lineWidth = 1.25;
-            ctx.strokeRect(p1.sx, p1.sy, w, h);
-            continue;
-          }
-
-          const invertContact = isLightPaper && lDef.pattern === 'contact-cut';
-          ctx.fillStyle = invertContact ? '#1e293bdd' : lDef.color + 'cc';
-          ctx.fillRect(p1.sx, p1.sy, w, h);
-          ctx.strokeStyle = invertContact ? '#f8fafc' : lDef.borderColor;
-          ctx.lineWidth = 1.5;
-          ctx.strokeRect(p1.sx, p1.sy, w, h);
-
-          ctx.beginPath();
-          ctx.moveTo(p1.sx, p1.sy);
-          ctx.lineTo(p2.sx, p2.sy);
-          ctx.moveTo(p2.sx, p1.sy);
-          ctx.lineTo(p1.sx, p2.sy);
-          ctx.stroke();
+        const regBoxes = batch.regularBoxes;
+        if (
+          regBoxes.length === 0 ||
+          (batch.regularBounds &&
+            !isRectInViewport(
+              batch.regularBounds.x1,
+              batch.regularBounds.y1,
+              batch.regularBounds.x2,
+              batch.regularBounds.y2,
+              vpWorld
+            ))
+        ) {
+          continue;
         }
-      } else {
-        const normBoxes = layerBoxes.map((b) => ({
-          id: b.id,
-          x1: Math.min(b.x1, b.x2),
-          y1: Math.min(b.y1, b.y2),
-          x2: Math.max(b.x1, b.x2),
-          y2: Math.max(b.y1, b.y2),
-        }));
 
-        // 1. Fill all boxes on this layer
-        if (daVinciMode) {
-          for (const nb of normBoxes) {
-            const p1 = lambdaToScreen(nb.x1, nb.y2);
-            const p2 = lambdaToScreen(nb.x2, nb.y1);
-            fillDaVinciMaskBox(
-              ctx,
-              p1.sx,
-              p1.sy,
-              p2.sx - p1.sx,
-              p2.sy - p1.sy,
-              lid,
-              nb.x1,
-              nb.y1,
-              lDef.color
-            );
-          }
-        } else if (isNeonGrid) {
-          for (const nb of normBoxes) {
-            const p1 = lambdaToScreen(nb.x1, nb.y2);
-            const p2 = lambdaToScreen(nb.x2, nb.y1);
-            fillNeonGridMaskBox(
-              ctx,
-              p1.sx,
-              p1.sy,
-              p2.sx - p1.sx,
-              p2.sy - p1.sy,
-              lid,
-              lDef.color
-            );
+        if (daVinciMode || isNeonGrid) {
+          for (let i = 0; i < regBoxes.length; i++) {
+            const b = regBoxes[i];
+            if (!isRectInViewport(b.x1, b.y1, b.x2, b.y2, vpWorld)) continue;
+            const sx = pan.x + b.x1 * zoom;
+            const sy = pan.y - b.y2 * zoom;
+            const w = b.w * zoom;
+            const h = b.h * zoom;
+            if (daVinciMode) {
+              drawDaVinciContactRivet(ctx, sx, sy, w, h, b.x1, b.y1, lDef.pattern === 'via-cut');
+            } else {
+              fillNeonGridMaskBox(ctx, sx, sy, w, h, lid, lDef.color);
+              const ngSt = getNeonGridLayerStyle(lid, lDef.color);
+              ctx.strokeStyle = ngSt.glow;
+              ctx.lineWidth = 3.5;
+              ctx.strokeRect(sx, sy, w, h);
+              ctx.strokeStyle = ngSt.core;
+              ctx.lineWidth = 1.25;
+              ctx.strokeRect(sx, sy, w, h);
+            }
           }
         } else {
-          ctx.fillStyle = patternsCache.get(lid) || lDef.color;
-          for (const nb of normBoxes) {
-            const p1 = lambdaToScreen(nb.x1, nb.y2);
-            const p2 = lambdaToScreen(nb.x2, nb.y1);
-            ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+          // Batched contact/via rendering with automatic LOD X-cross culling
+          const invertContact = isLightPaper && lDef.pattern === 'contact-cut';
+          ctx.fillStyle = invertContact ? '#1e293bdd' : lDef.color + 'cc';
+          const doCutStroke = lodTier < 2 && zoom >= 2.2;
+          const strokeRects: number[] = [];
+          for (let i = 0; i < regBoxes.length; i++) {
+            const b = regBoxes[i];
+            if (!isRectInViewport(b.x1, b.y1, b.x2, b.y2, vpWorld)) continue;
+            const sx = pan.x + b.x1 * zoom;
+            const sy = pan.y - b.y2 * zoom;
+            const w = b.w * zoom;
+            const h = b.h * zoom;
+            if (lodTier >= 2 && w < 0.7 && h < 0.7) continue;
+            ctx.fillRect(sx, sy, w, h);
+            if (doCutStroke && (w >= 2.5 || h >= 2.5)) {
+              strokeRects.push(sx, sy, w, h);
+            }
+          }
+          if (strokeRects.length > 0) {
+            ctx.strokeStyle = invertContact ? '#f8fafc' : lDef.borderColor;
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            for (let k = 0; k < strokeRects.length; k += 4) {
+              const sx = strokeRects[k];
+              const sy = strokeRects[k + 1];
+              const w = strokeRects[k + 2];
+              const h = strokeRects[k + 3];
+              ctx.rect(sx, sy, w, h);
+              if (lodTier === 0 && w >= 6 && h >= 6) {
+                ctx.moveTo(sx, sy);
+                ctx.lineTo(sx + w, sy + h);
+                ctx.moveTo(sx + w, sy);
+                ctx.lineTo(sx, sy + h);
+              }
+            }
+            ctx.stroke();
+          }
+        }
+      } else {
+        // 1A. Regular Circuit Geometry (viewport-culled fills + precomputed O(N) seam-free edges!)
+        const regBoxes = batch.regularBoxes;
+        const regInView =
+          regBoxes.length > 0 &&
+          (!batch.regularBounds ||
+            isRectInViewport(
+              batch.regularBounds.x1,
+              batch.regularBounds.y1,
+              batch.regularBounds.x2,
+              batch.regularBounds.y2,
+              vpWorld
+            ));
+
+        if (regInView) {
+          if (daVinciMode) {
+            for (let i = 0; i < regBoxes.length; i++) {
+              const nb = regBoxes[i];
+              if (!isRectInViewport(nb.x1, nb.y1, nb.x2, nb.y2, vpWorld)) continue;
+              const sx = pan.x + nb.x1 * zoom;
+              const sy = pan.y - nb.y2 * zoom;
+              fillDaVinciMaskBox(ctx, sx, sy, nb.w * zoom, nb.h * zoom, lid, nb.x1, nb.y1, lDef.color);
+            }
+          } else if (isNeonGrid) {
+            for (let i = 0; i < regBoxes.length; i++) {
+              const nb = regBoxes[i];
+              if (!isRectInViewport(nb.x1, nb.y1, nb.x2, nb.y2, vpWorld)) continue;
+              const sx = pan.x + nb.x1 * zoom;
+              const sy = pan.y - nb.y2 * zoom;
+              fillNeonGridMaskBox(ctx, sx, sy, nb.w * zoom, nb.h * zoom, lid, lDef.color);
+            }
+          } else {
+            ctx.fillStyle =
+              lodTier >= 2 ? lDef.color + '88' : patternsCache.get(lid) || lDef.color;
+            for (let i = 0; i < regBoxes.length; i++) {
+              const nb = regBoxes[i];
+              if (!isRectInViewport(nb.x1, nb.y1, nb.x2, nb.y2, vpWorld)) continue;
+              const sx = pan.x + nb.x1 * zoom;
+              const sy = pan.y - nb.y2 * zoom;
+              const sw = nb.w * zoom;
+              const sh = nb.h * zoom;
+              if (lodTier >= 2 && sw < 0.6 && sh < 0.6) continue;
+              ctx.fillRect(sx, sy, sw, sh);
+            }
+          }
+
+          // Stroke precomputed O(N) merged outer perimeter edges (ZERO per-frame O(N^2) seam search!)
+          const regEdges = batch.regularEdges;
+          const skipRegularEdges =
+            !daVinciMode && !isNeonGrid && lodTier >= 2 && zoom < 1.8 && lid !== 'nwell';
+          if (regEdges.length > 0 && !skipRegularEdges) {
+            const dvStyle = daVinciMode ? getDaVinciLayerStyle(lid, lDef.color) : null;
+            const ngStyle = isNeonGrid ? getNeonGridLayerStyle(lid, lDef.color) : null;
+            if (!daVinciMode) {
+              ctx.strokeStyle = ngStyle ? ngStyle.core : lDef.borderColor;
+              ctx.lineWidth = lid === 'nwell' ? 1.5 : 1.2;
+              if (lid === 'nwell' || ngStyle?.dashed) {
+                ctx.setLineDash([6, 4]);
+              }
+              ctx.beginPath();
+            }
+            for (let i = 0; i < regEdges.length; i++) {
+              const e = regEdges[i];
+              if (
+                e.x2 < vpWorld.minX ||
+                e.x1 > vpWorld.maxX ||
+                e.y2 < vpWorld.minY ||
+                e.y1 > vpWorld.maxY
+              ) {
+                continue;
+              }
+              const sx1 = pan.x + e.x1 * zoom;
+              const sy1 = pan.y - e.y1 * zoom;
+              const sx2 = pan.x + e.x2 * zoom;
+              const sy2 = pan.y - e.y2 * zoom;
+              if (dvStyle) {
+                strokeQuillSegment(
+                  ctx,
+                  sx1,
+                  sy1,
+                  sx2,
+                  sy2,
+                  e.x1,
+                  e.y1,
+                  dvStyle.ink,
+                  dvStyle.lineWidth,
+                  dvStyle.dashed
+                );
+              } else {
+                ctx.moveTo(sx1, sy1);
+                ctx.lineTo(sx2, sy2);
+              }
+            }
+            if (!daVinciMode) {
+              if (ngStyle) {
+                ctx.strokeStyle = ngStyle.glow;
+                ctx.lineWidth = 4.4;
+                ctx.stroke();
+                ctx.strokeStyle = ngStyle.core;
+                ctx.lineWidth = 1.35;
+                ctx.stroke();
+              } else {
+                ctx.stroke();
+              }
+              ctx.setLineDash([]);
+            }
           }
         }
 
-        // 2. Stroke outer perimeter edges (hide internal seam edges where merged same-layer boxes cleanly abut)
-        const dvStyle = daVinciMode ? getDaVinciLayerStyle(lid, lDef.color) : null;
-        const ngStyle = isNeonGrid ? getNeonGridLayerStyle(lid, lDef.color) : null;
-        if (!daVinciMode) {
-          ctx.strokeStyle = ngStyle ? ngStyle.core : lDef.borderColor;
-          ctx.lineWidth = lid === 'nwell' ? 1.5 : 1.2;
-          if (lid === 'nwell' || ngStyle?.dashed) {
-            ctx.setLineDash([6, 4]);
-          }
-          ctx.beginPath();
-        }
-        for (let i = 0; i < normBoxes.length; i++) {
-          const nb = normBoxes[i];
-          const topCuts: Array<[number, number]> = [];
-          const botCuts: Array<[number, number]> = [];
-          const leftCuts: Array<[number, number]> = [];
-          const rightCuts: Array<[number, number]> = [];
+        // 1B. Ultra-Fast Batched 3-Tier LOD Pass for Floating CMP Dummy Fill Tiles!
+        // Dummy tiles never abut each other so they need ZERO seam-removal and batch in 1 draw call.
+        const dummyBoxes = batch.dummyBoxes;
+        const dummyInView =
+          dummyBoxes.length > 0 &&
+          (!batch.dummyBounds ||
+            isRectInViewport(
+              batch.dummyBounds.x1,
+              batch.dummyBounds.y1,
+              batch.dummyBounds.x2,
+              batch.dummyBounds.y2,
+              vpWorld
+            ));
 
-          for (let j = 0; j < normBoxes.length; j++) {
-            if (i === j) continue;
-            const ob = normBoxes[j];
-            if (ob.y1 === nb.y2) {
-              topCuts.push([Math.max(nb.x1, ob.x1), Math.min(nb.x2, ob.x2)]);
+        if (dummyInView) {
+          if (daVinciMode && lodTier === 0) {
+            const dvStyle = getDaVinciLayerStyle(lid, lDef.color);
+            for (let i = 0; i < dummyBoxes.length; i++) {
+              const db = dummyBoxes[i];
+              if (!isRectInViewport(db.x1, db.y1, db.x2, db.y2, vpWorld)) continue;
+              const sx = pan.x + db.x1 * zoom;
+              const sy = pan.y - db.y2 * zoom;
+              const sw = db.w * zoom;
+              const sh = db.h * zoom;
+              fillDaVinciMaskBox(ctx, sx, sy, sw, sh, lid, db.x1, db.y1, lDef.color);
+              ctx.strokeStyle = dvStyle.ink;
+              ctx.lineWidth = 0.9;
+              ctx.strokeRect(sx, sy, sw, sh);
             }
-            if (ob.y2 === nb.y1) {
-              botCuts.push([Math.max(nb.x1, ob.x1), Math.min(nb.x2, ob.x2)]);
+          } else if (isNeonGrid && lodTier === 0) {
+            const ngStyle = getNeonGridLayerStyle(lid, lDef.color);
+            ctx.beginPath();
+            for (let i = 0; i < dummyBoxes.length; i++) {
+              const db = dummyBoxes[i];
+              if (!isRectInViewport(db.x1, db.y1, db.x2, db.y2, vpWorld)) continue;
+              const sx = pan.x + db.x1 * zoom;
+              const sy = pan.y - db.y2 * zoom;
+              const sw = db.w * zoom;
+              const sh = db.h * zoom;
+              fillNeonGridMaskBox(ctx, sx, sy, sw, sh, lid, lDef.color);
+              ctx.rect(sx, sy, sw, sh);
             }
-            if (ob.x2 === nb.x1) {
-              leftCuts.push([Math.max(nb.y1, ob.y1), Math.min(nb.y2, ob.y2)]);
-            }
-            if (ob.x1 === nb.x2) {
-              rightCuts.push([Math.max(nb.y1, ob.y1), Math.min(nb.y2, ob.y2)]);
-            }
-          }
-
-          for (const [sx1, sx2] of subtractIntervals1D(nb.x1, nb.x2, topCuts)) {
-            const pA = lambdaToScreen(sx1, nb.y2);
-            const pB = lambdaToScreen(sx2, nb.y2);
-            if (dvStyle) {
-              strokeQuillSegment(ctx, pA.sx, pA.sy, pB.sx, pB.sy, sx1, nb.y2, dvStyle.ink, dvStyle.lineWidth, dvStyle.dashed);
-            } else {
-              ctx.moveTo(pA.sx, pA.sy);
-              ctx.lineTo(pB.sx, pB.sy);
-            }
-          }
-          for (const [sx1, sx2] of subtractIntervals1D(nb.x1, nb.x2, botCuts)) {
-            const pA = lambdaToScreen(sx1, nb.y1);
-            const pB = lambdaToScreen(sx2, nb.y1);
-            if (dvStyle) {
-              strokeQuillSegment(ctx, pA.sx, pA.sy, pB.sx, pB.sy, sx1, nb.y1, dvStyle.ink, dvStyle.lineWidth, dvStyle.dashed);
-            } else {
-              ctx.moveTo(pA.sx, pA.sy);
-              ctx.lineTo(pB.sx, pB.sy);
-            }
-          }
-          for (const [sy1, sy2] of subtractIntervals1D(nb.y1, nb.y2, leftCuts)) {
-            const pA = lambdaToScreen(nb.x1, sy1);
-            const pB = lambdaToScreen(nb.x1, sy2);
-            if (dvStyle) {
-              strokeQuillSegment(ctx, pA.sx, pA.sy, pB.sx, pB.sy, nb.x1, sy1, dvStyle.ink, dvStyle.lineWidth, dvStyle.dashed);
-            } else {
-              ctx.moveTo(pA.sx, pA.sy);
-              ctx.lineTo(pB.sx, pB.sy);
-            }
-          }
-          for (const [sy1, sy2] of subtractIntervals1D(nb.y1, nb.y2, rightCuts)) {
-            const pA = lambdaToScreen(nb.x2, sy1);
-            const pB = lambdaToScreen(nb.x2, sy2);
-            if (dvStyle) {
-              strokeQuillSegment(ctx, pA.sx, pA.sy, pB.sx, pB.sy, nb.x2, sy1, dvStyle.ink, dvStyle.lineWidth, dvStyle.dashed);
-            } else {
-              ctx.moveTo(pA.sx, pA.sy);
-              ctx.lineTo(pB.sx, pB.sy);
-            }
-          }
-        }
-        if (!daVinciMode) {
-          if (ngStyle) {
-            // Double-pass zero-shadowBlur neon bloom + razor-bright luminous core!
             ctx.strokeStyle = ngStyle.glow;
-            ctx.lineWidth = 4.4;
+            ctx.lineWidth = 3.2;
             ctx.stroke();
             ctx.strokeStyle = ngStyle.core;
-            ctx.lineWidth = 1.35;
+            ctx.lineWidth = 1.0;
             ctx.stroke();
           } else {
-            ctx.stroke();
+            // LOD 0: crisp hatch + batched border | LOD 1: clean translucent fill + thin batched border | LOD 2: pure batched solid fill
+            ctx.fillStyle =
+              lodTier === 0
+                ? patternsCache.get(lid) || lDef.color
+                : lodTier === 1
+                  ? lDef.color + '5c'
+                  : lDef.color + '68';
+            const strokeDummy = lodTier === 0 || (lodTier === 1 && zoom >= 3.2);
+            if (strokeDummy) ctx.beginPath();
+            for (let i = 0; i < dummyBoxes.length; i++) {
+              const db = dummyBoxes[i];
+              if (!isRectInViewport(db.x1, db.y1, db.x2, db.y2, vpWorld)) continue;
+              const sx = pan.x + db.x1 * zoom;
+              const sy = pan.y - db.y2 * zoom;
+              const sw = db.w * zoom;
+              const sh = db.h * zoom;
+              if (lodTier >= 2) {
+                const drawW = sw < 1 ? 1 : sw;
+                const drawH = sh < 1 ? 1 : sh;
+                ctx.fillRect(sx, sy, drawW, drawH);
+              } else {
+                ctx.fillRect(sx, sy, sw, sh);
+                if (strokeDummy && sw >= 3 && sh >= 3) {
+                  ctx.rect(sx, sy, sw, sh);
+                }
+              }
+            }
+            if (strokeDummy) {
+              ctx.strokeStyle = lodTier === 0 ? lDef.borderColor : lDef.borderColor + 'aa';
+              ctx.lineWidth = lodTier === 0 ? 1.1 : 0.85;
+              ctx.stroke();
+            }
           }
-          ctx.setLineDash([]);
         }
       }
     }
@@ -5298,57 +5454,23 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       ctx.restore();
     }
 
-    // Draw Subcircuit / Group Boundaries (dashed cyan/amber frames encompassing BOTH boxes & grouped cell instances!)
-    const groupBuckets = new Map<
-      string,
-      { name: string; boxes: LayoutBox[]; insts: CellInstance[] }
-    >();
-    for (const b of boxes) {
-      if (!b.groupId || !visibleLayers[b.layer]) continue;
-      let bucket = groupBuckets.get(b.groupId);
-      if (!bucket) {
-        bucket = { name: b.groupName || 'SUBCELL', boxes: [], insts: [] };
-        groupBuckets.set(b.groupId, bucket);
-      }
-      bucket.boxes.push(b);
-    }
-    for (const inst of instances) {
-      if (!inst.groupId) continue;
-      let bucket = groupBuckets.get(inst.groupId);
-      if (!bucket) {
-        bucket = { name: inst.groupName || 'SUBCELL', boxes: [], insts: [] };
-        groupBuckets.set(inst.groupId, bucket);
-      }
-      bucket.insts.push(inst);
-    }
+    // Draw Subcircuit / Group Boundaries using precomputed groupBoundsCache & O(1) selection sets!
+    for (let gi = 0; gi < groupBoundsCache.length; gi++) {
+      const gInfo = groupBoundsCache[gi];
+      const hasVisibleLayer =
+        gInfo.layers.length === 0
+          ? gInfo.instIds.length > 0
+          : gInfo.layers.some((lid) => visibleLayers[lid] !== false);
+      if (!hasVisibleLayer) continue;
+      if (!isRectInViewport(gInfo.x1, gInfo.y1, gInfo.x2, gInfo.y2, vpWorld)) continue;
 
-    for (const [gid, gInfo] of groupBuckets.entries()) {
-      let gx1 = Infinity;
-      let gy1 = Infinity;
-      let gx2 = -Infinity;
-      let gy2 = -Infinity;
-      const bb = computeBoxesBounds(gInfo.boxes);
-      if (bb) {
-        gx1 = Math.min(gx1, bb.x1);
-        gy1 = Math.min(gy1, bb.y1);
-        gx2 = Math.max(gx2, bb.x2);
-        gy2 = Math.max(gy2, bb.y2);
-      }
-      for (const inst of gInfo.insts) {
-        const ib = computeInstanceBounds(inst, cellLibrary);
-        if (ib) {
-          gx1 = Math.min(gx1, ib.x1);
-          gy1 = Math.min(gy1, ib.y1);
-          gx2 = Math.max(gx2, ib.x2);
-          gy2 = Math.max(gy2, ib.y2);
-        }
-      }
-      if (!Number.isFinite(gx1)) continue;
-      const gp1 = lambdaToScreen(gx1, gy2);
-      const gp2 = lambdaToScreen(gx2, gy1);
+      const gp1 = lambdaToScreen(gInfo.x1, gInfo.y2);
+      const gp2 = lambdaToScreen(gInfo.x2, gInfo.y1);
       const isAnySel =
-        gInfo.boxes.some((b) => selectedBoxIds.includes(b.id)) ||
-        gInfo.insts.some((inst) => selectedInstanceIds.includes(inst.id));
+        (selectedBoxIdSet.size > 0 &&
+          gInfo.boxIds.some((id) => selectedBoxIdSet.has(id))) ||
+        (selectedInstIdSet.size > 0 &&
+          gInfo.instIds.some((id) => selectedInstIdSet.has(id)));
       ctx.save();
       ctx.strokeStyle = isAnySel ? '#facc15' : '#38bdf8';
       ctx.lineWidth = isAnySel ? 2.4 : 1.5;
@@ -5379,61 +5501,88 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         ctx.fillText(badgeText, gp1.sx + 2, gp1.sy - 9);
       }
       ctx.restore();
-      void gid;
     }
 
-    // Draw selected boxes highlight & 8 interactive resize handles ON TOP of all layers
+    // Draw selected boxes highlight & 8 interactive resize handles ON TOP of all layers (O(1) lookup + batched large selections!)
     if (selectedBoxIds.length > 0) {
-      for (const selId of selectedBoxIds) {
-        const b = boxes.find((box) => box.id === selId);
-        if (!b || !visibleLayers[b.layer]) continue;
-        const x1 = Math.min(b.x1, b.x2);
-        const y1 = Math.min(b.y1, b.y2);
-        const x2 = Math.max(b.x1, b.x2);
-        const y2 = Math.max(b.y1, b.y2);
-        const p1 = lambdaToScreen(x1, y2);
-        const p2 = lambdaToScreen(x2, y1);
-        const w = p2.sx - p1.sx;
-        const h = p2.sy - p1.sy;
-
+      if (selectedBoxIds.length > 32) {
         ctx.save();
         ctx.fillStyle = 'rgba(250, 204, 21, 0.16)';
-        ctx.fillRect(p1.sx, p1.sy, w, h);
         ctx.strokeStyle = '#facc15';
-        ctx.lineWidth = 2.5;
-        ctx.strokeRect(p1.sx - 1, p1.sy - 1, w + 2, h + 2);
-
-        // If a single rectangle is selected, draw 8 corner/edge resize handles + dimension badge
-        if (selectedBoxIds.length === 1) {
-          const handles = getResizeHandlesForBox(b);
-          for (const hPt of handles) {
-            const isHovered =
-              hoveredResizeHandle === hPt.handle || activeResizeHandle === hPt.handle;
-            const sz = isHovered ? 8 : 6;
-            ctx.fillStyle = isHovered ? '#38bdf8' : '#facc15';
-            ctx.strokeStyle = '#0f172a';
-            ctx.lineWidth = 1.5;
-            ctx.fillRect(hPt.sx - sz / 2, hPt.sy - sz / 2, sz, sz);
-            ctx.strokeRect(hPt.sx - sz / 2, hPt.sy - sz / 2, sz, sz);
+        ctx.lineWidth = lodTier >= 2 ? 1.2 : 2.0;
+        ctx.beginPath();
+        for (let i = 0; i < selectedBoxIds.length; i++) {
+          const b = boxByIdMap.get(selectedBoxIds[i]);
+          if (!b || visibleLayers[b.layer] === false) continue;
+          const x1 = b.x1 < b.x2 ? b.x1 : b.x2;
+          const x2 = b.x1 < b.x2 ? b.x2 : b.x1;
+          const y1 = b.y1 < b.y2 ? b.y1 : b.y2;
+          const y2 = b.y1 < b.y2 ? b.y2 : b.y1;
+          if (!isRectInViewport(x1, y1, x2, y2, vpWorld)) continue;
+          const sx = pan.x + x1 * zoom;
+          const sy = pan.y - y2 * zoom;
+          const w = (x2 - x1) * zoom;
+          const h = (y2 - y1) * zoom;
+          ctx.fillRect(sx, sy, w, h);
+          if (w >= 2 || h >= 2) {
+            ctx.rect(sx - 0.5, sy - 0.5, w + 1, h + 1);
           }
-
-          const dW = x2 - x1;
-          const dH = y2 - y1;
-          const lName = getLayerDisplayName(tech.layers[b.layer], lang);
-          const badge = `${lName}: ${dW}λ × ${dH}λ`;
-          ctx.font = 'bold 11px monospace';
-          const tw = ctx.measureText(badge).width;
-          ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
-          ctx.strokeStyle = '#facc15';
-          ctx.lineWidth = 1.2;
-          ctx.beginPath();
-          ctx.roundRect(p1.sx, p1.sy - 24, tw + 12, 18, 4);
-          ctx.fill();
-          ctx.stroke();
-          ctx.fillStyle = '#fde047';
-          ctx.fillText(badge, p1.sx + 6, p1.sy - 11);
         }
+        ctx.stroke();
         ctx.restore();
+      } else {
+        for (let i = 0; i < selectedBoxIds.length; i++) {
+          const b = boxByIdMap.get(selectedBoxIds[i]);
+          if (!b || visibleLayers[b.layer] === false) continue;
+          const x1 = Math.min(b.x1, b.x2);
+          const y1 = Math.min(b.y1, b.y2);
+          const x2 = Math.max(b.x1, b.x2);
+          const y2 = Math.max(b.y1, b.y2);
+          if (!isRectInViewport(x1, y1, x2, y2, vpWorld)) continue;
+          const p1 = lambdaToScreen(x1, y2);
+          const p2 = lambdaToScreen(x2, y1);
+          const w = p2.sx - p1.sx;
+          const h = p2.sy - p1.sy;
+
+          ctx.save();
+          ctx.fillStyle = 'rgba(250, 204, 21, 0.16)';
+          ctx.fillRect(p1.sx, p1.sy, w, h);
+          ctx.strokeStyle = '#facc15';
+          ctx.lineWidth = 2.5;
+          ctx.strokeRect(p1.sx - 1, p1.sy - 1, w + 2, h + 2);
+
+          // If a single rectangle is selected, draw 8 corner/edge resize handles + dimension badge
+          if (selectedBoxIds.length === 1) {
+            const handles = getResizeHandlesForBox(b);
+            for (const hPt of handles) {
+              const isHovered =
+                hoveredResizeHandle === hPt.handle || activeResizeHandle === hPt.handle;
+              const sz = isHovered ? 8 : 6;
+              ctx.fillStyle = isHovered ? '#38bdf8' : '#facc15';
+              ctx.strokeStyle = '#0f172a';
+              ctx.lineWidth = 1.5;
+              ctx.fillRect(hPt.sx - sz / 2, hPt.sy - sz / 2, sz, sz);
+              ctx.strokeRect(hPt.sx - sz / 2, hPt.sy - sz / 2, sz, sz);
+            }
+
+            const dW = x2 - x1;
+            const dH = y2 - y1;
+            const lName = getLayerDisplayName(tech.layers[b.layer], lang);
+            const badge = `${lName}: ${dW}λ × ${dH}λ`;
+            ctx.font = 'bold 11px monospace';
+            const tw = ctx.measureText(badge).width;
+            ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+            ctx.strokeStyle = '#facc15';
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.roundRect(p1.sx, p1.sy - 24, tw + 12, 18, 4);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = '#fde047';
+            ctx.fillText(badge, p1.sx + 6, p1.sy - 11);
+          }
+          ctx.restore();
+        }
       }
 
       // Multi-Box Partial-Edge Stretch Frame & 4 Cyan Edge Handles (N/S/E/W)
@@ -8062,6 +8211,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     lambdaToScreen,
     getResizeHandlesForBox,
     createHatchPattern,
+    layerRenderCache,
+    instanceRenderCache,
+    groupBoundsCache,
+    boxByIdMap,
+    selectedBoxIdSet,
+    selectedInstIdSet,
+    activeLodTier,
   ]);
 
   const findShannonTargetAtClient = (
@@ -9931,13 +10087,16 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
 
   const selectedBox =
     selectedBoxIds.length === 1 && selectedInstanceIds.length === 0
-      ? boxes.find((b) => b.id === selectedBoxIds[0]) || null
+      ? boxByIdMap.get(selectedBoxIds[0]) || null
       : null;
 
-  const intersectingSameLayerIds =
-    selectedBoxIds.length > 0
-      ? findIntersectingSameLayerBoxIds(boxes, selectedBoxIds)
-      : [];
+  const intersectingSameLayerIds = useMemo(
+    () =>
+      selectedBoxIds.length > 0 && selectedBoxIds.length <= 120
+        ? findIntersectingSameLayerBoxIds(boxes, selectedBoxIds)
+        : [],
+    [boxes, selectedBoxIds]
+  );
 
   const updateSelectedBoxGeometry = (
     updater: (b: { x1: number; y1: number; x2: number; y2: number; layer: LayerId }) => {
@@ -9972,9 +10131,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     onCommitBoxesMove(boxes, updatedBoxes);
   };
 
-  const validOverlappingBoxes = overlappingBoxIds
-    .map((id) => boxes.find((b) => b.id === id))
-    .filter((b): b is LayoutBox => Boolean(b));
+  const validOverlappingBoxes = useMemo(
+    () =>
+      overlappingBoxIds
+        .map((id) => boxByIdMap.get(id))
+        .filter((b): b is LayoutBox => Boolean(b)),
+    [overlappingBoxIds, boxByIdMap]
+  );
 
   const layoutDieBounds = useMemo(() => {
     let b = computeBoxesBounds(boxes);
@@ -10447,7 +10610,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
 
           {/* Live Selected Wire Width Bar (Desktop only — mobile uses compact bottom selection action bar!) */}
           {!isCompactMobile && activeTool === 'select' && selectedBoxIds.length > 0 && (() => {
-            const firstBox = boxes.find((b) => b.id === selectedBoxIds[0]);
+            const firstBox = boxByIdMap.get(selectedBoxIds[0]);
             if (!firstBox) return null;
             const bw = Math.abs(firstBox.x2 - firstBox.x1);
             const bh = Math.abs(firstBox.y2 - firstBox.y1);
@@ -10654,6 +10817,20 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         <span className="px-1 font-mono text-sky-400 whitespace-nowrap">
           {zoom >= 4 ? Math.round(zoom) : zoom >= 1 ? zoom.toFixed(1) : zoom.toFixed(2)}px
         </span>
+        {activeLodTier > 0 &&
+          layerRenderCache.totalBoxCount + instanceRenderCache.totalInstanceBoxes > 120 && (
+            <span
+              data-testid="canvas-lod-badge"
+              title={
+                lang === 'en'
+                  ? `Smart Level-of-Detail (LOD ${activeLodTier}) active for 60 FPS rendering (${layerRenderCache.totalBoxCount + instanceRenderCache.totalInstanceBoxes} shapes)`
+                  : `60 FPS için Akıllı Detay Seviyesi (LOD ${activeLodTier}) aktif (${layerRenderCache.totalBoxCount + instanceRenderCache.totalInstanceBoxes} şekil)`
+              }
+              className="px-1.5 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/45 text-[9.5px] font-mono font-bold text-emerald-300 whitespace-nowrap"
+            >
+              LOD {activeLodTier}
+            </span>
+          )}
         <button
           onClick={() =>
             setZoom((z) => {
@@ -11067,10 +11244,14 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                 </>
               )}
               {(() => {
-                const contBox = [...selectedBoxIds]
-                  .reverse()
-                  .map((id) => boxes.find((b) => b.id === id))
-                  .find((b) => b && CONTINUABLE_LAYERS.includes(b.layer));
+                let contBox: LayoutBox | undefined;
+                for (let i = selectedBoxIds.length - 1; i >= 0; i--) {
+                  const candidate = boxByIdMap.get(selectedBoxIds[i]);
+                  if (candidate && CONTINUABLE_LAYERS.includes(candidate.layer)) {
+                    contBox = candidate;
+                    break;
+                  }
+                }
                 if (!contBox) return null;
                 return (
                   <button
