@@ -78,56 +78,68 @@ import {
 } from './data/verificationGuides';
 import { CrossSectionDrawer } from './components/CrossSectionDrawer';
 import { WhatsNewModal, WhatsNewToast } from './components/WhatsNewModal';
+import { ChunkErrorBoundary } from './components/ChunkErrorBoundary';
 
 // Code-split heavy on-demand modals & SPICE simulator tab so initial layout boot stays fast & lean
-const TechFileModal = React.lazy(() =>
-  import('./components/TechFileModal').then((m) => ({ default: m.TechFileModal }))
-);
-const Layout3DModal = React.lazy(() =>
-  import('./components/Layout3DModal').then((m) => ({ default: m.Layout3DModal }))
-);
-const SiliconWalkFpvOverlay = React.lazy(() =>
-  import('./components/SiliconWalkFpvOverlay').then((m) => ({ default: m.SiliconWalkFpvOverlay }))
-);
-const ShannonStoryModal = React.lazy(() =>
-  import('./components/ShannonStoryModal').then((m) => ({ default: m.ShannonStoryModal }))
-);
-const LithoSimModal = React.lazy(() =>
-  import('./components/LithoSimModal').then((m) => ({ default: m.LithoSimModal }))
-);
-const MicroscopePhotoModal = React.lazy(() =>
-  import('./components/MicroscopePhotoModal').then((m) => ({ default: m.MicroscopePhotoModal }))
-);
-const FabProcessModal = React.lazy(() =>
-  import('./components/FabProcessModal').then((m) => ({ default: m.FabProcessModal }))
-);
-const FullChipModal = React.lazy(() =>
-  import('./components/FullChipModal').then((m) => ({ default: m.FullChipModal }))
-);
-const SpiceSimTab = React.lazy(() =>
-  import('./components/SpiceSimTab').then((m) => ({ default: m.SpiceSimTab }))
-);
-const VlsiTextbookModal = React.lazy(() =>
-  import('./components/VlsiTextbookModal').then((m) => ({ default: m.VlsiTextbookModal }))
-);
-const SubcircuitLibraryModal = React.lazy(() =>
-  import('./components/SubcircuitLibraryModal').then((m) => ({ default: m.SubcircuitLibraryModal }))
-);
-const GdsImportModal = React.lazy(() =>
-  import('./components/GdsImportModal').then((m) => ({ default: m.GdsImportModal }))
-);
-const PCellModal = React.lazy(() =>
-  import('./components/PCellModal').then((m) => ({ default: m.PCellModal }))
-);
-const RtlSynthModal = React.lazy(() =>
-  import('./components/RtlSynthModal').then((m) => ({ default: m.RtlSynthModal }))
-);
-const LabReportModal = React.lazy(() =>
-  import('./components/LabReportModal').then((m) => ({ default: m.LabReportModal }))
-);
-const SettingsModal = React.lazy(() =>
-  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
-);
+const loadTechFileModal = () =>
+  import('./components/TechFileModal').then((m) => ({ default: m.TechFileModal }));
+const loadLayout3DModal = () =>
+  import('./components/Layout3DModal').then((m) => ({ default: m.Layout3DModal }));
+const loadSiliconWalkFpvOverlay = () =>
+  import('./components/SiliconWalkFpvOverlay').then((m) => ({ default: m.SiliconWalkFpvOverlay }));
+const loadShannonStoryModal = () =>
+  import('./components/ShannonStoryModal').then((m) => ({ default: m.ShannonStoryModal }));
+const loadLithoSimModal = () =>
+  import('./components/LithoSimModal').then((m) => ({ default: m.LithoSimModal }));
+const loadMicroscopePhotoModal = () =>
+  import('./components/MicroscopePhotoModal').then((m) => ({ default: m.MicroscopePhotoModal }));
+const loadFabProcessModal = () =>
+  import('./components/FabProcessModal').then((m) => ({ default: m.FabProcessModal }));
+const loadFullChipModal = () =>
+  import('./components/FullChipModal').then((m) => ({ default: m.FullChipModal }));
+const loadSpiceSimTab = () =>
+  import('./components/SpiceSimTab').then((m) => ({ default: m.SpiceSimTab }));
+const loadVlsiTextbookModal = () =>
+  import('./components/VlsiTextbookModal').then((m) => ({ default: m.VlsiTextbookModal }));
+const loadSubcircuitLibraryModal = () =>
+  import('./components/SubcircuitLibraryModal').then((m) => ({ default: m.SubcircuitLibraryModal }));
+const loadGdsImportModal = () =>
+  import('./components/GdsImportModal').then((m) => ({ default: m.GdsImportModal }));
+const loadPCellModal = () =>
+  import('./components/PCellModal').then((m) => ({ default: m.PCellModal }));
+const loadRtlSynthModal = () =>
+  import('./components/RtlSynthModal').then((m) => ({ default: m.RtlSynthModal }));
+const loadLabReportModal = () =>
+  import('./components/LabReportModal').then((m) => ({ default: m.LabReportModal }));
+const loadSettingsModal = () =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }));
+
+// Silent 1-time hover prefetch so frequently used tabs/modals open in ~0ms on click
+const prefetchedLoaders = new WeakSet<() => Promise<unknown>>();
+function prefetchChunk(loader: () => Promise<unknown>) {
+  if (prefetchedLoaders.has(loader)) return;
+  prefetchedLoaders.add(loader);
+  loader().catch(() => {
+    prefetchedLoaders.delete(loader);
+  });
+}
+
+const TechFileModal = React.lazy(loadTechFileModal);
+const Layout3DModal = React.lazy(loadLayout3DModal);
+const SiliconWalkFpvOverlay = React.lazy(loadSiliconWalkFpvOverlay);
+const ShannonStoryModal = React.lazy(loadShannonStoryModal);
+const LithoSimModal = React.lazy(loadLithoSimModal);
+const MicroscopePhotoModal = React.lazy(loadMicroscopePhotoModal);
+const FabProcessModal = React.lazy(loadFabProcessModal);
+const FullChipModal = React.lazy(loadFullChipModal);
+const SpiceSimTab = React.lazy(loadSpiceSimTab);
+const VlsiTextbookModal = React.lazy(loadVlsiTextbookModal);
+const SubcircuitLibraryModal = React.lazy(loadSubcircuitLibraryModal);
+const GdsImportModal = React.lazy(loadGdsImportModal);
+const PCellModal = React.lazy(loadPCellModal);
+const RtlSynthModal = React.lazy(loadRtlSynthModal);
+const LabReportModal = React.lazy(loadLabReportModal);
+const SettingsModal = React.lazy(loadSettingsModal);
 import { APP_VERSION, SEEN_VERSION_STORAGE_KEY } from './data/releaseNotes';
 import {
   APP_THEMES,
@@ -4046,6 +4058,10 @@ export function App() {
               data-testid="toolbar-3d-menu-btn"
               aria-haspopup="menu"
               aria-expanded={is3DMenuOpen}
+              onPointerEnter={() => {
+                prefetchChunk(loadLayout3DModal);
+                prefetchChunk(loadSiliconWalkFpvOverlay);
+              }}
               onClick={() => {
                 setIsFileMenuOpen(false);
                 setIsBuildMenuOpen(false);
@@ -4153,6 +4169,12 @@ export function App() {
               data-testid="toolbar-fab-menu-btn"
               aria-haspopup="menu"
               aria-expanded={isFabMenuOpen}
+              onPointerEnter={() => {
+                prefetchChunk(loadFabProcessModal);
+                prefetchChunk(loadLithoSimModal);
+                prefetchChunk(loadMicroscopePhotoModal);
+                prefetchChunk(loadFullChipModal);
+              }}
               onClick={() => {
                 setIsFileMenuOpen(false);
                 setIsBuildMenuOpen(false);
@@ -4318,6 +4340,7 @@ export function App() {
           </div>
 
           <button
+            onPointerEnter={() => prefetchChunk(loadVlsiTextbookModal)}
             onClick={() => setIsTextbookOpen((v) => !v)}
             title={
               lang === 'en'
@@ -4961,6 +4984,7 @@ export function App() {
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* ---------- SIDE-BY-SIDE VLSI TEXTBOOK (DOCKED LEFT — KEEPS CANVAS + SPICE VISIBLE!) ---------- */}
         {!isZenMode && isTextbookOpen && textbookViewMode === 'dock-left' && (
+          <ChunkErrorBoundary lang={lang} variant="inline" onDismiss={() => setIsTextbookOpen(false)}>
           <React.Suspense
             fallback={
               <div className="w-[430px] shrink-0 bg-slate-900 border-r border-slate-800 flex items-center justify-center text-xs text-slate-400">
@@ -4977,6 +5001,7 @@ export function App() {
               justLaunchedActionId={justLaunchedTextbookActionId}
             />
           </React.Suspense>
+          </ChunkErrorBoundary>
         )}
 
         {/* ---------- LEFT SIDEBAR: ACTIVE PDK, LAYER PALETTE & LABELS ---------- */}
@@ -8161,6 +8186,7 @@ export function App() {
 
         {/* ---------- SIDE-BY-SIDE VLSI TEXTBOOK (DOCKED RIGHT — KEEPS LAYER PALETTE + CANVAS VISIBLE!) ---------- */}
         {isTextbookOpen && textbookViewMode === 'dock-right' && (
+          <ChunkErrorBoundary lang={lang} variant="inline" onDismiss={() => setIsTextbookOpen(false)}>
           <React.Suspense
             fallback={
               <div className="w-[430px] shrink-0 bg-slate-900 border-l border-slate-800 flex items-center justify-center text-xs text-slate-400">
@@ -8177,6 +8203,7 @@ export function App() {
               justLaunchedActionId={justLaunchedTextbookActionId}
             />
           </React.Suspense>
+          </ChunkErrorBoundary>
         )}
 
         {/* ---------- RIGHT SIDEBAR: SPICE NETLIST, MOSFETS, NETS, DRC, SIM (Desktop curtain; 2-Stage Bottom Sheet on Portrait Phone; Right Sheet on Landscape Phone!) ---------- */}
@@ -8289,6 +8316,7 @@ export function App() {
             </button>
 
             <button
+              onPointerEnter={() => prefetchChunk(loadSpiceSimTab)}
               onClick={() => setRightTab('sim')}
               className={
                 isMobileViewport
@@ -8742,6 +8770,7 @@ export function App() {
 
               {/* Primary CTA: Launch Built-in SPICE Simulator */}
               <button
+                onPointerEnter={() => prefetchChunk(loadSpiceSimTab)}
                 onClick={() => setRightTab('sim')}
                 className="w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-lg bg-emerald-700 hover:bg-emerald-600 border border-emerald-500/40 text-xs font-bold text-white shadow-sm transition cursor-pointer"
               >
@@ -9475,6 +9504,7 @@ export function App() {
 
           {/* TAB 5: BUILT-IN ANALOG SPICE SIMULATOR (.TRAN, .DC, .OP) */}
           {rightTab === 'sim' && (
+            <ChunkErrorBoundary lang={lang} variant="inline" onDismiss={() => setRightTab('spice')}>
             <React.Suspense
               fallback={
                 <div className="flex-1 flex items-center justify-center p-6 text-xs text-slate-400">
@@ -9516,6 +9546,7 @@ export function App() {
                 onLatestTranResult={handleLatestTranResult}
               />
             </React.Suspense>
+            </ChunkErrorBoundary>
           )}
           </div>
         </aside>
@@ -9966,6 +9997,27 @@ export function App() {
       )}
 
       {/* ==================== LAZY-LOADED ON-DEMAND STUDIO MODALS ==================== */}
+      <ChunkErrorBoundary
+        lang={lang}
+        variant="modal"
+        onDismiss={() => {
+          setIsTechModalOpen(false);
+          setIsPCellModalOpen(false);
+          setPendingGdsImport(null);
+          setIsSubcircuitModalOpen(false);
+          setIsRtlSynthModalOpen(false);
+          setIsLabReportModalOpen(false);
+          setIs3DModalOpen(false);
+          setIsSiliconWalkOpen(false);
+          setIsShannonStoryOpen(false);
+          setIsLithoSimOpen(false);
+          setIsMicroscopeOpen(false);
+          setIsFabProcessOpen(false);
+          setIsFullChipModalOpen(false);
+          setIsSettingsOpen(false);
+          setIsTextbookOpen(false);
+        }}
+      >
       <React.Suspense
         fallback={
           <div className="fixed inset-0 z-[95] flex items-center justify-center bg-slate-950/60 backdrop-blur-sm pointer-events-none">
@@ -10494,6 +10546,7 @@ export function App() {
         />
       )}
       </React.Suspense>
+      </ChunkErrorBoundary>
 
       {/* ==================== STUDENT QUICK GUIDE & ABOUT MODAL ==================== */}
       {isHelpOpen && (
