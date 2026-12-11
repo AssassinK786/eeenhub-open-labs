@@ -791,6 +791,7 @@ export function buildSubcircuitInstanceAt(
       x2: Math.max(x1 + 1, x2),
       y2: Math.max(y1 + 1, y2),
       ...(groupId ? { groupId, groupName: instanceName } : {}),
+      ...(groupId && cell.pcellParams ? { pcellParams: { ...cell.pcellParams } } : {}),
       ...(b.isResistorBody ? { isResistorBody: true } : {}),
       ...(b.passiveMeta ? { passiveMeta: b.passiveMeta } : {}),
     };

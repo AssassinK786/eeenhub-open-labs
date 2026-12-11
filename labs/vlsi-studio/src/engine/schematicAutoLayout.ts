@@ -13,7 +13,29 @@ export type CompKind =
   | 'gnd'
   | 'port_in'
   | 'port_out'
-  | 'net_label';
+  | 'net_label'
+  | 'subcell';
+
+export type SymbolStyle = 'ic_block' | 'inv' | 'nand' | 'nor' | 'opamp' | 'buf';
+
+export interface SubcellPinDef {
+  name: string;
+  side: 'left' | 'right' | 'top' | 'bottom';
+  role: 'in' | 'out' | 'power' | 'ground' | 'inout';
+}
+
+export interface SchematicSubcellDef {
+  id: string;
+  name: string;
+  description?: string;
+  symbolStyle: SymbolStyle;
+  pins: SubcellPinDef[];
+  comps: SchematicComp[];
+  wires: SchematicWire[];
+  accentColor?: string;
+}
+
+export type SchematicSubcellLibrary = Record<string, SchematicSubcellDef>;
 
 export interface CompPinDef {
   id: string;
@@ -36,6 +58,16 @@ export interface SchematicComp {
   bulkNet?: string;
   value?: string;
   pdkModel?: string;
+  /** For kind === 'subcell': references SchematicSubcellDef.id in subcell library */
+  subcellId?: string;
+  /** Cached master cell name for rendering without library lookup */
+  subcellName?: string;
+  /** Cached visual style */
+  symbolStyle?: SymbolStyle;
+  /** Cached accent color */
+  accentColor?: string;
+  /** Cached external pin list (kept in sync with master subcell definition!) */
+  symbolPins?: SubcellPinDef[];
 }
 
 export interface SchematicWire {
@@ -46,6 +78,122 @@ export interface SchematicWire {
 export interface SchematicSnapshot {
   comps: SchematicComp[];
   wires: SchematicWire[];
+  subcells?: SchematicSubcellLibrary;
+}
+
+export interface SubcellSymbolPinGeometry extends SubcellPinDef {
+  /** External 20px-grid pin tip where schematic wires connect */
+  lx: number;
+  ly: number;
+  /** Point where the pin lead meets the block boundary */
+  bx: number;
+  by: number;
+}
+
+export interface SubcellSymbolGeometry {
+  halfW: number;
+  halfH: number;
+  pins: SubcellSymbolPinGeometry[];
+}
+
+/**
+ * Distributes `count` pins symmetrically inside `[-halfSpan, +halfSpan]` strictly on the 20px grid.
+ */
+function distributePinOffsets20(count: number, halfSpan: number): number[] {
+  if (count <= 0) return [];
+  if (count === 1) return [0];
+  const step = 40;
+  const total = (count - 1) * step;
+  const start = -Math.round(total / 2 / 20) * 20;
+  const out: number[] = [];
+  for (let i = 0; i < count; i++) {
+    const v = start + i * step;
+    out.push(Math.max(-halfSpan + 20, Math.min(halfSpan - 20, v)));
+  }
+  return out;
+}
+
+/**
+ * Computes exact 20px-grid-aligned symbol dimensions & pin terminal coordinates for any subcell block!
+ * Every pin tip `(lx, ly)` is guaranteed to be an exact multiple of 20 so schematic wiring,
+ * rubber-band dragging, rotation, mirroring, and Union-Find net extraction work with 100% precision.
+ */
+export function computeSubcellSymbolGeometry(
+  pins: SubcellPinDef[],
+  cellName = 'SUBCELL',
+  symbolStyle: SymbolStyle = 'ic_block'
+): SubcellSymbolGeometry {
+  const leftPins = pins.filter((p) => p.side === 'left');
+  const rightPins = pins.filter((p) => p.side === 'right');
+  const topPins = pins.filter((p) => p.side === 'top');
+  const bottomPins = pins.filter((p) => p.side === 'bottom');
+
+  const maxLeftLen = leftPins.reduce((m, p) => Math.max(m, p.name.length), 0);
+  const maxRightLen = rightPins.reduce((m, p) => Math.max(m, p.name.length), 0);
+  const maxTopBotCount = Math.max(topPins.length, bottomPins.length);
+  const maxSideCount = Math.max(leftPins.length, rightPins.length);
+
+  const isCompactGate =
+    (symbolStyle === 'inv' || symbolStyle === 'buf') &&
+    leftPins.length <= 1 &&
+    rightPins.length <= 1 &&
+    topPins.length <= 1 &&
+    bottomPins.length <= 1;
+  const isLogicGate =
+    (symbolStyle === 'nand' || symbolStyle === 'nor') &&
+    leftPins.length <= 2 &&
+    rightPins.length <= 1 &&
+    topPins.length <= 1 &&
+    bottomPins.length <= 1;
+  const isOpAmp =
+    symbolStyle === 'opamp' &&
+    leftPins.length <= 3 &&
+    rightPins.length <= 1 &&
+    topPins.length <= 1 &&
+    bottomPins.length <= 1;
+
+  let halfW: number;
+  let halfH: number;
+  if (isCompactGate) {
+    halfW = 40;
+    halfH = 40;
+  } else if (isLogicGate) {
+    halfW = 40;
+    halfH = 40;
+  } else if (isOpAmp) {
+    halfW = 60;
+    halfH = Math.max(60, Math.ceil(((maxSideCount - 1) * 40 + 40) / 40) * 20);
+  } else {
+    const textMinW = Math.max(
+      120,
+      Math.ceil((cellName.length * 7.2 + 28) / 20) * 20,
+      Math.ceil(((maxLeftLen + maxRightLen) * 6.5 + 48) / 20) * 20,
+      maxTopBotCount * 40 + 40
+    );
+    halfW = Math.max(60, Math.ceil(textMinW / 40) * 20);
+    const minH = Math.max(80, maxSideCount * 40 + (topPins.length > 0 || bottomPins.length > 0 ? 40 : 20));
+    halfH = Math.max(40, Math.ceil(minH / 40) * 20);
+  }
+
+  const outPins: SubcellSymbolPinGeometry[] = [];
+  const leftYs = distributePinOffsets20(leftPins.length, halfH);
+  leftPins.forEach((p, i) => {
+    outPins.push({ ...p, lx: -(halfW + 20), ly: leftYs[i], bx: -halfW, by: leftYs[i] });
+  });
+  const rightYs = distributePinOffsets20(rightPins.length, halfH);
+  rightPins.forEach((p, i) => {
+    outPins.push({ ...p, lx: halfW + 20, ly: rightYs[i], bx: halfW, by: rightYs[i] });
+  });
+  const topXs = distributePinOffsets20(topPins.length, halfW);
+  topPins.forEach((p, i) => {
+    outPins.push({ ...p, lx: topXs[i], ly: -(halfH + 20), bx: topXs[i], by: -halfH });
+  });
+  const botXs = distributePinOffsets20(bottomPins.length, halfW);
+  bottomPins.forEach((p, i) => {
+    outPins.push({ ...p, lx: botXs[i], ly: halfH + 20, bx: botXs[i], by: halfH });
+  });
+
+  return { halfW, halfH, pins: outPins };
 }
 
 export interface AutoLayoutSummary {
@@ -56,6 +204,7 @@ export interface AutoLayoutSummary {
   sramCount: number;
   gateCount: number;
   standaloneCount: number;
+  subcellCount?: number;
 }
 
 export function getLocalPins(kind: CompKind): CompPinDef[] {
@@ -94,7 +243,22 @@ export function getLocalPins(kind: CompKind): CompPinDef[] {
       return [{ id: 'P', lx: -40, ly: 0 }];
     case 'net_label':
       return [{ id: 'P', lx: 0, ly: 0 }];
+    case 'subcell':
+      return [];
   }
+}
+
+export function getCompLocalPins(
+  comp: SchematicComp,
+  subcells?: SchematicSubcellLibrary
+): CompPinDef[] {
+  if (comp.kind !== 'subcell') return getLocalPins(comp.kind);
+  const def = comp.subcellId ? subcells?.[comp.subcellId] : undefined;
+  const pins = def?.pins ?? comp.symbolPins ?? [];
+  const style = def?.symbolStyle ?? comp.symbolStyle ?? 'ic_block';
+  const cellNm = def?.name ?? comp.subcellName ?? comp.name;
+  const geom = computeSubcellSymbolGeometry(pins, cellNm, style);
+  return geom.pins.map((p) => ({ id: p.name, lx: p.lx, ly: p.ly, label: p.name }));
 }
 
 export function transformLocal(
@@ -117,8 +281,11 @@ export function transformLocal(
   }
 }
 
-export function getWorldPins(comp: SchematicComp): Array<CompPinDef & { x: number; y: number }> {
-  return getLocalPins(comp.kind).map((p) => {
+export function getWorldPins(
+  comp: SchematicComp,
+  subcells?: SchematicSubcellLibrary
+): Array<CompPinDef & { x: number; y: number }> {
+  return getCompLocalPins(comp, subcells).map((p) => {
     const { dx, dy } = transformLocal(p.lx, p.ly, comp.flipX, comp.rot90);
     return { ...p, x: comp.x + dx, y: comp.y + dy };
   });
@@ -126,6 +293,15 @@ export function getWorldPins(comp: SchematicComp): Array<CompPinDef & { x: numbe
 
 export function ptKey(x: number, y: number): string {
   return `${Math.round(x)},${Math.round(y)}`;
+}
+
+/**
+ * Computes exact SVG pill width (in schematic world px) for a net_label / port_in / port_out
+ * so long hierarchical names like `I_DIFF_ABBA_NMOS_0:INP` never overflow or collide with devices.
+ */
+export function computeSchematicLabelWidth(text: string): number {
+  const len = (text || '').trim().length;
+  return Math.max(52, Math.ceil(len * 6.6) + 18);
 }
 
 // ============================================================================
@@ -153,6 +329,17 @@ interface LogicalTwoTerm {
   b: string; // Pin B or NEG
   value?: string;
   pdkModel?: string;
+}
+
+export interface LogicalSubcell {
+  id: string;
+  name: string;
+  subcellId: string;
+  subcellName: string;
+  symbolStyle: SymbolStyle;
+  accentColor?: string;
+  pins: SubcellPinDef[];
+  pinNets: Record<string, string>;
 }
 
 function normNet(name: string): string {
@@ -217,7 +404,9 @@ function synthesizeCleanSchematic(
   mosfets: LogicalMos[],
   twoTerms: LogicalTwoTerm[],
   inputPorts: Set<string>,
-  outputPorts: Set<string>
+  outputPorts: Set<string>,
+  externalConnectedNets?: Set<string>,
+  subcellBlocks: LogicalSubcell[] = []
 ): { snapshot: SchematicSnapshot; summary: AutoLayoutSummary } {
   const comps: SchematicComp[] = [];
   const wires: SchematicWire[] = [];
@@ -232,9 +421,10 @@ function synthesizeCleanSchematic(
     sramCount: 0,
     gateCount: 0,
     standaloneCount: 0,
+    subcellCount: 0,
   };
 
-  // Count how many device pins touch each net across the whole circuit
+  // Count how many device pins touch each net across the whole circuit (including hierarchical blocks!)
   const netPinDegree = new Map<string, number>();
   const bump = (n: string) => {
     if (!n) return;
@@ -248,6 +438,11 @@ function synthesizeCleanSchematic(
   for (const t of twoTerms) {
     bump(t.a);
     bump(t.b);
+  }
+  for (const sb of subcellBlocks) {
+    for (const p of sb.pins) {
+      bump(normNet(sb.pinNets[p.name] || ''));
+    }
   }
 
   let seq = 1;
@@ -356,7 +551,12 @@ function synthesizeCleanSchematic(
       return;
     }
 
-    const isAutoFloating = /^N\d+$/.test(net) && (netPinDegree.get(net) ?? 0) <= 1 && !inputPorts.has(net) && !outputPorts.has(net);
+    const isAutoFloating =
+      /^N\d+$/.test(net) &&
+      (netPinDegree.get(net) ?? 0) <= 1 &&
+      !externalConnectedNets?.has(net) &&
+      !inputPorts.has(net) &&
+      !outputPorts.has(net);
     if (isAutoFloating) return;
 
     // Prefer port_in on first placement if declared as input port
@@ -405,9 +605,12 @@ function synthesizeCleanSchematic(
       return;
     }
 
-    // Default clean net_label with non-overlapping stub
-    const dx = dir === 'left' ? -stubLen : dir === 'right' ? stubLen : 0;
-    const dy = dir === 'up' ? -20 : dir === 'down' ? 20 : 0;
+    // Default clean net_label with dynamic clearance so long hierarchical names NEVER overlap symbols!
+    const halfW = computeSchematicLabelWidth(net) / 2;
+    const horizStub = Math.max(stubLen, Math.ceil((halfW + 18) / 20) * 20);
+    const vertStub = Math.max(40, Math.ceil(stubLen / 20) * 20);
+    const dx = dir === 'left' ? -horizStub : dir === 'right' ? horizStub : 0;
+    const dy = dir === 'up' ? -vertStub : dir === 'down' ? vertStub : 0;
     if (dx !== 0 || dy !== 0) {
       addWire([{ x: px, y: py }, { x: px + dx, y: py + dy }]);
     }
@@ -422,8 +625,85 @@ function synthesizeCleanSchematic(
     });
   };
 
+  /** True when an internal motif net also connects to external devices/passives outside the motif */
+  const needsExternalNetLabel = (rawNet: string, localPinCount: number, labelNamed = false): boolean => {
+    const net = normNet(rawNet);
+    if (!net || isRail(net)) return false;
+    if ((netPinDegree.get(net) ?? 0) > localPinCount) return true;
+    if (externalConnectedNets?.has(net)) return true;
+    if (labelNamed && !/^N\d+$/.test(net)) return true;
+    return false;
+  };
+
   let curY = 60;
   const BASE_X = 120;
+
+  // ==========================================================================
+  // PASS 0: HIERARCHICAL SUBCELL BLOCKS (CLEAN SIGNAL-FLOW BLOCK DIAGRAM!)
+  // ==========================================================================
+  if (subcellBlocks.length > 0) {
+    const cols = Math.min(4, Math.max(1, subcellBlocks.length));
+    let rowX = BASE_X + 120;
+    let rowY = curY + 120;
+    let rowMaxBottom = rowY + 80;
+    let colIdx = 0;
+
+    for (const sb of subcellBlocks) {
+      summary.subcellCount = (summary.subcellCount ?? 0) + 1;
+      const geom = computeSubcellSymbolGeometry(sb.pins, sb.subcellName, sb.symbolStyle);
+      const maxLeftW = geom.pins
+        .filter((p) => p.side === 'left')
+        .reduce((mx, p) => Math.max(mx, computeSchematicLabelWidth(sb.pinNets[p.name] || '')), 40);
+      const maxRightW = geom.pins
+        .filter((p) => p.side === 'right')
+        .reduce((mx, p) => Math.max(mx, computeSchematicLabelWidth(sb.pinNets[p.name] || '')), 40);
+
+      const leftClear = Math.ceil((geom.halfW + 20 + maxLeftW + 40) / 20) * 20;
+      const rightClear = Math.ceil((geom.halfW + 20 + maxRightW + 40) / 20) * 20;
+      const cx = Math.round((rowX + leftClear) / 20) * 20;
+      const cy = Math.round((rowY + geom.halfH + 40) / 20) * 20;
+
+      comps.push({
+        id: sb.id,
+        kind: 'subcell',
+        name: sb.name,
+        x: cx,
+        y: cy,
+        rot90: 0,
+        flipX: false,
+        subcellId: sb.subcellId,
+        subcellName: sb.subcellName,
+        symbolStyle: sb.symbolStyle,
+        accentColor: sb.accentColor,
+        symbolPins: sb.pins,
+      });
+
+      for (const gp of geom.pins) {
+        const net = normNet(sb.pinNets[gp.name] || '');
+        if (!net) continue;
+        const dir =
+          gp.side === 'left'
+            ? 'left'
+            : gp.side === 'right'
+            ? 'right'
+            : gp.side === 'top'
+            ? 'up'
+            : 'down';
+        attachNet(cx + gp.lx, cy + gp.ly, net, dir, 40);
+      }
+
+      rowX = cx + rightClear + 40;
+      rowMaxBottom = Math.max(rowMaxBottom, cy + geom.halfH + 100);
+      colIdx++;
+      if (colIdx >= cols) {
+        colIdx = 0;
+        rowX = BASE_X + 120;
+        rowY = rowMaxBottom + 80;
+        rowMaxBottom = rowY + 80;
+      }
+    }
+    curY = rowMaxBottom + 60;
+  }
 
   // ==========================================================================
   // PASS 1: 5T DIFFERENTIAL PAIR OTA & 2-STAGE MILLER OP-AMP
@@ -495,7 +775,7 @@ function synthesizeCleanSchematic(
 
     if (!foundOta) break;
 
-    const { mn1, mn2, mp1, mp2, mtail, tailNet, stage1Out } = foundOta;
+    const { mn1, mn2, mp1, mp2, mtail, tailNet, stage1Out, diodeNet } = foundOta;
     usedMos.add(mn1.id);
     usedMos.add(mn2.id);
     usedMos.add(mp1.id);
@@ -608,6 +888,9 @@ function synthesizeCleanSchematic(
       { x: cxL + 120, y: oy + 160 },
       { x: cxL + 120, y: oy + 100 },
     ]);
+    if (needsExternalNetLabel(diodeNet, 4)) {
+      attachNet(cxL, oy + 160, diodeNet, 'left', 40);
+    }
 
     // Right branch drain-to-drain wire (stage1Out)
     addWire([{ x: cxR, y: oy + 140 }, { x: cxR, y: oy + 220 }]);
@@ -629,8 +912,11 @@ function synthesizeCleanSchematic(
       addMosComp(mtail, cxM, oy + 380, false);
       addWire([{ x: cxM, y: oy + 320 }, { x: cxM, y: oy + 340 }]);
       attachNet(cxM - 40, oy + 380, mtail.g, 'left', 40);
+      if (needsExternalNetLabel(tailNet, 3)) {
+        attachNet(cxR, oy + 320, tailNet, 'right', 40);
+      }
     } else {
-      attachNet(cxM, oy + 320, tailNet, 'down', 20);
+      attachNet(cxM, oy + 320, tailNet, 'down', 40);
     }
 
     if (stage2) {
@@ -678,6 +964,10 @@ function synthesizeCleanSchematic(
         addWire([{ x: cxR + 40, y: oy + 180 }, { x: BASE_X + 560, y: oy + 180 }]);
         addWire([{ x: BASE_X + 640, y: oy + 180 }, { x: BASE_X + 660, y: oy + 180 }]);
         addWire([{ x: BASE_X + 740, y: oy + 180 }, { x: cx2, y: oy + 180 }]);
+        const rMid = stage2.compRes.a === stage1Out ? stage2.compRes.b : stage2.compRes.a;
+        if (needsExternalNetLabel(rMid, 2, true)) {
+          attachNet(BASE_X + 640, oy + 180, rMid, 'up', 40);
+        }
       } else if (stage2.compCap) {
         addTwoComp(stage2.compCap, BASE_X + 660, oy + 180, 1);
         addWire([{ x: cxR + 40, y: oy + 180 }, { x: BASE_X + 620, y: oy + 180 }]);
@@ -686,9 +976,9 @@ function synthesizeCleanSchematic(
 
       // Label Stage 1 node on a clean left stub (never sitting on top of the vertical wire!),
       // bias for MN3, and final output VOUT
-      if (!/^N\d+$/.test(stage1Out)) {
-        addWire([{ x: cxR - 60, y: oy + 180 }, { x: cxR, y: oy + 180 }]);
-        comps.push({ id: nextId('lbl'), kind: 'net_label', name: stage1Out, x: cxR - 60, y: oy + 180, rot90: 0, flipX: false });
+      const stage1LocalPins = 3 + (stage2.compRes || stage2.compCap ? 1 : 0);
+      if (needsExternalNetLabel(stage1Out, stage1LocalPins, true)) {
+        attachNet(cxR, oy + 180, stage1Out, 'left', 60);
       }
       attachNet(cx2 - 40, oy + 380, stage2.mn3.g, 'left', 40);
       attachNet(cx2, oy + 240, stage2.outNet, 'right', 40);
@@ -730,9 +1020,21 @@ function synthesizeCleanSchematic(
       summary.mirrorCount++;
 
       const oy = curY;
-      const cy = oy + 140;
-      const cxRef = BASE_X + 160;
-      const pitchX = 240;
+      const cy = oy + 160;
+      const refDrainNet = kind === 'nmos'
+        ? (isGnd(refDev.s) ? refDev.d : refDev.s)
+        : (isVdd(refDev.s) ? refDev.d : refDev.s);
+      const mirrorMaxLblW = Math.max(
+        60,
+        computeSchematicLabelWidth(refDrainNet),
+        ...mirrorOuts.map((mo) =>
+          computeSchematicLabelWidth(
+            kind === 'nmos' ? (isGnd(mo.s) ? mo.d : mo.s) : (isVdd(mo.s) ? mo.d : mo.s)
+          )
+        )
+      );
+      const cxRef = BASE_X + Math.max(160, Math.ceil((mirrorMaxLblW / 2 + 100) / 20) * 20);
+      const pitchX = Math.max(240, Math.ceil((mirrorMaxLblW + 160) / 20) * 20);
 
       // Diode-connected reference transistor faces RIGHT (`flipX: true`)
       addMosComp(refDev, cxRef, cy, true);
@@ -747,11 +1049,11 @@ function synthesizeCleanSchematic(
       const lastOutX = outXs[outXs.length - 1];
       const midRailX = Math.round((cxRef + lastOutX) / 2 / 20) * 20;
 
-      // Common gate bus directly linking MREF.G to every MOUT_k.G
-      addWire([{ x: cxRef + 40, y: cy }, { x: lastOutX - 40, y: cy }]);
-      for (let k = 0; k < outXs.length - 1; k++) {
-        // Vertical jog down-and-around if > 2 mirrored transistors share gate
-        addWire([{ x: outXs[k] - 40, y: cy }, { x: outXs[k] - 40, y: cy }]);
+      // Common gate wire directly linking MREF.G to MOUT_0.G; for 3+ branches attach clean named gate labels
+      // so the wire never pierces through middle transistor bodies!
+      addWire([{ x: cxRef + 40, y: cy }, { x: outXs[0] - 40, y: cy }]);
+      for (let k = 1; k < outXs.length; k++) {
+        attachNet(outXs[k] - 40, cy, refDrainNet, 'left', 20);
       }
 
       if (kind === 'nmos') {
@@ -975,10 +1277,10 @@ function synthesizeCleanSchematic(
       { x: cxL + 40, y: oy + 300 },
     ]);
 
-    if (!/^N\d+$/.test(qNet)) {
+    if (needsExternalNetLabel(qNet, 4 + (accL ? 1 : 0), true)) {
       comps.push({ id: nextId('lbl'), kind: 'net_label', name: qNet, x: cxL, y: oy + 180, rot90: 0, flipX: false });
     }
-    if (!/^N\d+$/.test(qbNet)) {
+    if (needsExternalNetLabel(qbNet, 4 + (accR ? 1 : 0), true)) {
       comps.push({ id: nextId('lbl'), kind: 'net_label', name: qbNet, x: cxR, y: oy + 220, rot90: 0, flipX: false });
     }
 
@@ -1086,8 +1388,12 @@ function synthesizeCleanSchematic(
         addWire([{ x: xR, y: ty + 160 }, { x: xR + 40, y: ty + 160 }]);
         attachNet(xR + 40, ty + 160, g.output, 'right', 20);
 
-        // Series NMOS connection & GND
+        // Series NMOS connection & GND (label midNet if named or connected to external R/C/probe!)
         addWire([{ x: xM, y: ty + 260 }, { x: xM, y: ty + 300 }]);
+        const nandMidNet = otherChannelNet(nTop, g.output);
+        if (needsExternalNetLabel(nandMidNet, 2, true)) {
+          attachNet(xM, ty + 280, nandMidNet, 'right', 40);
+        }
         comps.push({ id: nextId('gnd'), kind: 'gnd', name: 'GND', x: xM, y: ty + 400, rot90: 0, flipX: false });
 
         // Clean zero-overlap gate stubs
@@ -1111,9 +1417,13 @@ function synthesizeCleanSchematic(
         addMosComp(n1, xL, ty + 340, false);
         addMosComp(n2, xR, ty + 340, false);
 
-        // VDD + series PMOS wire
+        // VDD + series PMOS wire (label midNet if named or connected to external R/C/probe!)
         comps.push({ id: nextId('vdd'), kind: 'vdd', name: 'VDD', x: xM, y: ty + 40, rot90: 0, flipX: false });
         addWire([{ x: xM, y: ty + 140 }, { x: xM, y: ty + 180 }]);
+        const norMidNet = otherChannelNet(pBot, g.output);
+        if (needsExternalNetLabel(norMidNet, 2, true)) {
+          attachNet(xM, ty + 160, norMidNet, 'right', 40);
+        }
 
         // Output bus connecting P_BOT.D, N1.D, and N2.D
         addWire([{ x: xM, y: ty + 260 }, { x: xM, y: ty + 280 }]);
@@ -1148,114 +1458,181 @@ function synthesizeCleanSchematic(
   }
 
   // ==========================================================================
-  // PASS 4: STANDALONE DIFFERENTIAL PAIR (e.g. RESISTIVE-LOAD DIFF AMP!)
+  // PASS 4: STANDALONE DIFFERENTIAL PAIR (NMOS OR PMOS, WITH OR WITHOUT TAIL/LOADS!)
   // ==========================================================================
-  while (true) {
-    const availNmos = mosfets.filter((m) => m.type === 'nmos' && !usedMos.has(m.id));
-    let foundDiff: {
-      m1: LogicalMos;
-      m2: LogicalMos;
-      mtail: LogicalMos | null;
-      tailNet: string;
-      d1: string;
-      d2: string;
-      r1: LogicalTwoTerm | null;
-      r2: LogicalTwoTerm | null;
-    } | null = null;
+  for (const diffKind of ['nmos', 'pmos'] as const) {
+    const tailRailCheck = diffKind === 'nmos' ? isGnd : isVdd;
+    const loadRailCheck = diffKind === 'nmos' ? isVdd : isGnd;
+    while (true) {
+      const avail = mosfets.filter((m) => m.type === diffKind && !usedMos.has(m.id));
+      let foundDiff: {
+        m1: LogicalMos;
+        m2: LogicalMos;
+        mtail: LogicalMos | null;
+        tailNet: string;
+        d1: string;
+        d2: string;
+        r1: LogicalTwoTerm | null;
+        r2: LogicalTwoTerm | null;
+      } | null = null;
 
-    outerDiff: for (let i = 0; i < availNmos.length; i++) {
-      for (let j = i + 1; j < availNmos.length; j++) {
-        const a = availNmos[i];
-        const b = availNmos[j];
-        if (a.g === b.g) continue;
-        const shared = [a.s, a.d].filter((n) => !isRail(n) && hasChannelNet(b, n));
-        for (const tailNet of shared) {
-          const d1 = otherChannelNet(a, tailNet);
-          const d2 = otherChannelNet(b, tailNet);
-          if (isRail(d1) || isRail(d2) || d1 === d2) continue;
-          const mtail =
-            availNmos.find(
-              (t) => t.id !== a.id && t.id !== b.id && hasChannelNet(t, tailNet) && isGnd(otherChannelNet(t, tailNet))
-            ) || null;
-          // Optional load resistors d1<->VDD, d2<->VDD
-          const r1 =
-            twoTerms.find(
-              (r) =>
-                !usedTwo.has(r.id) &&
-                r.kind === 'res' &&
-                ((r.a === d1 && isVdd(r.b)) || (r.b === d1 && isVdd(r.a)))
-            ) || null;
-          const r2 =
-            twoTerms.find(
-              (r) =>
-                !usedTwo.has(r.id) &&
-                r.kind === 'res' &&
-                r.id !== r1?.id &&
-                ((r.a === d2 && isVdd(r.b)) || (r.b === d2 && isVdd(r.a)))
-            ) || null;
+      outerDiff: for (let i = 0; i < avail.length; i++) {
+        for (let j = i + 1; j < avail.length; j++) {
+          const a = avail[i];
+          const b = avail[j];
+          if (a.g === b.g) continue;
+          const shared = [a.s, a.d].filter((n) => n && !isRail(n) && hasChannelNet(b, n));
+          for (const tailNet of shared) {
+            const d1 = otherChannelNet(a, tailNet);
+            const d2 = otherChannelNet(b, tailNet);
+            if (!d1 || !d2 || isRail(d1) || isRail(d2) || d1 === d2) continue;
+            const mtail =
+              avail.find(
+                (t) =>
+                  t.id !== a.id &&
+                  t.id !== b.id &&
+                  hasChannelNet(t, tailNet) &&
+                  tailRailCheck(otherChannelNet(t, tailNet))
+              ) || null;
+            const r1 =
+              twoTerms.find(
+                (r) =>
+                  !usedTwo.has(r.id) &&
+                  r.kind === 'res' &&
+                  ((r.a === d1 && loadRailCheck(r.b)) || (r.b === d1 && loadRailCheck(r.a)))
+              ) || null;
+            const r2 =
+              twoTerms.find(
+                (r) =>
+                  !usedTwo.has(r.id) &&
+                  r.kind === 'res' &&
+                  r.id !== r1?.id &&
+                  ((r.a === d2 && loadRailCheck(r.b)) || (r.b === d2 && loadRailCheck(r.a)))
+              ) || null;
 
-          if (mtail || (r1 && r2)) {
-            foundDiff = { m1: a, m2: b, mtail, tailNet, d1, d2, r1, r2 };
-            break outerDiff;
+            const isMatchedPair =
+              a.wLambda === b.wLambda && a.lLambda === b.lLambda && a.mult === b.mult;
+            if (mtail || (r1 && r2) || isMatchedPair) {
+              foundDiff = { m1: a, m2: b, mtail, tailNet, d1, d2, r1, r2 };
+              break outerDiff;
+            }
           }
         }
       }
-    }
 
-    if (!foundDiff) break;
-    const { m1, m2, mtail, tailNet, d1, d2, r1, r2 } = foundDiff;
-    usedMos.add(m1.id);
-    usedMos.add(m2.id);
-    if (mtail) usedMos.add(mtail.id);
-    if (r1) usedTwo.add(r1.id);
-    if (r2) usedTwo.add(r2.id);
-    summary.diffPairCount++;
+      if (!foundDiff) break;
+      const { m1, m2, mtail, tailNet, d1, d2, r1, r2 } = foundDiff;
+      usedMos.add(m1.id);
+      usedMos.add(m2.id);
+      if (mtail) usedMos.add(mtail.id);
+      if (r1) usedTwo.add(r1.id);
+      if (r2) usedTwo.add(r2.id);
+      summary.diffPairCount++;
 
-    const oy = curY;
-    const cxL = BASE_X + 160;
-    const cxR = BASE_X + 480;
-    const cxM = BASE_X + 320;
-    const diffY = r1 || r2 ? oy + 220 : oy + 120;
+      const oy = curY;
+      const maxLblW = Math.max(
+        60,
+        ...[m1.g, m2.g, d1, d2, tailNet].map(computeSchematicLabelWidth)
+      );
+      const halfSpan = Math.max(160, Math.ceil((maxLblW + 140) / 40) * 20);
+      const leftPad = Math.max(160, Math.ceil((computeSchematicLabelWidth(m1.g) + 80) / 20) * 20);
+      const cxL = BASE_X + leftPad;
+      const cxM = cxL + halfSpan;
+      const cxR = cxL + halfSpan * 2;
 
-    addMosComp(m1, cxL, diffY, false); // Left input facing left
-    addMosComp(m2, cxR, diffY, true); // Right input facing right
-    attachNet(cxL - 40, diffY, m1.g, 'left', 40);
-    attachNet(cxR + 40, diffY, m2.g, 'right', 40);
+      if (diffKind === 'nmos') {
+        const diffY = r1 || r2 ? oy + 240 : oy + 140;
+        addMosComp(m1, cxL, diffY, false); // Left input facing left
+        addMosComp(m2, cxR, diffY, true); // Right input facing right
+        attachNet(cxL - 40, diffY, m1.g, 'left', 40);
+        attachNet(cxR + 40, diffY, m2.g, 'right', 40);
 
-    if (r1 && r2) {
-      addTwoComp(r1, cxL, oy + 100, 0);
-      addTwoComp(r2, cxR, oy + 100, 0);
-      addWire([
-        { x: cxL, y: oy + 60 },
-        { x: cxL, y: oy + 40 },
-        { x: cxR, y: oy + 40 },
-        { x: cxR, y: oy + 60 },
-      ]);
-      comps.push({ id: nextId('vdd'), kind: 'vdd', name: 'VDD', x: cxM, y: oy + 20, rot90: 0, flipX: false });
-      addWire([{ x: cxL, y: oy + 140 }, { x: cxL, y: diffY - 40 }]);
-      addWire([{ x: cxR, y: oy + 140 }, { x: cxR, y: diffY - 40 }]);
-      attachNet(cxL, oy + 160, d1, 'left', 40);
-      attachNet(cxR, oy + 160, d2, 'right', 40);
-    } else {
-      attachNet(cxL, diffY - 40, d1, 'up', 20);
-      attachNet(cxR, diffY - 40, d2, 'up', 20);
-    }
+        if (r1 && r2) {
+          addTwoComp(r1, cxL, oy + 100, 0);
+          addTwoComp(r2, cxR, oy + 100, 0);
+          addWire([
+            { x: cxL, y: oy + 60 },
+            { x: cxL, y: oy + 40 },
+            { x: cxR, y: oy + 40 },
+            { x: cxR, y: oy + 60 },
+          ]);
+          comps.push({ id: nextId('vdd'), kind: 'vdd', name: 'VDD', x: cxM, y: oy + 20, rot90: 0, flipX: false });
+          addWire([{ x: cxL, y: oy + 140 }, { x: cxL, y: diffY - 40 }]);
+          addWire([{ x: cxR, y: oy + 140 }, { x: cxR, y: diffY - 40 }]);
+          attachNet(cxL, oy + 180, d1, 'left', 40);
+          attachNet(cxR, oy + 180, d2, 'right', 40);
+        } else {
+          attachNet(cxL, diffY - 40, d1, 'up', 40);
+          attachNet(cxR, diffY - 40, d2, 'up', 40);
+        }
 
-    addWire([
-      { x: cxL, y: diffY + 40 },
-      { x: cxL, y: diffY + 60 },
-      { x: cxR, y: diffY + 60 },
-      { x: cxR, y: diffY + 40 },
-    ]);
-    if (mtail) {
-      addMosComp(mtail, cxM, diffY + 120, false);
-      addWire([{ x: cxM, y: diffY + 60 }, { x: cxM, y: diffY + 80 }]);
-      comps.push({ id: nextId('gnd'), kind: 'gnd', name: 'GND', x: cxM, y: diffY + 180, rot90: 0, flipX: false });
-      attachNet(cxM - 40, diffY + 120, mtail.g, 'left', 40);
-      curY = diffY + 240;
-    } else {
-      attachNet(cxM, diffY + 60, tailNet, 'down', 20);
-      curY = diffY + 140;
+        addWire([
+          { x: cxL, y: diffY + 40 },
+          { x: cxL, y: diffY + 60 },
+          { x: cxR, y: diffY + 60 },
+          { x: cxR, y: diffY + 40 },
+        ]);
+        if (mtail) {
+          addMosComp(mtail, cxM, diffY + 120, false);
+          addWire([{ x: cxM, y: diffY + 60 }, { x: cxM, y: diffY + 80 }]);
+          comps.push({ id: nextId('gnd'), kind: 'gnd', name: 'GND', x: cxM, y: diffY + 180, rot90: 0, flipX: false });
+          attachNet(cxM - 40, diffY + 120, mtail.g, 'left', 40);
+          if (needsExternalNetLabel(tailNet, 3)) {
+            attachNet(cxR, diffY + 60, tailNet, 'right', 40);
+          }
+          curY = diffY + 260;
+        } else {
+          attachNet(cxM, diffY + 60, tailNet, 'down', 40);
+          curY = diffY + 180;
+        }
+      } else {
+        // PMOS differential pair: shared tail bus on TOP (S=-40), drains on BOTTOM (D=+40)!
+        const diffY = mtail ? oy + 240 : oy + 160;
+        addMosComp(m1, cxL, diffY, false);
+        addMosComp(m2, cxR, diffY, true);
+        attachNet(cxL - 40, diffY, m1.g, 'left', 40);
+        attachNet(cxR + 40, diffY, m2.g, 'right', 40);
+
+        addWire([
+          { x: cxL, y: diffY - 40 },
+          { x: cxL, y: diffY - 60 },
+          { x: cxR, y: diffY - 60 },
+          { x: cxR, y: diffY - 40 },
+        ]);
+        if (mtail) {
+          addMosComp(mtail, cxM, diffY - 120, false);
+          addWire([{ x: cxM, y: diffY - 80 }, { x: cxM, y: diffY - 60 }]);
+          comps.push({ id: nextId('vdd'), kind: 'vdd', name: 'VDD', x: cxM, y: diffY - 180, rot90: 0, flipX: false });
+          attachNet(cxM - 40, diffY - 120, mtail.g, 'left', 40);
+          if (needsExternalNetLabel(tailNet, 3)) {
+            attachNet(cxR, diffY - 60, tailNet, 'right', 40);
+          }
+        } else {
+          attachNet(cxM, diffY - 60, tailNet, 'up', 40);
+        }
+
+        if (r1 && r2) {
+          const resY = diffY + 140;
+          addTwoComp(r1, cxL, resY, 0);
+          addTwoComp(r2, cxR, resY, 0);
+          addWire([{ x: cxL, y: diffY + 40 }, { x: cxL, y: resY - 40 }]);
+          addWire([{ x: cxR, y: diffY + 40 }, { x: cxR, y: resY - 40 }]);
+          attachNet(cxL, diffY + 80, d1, 'left', 40);
+          attachNet(cxR, diffY + 80, d2, 'right', 40);
+          addWire([
+            { x: cxL, y: resY + 40 },
+            { x: cxL, y: resY + 60 },
+            { x: cxR, y: resY + 60 },
+            { x: cxR, y: resY + 40 },
+          ]);
+          comps.push({ id: nextId('gnd'), kind: 'gnd', name: 'GND', x: cxM, y: resY + 80, rot90: 0, flipX: false });
+          curY = resY + 160;
+        } else {
+          attachNet(cxL, diffY + 40, d1, 'down', 40);
+          attachNet(cxR, diffY + 40, d2, 'down', 40);
+          curY = diffY + 160;
+        }
+      }
     }
   }
 
@@ -1309,20 +1686,25 @@ function synthesizeCleanSchematic(
   const placeMosRowGroup = (list: LogicalMos[]) => {
     if (list.length === 0) return;
     const cols = Math.min(6, Math.max(1, list.length));
-    const pitchX = 280;
-    const pitchY = 240;
-    const startY = curY + 80;
+    const maxNetW = Math.max(
+      60,
+      ...list.flatMap((m) => [m.g, m.d, m.s]).map(computeSchematicLabelWidth)
+    );
+    const pitchX = Math.max(300, Math.ceil((maxNetW + 220) / 20) * 20);
+    const pitchY = 280;
+    const startX = BASE_X + Math.max(140, Math.ceil((maxNetW + 80) / 20) * 20);
+    const startY = curY + 100;
 
     list.forEach((m, i) => {
       usedMos.add(m.id);
       summary.standaloneCount++;
-      const cx = BASE_X + 120 + (i % cols) * pitchX;
+      const cx = startX + (i % cols) * pitchX;
       const cy = startY + Math.floor(i / cols) * pitchY;
       addMosComp(m, cx, cy, false);
       const { topNet, botNet } = orientMosForRail(m);
       attachNet(cx - 40, cy, m.g, 'left', 40);
-      attachNet(cx, cy - 40, topNet, 'up', 20);
-      attachNet(cx, cy + 40, botNet, 'down', 20);
+      attachNet(cx, cy - 40, topNet, 'up', 40);
+      attachNet(cx, cy + 40, botNet, 'down', 40);
     });
 
     const rows = Math.ceil(list.length / cols);
@@ -1334,18 +1716,25 @@ function synthesizeCleanSchematic(
 
   if (remTwo.length > 0) {
     const cols = Math.min(6, Math.max(1, remTwo.length));
-    const pitchX = 260;
-    const pitchY = 220;
-    const startY = curY + 80;
+    const maxNetW = Math.max(
+      60,
+      ...remTwo.flatMap((t) => [t.a, t.b]).map(computeSchematicLabelWidth)
+    );
+    const pitchX = Math.max(260, Math.ceil((maxNetW + 140) / 20) * 20);
+    const pitchY = 260;
+    const startX = BASE_X + Math.max(140, Math.ceil((maxNetW / 2 + 80) / 20) * 20);
+    const startY = curY + 100;
     remTwo.forEach((t, i) => {
       usedTwo.add(t.id);
       summary.standaloneCount++;
-      const cx = BASE_X + 120 + (i % cols) * pitchX;
+      const cx = startX + (i % cols) * pitchX;
       const cy = startY + Math.floor(i / cols) * pitchY;
       addTwoComp(t, cx, cy, 0);
-      attachNet(cx, cy - 40, t.a, 'up', 20);
-      attachNet(cx, cy + 40, t.b, 'down', 20);
+      attachNet(cx, cy - 40, t.a, 'up', 40);
+      attachNet(cx, cy + 40, t.b, 'down', 40);
     });
+    const rows = Math.ceil(remTwo.length / cols);
+    curY = startY + rows * pitchY + 20;
   }
 
   return {
@@ -1376,6 +1765,16 @@ export interface SchematicMultUpdate {
   newMult: number;
 }
 
+export interface SchematicPassiveUpdate {
+  compId: string;
+  compName: string;
+  kind: 'res' | 'cap';
+  oldValue: string;
+  newValue: string;
+  oldModel?: string;
+  newModel?: string;
+}
+
 export interface LayoutToSchematicDiff {
   hasDeviceDiff: boolean;
   layoutFingerCount: number;
@@ -1389,6 +1788,8 @@ export interface LayoutToSchematicDiff {
   addedPassives: ExtractedPassive[];
   /** In-place finger multiplier updates for existing schematic MOSFETs on the exact same nets */
   multUpdates: SchematicMultUpdate[];
+  /** In-place value/model updates for existing schematic Resistors & Capacitors */
+  passiveUpdates: SchematicPassiveUpdate[];
   /** Schematic component IDs (MOSFETs & R/C passives) that no longer exist on Layout */
   removedCompIds: string[];
   removedCompNames: string[];
@@ -1560,13 +1961,15 @@ function inferPortsFromMosfets(mosfets: LogicalMos[]): {
 function passiveValuesApproxMatch(
   kind: 'res' | 'cap',
   layoutSi: number,
-  schValueStr: string | undefined
+  schValueStr: string | undefined,
+  maxRatio = 1.25
 ): boolean {
   const fallback = kind === 'res' ? 1000 : 50e-15;
-  const schSi = parseSpiceEngValue(schValueStr || '', fallback);
+  const raw = parseSpiceEngValue(schValueStr || '', fallback);
+  const schSi = kind === 'cap' && raw > 1e-6 ? raw * 1e-15 : raw;
   if (!(layoutSi > 0) || !(schSi > 0)) return false;
   const ratio = Math.max(layoutSi, schSi) / Math.min(layoutSi, schSi);
-  return ratio <= 1.25;
+  return ratio <= maxRatio;
 }
 
 /**
@@ -1700,11 +2103,14 @@ export function diffLayoutAgainstSchematic(
       kind: c.kind as 'res' | 'cap',
       nameUpper: c.name.trim().toUpperCase(),
       value: c.value,
+      pdkModel: c.pdkModel,
       matched: false,
     }));
   const layoutPassiveMatched = new Uint8Array(extractedPassives.length);
+  const passiveUpdates: SchematicPassiveUpdate[] = [];
 
-  // Pass 1: exact (kind, designator name) — matches RZ<->RZ, CC<->CC, R1<->R1 cleanly!
+  // Pass 1: exact (kind, designator name) — matches RZ<->RZ, CC<->CC, R1<->R1 cleanly,
+  // and detects in-place value (>5%) or PDK model changes made on Layout!
   extractedPassives.forEach((lp, li) => {
     const lpName = lp.id.trim().toUpperCase();
     const hit = schPassives.find(
@@ -1713,6 +2119,22 @@ export function diffLayoutAgainstSchematic(
     if (hit) {
       hit.matched = true;
       layoutPassiveMatched[li] = 1;
+      const valChanged = !passiveValuesApproxMatch(lp.kind, lp.valueSi, hit.value, 1.05);
+      const modelChanged =
+        Boolean(lp.pdkModel) &&
+        Boolean(hit.pdkModel) &&
+        lp.pdkModel!.toLowerCase() !== hit.pdkModel!.toLowerCase();
+      if (valChanged || modelChanged) {
+        passiveUpdates.push({
+          compId: hit.id,
+          compName: hit.name,
+          kind: hit.kind,
+          oldValue: hit.value || '',
+          newValue: lp.valueText,
+          oldModel: hit.pdkModel,
+          newModel: lp.pdkModel,
+        });
+      }
     }
   });
 
@@ -1723,7 +2145,7 @@ export function diffLayoutAgainstSchematic(
       (sp) =>
         !sp.matched &&
         sp.kind === lp.kind &&
-        passiveValuesApproxMatch(lp.kind, lp.valueSi, sp.value)
+        passiveValuesApproxMatch(lp.kind, lp.valueSi, sp.value, 1.25)
     );
     if (hit) {
       hit.matched = true;
@@ -1761,6 +2183,7 @@ export function diffLayoutAgainstSchematic(
       addedFingerCount > 0 ||
       removedFingerCount > 0 ||
       multUpdates.length > 0 ||
+      passiveUpdates.length > 0 ||
       addedPassives.length > 0 ||
       removedPassiveCount > 0,
     layoutFingerCount,
@@ -1773,6 +2196,7 @@ export function diffLayoutAgainstSchematic(
     addedDevices,
     addedPassives,
     multUpdates,
+    passiveUpdates,
     removedCompIds,
     removedCompNames,
     addedFingerCount,
@@ -1874,17 +2298,38 @@ export function buildCleanSchematicFromMosfets(
     bulkNet: m.bulkNet,
   }));
 
-  const cleanPinNet = (raw: string): string => {
-    if (!raw || raw.includes(':')) return '';
-    return normNet(raw);
+  // Count exact physical pin degree across ALL folded MOSFETs AND ALL Passives BEFORE resolving
+  // passive nets — NEVER strip a hierarchical SREF/PCell net (e.g. `I_DIFF_ABBA_NMOS_0:TAIL`)
+  // that actually connects 2+ device pins! Only leave truly isolated degree-1 PCell passive stubs floating.
+  const rawNetDegree = new Map<string, number>();
+  const bumpRaw = (raw: string) => {
+    const n = normNet(raw);
+    if (!n) return;
+    rawNetDegree.set(n, (rawNetDegree.get(n) ?? 0) + 1);
+  };
+  for (const m of mosfets) {
+    bumpRaw(m.g);
+    bumpRaw(m.d);
+    bumpRaw(m.s);
+  }
+  for (const p of extractedPassives) {
+    bumpRaw(p.netA);
+    bumpRaw(p.netB);
+  }
+
+  const resolvePassivePinNet = (raw: string): string => {
+    const n = normNet(raw);
+    if (!n) return '';
+    if (!n.includes(':')) return n;
+    return (rawNetDegree.get(n) ?? 0) >= 2 ? n : '';
   };
 
   const twoTerms: LogicalTwoTerm[] = extractedPassives.map((p, idx) => ({
     id: `imp_${p.kind}_${idx}`,
     kind: p.kind,
     name: p.id,
-    a: cleanPinNet(p.netA),
-    b: cleanPinNet(p.netB),
+    a: resolvePassivePinNet(p.netA),
+    b: resolvePassivePinNet(p.netB),
     value: p.valueText,
     pdkModel: p.pdkModel,
   }));
@@ -1903,7 +2348,8 @@ export function appendLayoutMosfetsToSchematic(
   existingComps: SchematicComp[],
   existingWires: SchematicWire[],
   addedDevices: FoldedLayoutMosfet[],
-  addedPassives: ExtractedPassive[] = []
+  addedPassives: ExtractedPassive[] = [],
+  existingAllNets?: Iterable<string>
 ): {
   snapshot: SchematicSnapshot;
   addedSymbolCount: number;
@@ -1956,19 +2402,51 @@ export function appendLayoutMosfetsToSchematic(
     return assigned;
   };
 
+  // Track ALL nets already present on the existing schematic + pin degrees across newly added devices
+  const existingNetNames = new Set(
+    existingComps
+      .filter((c) => c.kind === 'port_in' || c.kind === 'port_out' || c.kind === 'net_label')
+      .map((c) => normNet(c.name))
+  );
+  if (existingAllNets) {
+    for (const en of existingAllNets) {
+      const n = normNet(en);
+      if (n) existingNetNames.add(n);
+    }
+  }
+
+  const addedNetDegree = new Map<string, number>();
+  const bumpAdded = (raw: string) => {
+    const n = normNet(raw);
+    if (!n) return;
+    addedNetDegree.set(n, (addedNetDegree.get(n) ?? 0) + 1);
+  };
+  for (const m of addedDevices) {
+    bumpAdded(m.g);
+    bumpAdded(m.d);
+    bumpAdded(m.s);
+  }
+  for (const p of addedPassives) {
+    bumpAdded(p.netA);
+    bumpAdded(p.netB);
+  }
+
   const uidPrefix = `eco_${Date.now().toString(36)}_${Math.floor(Math.random() * 1000)}`;
-  const cleanEcoNet = (raw: string): string => {
-    if (!raw || raw.includes(':')) return '';
-    return normNet(raw);
+  const resolveEcoMosNet = (raw: string): string => normNet(raw);
+  const resolveEcoPassiveNet = (raw: string): string => {
+    const n = normNet(raw);
+    if (!n) return '';
+    if (!n.includes(':')) return n;
+    return (addedNetDegree.get(n) ?? 0) >= 2 || existingNetNames.has(n) ? n : '';
   };
 
   const logicalNew: LogicalMos[] = addedDevices.map((m, idx) => ({
     id: `${uidPrefix}_${m.type}_${idx}`,
     type: m.type,
     name: allocateUniqueName(m.name, m.type),
-    g: cleanEcoNet(m.g),
-    d: cleanEcoNet(m.d),
-    s: cleanEcoNet(m.s),
+    g: resolveEcoMosNet(m.g),
+    d: resolveEcoMosNet(m.d),
+    s: resolveEcoMosNet(m.s),
     wLambda: m.wLambda,
     lLambda: m.lLambda,
     mult: m.mult,
@@ -1979,18 +2457,13 @@ export function appendLayoutMosfetsToSchematic(
     id: `${uidPrefix}_${p.kind}_${idx}`,
     kind: p.kind,
     name: allocateUniqueName(p.id, p.kind),
-    a: cleanEcoNet(p.netA),
-    b: cleanEcoNet(p.netB),
+    a: resolveEcoPassiveNet(p.netA),
+    b: resolveEcoPassiveNet(p.netB),
     value: p.valueText,
     pdkModel: p.pdkModel,
   }));
 
   // Avoid adding duplicate port_in/port_out symbols for nets that already exist on the sheet
-  const existingNetNames = new Set(
-    existingComps
-      .filter((c) => c.kind === 'port_in' || c.kind === 'port_out' || c.kind === 'net_label')
-      .map((c) => normNet(c.name))
-  );
   const { inputPorts, outputPorts } = inferPortsFromMosfets(logicalNew);
   for (const existingNet of existingNetNames) {
     inputPorts.delete(existingNet);
@@ -2001,7 +2474,8 @@ export function appendLayoutMosfetsToSchematic(
     logicalNew,
     logicalNewPassives,
     inputPorts,
-    outputPorts
+    outputPorts,
+    existingNetNames
   ).snapshot;
 
   // Compute grid-aligned offset cleanly to the right of existing sheet (zero overlap!)
@@ -2012,7 +2486,11 @@ export function appendLayoutMosfetsToSchematic(
     let existMaxX = -Infinity;
     let existMinY = Infinity;
     for (const c of existingComps) {
-      existMaxX = Math.max(existMaxX, c.x + 60);
+      const halfLbl =
+        c.kind === 'net_label' || c.kind === 'port_in' || c.kind === 'port_out'
+          ? Math.max(60, computeSchematicLabelWidth(c.name) / 2 + 24)
+          : 80;
+      existMaxX = Math.max(existMaxX, c.x + halfLbl);
       existMinY = Math.min(existMinY, c.y - 40);
     }
     for (const w of existingWires) {
@@ -2024,7 +2502,11 @@ export function appendLayoutMosfetsToSchematic(
     let subMinX = Infinity;
     let subMinY = Infinity;
     for (const c of sub.comps) {
-      subMinX = Math.min(subMinX, c.x - 60);
+      const halfLbl =
+        c.kind === 'net_label' || c.kind === 'port_in' || c.kind === 'port_out'
+          ? Math.max(60, computeSchematicLabelWidth(c.name) / 2 + 24)
+          : 80;
+      subMinX = Math.min(subMinX, c.x - halfLbl);
       subMinY = Math.min(subMinY, c.y - 40);
     }
     for (const w of sub.wires) {
@@ -2076,10 +2558,12 @@ export function appendLayoutMosfetsToSchematic(
 export function autoTidySchematic(
   comps: SchematicComp[],
   wires: SchematicWire[],
-  nodeNetMap: Map<string, string>
+  nodeNetMap: Map<string, string>,
+  subcells?: SchematicSubcellLibrary
 ): { snapshot: SchematicSnapshot; summary: AutoLayoutSummary } {
   const mosfets: LogicalMos[] = [];
   const twoTerms: LogicalTwoTerm[] = [];
+  const subcellBlocks: LogicalSubcell[] = [];
   const inputPorts = new Set<string>();
   const outputPorts = new Set<string>();
 
@@ -2095,14 +2579,31 @@ export function autoTidySchematic(
       continue;
     }
 
-    const pins = getWorldPins(c);
+    const pins = getWorldPins(c, subcells);
     const pinNet = (pinId: string) => {
       const wp = pins.find((p) => p.id === pinId);
       if (!wp) return '';
       return normNet(nodeNetMap.get(ptKey(wp.x, wp.y)) || '');
     };
 
-    if (c.kind === 'pmos' || c.kind === 'nmos') {
+    if (c.kind === 'subcell') {
+      const def = c.subcellId ? subcells?.[c.subcellId] : undefined;
+      const symPins = def?.pins ?? c.symbolPins ?? [];
+      const pinNets: Record<string, string> = {};
+      for (const sp of symPins) {
+        pinNets[sp.name] = pinNet(sp.name);
+      }
+      subcellBlocks.push({
+        id: c.id,
+        name: c.name,
+        subcellId: c.subcellId || '',
+        subcellName: def?.name ?? c.subcellName ?? c.name,
+        symbolStyle: def?.symbolStyle ?? c.symbolStyle ?? 'ic_block',
+        accentColor: def?.accentColor ?? c.accentColor,
+        pins: symPins,
+        pinNets,
+      });
+    } else if (c.kind === 'pmos' || c.kind === 'nmos') {
       mosfets.push({
         id: c.id,
         type: c.kind,
@@ -2138,7 +2639,7 @@ export function autoTidySchematic(
   }
 
   // Do not wipe a blank / label-only sheet
-  if (mosfets.length === 0 && twoTerms.length === 0) {
+  if (mosfets.length === 0 && twoTerms.length === 0 && subcellBlocks.length === 0) {
     return {
       snapshot: { comps, wires },
       summary: {
@@ -2149,9 +2650,98 @@ export function autoTidySchematic(
         sramCount: 0,
         gateCount: 0,
         standaloneCount: 0,
+        subcellCount: 0,
       },
     };
   }
 
-  return synthesizeCleanSchematic(mosfets, twoTerms, inputPorts, outputPorts);
+  return synthesizeCleanSchematic(
+    mosfets,
+    twoTerms,
+    inputPorts,
+    outputPorts,
+    undefined,
+    subcellBlocks
+  );
+}
+
+/**
+ * Directly builds a clean hierarchical block-diagram schematic from logical blocks + loose devices!
+ */
+export function buildHierarchicalBlockSchematic(
+  subcellBlocks: LogicalSubcell[],
+  looseMosfets: ExtractedMosfet[] = [],
+  loosePassives: ExtractedPassive[] = [],
+  explicitInputs: Iterable<string> = [],
+  explicitOutputs: Iterable<string> = []
+): SchematicSnapshot {
+  const folded = foldLayoutMosfets(looseMosfets);
+  const mosfets: LogicalMos[] = folded.map((m, idx) => ({
+    id: `himp_${m.type === 'pmos' ? 'p' : 'n'}_${idx}`,
+    type: m.type,
+    name: m.name,
+    g: m.g,
+    d: m.d,
+    s: m.s,
+    wLambda: m.wLambda,
+    lLambda: m.lLambda,
+    mult: m.mult,
+    bulkNet: m.bulkNet,
+  }));
+
+  const rawDeg = new Map<string, number>();
+  const bump = (raw: string) => {
+    const n = normNet(raw);
+    if (!n) return;
+    rawDeg.set(n, (rawDeg.get(n) ?? 0) + 1);
+  };
+  for (const sb of subcellBlocks) {
+    for (const p of sb.pins) bump(sb.pinNets[p.name] || '');
+  }
+  for (const m of mosfets) {
+    bump(m.g);
+    bump(m.d);
+    bump(m.s);
+  }
+  for (const p of loosePassives) {
+    bump(p.netA);
+    bump(p.netB);
+  }
+
+  const twoTerms: LogicalTwoTerm[] = loosePassives.map((p, idx) => {
+    const resolveP = (raw: string) => {
+      const n = normNet(raw);
+      if (!n) return '';
+      if (!n.includes(':')) return n;
+      return (rawDeg.get(n) ?? 0) >= 2 ? n : '';
+    };
+    return {
+      id: `himp_${p.kind}_${idx}`,
+      kind: p.kind,
+      name: p.id,
+      a: resolveP(p.netA),
+      b: resolveP(p.netB),
+      value: p.valueText,
+      pdkModel: p.pdkModel,
+    };
+  });
+
+  const inferred = inferPortsFromMosfets(mosfets);
+  for (const inp of explicitInputs) {
+    const n = normNet(inp);
+    if (n && !isRail(n)) inferred.inputPorts.add(n);
+  }
+  for (const out of explicitOutputs) {
+    const n = normNet(out);
+    if (n && !isRail(n)) inferred.outputPorts.add(n);
+  }
+
+  return synthesizeCleanSchematic(
+    mosfets,
+    twoTerms,
+    inferred.inputPorts,
+    inferred.outputPorts,
+    undefined,
+    subcellBlocks
+  ).snapshot;
 }

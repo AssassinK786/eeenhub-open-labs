@@ -545,23 +545,18 @@ export const VlsiTextbookModal: React.FC<VlsiTextbookModalProps> = ({
       <div
         className={`${
           isDocked ? 'px-3 py-2' : 'px-5 py-3'
-        } border-b border-slate-800 flex items-center justify-between gap-2 shrink-0 bg-gradient-to-r from-rose-950/35 via-slate-900 to-sky-950/35`}
+        } border-b border-slate-800 flex items-center justify-between gap-2 shrink-0 vlsi-chrome-header`}
       >
         <div className="flex items-center gap-2 min-w-0">
           <div
             className={`${
               isDocked ? 'w-6 h-6' : 'w-8 h-8'
-            } rounded-lg bg-sky-600/20 border border-sky-500/40 flex items-center justify-center shrink-0`}
+            } rounded-lg bg-rose-700 border border-rose-500/40 flex items-center justify-center shadow-sm shrink-0`}
           >
-            <BookOpen className={`${isDocked ? 'w-3.5 h-3.5' : 'w-4 h-4'} text-sky-400`} />
+            <BookOpen className={`${isDocked ? 'w-3.5 h-3.5' : 'w-4 h-4'} text-white`} />
           </div>
           <div className="min-w-0">
-            {!isDocked && (
-              <div className="text-[10px] font-mono uppercase tracking-widest font-bold text-sky-400">
-                EEENHUB VLSI 101 → Tape-Out · Step-by-Step Interactive Guide
-              </div>
-            )}
-            <h2 className={`font-extrabold truncate ${isDocked ? 'text-xs' : 'text-sm sm:text-base'}`}>
+            <h2 className={`font-bold tracking-tight truncate ${isDocked ? 'text-xs' : 'text-sm sm:text-base'}`}>
               {lang === 'tr'
                 ? isDocked
                   ? 'VLSI 101 Ders Kitabı'
@@ -888,6 +883,37 @@ export const VlsiTextbookModal: React.FC<VlsiTextbookModalProps> = ({
             ))}
           </div>
 
+          {/* 5B. Optional Real-Foundry Tape-Out & DFM Survival Notes (Dummy Metal Fill, No-Fill, OPC, Antenna, Seal Ring!) */}
+          {chapter.foundryRealities && chapter.foundryRealities.length > 0 && (
+            <div className="space-y-2" data-testid="textbook-foundry-realities">
+              <div className="text-[10px] font-mono uppercase tracking-wider font-bold text-cyan-400">
+                {lang === 'tr'
+                  ? 'Gerçek Fabrika & Tape-Out İncelikleri (DFM)'
+                  : 'Real Foundry & Tape-Out Subtleties (DFM)'}
+              </div>
+              <div className="grid grid-cols-1 gap-2">
+                {chapter.foundryRealities.map((item, idx) => (
+                  <div
+                    key={idx}
+                    className={`${isDocked ? 'p-2.5' : 'p-3.5'} rounded-xl border border-cyan-500/35 bg-cyan-950/20 space-y-1`}
+                  >
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="font-bold text-[12px] text-white leading-snug">
+                        {lang === 'tr' ? item.titleTr : item.titleEn}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/40 font-mono text-[9px] font-bold text-cyan-200 shrink-0">
+                        {item.badge}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-300 leading-relaxed">
+                      {lang === 'tr' ? item.bodyTr : item.bodyEn}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* 6. One-Sentence Key Takeaway */}
           <div className="p-3 rounded-xl border border-emerald-500/45 bg-emerald-950/30 flex items-start gap-2.5 text-[11.5px] leading-relaxed text-emerald-50">
             <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
@@ -1063,7 +1089,10 @@ export const VlsiTextbookModal: React.FC<VlsiTextbookModalProps> = ({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-4">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="VLSI 101 Interactive Textbook" className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-3 sm:p-4">
       {innerContent}
     </div>
   );

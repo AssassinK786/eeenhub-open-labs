@@ -1,109 +1,38 @@
 import {
+  AnyPCellParams,
+  CellDefinition,
+  CellInstance,
+  CurrentMirrorPCellParams,
+  DiffPairPCellParams,
+  GuardRingPCellParams,
   LayerId,
   LayoutBox,
   LayoutLabel,
   LayoutPassiveMeta,
+  MimCapPCellParams,
+  MomCapPCellParams,
+  MosfetPCellParams,
+  PCellKind,
+  PolyResPCellParams,
   SubcircuitCell,
+  SubstrateTapPCellParams,
   TechFile,
 } from '../types/vlsi';
 import { getPdkPassiveCatalog } from '../data/pdkDeviceCatalog';
+import { computeInstanceBounds } from './hierarchyEngine';
 
-export type PCellKind =
-  | 'mosfet'
-  | 'diff_pair'
-  | 'current_mirror'
-  | 'guard_ring'
-  | 'mom_cap'
-  | 'poly_res';
-
-export interface MosfetPCellParams {
-  kind: 'mosfet';
-  mosType: 'nmos' | 'pmos';
-  wPerFingerLambda: number;
-  lLambda: number;
-  fingers: number;
-  dummyGates: boolean;
-  routeSdMetal: boolean;
-  guardRing: boolean;
-  instanceTag?: string;
-  gateLabel?: string;
-  drainLabel?: string;
-  sourceLabel?: string;
-}
-
-export interface DiffPairPCellParams {
-  kind: 'diff_pair';
-  mosType: 'nmos' | 'pmos';
-  wPerFingerLambda: number;
-  lLambda: number;
-  pattern: 'abba' | 'quad_2d';
-  dummyGates: boolean;
-  guardRing: boolean;
-}
-
-export interface CurrentMirrorPCellParams {
-  kind: 'current_mirror';
-  mosType: 'nmos' | 'pmos';
-  wPerFingerLambda: number;
-  lLambda: number;
-  refFingers: number;
-  outFingers: number;
-  diodeConnected: boolean;
-  dummyGates: boolean;
-  guardRing: boolean;
-}
-
-export interface GuardRingPCellParams {
-  kind: 'guard_ring';
-  tapType: 'ptap' | 'ntap';
-  innerWidthLambda: number;
-  innerHeightLambda: number;
-  ringWidthLambda: number;
-}
-
-export interface MomCapPCellParams {
-  kind: 'mom_cap';
-  fingers: number;
-  fingerLengthLambda: number;
-  metalLevels: 1 | 2 | 3;
-}
-
-export interface PolyResPCellParams {
-  kind: 'poly_res';
-  strips: number;
-  stripLengthLambda: number;
-  stripWidthLambda: number;
-  dummyStrips: boolean;
-  sheetResOverrideOhmPerSq?: number;
-  contactResOhm?: number;
-  pdkModelName?: string;
-}
-
-export interface MimCapPCellParams {
-  kind: 'mim_cap';
-  widthLambda: number;
-  lengthLambda: number;
-  areaCapFfPerUm2: number;
-  perimCapFfPerUm: number;
-  pdkModelName?: string;
-}
-
-export interface SubstrateTapPCellParams {
-  kind: 'substrate_tap';
-  tapType: 'ptap' | 'ntap';
-  cols: number;
-  rows: number;
-}
-
-export type AnyPCellParams =
-  | MosfetPCellParams
-  | DiffPairPCellParams
-  | CurrentMirrorPCellParams
-  | GuardRingPCellParams
-  | SubstrateTapPCellParams
-  | MomCapPCellParams
-  | MimCapPCellParams
-  | PolyResPCellParams;
+export type {
+  AnyPCellParams,
+  CurrentMirrorPCellParams,
+  DiffPairPCellParams,
+  GuardRingPCellParams,
+  MimCapPCellParams,
+  MomCapPCellParams,
+  MosfetPCellParams,
+  PCellKind,
+  PolyResPCellParams,
+  SubstrateTapPCellParams,
+};
 
 export interface PCellResult {
   cell: SubcircuitCell;
@@ -326,7 +255,8 @@ class PCellBuilder {
     enTitle: string,
     trTitle: string,
     tech: TechFile,
-    summaryBadges: Array<{ label: string; value: string }>
+    summaryBadges: Array<{ label: string; value: string }>,
+    pcellParams?: AnyPCellParams
   ): PCellResult {
     let minX = Infinity;
     let minY = Infinity;
@@ -370,6 +300,7 @@ class PCellBuilder {
         category: 'custom',
         boxes: normBoxes,
         labels: normLabels,
+        ...(pcellParams ? { pcellParams: { ...pcellParams } } : {}),
       },
       widthLambda,
       heightLambda,
@@ -645,7 +576,7 @@ export function generateMosfetPCell(
         'metal1',
         Math.round((Math.min(...srcXs) + Math.max(...srcXs)) / 2),
         Math.round((sBusY1 + sBusY2) / 2),
-        params.sourceLabel || (isPmos ? 'VDD' : 'S')
+        params.sourceLabel || 'S'
       );
     }
 
@@ -705,7 +636,7 @@ export function generateMosfetPCell(
       isPmos ? 'ntap' : 'ptap',
       4,
       tech,
-      isPmos ? 'VDD' : 'GND'
+      isPmos ? 'NWELL_RING' : 'SUB_RING'
     );
   }
 
@@ -726,7 +657,13 @@ export function generateMosfetPCell(
       { label: 'Total W/L', value: `${totalWLambda}λ/${L}λ (${totalWUm}/${lUm}µm)` },
       { label: 'Fingers', value: `${fingers}${params.dummyGates ? ' + 2 Dummy' : ''}` },
       { label: 'Guard Ring', value: params.guardRing ? 'ON' : 'OFF' },
-    ]
+    ],
+    {
+      ...params,
+      wPerFingerLambda: W,
+      lLambda: L,
+      fingers,
+    }
   );
 }
 
@@ -846,7 +783,7 @@ export function generateDiffPairPCell(
         isPmos ? 'ntap' : 'ptap',
         4,
         tech,
-        isPmos ? 'VDD' : 'GND'
+        isPmos ? 'NWELL_RING' : 'SUB_RING'
       );
     }
 
@@ -861,7 +798,8 @@ export function generateDiffPairPCell(
         { label: 'Topology', value: params.dummyGates ? 'D-A-B-B-A-D' : 'A-B-B-A' },
         { label: 'Each Device W/L', value: `${totalW}λ/${L}λ (${(totalW * tech.lambdaUm).toFixed(2)}µm)` },
         { label: 'Matching', value: '1D Common-Centroid' },
-      ]
+      ],
+      { ...params, wPerFingerLambda: W, lLambda: L, pattern: 'abba' }
     );
   }
 
@@ -997,7 +935,7 @@ export function generateDiffPairPCell(
       isPmos ? 'ntap' : 'ptap',
       4,
       tech,
-      isPmos ? 'VDD' : 'GND'
+      isPmos ? 'NWELL_RING' : 'SUB_RING'
     );
   }
 
@@ -1012,7 +950,8 @@ export function generateDiffPairPCell(
       { label: 'Topology', value: '2D Quad [A B / B A]' },
       { label: 'Each Device W/L', value: `${totalW}λ/${L}λ (${(totalW * tech.lambdaUm).toFixed(2)}µm)` },
       { label: 'Gradient Cancel', value: 'X + Y Axis' },
-    ]
+    ],
+    { ...params, wPerFingerLambda: W, lLambda: L, pattern: 'quad_2d' }
   );
 }
 
@@ -1132,7 +1071,9 @@ export function generateCurrentMirrorPCell(
     }
     b.add('poly', gatePadX, gBarY1, allGateX[allGateX.length - 1].x2, gBarY2);
     b.addPolyContactPad(gatePadX, gatePadY, tech);
-    b.label('metal1', gatePadX, gatePadY, 'VBIAS');
+    if (!params.diodeConnected) {
+      b.label('metal1', gatePadX, gatePadY, 'VBIAS');
+    }
   }
 
   // 2. Common Source M1 Bus below gate bar
@@ -1153,7 +1094,7 @@ export function generateCurrentMirrorPCell(
       'metal1',
       Math.round((Math.min(...srcXs) + Math.max(...srcXs)) / 2),
       Math.round((srcBusY1 + srcBusY2) / 2),
-      isPmos ? 'VDD' : 'GND'
+      'SRC'
     );
   }
 
@@ -1196,16 +1137,22 @@ export function generateCurrentMirrorPCell(
 
   if (params.guardRing) {
     const pad = 6;
+    const grInnerY1 = srcBusY1 - pad;
     b.addGuardRingAround(
       gatePadX - pad,
-      srcBusY1 - pad,
+      grInnerY1,
       globalDiffX2 + (isPmos ? nwEnc : 0) + pad,
       ioutY + pad,
       isPmos ? 'ntap' : 'ptap',
       4,
       tech,
-      isPmos ? 'VDD' : 'GND'
+      undefined
     );
+    // Physically strap the Mirror's common-source supply bus into the matching Guard Ring M1 rail (0 Split-Net DRC!)
+    if (srcXs.length > 0) {
+      const strapCx = Math.round((Math.min(...srcXs) + Math.max(...srcXs)) / 2);
+      b.add('metal1', strapCx - m1Half, grInnerY1 - 4, strapCx + m1Half, srcBusY1 + 1);
+    }
   }
 
   return b.finalize(
@@ -1218,7 +1165,8 @@ export function generateCurrentMirrorPCell(
       { label: 'Mirror Ratio', value: `${refN} : ${outN} (${(outN / refN).toFixed(2)}×)` },
       { label: 'Pattern', value: assign.join('-') },
       { label: 'Diode Tie', value: params.diodeConnected ? 'VBIAS=IREF' : 'External Gate' },
-    ]
+    ],
+    { ...params, wPerFingerLambda: W, lLambda: L, refFingers: refN, outFingers: outN }
   );
 }
 
@@ -1242,7 +1190,7 @@ export function generateGuardRingPCell(
     params.tapType,
     rw,
     tech,
-    params.tapType === 'ntap' ? 'VDD' : 'GND'
+    params.tapType === 'ntap' ? 'NWELL_RING' : 'SUB_RING'
   );
 
   return b.finalize(
@@ -1255,7 +1203,8 @@ export function generateGuardRingPCell(
       { label: 'Inner Clear', value: `${innerW}λ × ${innerH}λ` },
       { label: 'Ring Width', value: `${rw}λ (${(rw * tech.lambdaUm).toFixed(2)}µm)` },
       { label: 'Type', value: params.tapType === 'ntap' ? 'N-Tap + N-Well' : 'P-Tap Substrate' },
-    ]
+    ],
+    { ...params, innerWidthLambda: innerW, innerHeightLambda: innerH, ringWidthLambda: rw }
   );
 }
 
@@ -1351,7 +1300,8 @@ export function generateMomCapPCell(
       { label: 'Est. Cap', value: `${totalCapFf} fF` },
       { label: 'Fingers', value: `${fingers} × ${len}λ` },
       { label: 'Metal Stack', value: `M1–M${metalStack.length}` },
-    ]
+    ],
+    { ...params, fingers, fingerLengthLambda: len, metalLevels: metalStack.length as 1 | 2 | 3 }
   );
 }
 
@@ -1469,7 +1419,8 @@ export function generatePolyResPCell(
       { label: 'Est. Resistance', value: rLabel },
       { label: 'Squares', value: `${squares.toFixed(1)} □ (${rSheet} Ω/□)` },
       { label: 'Model', value: params.pdkModelName || 'Generic Poly' },
-    ]
+    ],
+    { ...params, strips, stripLengthLambda: len, stripWidthLambda: w }
   );
 }
 
@@ -1531,7 +1482,8 @@ export function generateMimCapPCell(
       { label: 'Est. Cap', value: `${totalCapFf} fF` },
       { label: 'Plate', value: `${wUm.toFixed(2)}×${lUm.toFixed(2)} µm` },
       { label: 'Layers', value: `${botMetal.toUpperCase()}–${topMetal.toUpperCase()}` },
-    ]
+    ],
+    { ...params, widthLambda: w, lengthLambda: l }
   );
 }
 
@@ -1586,7 +1538,7 @@ export function generateSubstrateTapPCell(
     }
   }
 
-  b.label('metal1', Math.round(tapW / 2), Math.round(tapH / 2), isNtap ? 'VDD' : 'GND');
+  b.label('metal1', Math.round(tapW / 2), Math.round(tapH / 2), isNtap ? 'NW_TAP' : 'SUB_TAP');
 
   const count = cols * rows;
   return b.finalize(
@@ -1598,7 +1550,8 @@ export function generateSubstrateTapPCell(
     [
       { label: 'Contacts', value: `${count} (${cols}×${rows})` },
       { label: 'Tie', value: isNtap ? 'N-Tap + N-Well' : 'P-Tap Substrate' },
-    ]
+    ],
+    { ...params, cols, rows }
   );
 }
 
@@ -1621,4 +1574,210 @@ export function generatePCell(params: AnyPCellParams, tech: TechFile): PCellResu
     case 'poly_res':
       return generatePolyResPCell(params, tech);
   }
+}
+
+/** Counts how many live instances (top-level + nested inside cellLibrary) reference a given master cellId. */
+export function countPCellMasterRefs(
+  cellId: string,
+  activeInstances: CellInstance[],
+  cellLibrary: Record<string, CellDefinition>
+): number {
+  let count = 0;
+  for (const inst of activeInstances) {
+    if (inst.cellId === cellId) count++;
+  }
+  for (const def of Object.values(cellLibrary)) {
+    for (const ci of def.instances || []) {
+      if (ci.cellId === cellId) count++;
+    }
+  }
+  return count;
+}
+
+/**
+ * Live post-placement PCell regeneration for a hierarchical CellInstance (SREF/AREF).
+ * Preserves each instance's exact visual center across rotations/flips so toggling Guard Ring,
+ * Dummy Gates, Fingers, or W/L expands symmetrically in place without ripping wires off pins!
+ * When `scope === 'this'` and multiple instances share the same master cell, automatically forks
+ * a unique master cell so only the selected instance diverges.
+ */
+export function regeneratePCellInstance(
+  instanceId: string,
+  nextParams: AnyPCellParams,
+  scope: 'this' | 'all',
+  activeInstances: CellInstance[],
+  cellLibrary: Record<string, CellDefinition>,
+  tech: TechFile
+): {
+  nextInstances: CellInstance[];
+  nextLibrary: Record<string, CellDefinition>;
+  updatedMaster: CellDefinition;
+  result: PCellResult;
+} | null {
+  const targetInst = activeInstances.find((i) => i.id === instanceId);
+  if (!targetInst) return null;
+  const oldMaster = cellLibrary[targetInst.cellId];
+  if (!oldMaster) return null;
+
+  const result = generatePCell(nextParams, tech);
+  const sub = result.cell;
+
+  const cleanName =
+    sub.name.toUpperCase().replace(/[^A-Za-z0-9_]/g, '_') || oldMaster.name || 'PCELL';
+  const normBoxes: LayoutBox[] = sub.boxes.map((b, idx) => ({
+    id: `cbox-${idx}-${b.id}`,
+    layer: b.layer,
+    x1: Math.round(Math.min(b.x1, b.x2)),
+    y1: Math.round(Math.min(b.y1, b.y2)),
+    x2: Math.round(Math.max(b.x1, b.x2)),
+    y2: Math.round(Math.max(b.y1, b.y2)),
+    ...(b.isResistorBody ? { isResistorBody: true } : {}),
+    ...(b.passiveMeta ? { passiveMeta: b.passiveMeta } : {}),
+  }));
+  const normLabels: LayoutLabel[] = sub.labels.map((l, idx) => ({
+    id: `clbl-${idx}-${l.id}`,
+    text: l.text,
+    layer: l.layer,
+    x: Math.round(l.x),
+    y: Math.round(l.y),
+  }));
+
+  const sharedRefs = countPCellMasterRefs(targetInst.cellId, activeInstances, cellLibrary);
+  const shouldForkUnique = scope === 'this' && sharedRefs > 1;
+  const nextCellId = shouldForkUnique
+    ? `pcell-${nextParams.kind}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
+    : targetInst.cellId;
+
+  const updatedMaster: CellDefinition = {
+    id: nextCellId,
+    name: cleanName,
+    boxes: normBoxes,
+    labels: normLabels,
+    instances: [],
+    pcellParams: sub.pcellParams ? { ...sub.pcellParams } : { ...nextParams },
+  };
+
+  const nextLibrary: Record<string, CellDefinition> = {
+    ...cellLibrary,
+    [nextCellId]: updatedMaster,
+  };
+
+  const reanchorInstance = (inst: CellInstance, cellIdAfter: string): CellInstance => {
+    // Anchor single-tile center (preserves exact center across rot90/flipX/flipY and AREF origin tile!)
+    const oldSingle: CellInstance = { ...inst, cols: 1, rows: 1 };
+    const oldBounds = computeInstanceBounds(oldSingle, cellLibrary);
+    const probeNew: CellInstance = {
+      ...inst,
+      cellId: cellIdAfter,
+      x: 0,
+      y: 0,
+      cols: 1,
+      rows: 1,
+    };
+    const newRaw = computeInstanceBounds(probeNew, nextLibrary);
+    if (!oldBounds || !newRaw) {
+      return { ...inst, cellId: cellIdAfter };
+    }
+    const oldCx = (oldBounds.x1 + oldBounds.x2) / 2;
+    const oldCy = (oldBounds.y1 + oldBounds.y2) / 2;
+    const rawCx = (newRaw.x1 + newRaw.x2) / 2;
+    const rawCy = (newRaw.y1 + newRaw.y2) / 2;
+    return {
+      ...inst,
+      cellId: cellIdAfter,
+      x: Math.round(oldCx - rawCx),
+      y: Math.round(oldCy - rawCy),
+    };
+  };
+
+  const nextInstances = activeInstances.map((inst) => {
+    if (shouldForkUnique) {
+      return inst.id === targetInst.id ? reanchorInstance(inst, nextCellId) : inst;
+    }
+    return inst.cellId === targetInst.cellId ? reanchorInstance(inst, nextCellId) : inst;
+  });
+
+  return {
+    nextInstances,
+    nextLibrary,
+    updatedMaster,
+    result,
+  };
+}
+
+/**
+ * Live post-placement PCell regeneration for grouped local PCell boxes (e.g. Schematic-to-Layout
+ * SDL transistors/resistors/capacitors or grouped non-SREF PCells).
+ * Preserves the group's visual center, groupId, groupName, and regenerates DRC-clean geometry!
+ */
+export function regenerateGroupedPCell(
+  groupId: string,
+  nextParams: AnyPCellParams,
+  boxes: LayoutBox[],
+  labels: LayoutLabel[],
+  tech: TechFile
+): {
+  nextBoxes: LayoutBox[];
+  nextLabels: LayoutLabel[];
+  newBoxIds: string[];
+  result: PCellResult;
+} | null {
+  const oldGroupBoxes = boxes.filter((b) => b.groupId === groupId);
+  if (oldGroupBoxes.length === 0) return null;
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const b of oldGroupBoxes) {
+    minX = Math.min(minX, b.x1, b.x2);
+    minY = Math.min(minY, b.y1, b.y2);
+    maxX = Math.max(maxX, b.x1, b.x2);
+    maxY = Math.max(maxY, b.y1, b.y2);
+  }
+  const oldCx = (minX + maxX) / 2;
+  const oldCy = (minY + maxY) / 2;
+  const groupName = oldGroupBoxes[0].groupName;
+  const oldGroupLabels = labels.filter((l) => l.groupId === groupId);
+
+  const result = generatePCell(nextParams, tech);
+  const sub = result.cell;
+  const dx = Math.round(oldCx - result.widthLambda / 2);
+  const dy = Math.round(oldCy - result.heightLambda / 2);
+  const nonce = Date.now().toString(36);
+  const savedParams = sub.pcellParams ? { ...sub.pcellParams } : { ...nextParams };
+
+  const newBoxes: LayoutBox[] = sub.boxes.map((b, idx) => ({
+    ...b,
+    id: `${groupId}-pc-${nonce}-${idx}`,
+    x1: Math.round(b.x1 + dx),
+    y1: Math.round(b.y1 + dy),
+    x2: Math.round(b.x2 + dx),
+    y2: Math.round(b.y2 + dy),
+    groupId,
+    groupName,
+    pcellParams: savedParams,
+  }));
+
+  const newLabels: LayoutLabel[] =
+    oldGroupLabels.length > 0
+      ? sub.labels.map((l, idx) => ({
+          ...l,
+          id: `${groupId}-pl-${nonce}-${idx}`,
+          x: Math.round(l.x + dx),
+          y: Math.round(l.y + dy),
+          groupId,
+          groupName,
+        }))
+      : [];
+
+  const nextBoxes = [...boxes.filter((b) => b.groupId !== groupId), ...newBoxes];
+  const nextLabels = [...labels.filter((l) => l.groupId !== groupId), ...newLabels];
+
+  return {
+    nextBoxes,
+    nextLabels,
+    newBoxIds: newBoxes.map((b) => b.id),
+    result,
+  };
 }

@@ -22,6 +22,17 @@ import type { DcOpResult } from './spiceSimulator';
 
 export type NgspiceWorkerState = 'idle' | 'loading' | 'ready' | 'running' | 'error';
 
+export class NgspiceAbortedError extends Error {
+  constructor(message = 'ngspice simulation paused or cancelled') {
+    super(message);
+    this.name = 'NgspiceAbortedError';
+  }
+}
+
+export function isNgspiceAbortedError(err: unknown): boolean {
+  return err instanceof NgspiceAbortedError || (err instanceof Error && err.name === 'NgspiceAbortedError');
+}
+
 export interface NgspiceStatusEvent {
   state: NgspiceWorkerState;
   pct: number;
@@ -163,6 +174,31 @@ class NgspiceWorkerClient {
 
   runRaw(netlist: string, outputFiles?: string[]): Promise<NgspiceExecResult> {
     return this.call<NgspiceExecResult>('raw', { netlist, outputFiles });
+  }
+
+  /**
+   * Immediately terminates any in-flight ngspice-46 Web Worker simulation (e.g. when entering
+   * 3D Explorer, 3D Silicon Stack, or another full-screen view) so background WASM solves do not
+   * compete with WebGL rendering. If the worker is already warm and idle (zero pending jobs), it is
+   * kept ready at 0% CPU.
+   */
+  abortPendingRuns(reason = 'Paused background SPICE simulation'): boolean {
+    const isBusy =
+      this.pending.size > 0 ||
+      this.currentStatus.state === 'running' ||
+      this.currentStatus.state === 'loading';
+    if (!isBusy) return false;
+    if (this.worker) {
+      this.worker.terminate();
+      this.worker = null;
+    }
+    const err = new NgspiceAbortedError(reason);
+    for (const [, p] of this.pending) {
+      p.reject(err);
+    }
+    this.pending.clear();
+    this.emitStatus({ state: 'idle', pct: 0 });
+    return true;
   }
 }
 

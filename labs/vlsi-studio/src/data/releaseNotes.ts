@@ -28,9 +28,165 @@ export interface ReleaseEntry {
 
 export const RELEASE_NOTES: ReleaseEntry[] = [
   {
-    version: '1.7.3',
+    version: '1.8.2',
     dateEn: 'Latest Release',
     dateTr: 'Son Sürüm',
+    headlineEn:
+      'Precision EDA Instrument UI Overhaul, IBM Plex Sans + JetBrains Mono Typography, Instant Synchronous Theme Switching, 43% Lighter Initial Load & Full Modal Polish',
+    headlineTr:
+      'Hassas EDA Enstrüman Arayüz Yenilemesi, IBM Plex Sans + JetBrains Mono Tipografi, Anlık Senkron Tema Geçişi, %43 Daha Hafif İlk Yükleme & Tüm Modallarda Bütünleşik Cila',
+    highlights: [
+      {
+        tagEn: 'Instrument UI',
+        tagTr: 'Enstrüman Arayüzü',
+        titleEn: 'IBM Plex Sans + JetBrains Mono Typography, Tabular Numerals & Calm CAD Chrome',
+        titleTr: 'IBM Plex Sans + JetBrains Mono Tipografi, Sabit Genişlikli Sayılar & Sade CAD Şeridi',
+        detailEn:
+          'Upgraded typography across the entire studio to IBM Plex Sans + JetBrains Mono with universal tabular-nums so coordinates, zoom readouts, MOSFET W/L ratios, and SPICE telemetry never jitter. Unified top toolbars, floating glass canvas HUD capsules, flush hairline inspector tabs, 3-cell Active PDK spec strip, active mask swatch in the status footer, and all 15 studio modals (Pro SPICE Scope, Schematic Composer, 3D Stack, Fab Time-Machine, Litho/OPC, Microscope, JEDEC Package, PCells, RTL→GDSII, Textbook) under one cohesive precision-instrument visual language.',
+        detailTr:
+          'Tüm stüdyo tipografisi tam Türkçe destekli IBM Plex Sans + JetBrains Mono ve tabular-nums ile yenilendi; imleç koordinatları, zoom ve SPICE okumaları artık hiç titremeden hizalanıyor. Üst araç çubuğu, tuval HUD kapsülleri, düz alt-çizgili sekmeler, 3 bölmeli Aktif PDK şeridi, alt çubuk katman göstergesi ve tüm 15 modal (Pro SPICE Osiloskop, Şema Editörü, 3B, Fabrika, Litografi, Mikroskop, JEDEC Paket, PCell, RTL→GDSII, Ders Kitabı) tek bir tutarlı enstrüman tasarım dilinde birleştirildi.',
+      },
+      {
+        tagEn: 'Instant Themes',
+        tagTr: 'Anlık Temalar',
+        titleEn: 'Single-Frame Synchronous Dark ↔ Light Paper Switching & Complete Daylight Contrast',
+        titleTr: 'Tek Karede Senkron Koyu ↔ Aydınlık Kağıt Geçişi & Tam Sınıf Projektörü Kontrastı',
+        detailEn:
+          'Added synchronous single-frame theme switching (zero dark/light color transition lag), completed WCAG AA contrast tokens across all 12 themes (including Industrial Paper Light, Sakura Blush & Lavender Atelier) while strictly preserving physical CMOS mask colors, redesigned the Schematic Composer component palette, and tuned 1280px laptop, 1440px desktop, and 390px mobile headers for zero clipping or overlap.',
+        detailTr:
+          'Koyu ↔ Aydınlık tema geçişi tek karede anlık ve gecikmesiz çalışacak şekilde güncellendi; fiziksel CMOS maske renkleri korunarak tüm 12 temada (Aydınlık Kağıt, Sakura, Lavender dahil) WCAG AA kontrast tokenları tamamlandı, Şema Editörü bileşen paleti yenilendi ve 1280px / 1440px / 390px ekranlarda sıfır taşma sağlandı.',
+      },
+      {
+        tagEn: '43% Lighter Load',
+        tagTr: '%43 Daha Hafif',
+        titleEn: 'On-Demand Modal Code-Splitting (-43% Initial JS) & Full Dialog Accessibility',
+        titleTr: 'İsteğe Bağlı Modal Parçalama (-%43 İlk JS) & Tam Klavye/Modal Erişilebilirliği',
+        detailEn:
+          'Code-split 16 heavy studio modals and the SPICE workbench on demand — cutting the initial main JS bundle by 43% (750 KB → 436 KB gzipped) and trimming CSS size by 19 KB — alongside universal modal dialog ARIA attributes, keyboard focus-visible rings, and motion-preference support.',
+        detailTr:
+          '16 büyük stüdyo modalı ve SPICE simülatörü isteğe bağlı yüklenecek şekilde bölünerek ilk JS açılış paketi %43 küçültüldü (750 KB → 436 KB gzip) ve CSS 19 KB hafifletildi; tüm modallara erişilebilirlik ARIA öznitelikleri ve klavye odak halkaları eklendi.',
+      },
+    ],
+  },
+  {
+    version: '1.8.1',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
+    headlineEn:
+      '60 FPS 3-Tier LOD Rendering Engine, Precomputed O(N) Geometry Cache, Clean CMP Dummy-Fill Net Isolation & 3D Silicon Explorer Mobile Gamepad Overhaul',
+    headlineTr:
+      '60 FPS 3 Katmanlı LOD Çizim Motoru, Ön-Hesaplamalı O(N) Geometri Önbelleği, Temiz CMP Dummy-Fill Ağ İzolasyonu & 3B Silisyum Gezgini Mobil Oyun Kumandası',
+    highlights: [
+      {
+        tagEn: '60 FPS LOD Engine',
+        tagTr: '60 FPS LOD Motoru',
+        titleEn: 'Automatic 3-Tier Level-of-Detail (LOD 0 / 1 / 2) & O(N) Precomputed Edge Cache',
+        titleTr: 'Otomatik 3 Katmanlı Detay Seviyesi (LOD 0 / 1 / 2) & O(N) Kenar Önbelleği',
+        detailEn:
+          'Replaced per-frame O(N²) edge-merging, per-frame hierarchy flattening, and per-frame CanvasPattern GPU allocations with a precomputed O(N) edge cache, WeakMap hatch pattern cache, zero-allocation viewport frustum culling, Macro Cell LOD proxies, adaptive major grid scaling, and O(1) batched multi-selection — keeping pan, zoom, and 900+ shape selection buttery smooth at 60 FPS even with 1,800+ CMP dummy tiles.',
+        detailTr:
+          'Her karede çalışan O(N²) kenar birleştirme, hiyerarşi düzleştirme ve CanvasPattern GPU tahsisleri yerine ön-hesaplamalı O(N) kenar önbelleği, WeakMap tarama deseni önbelleği, görünüm alanı kırpması, Makro Hücre LOD, adaptif ızgara ve O(1) toplu seçim eklendi — 1.800+ CMP dummy karoda bile akıcı 60 FPS pan/zoom.',
+      },
+      {
+        tagEn: 'Clean Dummy Fill',
+        tagTr: 'Temiz Dummy Fill',
+        titleEn: 'Isolated Floating CMP Dummy-Fill Nets & O(N) Spatial DRC / Sign-Off',
+        titleTr: 'İzole Yüzen CMP Dummy-Fill Düğümleri & O(N) Uzamsal DRC / Sign-Off',
+        detailEn:
+          'Clean, unlabeled floating CMP dummy-fill tiles no longer bloat the extracted electrical netlist (e.g., 1,800 M1+M2 dummy tiles keep net count clean instead of adding 1,800 bogus nets), while preserving full short-circuit detection if any dummy tile touches active metal/vias, plus O(N) spatial-hashed DRC spacing, CMP density sweep-line, and dummy fill generation.',
+        detailTr:
+          'Temiz ve etiketsiz yüzen CMP dummy-fill karoları artık elektriksel düğüm (Net) listesini şişirmez; buna karşın aktif metal/via ile temas eden olası kısa devreleri yakalamaya devam eder. DRC boşluk kontrolü, CMP yoğunluk hesabı ve dummy-fill üretimi O(N) uzamsal ızgaraya taşındı.',
+      },
+      {
+        tagEn: '3D Mobile Explorer',
+        tagTr: '3B Mobil Gezgin',
+        titleEn: 'Zero-Overlap 100dvh Mobile HUD, 360° Analog Thumbstick & Multi-Touch Orbit',
+        titleTr: 'Çakışmasız 100dvh Mobil Arayüz, 360° Analog Kumanda & Çoklu Dokunma',
+        detailEn:
+          'Rebuilt the 3D Silicon Explorer mobile overlay with a clean 2-row 100dvh HUD, 360° virtual analog thumbstick, multi-touch drag-to-orbit, 2-finger pinch-zoom, tap-to-flip port beacons, and hold-to-Jetpack / Down / Grapple / Flip action buttons across portrait and landscape phones.',
+        detailTr:
+          '3B Silisyum Gezgini mobil arayüzü 2 satırlı çakışmasız 100dvh HUD, 360° sanal analog kol, çoklu dokunmatik kamera çevirme, iki parmak yakınlaştırma ve basılı tutarak Jetpack / İniş / Kanca / Voltaj Çevirme kontrolleriyle yenilendi.',
+      },
+    ],
+  },
+  {
+    version: '1.8.0',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
+    headlineEn:
+      '3D Silicon Walk Explorer, Replay SPICE on Silicon (BSIM4 Branch Currents), Cleanroom Fab / DUV Litho / SEM Studio, Hierarchical Block Schematics, Live PDK PCells, Internet SPICE Import & Foundry Latch-Up / ERC Guides',
+    headlineTr:
+      '3B Silisyum Gezgini, Silisyum Üzerinde Canlı SPICE (BSIM4 Akımları), Temiz Oda Fab / DUV Litografi / SEM Stüdyosu, Hiyerarşik Blok Şemalar, Canlı PDK PCell, İnternet SPICE İçe Aktarma & Dökümhane Latch-Up / ERC Rehberi',
+    highlights: [
+      {
+        tagEn: '3D Silicon Walk',
+        tagTr: '3B Silisyum Gezgini',
+        titleEn: 'First/Third-Person Jetpack Silicon Walk with Live Voltage Flipping & Spark Flow',
+        titleTr: 'Canlı Voltaj Çevirme ve Kıvılcım Akışlı Birinci/Üçüncü Şahıs 3B Silisyum Gezgini',
+        detailEn:
+          'Shrink down onto your live 3D CMOS wafer, walk or jetpack across real-fab procedural silicon & metal canyons, click glowing port beacons to flip pin voltages (0V ↔ VDD) with shockwave rings, watch live golden current sparks race along HIGH metal traces, inspect any node or MOSFET live in place, and spawn safely on even the largest multi-hundred-transistor dies.',
+        detailTr:
+          'Canlı 3B CMOS yonganızın içine inin; gerçek üretim dokulu silisyum ve metal kanyonlarda yürüyün veya jetpack ile uçun, parlayan pin işaretçilerine tıklayıp gerilimleri (0V ↔ VDD) şok dalgalarıyla değiştirin, HIGH hatlarda akan canlı altın kıvılcımları izleyin ve tüm düğümleri/transistörleri anında inceleyin.',
+        tryExampleId: 'miller_opamp_2stg',
+        tryLabelEn: 'Try on Miller Op-Amp',
+        tryLabelTr: 'Miller Op-Amp ile Dene',
+      },
+      {
+        tagEn: 'Replay on Silicon',
+        tagTr: 'Silisyumda SPICE',
+        titleEn: 'Replay Real ngspice-46 BSIM4.8.2 Branch Currents & Carriers Directly on the Mask',
+        titleTr: 'Gerçek ngspice-46 BSIM4.8.2 Dal Akımları ve Taşıyıcıları Doğrudan Maskede Oynatın',
+        detailEn:
+          'Scrub any .TRAN simulation directly over the 2D silicon layout with exact Kirchhoff branch-current parity (0.01% KCL accuracy against ngspice-46 BSIM4.8.2), Manhattan trace particle flow, MOSFET channel pinch-off & carrier visualization, capacitor E-field pulsing, and zero-phantom-current guards on switched CMOS gates.',
+        detailTr:
+          'Herhangi bir .TRAN simülasyonunu gerçek ngspice-46 BSIM4.8.2 ile %0,01 KCL uyumlu dal akımları, Manhattan metal parçacık akışı, MOSFET kanal sıkışması (pinch-off) ve kapasitör elektrik alan nabzıyla doğrudan 2B maske üzerinde kare kare oynatın.',
+      },
+      {
+        tagEn: 'Fab · Litho · SEM',
+        tagTr: 'Fab · Lito · SEM',
+        titleEn: 'Cleanroom Fab Animator, DUV Optical Lithography Sim, Die SEM Microscope & JEDEC Package',
+        titleTr: 'Temiz Oda Fab Animatörü, DUV Optik Litografi, Çip SEM Mikroskobu & JEDEC Paket Stüdyosu',
+        detailEn:
+          'Watch your exact circuit fabricated step-by-step across any open PDK stack (deposition, lithography, etch, implant, CMP), simulate 2D DUV optical diffraction aerial images and resist contours, inspect realistic optical/SEM wafer die photomicrographs, and export JEDEC package wirebond blueprints.',
+        detailTr:
+          'Kendi devrenizin seçili açık PDK yığınında adım adım (biriktirme, litografi, aşındırma, iyon ekimi, CMP) üretimini izleyin; 2B DUV optik kırınım ve rezist kontür simülasyonu, gerçekçi optik/SEM mikroskop görüntüsü ve JEDEC paket bağlama çizimleri oluşturun.',
+      },
+      {
+        tagEn: 'Hierarchical Sch & PCells',
+        tagTr: 'Hiyerarşik Şema & PCell',
+        titleEn: 'Enterable Hierarchical Block Schematics, Live Parametric PCells & 1-Click Sync ECO',
+        titleTr: 'İçine Girilebilir Hiyerarşik Blok Şemalar, Canlı Parametrik PCell & Tek Tık Sync ECO',
+        detailEn:
+          'Create and nest enterable schematic subcell blocks (IC, gate, op-amp symbols) with master propagation, Fork Master, and Hierarchical Layout SREF → Block Schematic reconstruction. Double-click any placed PCell (MOSFET, ABBA/Quad Diff Pair, Current Mirror, Guard Ring, Well Tap, Poly Res, MIM/MOM Cap) to edit fingers, W/L & guard rings live with instance-scoped pins (:SRC/:IREF/:IOUT) and 1st-click LVS-clean Sync ECO.',
+        detailTr:
+          'İçine girilebilir hiyerarşik şema blokları (IC, kapı, op-amp sembolleri) oluşturun, ana hücre düzenlemelerini tüm kopyalara anında yansıtın ve Layout SREF hücrelerinden doğrudan blok şeması kurun. Yerleştirdiğiniz her PCell’e çift tıklayıp parmak sayısı, W/L ve Guard Ring ayarlarını canlı düzenleyin; çakışmasız :SRC/:IREF/:IOUT pinleriyle ilk tıkta LVS temiz Sync ECO yapın.',
+      },
+      {
+        tagEn: 'Internet SPICE & Scope',
+        tagTr: 'İnternet SPICE & Scope',
+        titleEn: 'Internet .cir/.sp/.subckt Importer, Always-Visible .AC DC Bias Workbench & Mouse Zoom Scope',
+        titleTr: 'İnternet .cir/.sp/.subckt İçe Aktarma, Her Zaman Görünür .AC DC Bias & Fareyle Zoom Osiloskop',
+        detailEn:
+          'Import real-world .cir/.sp/.subckt netlists (nested .subckt, + continuations, nf=, bidirectional VDD/GND current sources) with automatic DC bias extraction, always-visible .AC operating-point bias controls, smooth mouse-wheel/drag-box/pinch zoom & pan across all plots (.TRAN/.DC/.AC/S/Z/.NOISE), and smart Unplaced Schematic Labels Quick-Stamp in the Layout Label tool.',
+        detailTr:
+          'İnternetten indirilen gerçek .cir/.sp/.subckt dosyalarını (iç içe .subckt, + devam satırları, nf=, çift yönlü VDD/GND akım kaynakları) otomatik DC bias çıkarımıyla içe aktarın; tüm grafiklerde (.TRAN/.DC/.AC/S/Z/.NOISE) fare tekerleği/kutu seçimiyle yakınlaştırıp kaydırın ve Layout Etiket aracında eksik şema etiketlerini tek tıkla yerleştirin.',
+      },
+      {
+        tagEn: 'Foundry Sign-Off & Guides',
+        tagTr: 'Sign-Off & Rehberler',
+        titleEn: 'Same-Well Latch-Up, Layout/Sch ERC, Multi-Layer M1–M6 Dummy Fill & Interactive (?) Rule Guides',
+        titleTr: 'Aynı-Kuyu Latch-Up, Layout/Şema ERC, Çok Katmanlı M1–M6 Dummy Fill & İnteraktif (?) Kural Rehberi',
+        detailEn:
+          'Upgraded physical verification with true Same-Well contacted N-Tap & Deep-N-Well Latch-Up detection (live red canvas halos for floating N-Wells and out-of-range P-Taps), Layout & Schematic Floating-Island / Untied-Tap ERC, per-layer (+ Fill M1/M2/…) & 1-click Auto-Fill Low Layers CMP Dummy Metal Fill, unmistakable PASS/WARN/FAIL badges, and bilingual (?) plain-language physics guides explaining what every rule means, why silicon fails, and how to fix it (10,031 automated verification checks across 10 suites).',
+        detailTr:
+          'Fiziksel doğrulama; aynı N-Kuyu içinde kontaklı N-Tap (yüzen N-Kuyu tespiti) ve P-Tap Latch-Up mesafe kontrolü (tuval üzerinde anlık kırmızı uyarı haloları), Layout & Şematik Yüzen Ada / Bağsız Tap ERC, katman bazlı (+ Dolgu M1/M2/…) ve tek tık tüm eksik katmanları dolduran CMP Dummy Metal Fill, net TEMİZ/UYARI/HATA rozetleri ve her kuralın yanında (?) fizik rehberiyle güçlendirildi (10 test paketinde 10.031 otomatik kontrol).',
+      },
+    ],
+  },
+  {
+    version: '1.7.3',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
     headlineEn:
       'Magnetic Smart Pin & Whole-Net Surface Routing with Auto-Via, Exact-Width Wire Continue, 1-Click New Blank Circuit & Fullscreen Pro Scope Stimulus Bench',
     headlineTr:

@@ -63,6 +63,14 @@ export interface VlsiTextbookQuiz {
   explainTr: string;
 }
 
+export interface VlsiFoundryReality {
+  badge: string;
+  titleEn: string;
+  titleTr: string;
+  bodyEn: string;
+  bodyTr: string;
+}
+
 export interface VlsiTextbookChapter {
   id: string;
   number: number;
@@ -82,6 +90,8 @@ export interface VlsiTextbookChapter {
   analogyEn: string;
   analogyTr: string;
   steps: VlsiTextbookStep[];
+  /** Optional real-foundry tape-out & DFM subtleties (Dummy Metal Fill, No-Fill, OPC, Antenna, Seal Ring, Latch-up) */
+  foundryRealities?: VlsiFoundryReality[];
   keyTakeawayEn: string;
   keyTakeawayTr: string;
   actions: VlsiTextbookAction[];
@@ -950,6 +960,43 @@ export const VLSI_TEXTBOOK_CHAPTERS: VlsiTextbookChapter[] = [
         titleTr: 'Tape-Out için ikili GDSII (.gds) indirin!',
         bodyEn: 'Open File → Export GDSII (.gds) to download an industry-standard binary layout ready for KLayout, Magic, or open-source shuttles!',
         bodyTr: 'Dosya → GDSII İndir (.gds) ile KLayout, Magic veya açık kaynaklı üretim servislerine hazır gerçek üretim dosyanızı indirin!',
+      },
+    ],
+    foundryRealities: [
+      {
+        badge: 'CMP DUMMY FILL',
+        titleEn: 'Mandatory Dummy Metal & Poly Fill (20%–70% Density Rule)',
+        titleTr: 'Zorunlu Dummy Metal & Poly Dolgu (%20–%70 Yoğunluk Kuralı)',
+        bodyEn: 'Real foundries reject sparse layouts! Because spinning Chemical-Mechanical Polishing (CMP) pads unevenly dish and erode empty dielectric areas, every metal and poly layer must meet strict local density windows (typically 20%–70% per 100×100 µm tile) by filling empty silicon with electrically floating Dummy Metal squares.',
+        bodyTr: 'Gerçek fabrikalar boşluklu çizimleri reddeder! Dönen CMP parlatma pedi boş kalan alanlarda bakır ve oksidi eşitsiz aşındırıp çanaklaştırdığı (dishing/erosion) için her metal ve poly katmanında lokal %20–%70 yoğunluk şartı vardır; boş alanlara zorla yüzer Dummy Metal karoları döşenir.',
+      },
+      {
+        badge: 'NO-FILL BLOCKERS',
+        titleEn: 'Special Fill-Exclusion ("No-Fill") Layers for RF & Analog',
+        titleTr: 'RF & Hassas Analog İçin Özel "No-Fill" (Dolgu Yasak) Katmanları',
+        bodyEn: 'Auto-generated dummy metal squares add parasitic capacitance and induce eddy currents under spiral inductors! Designers draw special non-physical blocker masks (e.g. met1.nofill, ind_mk) over RF inductors, MIM capacitors, and high-impedance op-amp nodes so the foundry fill script leaves those zones clear.',
+        bodyTr: 'Otomatik döşenen dummy metaller parazitik kapasite ekler ve RF bobinlerin altında girdap akımı (eddy current) kaybı yaratır! Tasarımcılar RF bobin, MIM kapasitör ve yüksek empedanslı op-amp düğümlerinin üstüne özel "No-Fill" yasak katmanı çizerek dolgu betiğinin buralara girmesini engeller.',
+      },
+      {
+        badge: 'DUMMY POLY & OPC',
+        titleEn: 'Analog Dummy Poly Fingers & Optical Proximity Correction',
+        titleTr: 'Analog Dummy Poly Parmakları & Optik Yakınlık Düzeltmesi (OPC)',
+        bodyEn: 'Outside fingers of a differential pair or current mirror etch slightly differently from center fingers (etch loading + diffraction). Analog engineers place electrically OFF Dummy Poly gates on both flanks so every active transistor sees identical neighbors, while mask shops add sub-wavelength OPC serifs before writing the quartz reticles.',
+        bodyTr: 'Fark yükselteci veya akım aynasının dış kenarındaki transistörler, ortadakilere göre plazma aşındırmadan ve ışık kırınımından farklı etkilenir. Analog tasarımcılar iki dış yana kapalı Dummy Poly parmakları koyar; maske atölyesi de kuvars maskeye dalga boyu altı OPC çıkıntıları ekler.',
+      },
+      {
+        badge: 'ANTENNA RULE',
+        titleEn: 'Plasma Etch Antenna Rules & Protection Diodes',
+        titleTr: 'Plazma Aşındırma Anten Kuralları & Anten Diyotları',
+        bodyEn: 'During plasma etching of a long metal trace wired straight to a tiny MOSFET Poly gate, charge accumulates like a radio antenna and can puncture the nanometer-thin gate oxide! Foundries enforce strict Metal-Area / Gate-Area ratios — solved by brief "Metal Jumping" near the gate or adding a small reverse-biased Antenna Diode.',
+        bodyTr: 'Küçük bir MOSFET Poly kapısına doğrudan bağlı uzun bir metal hat, plazma aşındırma sırasında radyo anteni gibi yük toplayıp nanometre inceliğindeki kapı oksidini delebilir! Fabrikalar katı Metal-Alanı / Kapı-Alanı oranları uygular — kapı yakınında üst metale zıplayarak (Metal Jumping) veya küçük bir Anten Diyotu ekleyerek çözülür.',
+      },
+      {
+        badge: 'LATCH-UP & SEAL RING',
+        titleEn: 'Latch-Up Guard Rings & Mandatory Die Crack-Stop Seal Ring',
+        titleTr: 'Latch-Up Koruma Halkaları & Zorunlu Çip Kenar Zırhı (Seal Ring)',
+        bodyEn: 'Frequent N-Tap / P-Tap ties and double guard rings suppress destructive CMOS SCR latch-up inside the bulk wafer. Around the entire outer die edge, foundries also mandate a continuous stacked-metal + slotted-via Seal Ring so the 40,000 RPM diamond dicing saw never sends micro-cracks or humidity into the active circuits.',
+        bodyTr: 'Sık N-Tap/P-Tap bağlantıları ve çift koruma halkaları CMOS içindeki yıkıcı SCR latch-up riskini bastırır. Ayrıca çipin en dış çevresine tüm metallerden ve sürekli via şeritlerinden oluşan bir Seal Ring zırhı konur; böylece elmas testere kesiminde oluşan mikro çatlaklar ve nem devreye ulaşamaz.',
       },
     ],
     keyTakeawayEn:

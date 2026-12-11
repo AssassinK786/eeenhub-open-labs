@@ -66,6 +66,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="VLSI Studio Settings"
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
@@ -73,9 +76,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     >
       <div className="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl max-w-3xl w-full max-h-[90dvh] sm:max-h-[88dvh] flex flex-col overflow-hidden text-xs text-slate-200 vlsi-safe-bottom">
         {/* Header */}
-        <div className="px-5 py-3.5 bg-slate-950 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
+        <div className="px-5 py-3.5 vlsi-chrome-header border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-sky-500 to-fuchsia-600 flex items-center justify-center shadow">
+            <div className="w-8 h-8 rounded-xl bg-sky-700 border border-sky-500/40 flex items-center justify-center shadow-sm">
               <Settings className="w-4 h-4 text-white" />
             </div>
             <div>

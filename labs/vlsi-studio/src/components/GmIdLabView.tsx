@@ -7,7 +7,7 @@ import {
   GmIdSweepResult,
   solveGmIdSizing,
 } from '../engine/ngspiceCore';
-import { ngspiceClient, NgspiceStatusEvent } from '../engine/ngspiceClient';
+import { isNgspiceAbortedError, ngspiceClient, NgspiceStatusEvent } from '../engine/ngspiceClient';
 
 interface GmIdLabViewProps {
   lang: Language;
@@ -75,6 +75,10 @@ export const GmIdLabView: React.FC<GmIdLabViewProps> = ({
       })
       .catch((err: unknown) => {
         if (cancelled) return;
+        if (isNgspiceAbortedError(err)) {
+          setIsRunning(false);
+          return;
+        }
         setErrorMsg(err instanceof Error ? err.message : String(err));
         setIsRunning(false);
       });
@@ -165,11 +169,11 @@ export const GmIdLabView: React.FC<GmIdLabViewProps> = ({
   return (
     <div className="space-y-3" data-testid="gmid-lab-view">
       {/* Header Banner */}
-      <div className="p-2.5 rounded-xl bg-gradient-to-br from-emerald-950/60 via-slate-900 to-sky-950/60 border border-emerald-500/40 space-y-2">
+      <div className="p-2.5 rounded-xl bg-slate-950/90 border border-slate-800 space-y-2">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
             <Sparkles className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-            <span className="text-[11px] font-extrabold text-emerald-200 truncate">
+            <span className="text-[11px] font-bold text-slate-100 truncate">
               {lang === 'en'
                 ? 'BSIM4.8 gm/Id Analog Sizing Lab'
                 : 'BSIM4.8 gm/Id Analog Boyutlandırma Labı'}
@@ -264,7 +268,7 @@ export const GmIdLabView: React.FC<GmIdLabViewProps> = ({
           </div>
           <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
             <div
-              className="h-full bg-gradient-to-r from-emerald-500 to-sky-400 transition-all duration-300"
+              className="h-full bg-emerald-500 transition-all duration-300"
               style={{ width: `${Math.max(25, workerStatus.pct || 55)}%` }}
             />
           </div>

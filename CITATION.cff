@@ -7,8 +7,8 @@ authors:
     given-names: "Baykal"
     affiliation: "Department of Electrical & Electronics Engineering, Istanbul Bilgi University"
     email: "baykal.sarioglu@bilgi.edu.tr"
-version: "2026.7"
-date-released: "2026-12-04"
+version: "2026.10"
+date-released: "2026-12-10"
 license: Apache-2.0
 url: "https://eeenhub.com/"
 repository-code: "https://github.com/baykalsarioglu/eeenhub-open-labs"
@@ -16,7 +16,18 @@ abstract: >
   EEENHUB Open Web Labs is a collection of zero-install, 100% client-side
   educational engineering studios developed at the Department of Electrical &
   Electronics Engineering, Istanbul Bilgi University. The suite includes
-  VLSI Studio v1.7.3 (CMOS IC layout with Magnetic Smart Pin Assist, whole-net
+  VLSI Studio v1.8.2 (precision EDA instrument UI with IBM Plex Sans + JetBrains
+  Mono typography, instant synchronous Dark/Light theme switching, 43% lighter
+  lazy-loaded initial bundle, CMOS IC layout with 60 FPS 3-tier LOD rendering engine,
+  precomputed O(N) geometry cache, clean CMP dummy-fill electrical net isolation,
+  3D Silicon Walk jetpack explorer with zero-overlap mobile multi-touch gamepad,
+  Replay SPICE on Silicon with exact ngspice-46 BSIM4.8.2 branch-current parity,
+  Cleanroom Fab Time-Machine, 2D FFT 193nm DUV Lithography + Auto-OPC,
+  Optical/FIB-SEM die micrograph studio, enterable hierarchical block
+  schematics, live post-placement parametric PCells, Foundry Same-Well Latch-Up
+  and Floating N-Well halos, multi-layer M1-M6 CMP dummy metal fill, bilingual
+  (?) physics rule guides, Internet .cir/.subckt importer with automatic DC bias
+  extraction, interactive zoom oscilloscope, Magnetic Smart Pin Assist, whole-net
   metal surface Auto-Via routing with intermediate-layer short protection,
   exact-width Wire Continue, built-in ngspice-46 + KLU BSIM4.8.2
   Web-Worker Pro SPICE across all 9 analog/RF/digital modes, standalone gm/Id

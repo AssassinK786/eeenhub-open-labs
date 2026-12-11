@@ -2571,12 +2571,15 @@ export const Layout3DModal: React.FC<Layout3DModalProps> = ({
   );
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-1.5 sm:p-3">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="3D Silicon Stack Viewer" className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-1.5 sm:p-3">
       <div className="bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-7xl h-[94dvh] sm:h-[92dvh] flex flex-col shadow-2xl overflow-hidden vlsi-safe-bottom">
         {/* Top Header */}
-        <div className="px-3 sm:px-4 py-2 sm:py-2.5 bg-slate-950 border-b border-slate-800 flex items-center justify-between gap-2 sm:gap-3 shrink-0 flex-wrap">
+        <div className="px-3 sm:px-4 py-2 sm:py-2.5 vlsi-chrome-header border-b border-slate-800 flex items-center justify-between gap-2 sm:gap-3 shrink-0 flex-wrap">
           <div className="flex items-center gap-2 min-w-0">
-            <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-gradient-to-br from-indigo-500 to-sky-500 flex items-center justify-center shadow shrink-0">
+            <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-sky-700 border border-sky-500/40 flex items-center justify-center shadow-sm shrink-0">
               <Box className="w-4 h-4 text-white" />
             </div>
             <div className="min-w-0">

@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import {
+  AnyPCellParams,
   CellDefinition,
   CellInstance,
   CrossSectionCut,
@@ -45,34 +46,100 @@ import {
   getGdsLayerMapForTech,
 } from './engine/gdsExporter';
 import { simulateCmosDc } from './engine/quickSim';
-import { classifyCircuitNets, DcOpResult } from './engine/spiceSimulator';
+import { classifyCircuitNets, DcOpResult, TranSimResult } from './engine/spiceSimulator';
+import { ngspiceClient } from './engine/ngspiceClient';
+import {
+  regenerateGroupedPCell,
+  regeneratePCellInstance,
+} from './engine/pcellGenerator';
+import {
+  buildSpiceReplaySummary,
+  sampleSpiceReplayFrame,
+} from './engine/spiceReplayEngine';
+import { SpiceReplayHud, SpiceReplayOptions } from './components/SpiceReplayHud';
 import {
   ArcadeFxSettings,
   DEFAULT_ARCADE_FX_SETTINGS,
 } from './engine/arcadeFx';
 import { buildDaVinciCodexPosterSvg } from './engine/daVinciCodex';
 import { EditorTool, LayoutCanvas } from './components/LayoutCanvas';
-import { TechFileModal } from './components/TechFileModal';
-import { Layout3DModal } from './components/Layout3DModal';
 import { SchematicTab } from './components/SchematicTab';
-import { FullChipModal } from './components/FullChipModal';
-import { SpiceAnalysisMode, SpiceSimTab } from './components/SpiceSimTab';
-import {
-  TextbookViewMode,
-  VlsiTextbookModal,
-} from './components/VlsiTextbookModal';
+import type { SpiceAnalysisMode } from './components/SpiceSimTab';
+import type { TextbookViewMode } from './components/VlsiTextbookModal';
 import { VlsiTextbookAction } from './data/vlsiTextbook';
-import { SubcircuitLibraryModal } from './components/SubcircuitLibraryModal';
-import { GdsImportModal } from './components/GdsImportModal';
-import { PCellModal } from './components/PCellModal';
+import { PdkDeviceMenuPopover } from './components/PdkDeviceMenuPopover';
 import { LvsTab } from './components/LvsTab';
 import { SpiceToLayoutTab } from './components/SpiceToLayoutTab';
 import { SignoffPanel } from './components/SignoffPanel';
+import {
+  getGuideText,
+  GLOSSARY_GUIDE_LIST,
+  resolveVerificationGuide,
+} from './data/verificationGuides';
 import { CrossSectionDrawer } from './components/CrossSectionDrawer';
-import { RtlSynthModal } from './components/RtlSynthModal';
-import { LabReportModal } from './components/LabReportModal';
 import { WhatsNewModal, WhatsNewToast } from './components/WhatsNewModal';
-import { SettingsModal } from './components/SettingsModal';
+import { ChunkErrorBoundary } from './components/ChunkErrorBoundary';
+
+// Code-split heavy on-demand modals & SPICE simulator tab so initial layout boot stays fast & lean
+const loadTechFileModal = () =>
+  import('./components/TechFileModal').then((m) => ({ default: m.TechFileModal }));
+const loadLayout3DModal = () =>
+  import('./components/Layout3DModal').then((m) => ({ default: m.Layout3DModal }));
+const loadSiliconWalkFpvOverlay = () =>
+  import('./components/SiliconWalkFpvOverlay').then((m) => ({ default: m.SiliconWalkFpvOverlay }));
+const loadShannonStoryModal = () =>
+  import('./components/ShannonStoryModal').then((m) => ({ default: m.ShannonStoryModal }));
+const loadLithoSimModal = () =>
+  import('./components/LithoSimModal').then((m) => ({ default: m.LithoSimModal }));
+const loadMicroscopePhotoModal = () =>
+  import('./components/MicroscopePhotoModal').then((m) => ({ default: m.MicroscopePhotoModal }));
+const loadFabProcessModal = () =>
+  import('./components/FabProcessModal').then((m) => ({ default: m.FabProcessModal }));
+const loadFullChipModal = () =>
+  import('./components/FullChipModal').then((m) => ({ default: m.FullChipModal }));
+const loadSpiceSimTab = () =>
+  import('./components/SpiceSimTab').then((m) => ({ default: m.SpiceSimTab }));
+const loadVlsiTextbookModal = () =>
+  import('./components/VlsiTextbookModal').then((m) => ({ default: m.VlsiTextbookModal }));
+const loadSubcircuitLibraryModal = () =>
+  import('./components/SubcircuitLibraryModal').then((m) => ({ default: m.SubcircuitLibraryModal }));
+const loadGdsImportModal = () =>
+  import('./components/GdsImportModal').then((m) => ({ default: m.GdsImportModal }));
+const loadPCellModal = () =>
+  import('./components/PCellModal').then((m) => ({ default: m.PCellModal }));
+const loadRtlSynthModal = () =>
+  import('./components/RtlSynthModal').then((m) => ({ default: m.RtlSynthModal }));
+const loadLabReportModal = () =>
+  import('./components/LabReportModal').then((m) => ({ default: m.LabReportModal }));
+const loadSettingsModal = () =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }));
+
+// Silent 1-time hover prefetch so frequently used tabs/modals open in ~0ms on click
+const prefetchedLoaders = new WeakSet<() => Promise<unknown>>();
+function prefetchChunk(loader: () => Promise<unknown>) {
+  if (prefetchedLoaders.has(loader)) return;
+  prefetchedLoaders.add(loader);
+  loader().catch(() => {
+    prefetchedLoaders.delete(loader);
+  });
+}
+
+const TechFileModal = React.lazy(loadTechFileModal);
+const Layout3DModal = React.lazy(loadLayout3DModal);
+const SiliconWalkFpvOverlay = React.lazy(loadSiliconWalkFpvOverlay);
+const ShannonStoryModal = React.lazy(loadShannonStoryModal);
+const LithoSimModal = React.lazy(loadLithoSimModal);
+const MicroscopePhotoModal = React.lazy(loadMicroscopePhotoModal);
+const FabProcessModal = React.lazy(loadFabProcessModal);
+const FullChipModal = React.lazy(loadFullChipModal);
+const SpiceSimTab = React.lazy(loadSpiceSimTab);
+const VlsiTextbookModal = React.lazy(loadVlsiTextbookModal);
+const SubcircuitLibraryModal = React.lazy(loadSubcircuitLibraryModal);
+const GdsImportModal = React.lazy(loadGdsImportModal);
+const PCellModal = React.lazy(loadPCellModal);
+const RtlSynthModal = React.lazy(loadRtlSynthModal);
+const LabReportModal = React.lazy(loadLabReportModal);
+const SettingsModal = React.lazy(loadSettingsModal);
 import { APP_VERSION, SEEN_VERSION_STORAGE_KEY } from './data/releaseNotes';
 import {
   APP_THEMES,
@@ -85,6 +152,7 @@ import {
   THEME_STORAGE_KEY,
 } from './data/themes';
 import {
+  getPersistedSchematicPinNames,
   markPersistedSchematicSyncedWithLayout,
   SchematicEditorModal,
   syncPersistedSchematicDraft,
@@ -117,10 +185,13 @@ import { generateDummyMetalFill, runSignoffSuite } from './engine/signoffEngine'
 import {
   buildReferenceNetlistFromExtraction,
   computeRatsnestFlylines,
+  computeUnplacedSchematicLabels,
   generateSdlLayoutFromNetlist,
+  ImportedSpiceSources,
   LVS_TEMPLATES,
   parseSpiceReferenceNetlist,
   parseSpiceReferencePassives,
+  parseSpiceSourcesAndBiases,
   RefMosfet,
   RefPassive,
   runLvsVerification,
@@ -139,6 +210,7 @@ import {
   Sliders,
   Eye,
   EyeOff,
+  Factory,
   Undo2,
   Redo2,
   Trash2,
@@ -178,6 +250,7 @@ import {
   Feather,
   Github,
   Maximize2,
+  Microscope,
   Minimize2,
   Moon,
   Palette,
@@ -279,6 +352,9 @@ export function App() {
   }, []);
   const [isFileMenuOpen, setIsFileMenuOpen] = useState<boolean>(false);
   const [isBuildMenuOpen, setIsBuildMenuOpen] = useState<boolean>(false);
+  const [isPdkMenuOpen, setIsPdkMenuOpen] = useState<boolean>(false);
+  const [is3DMenuOpen, setIs3DMenuOpen] = useState<boolean>(false);
+  const [isFabMenuOpen, setIsFabMenuOpen] = useState<boolean>(false);
   const [leftPortsOpen, setLeftPortsOpen] = useState<boolean>(false);
   const [leftOverlaysOpen, setLeftOverlaysOpen] = useState<boolean>(false);
   const [secondaryLayersOpen, setSecondaryLayersOpen] = useState<boolean>(false);
@@ -295,10 +371,12 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const fileMenuRef = useRef<HTMLDivElement | null>(null);
   const buildMenuRef = useRef<HTMLDivElement | null>(null);
+  const menu3DRef = useRef<HTMLDivElement | null>(null);
+  const fabMenuRef = useRef<HTMLDivElement | null>(null);
 
-  // Close Clean UI dropdowns on outside click
+  // Close top-bar dropdowns on outside click or Escape
   useEffect(() => {
-    if (!isFileMenuOpen && !isBuildMenuOpen) return;
+    if (!isFileMenuOpen && !isBuildMenuOpen && !is3DMenuOpen && !isFabMenuOpen) return;
     const onDocClick = (ev: MouseEvent) => {
       if (fileMenuRef.current && !fileMenuRef.current.contains(ev.target as Node)) {
         setIsFileMenuOpen(false);
@@ -306,10 +384,28 @@ export function App() {
       if (buildMenuRef.current && !buildMenuRef.current.contains(ev.target as Node)) {
         setIsBuildMenuOpen(false);
       }
+      if (menu3DRef.current && !menu3DRef.current.contains(ev.target as Node)) {
+        setIs3DMenuOpen(false);
+      }
+      if (fabMenuRef.current && !fabMenuRef.current.contains(ev.target as Node)) {
+        setIsFabMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setIsFileMenuOpen(false);
+        setIsBuildMenuOpen(false);
+        setIs3DMenuOpen(false);
+        setIsFabMenuOpen(false);
+      }
     };
     window.addEventListener('mousedown', onDocClick);
-    return () => window.removeEventListener('mousedown', onDocClick);
-  }, [isFileMenuOpen, isBuildMenuOpen]);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onDocClick);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isFileMenuOpen, isBuildMenuOpen, is3DMenuOpen, isFabMenuOpen]);
 
   const showStatusBanner = useCallback((msg: string) => {
     setStatusBanner(msg);
@@ -362,6 +458,7 @@ export function App() {
   const [requestedSpiceModeSignal, setRequestedSpiceModeSignal] = useState<{
     mode: SpiceAnalysisMode;
     nonce: number;
+    autoSync?: boolean;
   } | null>(null);
 
   // Layer-Safe Studio & Developer Color Theme + Canvas Contrast Guard (synced across EEENHUB Suite!)
@@ -425,14 +522,28 @@ export function App() {
   }, [uiAnimationsEnabled]);
 
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', themeId);
-    document.documentElement.setAttribute('data-theme-mode', isLightTheme(themeId) ? 'light' : 'dark');
+    const root = document.documentElement;
+    root.setAttribute('data-theme-switching', 'true');
+    root.setAttribute('data-theme', themeId);
+    root.setAttribute('data-theme-mode', isLightTheme(themeId) ? 'light' : 'dark');
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        root.removeAttribute('data-theme-switching');
+      });
+    });
     try {
       localStorage.setItem(THEME_STORAGE_KEY, themeId);
       localStorage.setItem(EEENHUB_SUITE_THEME_KEY, themeId);
     } catch {
       // ignore
     }
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+      root.removeAttribute('data-theme-switching');
+    };
   }, [themeId]);
 
   useEffect(() => {
@@ -631,6 +742,8 @@ export function App() {
 
   // Physical Sign-Off, Live DRC Halo & 2D Silicon Cross-Section Cut Line state
   const [drcSubTab, setDrcSubTab] = useState<'drc' | 'signoff'>('drc');
+  const [openDrcHelpId, setOpenDrcHelpId] = useState<string | null>(null);
+  const [showDrcGlossary, setShowDrcGlossary] = useState<boolean>(false);
   const [signoffHeatmapMode, setSignoffHeatmapMode] = useState<
     'none' | 'latchup' | 'density'
   >('none');
@@ -929,7 +1042,7 @@ export function App() {
     null
   );
 
-  // Label Dialog State
+  // Label Dialog & Light-Speed Quick-Stamp State
   const [pendingLabelCoord, setPendingLabelCoord] = useState<{
     x: number;
     y: number;
@@ -937,6 +1050,12 @@ export function App() {
     presentLayers: LayerId[];
   } | null>(null);
   const [pendingLabelText, setPendingLabelText] = useState('IN');
+  const [quickStampLabelMode, setQuickStampLabelMode] = useState<boolean>(false);
+  const [activeStampLabel, setActiveStampLabel] = useState<string>('');
+  const [importedSpiceSourcesSignal, setImportedSpiceSourcesSignal] = useState<{
+    sources: ImportedSpiceSources;
+    nonce: number;
+  } | null>(null);
 
   // SPICE Export Options
   const [spiceOptions, setSpiceOptions] = useState<SpiceExportOptions>({
@@ -980,6 +1099,14 @@ export function App() {
   const signoffReport = useMemo(
     () => runSignoffSuite(flattened.boxes, extraction, tech, lang),
     [flattened.boxes, extraction, tech, lang]
+  );
+  const signoffHardErrorCount = useMemo(
+    () => signoffReport.issues.filter((i) => i.severity === 'error').length,
+    [signoffReport]
+  );
+  const signoffWarnCount = useMemo(
+    () => signoffReport.issues.filter((i) => i.severity === 'warning').length,
+    [signoffReport]
   );
 
   // Run Live LVS Verification & Schematic-Driven Ratsnest Flylines (MOSFETs + R/C Passives!)
@@ -1090,9 +1217,13 @@ export function App() {
         x: Math.round(x - (rawBounds?.x1 ?? 0)),
         y: Math.round(y - (rawBounds?.y1 ?? 0)),
       };
+      const wasEmpty = activeBoxes.length === 0 && activeInstances.length === 0;
       pushHistory(activeBoxes, activeLabels, [...activeInstances, newInst], nextLib);
       setSelectedInstanceId(newInst.id);
       setLeftHierOpen(true);
+      if (wasEmpty) {
+        setFitRequestKey((k) => k + 1);
+      }
     },
     [cellLibrary, activeBoxes, activeLabels, activeInstances, pushHistory]
   );
@@ -1162,6 +1293,33 @@ export function App() {
     [activeBoxes, activeLabels, activeInstances, cellLibrary, pushHistory, lang, showStatusBanner]
   );
 
+  // Live Post-Placement PCell Re-Parameterization (Hierarchical SREF/AREF & Grouped SDL PCells!)
+  const handleUpdatePCellInstance = useCallback(
+    (instanceId: string, nextParams: AnyPCellParams, scope: 'this' | 'all') => {
+      const res = regeneratePCellInstance(
+        instanceId,
+        nextParams,
+        scope,
+        activeInstances,
+        cellLibrary,
+        tech
+      );
+      if (!res) return;
+      pushHistory(activeBoxes, activeLabels, res.nextInstances, res.nextLibrary);
+    },
+    [activeBoxes, activeLabels, activeInstances, cellLibrary, tech, pushHistory]
+  );
+
+  const handleUpdateGroupedPCell = useCallback(
+    (groupId: string, nextParams: AnyPCellParams): string[] | null => {
+      const res = regenerateGroupedPCell(groupId, nextParams, activeBoxes, activeLabels, tech);
+      if (!res) return null;
+      pushHistory(res.nextBoxes, res.nextLabels, activeInstances, cellLibrary);
+      return res.newBoxIds;
+    },
+    [activeBoxes, activeLabels, activeInstances, cellLibrary, tech, pushHistory]
+  );
+
   // Automated CMP Dummy Metal Fill Handlers
   const hasDummyFill = useMemo(
     () => boxes.some((b) => b.groupId?.startsWith('dummy-fill-')),
@@ -1184,6 +1342,38 @@ export function App() {
         lang === 'en'
           ? `Inserted ${fill.length} DRC-clean CMP Dummy Fill tiles on ${targetLayer.toUpperCase()}!`
           : `${targetLayer.toUpperCase()} üzerinde ${fill.length} adet DRC temiz CMP Dummy Fill karosu eklendi!`
+      );
+    },
+    [flattened.boxes, tech, boxes, labels, instances, cellLibrary, pushHistory, lang, showStatusBanner]
+  );
+
+  const handleGenerateDummyFillLayers = useCallback(
+    (targetLayers: LayerId[]) => {
+      if (targetLayers.length === 0) return;
+      const allFill: LayoutBox[] = [];
+      const summaryParts: string[] = [];
+      let workingFlat = flattened.boxes;
+      for (const layer of targetLayers) {
+        const fill = generateDummyMetalFill(workingFlat, tech, layer);
+        if (fill.length > 0) {
+          allFill.push(...fill);
+          workingFlat = [...workingFlat, ...fill];
+          summaryParts.push(`${layer.toUpperCase()} (+${fill.length})`);
+        }
+      }
+      if (allFill.length === 0) {
+        showStatusBanner(
+          lang === 'en'
+            ? 'No open CMP fill windows available on the selected metal layers.'
+            : 'Seçili metal katmanlarında boş CMP dolgu alanı yok.'
+        );
+        return;
+      }
+      pushHistory([...boxes, ...allFill], labels, instances, cellLibrary, true);
+      showStatusBanner(
+        lang === 'en'
+          ? `Inserted DRC-clean CMP Dummy Fill: ${summaryParts.join(' · ')}!`
+          : `DRC-temiz CMP Dummy Fill eklendi: ${summaryParts.join(' · ')}!`
       );
     },
     [flattened.boxes, tech, boxes, labels, instances, cellLibrary, pushHistory, lang, showStatusBanner]
@@ -1232,6 +1422,14 @@ export function App() {
     ) => {
       const activePassives = passives ?? parseSpiceReferencePassives(refNetlistText);
       if (devices.length === 0 && activePassives.length === 0) return;
+      // Auto-import any V/I DC bias, VDD, AC excitation & .ac frequency directives from SPICE deck!
+      const parsedSources = parseSpiceSourcesAndBiases(refNetlistText);
+      if (parsedSources.hasAnySources || parsedSources.acSweep) {
+        if (parsedSources.vddVoltage !== undefined) {
+          setSpiceOptions((prev) => ({ ...prev, vddVoltage: parsedSources.vddVoltage! }));
+        }
+        setImportedSpiceSourcesSignal({ sources: parsedSources, nonce: Date.now() });
+      }
       const sdl = generateSdlLayoutFromNetlist(devices, tech, autoRoute, activePassives);
       const nextName = suggestedCellName || cellName;
       if (suggestedCellName) setCellName(suggestedCellName);
@@ -1660,9 +1858,449 @@ export function App() {
   const [isNeonGridMode, setIsNeonGridMode] = useState(false);
   /** Storm & Leaves Mode — Gentle rain, surface ripples, occasional lightning & drifting leaves */
   const [isStormMode, setIsStormMode] = useState(false);
+  /** Experimental Silicon Walk 3D First-Person Die Explorer (local test prototype) */
+  const [isSiliconWalkOpen, setIsSiliconWalkOpen] = useState(false);
+  /** Claude E. Shannon (1937) Story & Live Switching Algebra Modal */
+  const [isShannonStoryOpen, setIsShannonStoryOpen] = useState(false);
+  /** 2D FFT 193nm DUV / EUV Photolithography & Auto-OPC Simulator Modal */
+  const [isLithoSimOpen, setIsLithoSimOpen] = useState(false);
+  /** Decap Optical Microscope & FIB-SEM Electron Micrograph Photo Studio */
+  const [isMicroscopeOpen, setIsMicroscopeOpen] = useState(false);
+  /** Cleanroom Fab Time-Machine — Step-by-Step CMOS Fabrication Animation */
+  const [isFabProcessOpen, setIsFabProcessOpen] = useState(false);
   /** Live SPICE DC Operating Point Back-Annotation overlay on Layout Canvas */
   const [annotateOpOnLayout, setAnnotateOpOnLayout] = useState(false);
   const [latestOpResult, setLatestOpResult] = useState<DcOpResult | null>(null);
+  /** Experimental removable fun toy mode (granular toggles in unified Modes menu) */
+  const [arcadeSettings, setArcadeSettings] = useState<ArcadeFxSettings>(
+    DEFAULT_ARCADE_FX_SETTINGS
+  );
+
+  /** True whenever a heavy full-screen 3D, Fab, Litho, SEM or Schematic workspace covers the 2D canvas */
+  const isHeavyFullscreenViewOpen =
+    isSiliconWalkOpen ||
+    is3DModalOpen ||
+    isFullChipModalOpen ||
+    isFabProcessOpen ||
+    isLithoSimOpen ||
+    isMicroscopeOpen ||
+    isSchematicEditorOpen;
+
+  /** Exact live circuit signature (all geometry, labels, subcells, Edit-in-Place defs, PDK & VDD).
+   *  Any edit immediately invalidates stale SPICE Replay waveforms and .OP layout annotations! */
+  const liveCircuitSignature = useMemo(() => {
+    let h = `${currentExampleId}|${cellName}|${tech.id}|${tech.prmFileName || ''}|${tech.lambdaUm}|${spiceOptions.vddVoltage}|B${boxes.length}|L${labels.length}|I${instances.length}|`;
+    for (let i = 0; i < boxes.length; i++) {
+      const b = boxes[i];
+      h += `${b.layer}:${b.x1},${b.y1},${b.x2},${b.y2};`;
+    }
+    for (let i = 0; i < labels.length; i++) {
+      const l = labels[i];
+      h += `${l.text}@${l.x},${l.y},${l.layer};`;
+    }
+    for (let i = 0; i < instances.length; i++) {
+      const inst = instances[i];
+      h += `${inst.cellId}@${inst.x},${inst.y},${inst.rot90 || 0},${inst.flipX ? 1 : 0},${inst.flipY ? 1 : 0},${inst.cols || 1}x${inst.rows || 1},${inst.pitchX || 0}x${inst.pitchY || 0};`;
+    }
+    for (const [k, def] of Object.entries(cellLibrary)) {
+      h += `C[${k}:`;
+      for (let i = 0; i < def.boxes.length; i++) {
+        const b = def.boxes[i];
+        h += `${b.layer}:${b.x1},${b.y1},${b.x2},${b.y2};`;
+      }
+      for (let i = 0; i < def.labels.length; i++) {
+        const l = def.labels[i];
+        h += `${l.text}@${l.x},${l.y},${l.layer};`;
+      }
+      h += `I${def.instances?.length ?? 0}]`;
+    }
+    return h;
+  }, [
+    currentExampleId,
+    cellName,
+    tech.id,
+    tech.prmFileName,
+    tech.lambdaUm,
+    spiceOptions.vddVoltage,
+    boxes,
+    labels,
+    instances,
+    cellLibrary,
+  ]);
+  const liveCircuitSignatureRef = useRef(liveCircuitSignature);
+  liveCircuitSignatureRef.current = liveCircuitSignature;
+
+  /** Live Replay SPICE on Silicon (.TRAN waveforms animated directly on 2D silicon!) */
+  const [latestTranPayload, setLatestTranPayload] = useState<{
+    tran: TranSimResult;
+    engineLabel: string;
+    vdd: number;
+    circuitSignature: string;
+  } | null>(null);
+  /** True after user edits/breaks the layout until a fresh .TRAN simulation completes for the new circuit */
+  const [hasUserEditedSinceTran, setHasUserEditedSinceTran] = useState(false);
+  const [isSpiceReplayActive, setIsSpiceReplayActive] = useState(false);
+  const [isSpiceReplayPlaying, setIsSpiceReplayPlaying] = useState(true);
+  const [spiceReplayLoop, setSpiceReplayLoop] = useState(true);
+  const [spiceReplaySpeed, setSpiceReplaySpeed] = useState<0.15 | 0.5 | 1 | 2>(0.5);
+  const [spiceReplayFrac, setSpiceReplayFrac] = useState(0);
+  const [spiceReplayOptions, setSpiceReplayOptions] = useState<SpiceReplayOptions>({
+    showVoltageTags: true,
+    showCurrentParticles: true,
+    electronFlow: true,
+    acSmallSignalFlow: false,
+    boostAnalogContrast: false,
+  });
+  const pendingStartSiliconReplayRef = useRef(false);
+  const isSpiceReplayActiveRef = useRef(isSpiceReplayActive);
+  isSpiceReplayActiveRef.current = isSpiceReplayActive;
+
+  // Strict freshness invariant: Replay is NEVER allowed unless latest .TRAN matches the exact live circuit!
+  const isTranPayloadFresh = Boolean(
+    latestTranPayload &&
+      latestTranPayload.tran.points.length > 1 &&
+      latestTranPayload.circuitSignature === liveCircuitSignature
+  );
+
+  // Cancel all modes & canvas overlays that visually or functionally conflict with Replay SPICE on Silicon
+  const clearConflictingModesForReplay = useCallback(() => {
+    setIsShannonMode(false);
+    setShannonAutoPlay(false);
+    setSignoffHeatmapMode('none');
+    setAnnotateOpOnLayout(false);
+    setIsDaVinciMode(false);
+    setIsNeonGridMode(false);
+    setIsStormMode(false);
+    setCrossSectionCut(null);
+    setArcadeSettings((prev) => (prev.enabled ? { ...prev, enabled: false } : prev));
+  }, []);
+
+  const spiceReplaySummary = useMemo(
+    () =>
+      isTranPayloadFresh && latestTranPayload
+        ? buildSpiceReplaySummary(
+            latestTranPayload.tran,
+            latestTranPayload.vdd,
+            extraction.mosfets
+          )
+        : null,
+    [isTranPayloadFresh, latestTranPayload, extraction.mosfets]
+  );
+
+  const spiceReplayFrame = useMemo(() => {
+    if (!isSpiceReplayActive || !isTranPayloadFresh || !latestTranPayload || !spiceReplaySummary) {
+      return null;
+    }
+    return sampleSpiceReplayFrame(
+      latestTranPayload.tran,
+      extraction.mosfets,
+      tech,
+      latestTranPayload.vdd,
+      spiceReplayFrac,
+      spiceReplaySummary
+    );
+  }, [
+    isSpiceReplayActive,
+    isTranPayloadFresh,
+    latestTranPayload,
+    spiceReplaySummary,
+    extraction.mosfets,
+    tech,
+    spiceReplayFrac,
+  ]);
+
+  const handleStartSiliconReplay = useCallback(
+    (payload: { tran: TranSimResult; engineLabel: string; vdd: number; circuitSignature: string }) => {
+      if (!payload.tran || payload.tran.points.length < 2) return;
+      // Refuse stale payloads whose circuit signature no longer matches the live layout
+      if (payload.circuitSignature !== liveCircuitSignatureRef.current) {
+        pendingStartSiliconReplayRef.current = false;
+        setIsSpiceReplayActive(false);
+        setIsSpiceReplayPlaying(false);
+        setLatestTranPayload(null);
+        showStatusBanner(
+          lang === 'en'
+            ? 'Circuit changed — click Run in SPICE .TRAN before replaying on silicon.'
+            : 'Devre değişti — Silikonda oynatmadan önce SPICE .TRAN’da Çalıştır’a basın.'
+        );
+        return;
+      }
+      pendingStartSiliconReplayRef.current = false;
+      clearConflictingModesForReplay();
+      const summary = buildSpiceReplaySummary(payload.tran, payload.vdd, extraction.mosfets);
+      setLatestTranPayload(payload);
+      setHasUserEditedSinceTran(false);
+      if (!summary.hasDcBiasAcSignal) {
+        setSpiceReplayOptions((prev) =>
+          prev.acSmallSignalFlow ? { ...prev, acSmallSignalFlow: false } : prev
+        );
+      }
+      setSpiceReplayFrac(0);
+      setIsSpiceReplayPlaying(true);
+      setIsSpiceReplayActive(true);
+      if (isMobileViewport) {
+        setIsMobileInspectorOpen(false);
+        setIsModesMenuOpen(false);
+      }
+    },
+    [extraction.mosfets, isMobileViewport, clearConflictingModesForReplay, lang, showStatusBanner]
+  );
+
+  const handleStopSiliconReplay = useCallback(() => {
+    pendingStartSiliconReplayRef.current = false;
+    setIsSpiceReplayActive(false);
+    setIsSpiceReplayPlaying(false);
+  }, []);
+
+  const handleLatestTranResult = useCallback(
+    (
+      payload: {
+        tran: TranSimResult;
+        engineLabel: string;
+        vdd: number;
+        circuitSignature: string;
+      } | null
+    ) => {
+      // Discard stale or error-cleared results (e.g. async response arriving after layout was modified)
+      if (!payload || payload.tran.points.length < 2 || payload.circuitSignature !== liveCircuitSignatureRef.current) {
+        setLatestTranPayload(null);
+        return;
+      }
+      setLatestTranPayload(payload);
+      setHasUserEditedSinceTran(false);
+      const summary = buildSpiceReplaySummary(payload.tran, payload.vdd, extraction.mosfets);
+      if (!summary.hasDcBiasAcSignal) {
+        setSpiceReplayOptions((prev) =>
+          prev.acSmallSignalFlow ? { ...prev, acSmallSignalFlow: false } : prev
+        );
+      }
+      if (pendingStartSiliconReplayRef.current && !isHeavyFullscreenViewOpen) {
+        pendingStartSiliconReplayRef.current = false;
+        clearConflictingModesForReplay();
+        setSpiceReplayFrac(0);
+        setIsSpiceReplayPlaying(true);
+        setIsSpiceReplayActive(true);
+        if (isMobileViewport) {
+          setIsMobileInspectorOpen(false);
+          setIsModesMenuOpen(false);
+        }
+      }
+    },
+    [extraction.mosfets, isMobileViewport, isHeavyFullscreenViewOpen, clearConflictingModesForReplay]
+  );
+
+  const handleSeekSiliconReplayTimeNs = useCallback(
+    (timeNs: number) => {
+      if (!spiceReplaySummary) return;
+      const f = Math.max(
+        0,
+        Math.min(1, (timeNs - spiceReplaySummary.tStartNs) / Math.max(1e-6, spiceReplaySummary.durationNs))
+      );
+      setIsSpiceReplayPlaying(false);
+      setSpiceReplayFrac(f);
+    },
+    [spiceReplaySummary]
+  );
+
+  const handleStepSiliconReplayFrame = useCallback(
+    (delta: -1 | 1) => {
+      const n = latestTranPayload?.tran.points.length ?? 60;
+      const step = 1 / Math.max(20, Math.min(160, n - 1));
+      setIsSpiceReplayPlaying(false);
+      setSpiceReplayFrac((prev) => Math.max(0, Math.min(1, prev + delta * step)));
+    },
+    [latestTranPayload]
+  );
+
+  const handleLaunchSiliconReplayFromMenu = useCallback(() => {
+    if (isSpiceReplayActive) {
+      handleStopSiliconReplay();
+      return;
+    }
+    if (isTranPayloadFresh && latestTranPayload) {
+      handleStartSiliconReplay(latestTranPayload);
+      return;
+    }
+    // If the user modified/broke the circuit since last sim, NEVER start Replay without explicit re-simulation!
+    if (hasUserEditedSinceTran) {
+      pendingStartSiliconReplayRef.current = false;
+      setRightTab('sim');
+      if (isMobileViewport) {
+        setIsMobileInspectorOpen(true);
+      } else {
+        setIsRightPanelOpen(true);
+      }
+      setRequestedSpiceModeSignal((prev) => ({
+        mode: 'tran',
+        nonce: (prev?.nonce ?? 0) + 1,
+        autoSync: false,
+      }));
+      showStatusBanner(
+        lang === 'en'
+          ? 'Circuit changed — click Run in SPICE .TRAN first before replaying on silicon.'
+          : 'Devre değişti — Silikonda oynatmadan önce SPICE .TRAN içinde Çalıştır’a basın.'
+      );
+      return;
+    }
+    // Fresh unmodified preset: open Pro SPICE in .TRAN mode and start Replay ONLY once fresh .TRAN finishes cleanly!
+    pendingStartSiliconReplayRef.current = true;
+    setRightTab('sim');
+    if (isMobileViewport) {
+      setIsMobileInspectorOpen(true);
+    } else {
+      setIsRightPanelOpen(true);
+    }
+    setRequestedSpiceModeSignal((prev) => ({
+      mode: 'tran',
+      nonce: (prev?.nonce ?? 0) + 1,
+      autoSync: true,
+    }));
+  }, [
+    isSpiceReplayActive,
+    isTranPayloadFresh,
+    latestTranPayload,
+    hasUserEditedSinceTran,
+    isMobileViewport,
+    handleStartSiliconReplay,
+    handleStopSiliconReplay,
+    lang,
+    showStatusBanner,
+  ]);
+
+  // Immediately stop & invalidate Replay SPICE on Silicon (and .OP overlay) on ANY circuit/layout/PDK/VDD edit or cell switch!
+  const prevCircuitTrackRef = useRef({ sig: liveCircuitSignature, exampleId: currentExampleId });
+  useEffect(() => {
+    const prev = prevCircuitTrackRef.current;
+    if (prev.sig === liveCircuitSignature && prev.exampleId === currentExampleId) return;
+    const isCellSwitch = prev.exampleId !== currentExampleId;
+    prevCircuitTrackRef.current = { sig: liveCircuitSignature, exampleId: currentExampleId };
+
+    const wasReplayLiveOrPending =
+      isSpiceReplayActiveRef.current || pendingStartSiliconReplayRef.current;
+
+    pendingStartSiliconReplayRef.current = false;
+    setIsSpiceReplayActive(false);
+    setIsSpiceReplayPlaying(false);
+    setLatestTranPayload(null);
+    setLatestOpResult(null);
+    setAnnotateOpOnLayout(false);
+
+    if (isCellSwitch) {
+      setHasUserEditedSinceTran(false);
+    } else {
+      setHasUserEditedSinceTran(true);
+      if (wasReplayLiveOrPending) {
+        showStatusBanner(
+          lang === 'en'
+            ? 'Circuit modified — SPICE Replay stopped. Run .TRAN again to replay updated silicon.'
+            : 'Devre değiştirildi — Silikon Replay durduruldu. Güncel devreyi izlemek için .TRAN çalıştırın.'
+        );
+      }
+    }
+  }, [liveCircuitSignature, currentExampleId, lang, showStatusBanner]);
+
+  // Reverse mutual-exclusion guard: enabling ANY conflicting overlay/mode immediately cancels Replay SPICE on Silicon!
+  const prevReplayConflictStateRef = useRef({
+    shannon: isShannonMode,
+    heatmap: signoffHeatmapMode !== 'none',
+    opOverlay: annotateOpOnLayout,
+    daVinci: isDaVinciMode,
+    neon: isNeonGridMode,
+    storm: isStormMode,
+    arcade: arcadeSettings.enabled,
+    crossSection: crossSectionCut !== null,
+  });
+  useEffect(() => {
+    const prev = prevReplayConflictStateRef.current;
+    const cur = {
+      shannon: isShannonMode,
+      heatmap: signoffHeatmapMode !== 'none',
+      opOverlay: annotateOpOnLayout,
+      daVinci: isDaVinciMode,
+      neon: isNeonGridMode,
+      storm: isStormMode,
+      arcade: arcadeSettings.enabled,
+      crossSection: crossSectionCut !== null,
+    };
+    const conflictTurnedOn =
+      (!prev.shannon && cur.shannon) ||
+      (!prev.heatmap && cur.heatmap) ||
+      (!prev.opOverlay && cur.opOverlay) ||
+      (!prev.daVinci && cur.daVinci) ||
+      (!prev.neon && cur.neon) ||
+      (!prev.storm && cur.storm) ||
+      (!prev.arcade && cur.arcade) ||
+      (!prev.crossSection && cur.crossSection);
+    prevReplayConflictStateRef.current = cur;
+    if (conflictTurnedOn && (isSpiceReplayActiveRef.current || pendingStartSiliconReplayRef.current)) {
+      pendingStartSiliconReplayRef.current = false;
+      setIsSpiceReplayActive(false);
+      setIsSpiceReplayPlaying(false);
+    }
+  }, [
+    isShannonMode,
+    signoffHeatmapMode,
+    annotateOpOnLayout,
+    isDaVinciMode,
+    isNeonGridMode,
+    isStormMode,
+    arcadeSettings.enabled,
+    crossSectionCut,
+  ]);
+
+  // Entering 3D Explorer, 3D Silicon Stack, Full Chip, Fab, Litho, SEM or Schematic immediately stops all background
+  // replays, auto-play timers, popovers & in-flight ngspice-46 Web Worker simulations!
+  useEffect(() => {
+    if (!isHeavyFullscreenViewOpen) return;
+    pendingStartSiliconReplayRef.current = false;
+    setIsSpiceReplayActive(false);
+    setIsSpiceReplayPlaying(false);
+    setShannonAutoPlay(false);
+    setIsModesMenuOpen(false);
+    setIsPdkMenuOpen(false);
+    setIs3DMenuOpen(false);
+    setIsFabMenuOpen(false);
+    setIsFileMenuOpen(false);
+    setIsBuildMenuOpen(false);
+    ngspiceClient.abortPendingRuns('Paused background SPICE simulation for 3D / full-screen view');
+  }, [isHeavyFullscreenViewOpen]);
+
+  // Smooth 60 FPS Replay Playback Clock (base sweep = 5.5s at 1x -> calm 11s slow-mo at 0.5x!)
+  useEffect(() => {
+    if (!isSpiceReplayActive || !isSpiceReplayPlaying || isHeavyFullscreenViewOpen) return;
+    let rafId = 0;
+    let lastNow = performance.now();
+    const tick = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0.004, (now - lastNow) / 1000));
+      lastNow = now;
+      const cycleSec = 5.5 / spiceReplaySpeed;
+      setSpiceReplayFrac((prev) => {
+        const next = prev + dt / cycleSec;
+        if (next >= 1) {
+          if (spiceReplayLoop) return next - 1;
+          setIsSpiceReplayPlaying(false);
+          return 1;
+        }
+        return next;
+      });
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isSpiceReplayActive, isSpiceReplayPlaying, isHeavyFullscreenViewOpen, spiceReplaySpeed, spiceReplayLoop]);
+
+  // Allow Escape to cleanly exit SPICE-on-Silicon Replay
+  useEffect(() => {
+    if (!isSpiceReplayActive) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setIsSpiceReplayActive(false);
+        setIsSpiceReplayPlaying(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isSpiceReplayActive]);
   /** User-customizable Lab / University / Designer signature for Da Vinci Codex folio & posters */
   const [daVinciLabName, setDaVinciLabName] = useState<string>(() => {
     try {
@@ -1692,10 +2330,6 @@ export function App() {
       /* ignore storage quota / private mode */
     }
   }, [daVinciSubtitle]);
-  /** Experimental removable fun toy mode (granular toggles in unified Modes menu) */
-  const [arcadeSettings, setArcadeSettings] = useState<ArcadeFxSettings>(
-    DEFAULT_ARCADE_FX_SETTINGS
-  );
   const [isModesMenuOpen, setIsModesMenuOpen] = useState(false);
   const [showArcadeFxDetails, setShowArcadeFxDetails] = useState(false);
   const modesMenuRef = useRef<HTMLDivElement | null>(null);
@@ -1866,7 +2500,12 @@ export function App() {
   }, [currentExampleId]);
 
   useEffect(() => {
-    if (!isShannonMode || !shannonAutoPlay || shannonNets.inputNets.length === 0) {
+    if (
+      !isShannonMode ||
+      !shannonAutoPlay ||
+      isHeavyFullscreenViewOpen ||
+      shannonNets.inputNets.length === 0
+    ) {
       return;
     }
     const cycleInputs = shannonNets.inputNets.slice(0, 3);
@@ -1884,7 +2523,7 @@ export function App() {
       });
     }, 1450);
     return () => window.clearInterval(timer);
-  }, [isShannonMode, shannonAutoPlay, shannonNets.inputNets]);
+  }, [isShannonMode, shannonAutoPlay, isHeavyFullscreenViewOpen, shannonNets.inputNets]);
 
   const handleAddBox = useCallback(
     (boxData: Omit<LayoutBox, 'id'>) => {
@@ -1954,6 +2593,11 @@ export function App() {
     isHelpOpen ||
     isWelcomeOpen ||
     is3DModalOpen ||
+    isSiliconWalkOpen ||
+    isShannonStoryOpen ||
+    isLithoSimOpen ||
+    isMicroscopeOpen ||
+    isFabProcessOpen ||
     isFullChipModalOpen ||
     isLabReportModalOpen ||
     isWhatsNewModalOpen ||
@@ -2037,12 +2681,50 @@ export function App() {
       setIsStormMode((v) => !v);
       return;
     }
+    if (k === 'f' && e.shiftKey) {
+      e.preventDefault();
+      dismissModesTip();
+      setIsModesMenuOpen(false);
+      setIsSiliconWalkOpen(true);
+      return;
+    }
+    if (k === 'l' && e.shiftKey) {
+      e.preventDefault();
+      dismissModesTip();
+      setIsModesMenuOpen(false);
+      setIsLithoSimOpen(true);
+      return;
+    }
+    if (k === 'm' && e.shiftKey) {
+      e.preventDefault();
+      dismissModesTip();
+      setIsModesMenuOpen(false);
+      setIsMicroscopeOpen(true);
+      return;
+    }
+    if (k === 'p' && e.shiftKey) {
+      e.preventDefault();
+      dismissModesTip();
+      setIsModesMenuOpen(false);
+      setIsFabProcessOpen(true);
+      return;
+    }
+    if (k === 'a' && !e.shiftKey) {
+      e.preventDefault();
+      setIsFileMenuOpen(false);
+      setIsBuildMenuOpen(false);
+      setIs3DMenuOpen(false);
+      setIsFabMenuOpen(false);
+      setIsModesMenuOpen(false);
+      setIsPdkMenuOpen((v) => !v);
+      return;
+    }
     if ((k === 'd' && !e.shiftKey) || k === 'b') { setActiveTool('draw'); return; }
     if (k === 'w') { setActiveTool('wire'); return; }
     if (k === 'v' && !e.shiftKey) { setActiveTool('select'); return; }
     if (k === 'e') { setActiveTool('erase'); return; }
     if (k === 's' && !e.shiftKey) { setActiveTool('probe'); return; }
-    if (k === 'l') { setActiveTool('label'); return; }
+    if (k === 'l' && !e.shiftKey) { setActiveTool('label'); return; }
     if (k === 'k' && !e.shiftKey) { setActiveTool('ruler'); return; }
     if (k === 'c') { handleActivateCutTool(); return; }
     if ((k === 'p' || e.key === ' ') && magicBox) {
@@ -2143,11 +2825,27 @@ export function App() {
     [activeBoxes, activeLabels, pushHistory]
   );
 
+  // Live Schematic / Golden-Reference Unplaced Label Resolver (surfaces missing schematic ports right inside Label tool & Ports sidebar!)
+  const schematicLabelStatus = useMemo(
+    () =>
+      computeUnplacedSchematicLabels(
+        refDevices,
+        refPassives,
+        activeLabels,
+        extraction.nets,
+        getPersistedSchematicPinNames(),
+        flylines,
+        pendingLabelCoord
+      ),
+    [refDevices, refPassives, activeLabels, extraction.nets, flylines, pendingLabelCoord, isSchematicEditorOpen]
+  );
+
   const handleOpenLabelDialog = useCallback(
     (x: number, y: number, preferredLayer: LayerId) => {
+      const scanBoxes = editStack.length === 0 ? flattened.boxes : activeBoxes;
       const hitSet = new Set<LayerId>();
-      for (const b of activeBoxes) {
-        if (!visibleLayers[b.layer]) continue;
+      for (const b of scanBoxes) {
+        if (visibleLayers[b.layer] === false) continue;
         const bx1 = Math.min(b.x1, b.x2);
         const by1 = Math.min(b.y1, b.y2);
         const bx2 = Math.max(b.x1, b.x2);
@@ -2156,33 +2854,116 @@ export function App() {
           hitSet.add(b.layer);
         }
       }
-      const presentLayers = Array.from(hitSet).sort(
-        (a, b) => getLayerDefSafe(tech, b).zOrder - getLayerDefSafe(tech, a).zOrder
-      );
+      const isMarkerLayer = (lid: LayerId) =>
+        lid === 'mim_cap' || lid === 'res_high' || lid === 'res_xhigh' || lid === 'nwell';
+      const presentLayers = Array.from(hitSet).sort((a, b) => {
+        const ma = isMarkerLayer(a) ? 1 : 0;
+        const mb = isMarkerLayer(b) ? 1 : 0;
+        if (ma !== mb) return ma - mb;
+        return getLayerDefSafe(tech, b).zOrder - getLayerDefSafe(tech, a).zOrder;
+      });
 
       let chosenLayer = preferredLayer;
-      if (presentLayers.length > 0 && !hitSet.has(preferredLayer)) {
+      if (presentLayers.length > 0 && (!hitSet.has(preferredLayer) || isMarkerLayer(preferredLayer))) {
         chosenLayer = presentLayers[0];
       }
 
+      const clickStatus = computeUnplacedSchematicLabels(
+        refDevices,
+        refPassives,
+        activeLabels,
+        extraction.nets,
+        getPersistedSchematicPinNames(),
+        flylines,
+        { x, y }
+      );
+
+      // Light-Speed Quick-Stamp Mode: 1 click stamps the active unplaced schematic pin immediately (no modal!)
+      // and auto-advances to the next missing pin!
+      if (quickStampLabelMode) {
+        const chosenStamp =
+          (activeStampLabel && clickStatus.unplaced.includes(activeStampLabel)
+            ? activeStampLabel
+            : clickStatus.suggestedAtPoint ?? clickStatus.unplaced[0]) || '';
+        if (chosenStamp) {
+          const newLabel: LayoutLabel = {
+            id: `lbl-${Date.now()}`,
+            text: chosenStamp,
+            x,
+            y,
+            layer: chosenLayer,
+          };
+          pushHistory(activeBoxes, [...activeLabels, newLabel]);
+          const remaining = clickStatus.unplaced.filter((nm) => nm !== chosenStamp);
+          setActiveStampLabel(remaining[0] ?? '');
+          if (remaining.length === 0) {
+            setQuickStampLabelMode(false);
+          }
+          showStatusBanner(
+            lang === 'en'
+              ? `Stamped "${chosenStamp}" on ${chosenLayer}${remaining.length > 0 ? ` · Next: ${remaining[0]}` : ' · All schematic ports placed ✓'}`
+              : `"${chosenStamp}" (${chosenLayer}) yerleştirildi${remaining.length > 0 ? ` · Sıradaki: ${remaining[0]}` : ' · Tüm şema portları tamam ✓'}`
+          );
+          return;
+        }
+      }
+
+      // Smartly pre-fill with flyline-suggested unplaced pin -> first unplaced schematic pin -> IN/OUT/GND/VDD
+      const existingUpper = new Set(activeLabels.map((l) => l.text.trim().toUpperCase()));
+      const smartDefault =
+        clickStatus.suggestedAtPoint ??
+        clickStatus.unplaced[0] ??
+        (!existingUpper.has('IN')
+          ? 'IN'
+          : !existingUpper.has('OUT')
+          ? 'OUT'
+          : !existingUpper.has('GND')
+          ? 'GND'
+          : !existingUpper.has('VDD')
+          ? 'VDD'
+          : 'NET1');
+
       setPendingLabelCoord({ x, y, layer: chosenLayer, presentLayers });
-      setPendingLabelText('IN');
+      setPendingLabelText(smartDefault);
     },
-    [activeBoxes, visibleLayers, tech]
+    [
+      editStack.length,
+      flattened.boxes,
+      activeBoxes,
+      activeLabels,
+      visibleLayers,
+      tech,
+      refDevices,
+      refPassives,
+      extraction.nets,
+      flylines,
+      quickStampLabelMode,
+      activeStampLabel,
+      pushHistory,
+      showStatusBanner,
+      lang,
+    ]
+  );
+
+  const commitPendingLabel = useCallback(
+    (labelText: string) => {
+      if (!pendingLabelCoord || !labelText.trim()) return;
+      const newLabel: LayoutLabel = {
+        id: `lbl-${Date.now()}`,
+        text: labelText.trim(),
+        x: pendingLabelCoord.x,
+        y: pendingLabelCoord.y,
+        layer: pendingLabelCoord.layer,
+      };
+      pushHistory(activeBoxes, [...activeLabels, newLabel]);
+      setPendingLabelCoord(null);
+    },
+    [pendingLabelCoord, activeBoxes, activeLabels, pushHistory]
   );
 
   const handleConfirmAddLabel = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pendingLabelCoord || !pendingLabelText.trim()) return;
-    const newLabel: LayoutLabel = {
-      id: `lbl-${Date.now()}`,
-      text: pendingLabelText.trim(),
-      x: pendingLabelCoord.x,
-      y: pendingLabelCoord.y,
-      layer: pendingLabelCoord.layer,
-    };
-    pushHistory(activeBoxes, [...activeLabels, newLabel]);
-    setPendingLabelCoord(null);
+    commitPendingLabel(pendingLabelText);
   };
 
   const handleDeleteLabel = useCallback(
@@ -2296,6 +3077,7 @@ export function App() {
       : {};
 
     // Full clean reset + synchronized LVS Reference & Schematic Composer!
+    setImportedSpiceSourcesSignal(null);
     setPast([]);
     setFuture([]);
     setBoxes(exBoxes);
@@ -2754,25 +3536,25 @@ export function App() {
         }`}
       >
       <header
-        className={`min-h-12 px-2 py-1.5 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-1 shrink-0 relative z-30 ${
+        className={`min-h-12 px-2 py-1.5 vlsi-chrome-header border-b border-slate-800/90 flex items-center justify-between gap-1 shrink-0 relative z-30 max-w-full ${
           isClean ? 'overflow-visible' : 'overflow-x-auto'
         }`}
       >
         {/* Left: Brand & Example Selector */}
         <div className="flex items-center gap-1.5 shrink-0">
           <div className="flex items-center gap-1.5 shrink-0">
-            <div className="w-6.5 h-6.5 rounded-lg bg-gradient-to-br from-sky-500 to-indigo-600 flex items-center justify-center shadow-md shadow-sky-900/40 shrink-0">
+            <div className="w-6.5 h-6.5 rounded-lg bg-sky-700 border border-sky-500/40 flex items-center justify-center shadow-sm shrink-0">
               <Cpu className="w-3.5 h-3.5 text-white" />
             </div>
             <div>
               <div className="flex items-center gap-1">
-                <span className="font-bold text-xs tracking-tight text-white whitespace-nowrap">
+                <span className="font-bold text-[12.5px] tracking-tight text-white whitespace-nowrap">
                   VLSI Studio
                 </span>
                 <button
                   type="button"
                   onClick={openWhatsNew}
-                  className="relative hidden 2xl:inline-flex items-center gap-1 text-[9px] px-1 py-0.5 rounded bg-fuchsia-500/20 hover:bg-fuchsia-500/35 text-fuchsia-300 border border-fuchsia-500/40 font-semibold font-mono transition cursor-pointer"
+                  className="relative hidden 2xl:inline-flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded bg-slate-800/90 hover:bg-slate-700 text-sky-300 border border-slate-700 font-semibold font-mono transition cursor-pointer"
                   title={
                     lang === 'en'
                       ? `What's New in v${APP_VERSION}`
@@ -2810,7 +3592,7 @@ export function App() {
             <select
               value={currentExampleId}
               onChange={(e) => handleLoadExample(e.target.value)}
-              className="bg-slate-800 border border-slate-700 hover:border-slate-600 rounded-lg px-1.5 py-1 text-[11px] text-slate-100 font-medium focus:outline-none focus:border-sky-500 max-w-[105px] xl:max-w-[116px] 2xl:max-w-[175px] truncate"
+              className="bg-slate-800 border border-slate-700 hover:border-slate-600 rounded-lg px-1.5 py-1 text-[11px] text-slate-100 font-medium focus:outline-none focus:border-sky-500 max-w-[92px] xl:max-w-[96px] 2xl:max-w-[168px] truncate"
             >
               {currentExampleId === 'custom' && (
                 <option value="custom" disabled>
@@ -2860,9 +3642,9 @@ export function App() {
                   : 'Yeni Boş Devre — boş tuvalden yeni proje başlat'
               }
               aria-label={lang === 'en' ? 'New Blank Circuit' : 'Yeni Boş Devre'}
-              className="flex items-center gap-1 bg-slate-800 hover:bg-emerald-600/25 border border-slate-700 hover:border-emerald-500/60 rounded-lg px-1.5 py-1 text-[11px] font-semibold text-emerald-300 hover:text-emerald-200 transition shrink-0"
+              className="flex items-center gap-1 bg-slate-800/80 hover:bg-slate-700/90 border border-slate-700/85 hover:border-slate-600 rounded-lg px-1.5 py-1 text-[11px] font-semibold text-slate-200 hover:text-white transition shrink-0"
             >
-              <FilePlus2 className="w-3.5 h-3.5 shrink-0" />
+              <FilePlus2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               <span className="hidden 2xl:inline">
                 {lang === 'en' ? 'New' : 'Yeni'}
               </span>
@@ -2871,7 +3653,7 @@ export function App() {
         </div>
 
         {/* Center: Drawing Tools + History + Primary Views */}
-        <div className="flex items-center gap-0.5 bg-slate-950/90 p-1 rounded-lg border border-slate-800 shrink-0">
+        <div className="flex items-center gap-0.5 vlsi-tool-group p-1 rounded-lg shrink-0">
           {(
             [
               {
@@ -3006,7 +3788,7 @@ export function App() {
                   else setActiveTool(t.id);
                 }}
                 title={t.tip}
-                className={`flex items-center gap-1 px-1.5 2xl:px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition ${
+                className={`flex items-center gap-1 px-1 2xl:px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition ${
                   isAct
                     ? 'bg-sky-600 text-white shadow'
                     : 'text-slate-300 hover:bg-slate-800 hover:text-white'
@@ -3071,19 +3853,59 @@ export function App() {
                 ? 'Open Full-Screen Schematic Composer (Draw MOSFET/R/C/Source Schematics, ERC & Push to Layout)'
                 : 'Tam Ekran Şema Editörünü Aç (MOSFET/R/C/Kaynak Şema Çizimi, ERC ve Layout’a Aktarım)'
             }
-            className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-bold bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/45 whitespace-nowrap transition"
+            className="flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border border-slate-700/85 hover:border-emerald-500/50 whitespace-nowrap transition cursor-pointer"
           >
-            <Waypoints className="w-3.5 h-3.5 shrink-0" />
+            <Waypoints className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
             <span>{lang === 'en' ? 'Schematic' : 'Şema'}</span>
+          </button>
+
+          {/* 1-Click Active PDK Device Quick-Insert Menu (MOSFET, High-R Poly, MIM/MOM Cap, Taps — Shortcut: A) */}
+          <button
+            type="button"
+            data-testid="toolbar-pdk-insert-btn"
+            aria-haspopup="menu"
+            aria-expanded={isPdkMenuOpen}
+            onClick={() => {
+              setIsFileMenuOpen(false);
+              setIsBuildMenuOpen(false);
+              setIs3DMenuOpen(false);
+              setIsFabMenuOpen(false);
+              setIsModesMenuOpen(false);
+              setIsPdkMenuOpen((v) => !v);
+            }}
+            title={
+              lang === 'en'
+                ? `Quick-Insert Active PDK Devices (${tech.name}): NMOS, PMOS, High-R Poly Resistor, MIM/MOM Cap & Taps (Shortcut: A)`
+                : `Aktif PDK Elemanlarını Hızlı Ekle (${tech.name}): NMOS, PMOS, High-R Poly Direnç, MIM/MOM Kapasitör ve Tap (Kısayol: A)`
+            }
+            className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
+              isPdkMenuOpen || placingCell
+                ? 'bg-sky-600 border-sky-400 text-white shadow-sm'
+                : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-fuchsia-500/50'
+            }`}
+          >
+            <Plus className={`w-3.5 h-3.5 shrink-0 ${isPdkMenuOpen || placingCell ? 'text-white' : 'text-fuchsia-400'}`} />
+            <span>PDK</span>
+            <ChevronDown
+              className={`w-3 h-3 opacity-75 transition-transform ${
+                isPdkMenuOpen ? 'rotate-180' : ''
+              }`}
+            />
           </button>
 
           {isClean ? (
             /* Clean UI (Default): Unified Industrial Generators & Synthesis Menu */
             <div ref={buildMenuRef} className="relative">
               <button
-                onClick={() => setIsBuildMenuOpen((v) => !v)}
-                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition ${
-                  isBuildMenuOpen || placingCell
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={isBuildMenuOpen}
+                onClick={() => {
+                  setIsPdkMenuOpen(false);
+                  setIsBuildMenuOpen((v) => !v);
+                }}
+                className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition ${
+                  isBuildMenuOpen
                     ? 'bg-sky-600 border-sky-400 text-white shadow'
                     : 'bg-slate-800/90 hover:bg-slate-700 border-slate-700 text-slate-100'
                 }`}
@@ -3229,46 +4051,309 @@ export function App() {
             </>
           )}
 
-          <button
-            onClick={() => setIs3DModalOpen(true)}
-            title={
-              lang === 'en'
-                ? 'Open Interactive 3D Silicon Stack & Cross-Section View'
-                : 'Etkileşimli 3B Silikon Katman Yığını ve Kesit Görünümünü Aç'
-            }
-            className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold bg-slate-800/90 hover:bg-sky-600 text-sky-300 hover:text-white border border-slate-700 hover:border-sky-400 whitespace-nowrap transition"
-          >
-            <Box className="w-3.5 h-3.5 shrink-0" />
-            <span>{lang === 'en' ? '3D' : '3B'}</span>
-          </button>
+          {/* ---- 3D WORLDS DROPDOWN (3D Silicon Stack + Silicon Explorer 3D Jetpack) ---- */}
+          <div ref={menu3DRef} className="relative">
+            <button
+              type="button"
+              data-testid="toolbar-3d-menu-btn"
+              aria-haspopup="menu"
+              aria-expanded={is3DMenuOpen}
+              onPointerEnter={() => {
+                prefetchChunk(loadLayout3DModal);
+                prefetchChunk(loadSiliconWalkFpvOverlay);
+              }}
+              onClick={() => {
+                setIsFileMenuOpen(false);
+                setIsBuildMenuOpen(false);
+                setIsFabMenuOpen(false);
+                setIsModesMenuOpen(false);
+                setIs3DMenuOpen((v) => !v);
+              }}
+              title={
+                lang === 'en'
+                  ? '3D Silicon Stack & Interactive Silicon Explorer 3D'
+                  : '3B Silikon Yığını ve Etkileşimli Silikon Keşfi 3B'
+              }
+              className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
+                is3DMenuOpen || is3DModalOpen || isSiliconWalkOpen
+                  ? 'bg-sky-600 text-white border-sky-400 shadow-sm'
+                  : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-sky-500/50'
+              }`}
+            >
+              <Box className={`w-3.5 h-3.5 shrink-0 ${is3DMenuOpen || is3DModalOpen || isSiliconWalkOpen ? 'text-white' : 'text-sky-400'}`} />
+              <span>{lang === 'en' ? '3D' : '3B'}</span>
+              <ChevronDown
+                className={`w-3 h-3 opacity-80 transition-transform ${
+                  is3DMenuOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {is3DMenuOpen && (
+              <div
+                data-testid="toolbar-3d-menu-popover"
+                className="absolute left-0 top-9 w-72 bg-slate-900/98 border border-sky-500/45 rounded-xl shadow-[0_20px_50px_rgba(0,0,0,0.72)] backdrop-blur-xl p-2 text-xs text-slate-100 space-y-1.5 z-50 origin-top-left vlsi-popover-in"
+              >
+                <div className="px-1.5 py-0.5 text-[9.5px] font-bold uppercase tracking-wider text-sky-300/90">
+                  {lang === 'en' ? '3D Silicon Views' : '3B Silikon Görünümleri'}
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="menu-3d-stack-btn"
+                  onClick={() => {
+                    setIs3DMenuOpen(false);
+                    setIs3DModalOpen(true);
+                  }}
+                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-slate-800 hover:border-sky-400/55 bg-slate-950/75 hover:bg-slate-800/70 text-left transition cursor-pointer"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-7 h-7 rounded-lg bg-sky-500/20 border border-sky-400/40 text-sky-300 flex items-center justify-center shrink-0">
+                      <Layers className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-bold text-[11.5px] text-slate-100 leading-tight">
+                        {lang === 'en' ? '3D Silicon Stack' : '3B Silikon Yığını'}
+                      </div>
+                      <div className="text-[10px] text-slate-400 truncate">
+                        {lang === 'en'
+                          ? 'Inspect all PDK layers & 3D cross-section'
+                          : 'Tüm PDK katmanları & etkileşimli 3B kesit'}
+                      </div>
+                    </div>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="menu-3d-explorer-btn"
+                  onClick={() => {
+                    setIs3DMenuOpen(false);
+                    setIsSiliconWalkOpen(true);
+                  }}
+                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-sky-500/45 hover:border-sky-400 bg-slate-950/90 hover:bg-slate-800/80 text-left transition cursor-pointer"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-7 h-7 rounded-lg bg-cyan-400/20 border border-cyan-400/45 text-cyan-300 flex items-center justify-center shrink-0">
+                      <Box className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-cyan-100 leading-tight">
+                        <span>{lang === 'en' ? 'Silicon Explorer 3D' : 'Silikon Keşfi 3B'}</span>
+                        <span className="px-1 rounded bg-cyan-500/25 border border-cyan-400/45 text-[8.5px] font-mono text-cyan-200">
+                          3RD
+                        </span>
+                        <span className="px-1 rounded bg-slate-800 text-[9px] font-mono text-cyan-300">
+                          ⇧F
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-400 truncate">
+                        {lang === 'en'
+                          ? 'Jetpack Mini Engineer · ISO, Via Lift & Grapple'
+                          : 'Jetpack Mühendisi · ISO, Via Asansörü & Kanca'}
+                      </div>
+                    </div>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-md bg-cyan-400 text-slate-950 font-bold text-[10px] shrink-0">
+                    {lang === 'en' ? 'Dive' : 'Dal'}
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {/* ---- FAB & PACKAGING DROPDOWN (Cleanroom Fab, Litho/OPC, Microscope/FIB-SEM & JEDEC Package) ---- */}
+          <div ref={fabMenuRef} className="relative">
+            <button
+              type="button"
+              data-testid="toolbar-fab-menu-btn"
+              aria-haspopup="menu"
+              aria-expanded={isFabMenuOpen}
+              onPointerEnter={() => {
+                prefetchChunk(loadFabProcessModal);
+                prefetchChunk(loadLithoSimModal);
+                prefetchChunk(loadMicroscopePhotoModal);
+                prefetchChunk(loadFullChipModal);
+              }}
+              onClick={() => {
+                setIsFileMenuOpen(false);
+                setIsBuildMenuOpen(false);
+                setIs3DMenuOpen(false);
+                setIsModesMenuOpen(false);
+                setIsFabMenuOpen((v) => !v);
+              }}
+              title={
+                lang === 'en'
+                  ? 'Cleanroom Fabrication, 193nm Litho & OPC, Microscope/FIB-SEM & JEDEC IC Packages'
+                  : 'Temiz Oda Üretim, 193nm Litografi & OPC, Mikroskop/FIB-SEM ve JEDEC Çip Paketleri'
+              }
+              className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
+                isFabMenuOpen || isFabProcessOpen || isLithoSimOpen || isMicroscopeOpen || isFullChipModalOpen
+                  ? 'bg-amber-600 text-white border-amber-400 shadow-sm'
+                  : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-amber-500/50'
+              }`}
+            >
+              <Factory className={`w-3.5 h-3.5 shrink-0 ${isFabMenuOpen || isFabProcessOpen || isLithoSimOpen || isMicroscopeOpen || isFullChipModalOpen ? 'text-white' : 'text-amber-400'}`} />
+              <span>{lang === 'en' ? 'Fab' : 'Fabrika'}</span>
+              <ChevronDown
+                className={`w-3 h-3 opacity-80 transition-transform ${
+                  isFabMenuOpen ? 'rotate-180' : ''
+                }`}
+              />
+            </button>
+
+            {isFabMenuOpen && (
+              <div
+                data-testid="toolbar-fab-menu-popover"
+                className="absolute left-0 top-9 w-80 bg-slate-900/98 border border-amber-500/45 rounded-xl shadow-[0_20px_50px_rgba(0,0,0,0.72)] backdrop-blur-xl p-2 text-xs text-slate-100 space-y-1.5 z-50 origin-top-left vlsi-popover-in"
+              >
+                <div className="px-1.5 py-0.5 text-[9.5px] font-bold uppercase tracking-wider text-amber-300/90">
+                  {lang === 'en' ? 'Cleanroom Fab & Inspection' : 'Temiz Oda Üretim & İnceleme'}
+                </div>
+
+                {/* 1. Fab Time-Machine */}
+                <button
+                  type="button"
+                  data-testid="fab-menu-process-btn"
+                  onClick={() => {
+                    setIsFabMenuOpen(false);
+                    setIsFabProcessOpen(true);
+                  }}
+                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-slate-800 hover:border-amber-400/60 bg-slate-950/85 hover:bg-slate-800/80 text-left transition cursor-pointer"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-7 h-7 rounded-lg bg-amber-500/15 border border-amber-400/35 text-amber-300 flex items-center justify-center shrink-0">
+                      <Factory className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-slate-100 leading-tight">
+                        <span>{lang === 'en' ? 'Fab Time-Machine' : 'Fabrika Zaman Makinesi'}</span>
+                        <span className="px-1 rounded bg-slate-800 text-[9px] font-mono text-amber-300">
+                          ⇧P
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-400 truncate">
+                        {lang === 'en'
+                          ? 'Wafer → All PDK layers → Dicing → Packaging'
+                          : 'Wafer → Tüm PDK katmanları → Kesim → Paket'}
+                      </div>
+                    </div>
+                  </div>
+                  <span className="px-2 py-0.5 rounded-md bg-amber-600 text-white font-bold text-[10px] shrink-0">
+                    {lang === 'en' ? 'Play' : 'Oynat'}
+                  </span>
+                </button>
+
+                {/* 2. 193nm Litho & OPC */}
+                <button
+                  type="button"
+                  data-testid="fab-menu-litho-btn"
+                  onClick={() => {
+                    setIsFabMenuOpen(false);
+                    setIsLithoSimOpen(true);
+                  }}
+                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-slate-800 hover:border-fuchsia-400/60 bg-slate-950/85 hover:bg-slate-800/80 text-left transition cursor-pointer"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-7 h-7 rounded-lg bg-fuchsia-500/15 border border-fuchsia-400/35 text-fuchsia-300 flex items-center justify-center shrink-0">
+                      <Sun className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-slate-100 leading-tight">
+                        <span>{lang === 'en' ? '193nm Litho & OPC' : '193nm Litografi & OPC'}</span>
+                        <span className="px-1 rounded bg-fuchsia-500/20 border border-fuchsia-400/40 text-[8.5px] font-mono text-fuchsia-300">
+                          FFT
+                        </span>
+                        <span className="px-1 rounded bg-slate-800 text-[9px] font-mono text-fuchsia-300">
+                          ⇧L
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-400 truncate">
+                        {lang === 'en'
+                          ? 'Real DUV/EUV diffraction, Bridging & MB-OPC'
+                          : 'Gerçek DUV/EUV kırınımı, Köprülenme & OPC'}
+                      </div>
+                    </div>
+                  </div>
+                </button>
+
+                {/* 3. Microscope & FIB-SEM */}
+                <button
+                  type="button"
+                  data-testid="fab-menu-microscope-btn"
+                  onClick={() => {
+                    setIsFabMenuOpen(false);
+                    setIsMicroscopeOpen(true);
+                  }}
+                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-slate-800 hover:border-emerald-400/60 bg-slate-950/85 hover:bg-slate-800/80 text-left transition cursor-pointer"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-7 h-7 rounded-lg bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 flex items-center justify-center shrink-0">
+                      <Microscope className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-slate-100 leading-tight">
+                        <span>{lang === 'en' ? 'Microscope & FIB-SEM' : 'Mikroskop & FIB-SEM'}</span>
+                        <span className="px-1 rounded bg-slate-800 text-[9px] font-mono text-emerald-300">
+                          ⇧M
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-400 truncate">
+                        {lang === 'en'
+                          ? 'Optical decap die photo & SEM cross-section'
+                          : 'Optik çip fotoğrafı ve FIB-SEM elektron kesiti'}
+                      </div>
+                    </div>
+                  </div>
+                </button>
+
+                <div className="my-1 border-t border-slate-800" />
+
+                {/* 4. Real JEDEC IC Package & PCB */}
+                <button
+                  type="button"
+                  data-testid="fab-menu-package-btn"
+                  onClick={() => {
+                    setIsFabMenuOpen(false);
+                    setIsFullChipModalOpen(true);
+                  }}
+                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-slate-800 hover:border-amber-400/55 bg-slate-950/75 hover:bg-slate-800/70 text-left transition cursor-pointer"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-7 h-7 rounded-lg bg-amber-500/15 border border-amber-400/35 text-amber-300 flex items-center justify-center shrink-0">
+                      <Cpu className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="font-bold text-[11.5px] text-slate-100 leading-tight">
+                        {lang === 'en' ? 'JEDEC Package & PCB' : 'JEDEC Paket & PCB'}
+                      </div>
+                      <div className="text-[10px] text-slate-400 truncate">
+                        {lang === 'en'
+                          ? 'QFN, SOIC, DIP, TQFP photos, ESD & wirebonds'
+                          : 'QFN, SOIC, DIP, TQFP fotoları, ESD & altın tel'}
+                      </div>
+                    </div>
+                  </div>
+                </button>
+              </div>
+            )}
+          </div>
 
           <button
-            onClick={() => setIsFullChipModalOpen(true)}
-            title={
-              lang === 'en'
-                ? 'View Real JEDEC IC Packages (QFN-16/32/64, SOIC-8, DIP-16, TQFP-44), Bond Pads, ESD & Wirebonds'
-                : 'Gerçek JEDEC Entegre Paketleri (QFN-16/32/64, SOIC-8, DIP-16, TQFP-44), ESD ve Altın Teller'
-            }
-            className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold bg-slate-800/90 hover:bg-amber-600 text-amber-300 hover:text-white border border-slate-700 hover:border-amber-400 whitespace-nowrap transition"
-          >
-            <Cpu className="w-3.5 h-3.5 shrink-0" />
-            <span>{lang === 'en' ? 'Chip' : 'Çip'}</span>
-          </button>
-
-          <button
+            onPointerEnter={() => prefetchChunk(loadVlsiTextbookModal)}
             onClick={() => setIsTextbookOpen((v) => !v)}
             title={
               lang === 'en'
                 ? 'Open Interactive VLSI 101 → Tape-Out Side-by-Side Textbook (8 Chapters)'
                 : 'Etkileşimli VLSI 101 → Tape-Out Yan Yana Ders Kitabını Aç (8 Bölüm)'
             }
-            className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-bold border whitespace-nowrap transition ${
+            className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
               isTextbookOpen
-                ? 'bg-rose-600 text-white border-rose-400 shadow'
-                : 'bg-rose-950/75 hover:bg-rose-600 text-rose-200 hover:text-white border-rose-500/50'
+                ? 'bg-rose-600 text-white border-rose-400 shadow-sm'
+                : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-rose-500/50'
             }`}
           >
-            <BookOpen className="w-3.5 h-3.5 shrink-0" />
+            <BookOpen className={`w-3.5 h-3.5 shrink-0 ${isTextbookOpen ? 'text-white' : 'text-rose-400'}`} />
             <span>{lang === 'en' ? 'Book' : 'Kitap'}</span>
           </button>
         </div>
@@ -3279,8 +4364,11 @@ export function App() {
             /* ---- CLEAN UI MODE: Unified File & Tools Dropdown ---- */
             <div ref={fileMenuRef} className="relative">
               <button
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded={isFileMenuOpen}
                 onClick={() => setIsFileMenuOpen((v) => !v)}
-                className={`flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold transition whitespace-nowrap ${
+                className={`flex items-center gap-1 px-1.5 py-1 rounded-lg border text-[11px] font-semibold transition whitespace-nowrap ${
                   isFileMenuOpen
                     ? 'bg-sky-600 border-sky-400 text-white'
                     : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-100'
@@ -3619,7 +4707,7 @@ export function App() {
                 ? 'Generate Printable Classroom Lab Sign-Off Certificate (PDF/HTML) or 1-Click Shareable Circuit URL'
                 : 'Yazdırılabilir Lab Onay Sertifikası (PDF/HTML) veya 1-Tık Paylaşım Linki Oluştur'
             }
-            className="flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/30 border border-amber-500/45 text-[11px] font-bold text-amber-200 whitespace-nowrap shrink-0 transition"
+            className="flex items-center gap-1 px-1.5 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700/90 border border-slate-700/85 hover:border-amber-500/50 text-[11px] font-semibold text-slate-100 hover:text-white whitespace-nowrap shrink-0 transition cursor-pointer"
           >
             <Share2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span className="hidden 2xl:inline">{lang === 'en' ? 'Share' : 'Paylaş'}</span>
@@ -3671,18 +4759,26 @@ export function App() {
               return (
                 <button
                   type="button"
+                  data-testid="toolbar-modes-menu-btn"
+                  aria-haspopup="menu"
+                  aria-expanded={isModesMenuOpen}
                   onMouseDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
                     dismissModesTip();
+                    setIs3DMenuOpen(false);
+                    setIsFabMenuOpen(false);
+                    setIsFileMenuOpen(false);
+                    setIsBuildMenuOpen(false);
+                    setIsPdkMenuOpen(false);
                     setIsModesMenuOpen((v) => !v);
                   }}
-                  className={`flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold shrink-0 transition ${
+                  className={`flex items-center gap-1 px-1.5 py-1 rounded-lg border text-[11px] font-semibold shrink-0 transition ${
                     isModesMenuOpen || hasActiveMode
-                      ? 'bg-gradient-to-r from-indigo-600/25 via-cyan-500/20 to-fuchsia-600/25 border-cyan-400/75 text-white ring-1 ring-cyan-400/45 shadow-[0_0_16px_rgba(34,211,238,0.32)]'
+                      ? 'bg-sky-700 border-sky-400 text-white shadow-sm'
                       : isTipHighlighted
-                      ? 'bg-indigo-600/35 border-indigo-400 text-indigo-100 ring-2 ring-indigo-400/70 shadow-[0_0_16px_rgba(129,140,248,0.45)]'
-                      : 'bg-slate-800/90 hover:bg-slate-700/90 border-slate-700 hover:border-indigo-400/60 text-slate-200 hover:text-white'
+                      ? 'bg-sky-700/35 border-sky-400 text-sky-100 ring-2 ring-sky-400/60'
+                      : 'bg-slate-800/90 hover:bg-slate-700/90 border-slate-700 hover:border-sky-400/60 text-slate-200 hover:text-white'
                   }`}
                   title={
                     lang === 'en'
@@ -3705,7 +4801,7 @@ export function App() {
                         : 'text-indigo-300'
                     }`}
                   />
-                  <span className="hidden xl:inline">{lang === 'en' ? 'Modes' : 'Modlar'}</span>
+                  <span className="hidden 2xl:inline">{lang === 'en' ? 'Modes' : 'Modlar'}</span>
                   <ChevronDown
                     className={`w-3 h-3 text-slate-400 transition-transform ${
                       isModesMenuOpen ? 'rotate-180 text-white' : ''
@@ -3723,18 +4819,18 @@ export function App() {
               !isModesMenuOpen && (
                 <div
                   role="status"
-                  className="absolute top-11 right-0 z-40 w-[328px] rounded-2xl bg-slate-900/96 border border-indigo-400/65 shadow-[0_16px_42px_rgba(0,0,0,0.58),0_0_0_1px_rgba(129,140,248,0.2)] backdrop-blur-xl text-left overflow-visible origin-top-right vlsi-popover-in"
+                  className="absolute top-11 right-0 z-40 w-[328px] rounded-2xl bg-slate-900/96 border border-slate-700 shadow-2xl backdrop-blur-xl text-left overflow-visible origin-top-right vlsi-popover-in"
                 >
                   {/* Upward Pointer Caret aimed straight at the Modes button */}
                   <div
                     aria-hidden="true"
-                    className="absolute -top-1.5 right-6 w-3 h-3 rotate-45 bg-slate-900 border-l border-t border-indigo-400/65"
+                    className="absolute -top-1.5 right-6 w-3 h-3 rotate-45 bg-slate-900 border-l border-t border-slate-700"
                   />
 
                   <div className="relative p-3.5 space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex items-center gap-2">
-                        <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-indigo-500 via-amber-500 to-fuchsia-500 flex items-center justify-center shadow-md shrink-0">
+                        <div className="w-7 h-7 rounded-lg bg-sky-700 border border-sky-500/50 flex items-center justify-center shadow-sm shrink-0">
                           <Sparkles className="w-3.5 h-3.5 text-white" />
                         </div>
                         <div>
@@ -3807,7 +4903,7 @@ export function App() {
                           dismissModesTip();
                           setIsModesMenuOpen(true);
                         }}
-                        className="flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-gradient-to-r from-indigo-500 to-fuchsia-500 hover:from-indigo-400 hover:to-fuchsia-400 text-white text-[11px] font-bold shadow-lg shadow-indigo-500/20 transition cursor-pointer"
+                        className="flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-700 hover:bg-sky-600 text-white text-[11px] font-bold shadow-sm transition cursor-pointer"
                       >
                         <span>{lang === 'en' ? 'Open Modes Menu' : 'Modlar Menüsünü Aç'}</span>
                       </button>
@@ -3888,14 +4984,24 @@ export function App() {
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* ---------- SIDE-BY-SIDE VLSI TEXTBOOK (DOCKED LEFT — KEEPS CANVAS + SPICE VISIBLE!) ---------- */}
         {!isZenMode && isTextbookOpen && textbookViewMode === 'dock-left' && (
-          <VlsiTextbookModal
-            lang={lang}
-            viewMode={textbookViewMode}
-            onChangeViewMode={setTextbookViewMode}
-            onClose={() => setIsTextbookOpen(false)}
-            onExecuteAction={handleExecuteTextbookAction}
-            justLaunchedActionId={justLaunchedTextbookActionId}
-          />
+          <ChunkErrorBoundary lang={lang} variant="inline" onDismiss={() => setIsTextbookOpen(false)}>
+          <React.Suspense
+            fallback={
+              <div className="w-[430px] shrink-0 bg-slate-900 border-r border-slate-800 flex items-center justify-center text-xs text-slate-400">
+                {lang === 'en' ? 'Loading VLSI 101 Textbook…' : 'VLSI 101 Ders Kitabı Yükleniyor…'}
+              </div>
+            }
+          >
+            <VlsiTextbookModal
+              lang={lang}
+              viewMode={textbookViewMode}
+              onChangeViewMode={setTextbookViewMode}
+              onClose={() => setIsTextbookOpen(false)}
+              onExecuteAction={handleExecuteTextbookAction}
+              justLaunchedActionId={justLaunchedTextbookActionId}
+            />
+          </React.Suspense>
+          </ChunkErrorBoundary>
         )}
 
         {/* ---------- LEFT SIDEBAR: ACTIVE PDK, LAYER PALETTE & LABELS ---------- */}
@@ -3952,10 +5058,16 @@ export function App() {
                 </option>
               )}
             </select>
-            <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 px-0.5">
-              <span>1λ={Math.round(tech.lambdaUm * 1000)}nm</span>
-              <span className="text-emerald-400">VDD={spiceOptions.vddVoltage}V</span>
-              <span className="text-sky-300">{tech.maxMetalLayers ?? 6}M</span>
+            <div className="grid grid-cols-3 gap-1 pt-0.5 text-[10px] font-mono tabular-nums">
+              <div className="rounded-md bg-slate-900/90 border border-slate-800 px-1.5 py-0.5 text-center text-slate-300 truncate">
+                1λ={Math.round(tech.lambdaUm * 1000)}nm
+              </div>
+              <div className="rounded-md bg-slate-900/90 border border-slate-800 px-1.5 py-0.5 text-center text-emerald-400 font-semibold truncate">
+                {spiceOptions.vddVoltage}V
+              </div>
+              <div className="rounded-md bg-slate-900/90 border border-slate-800 px-1.5 py-0.5 text-center text-sky-300 font-semibold truncate">
+                {tech.maxMetalLayers ?? 6}M
+              </div>
             </div>
           </div>
 
@@ -4039,23 +5151,34 @@ export function App() {
                 const isVis = visibleLayers[lid] !== false;
                 const boxCnt = usedLayerCounts.get(lid) ?? 0;
 
+                const activateLayerRow = () => {
+                  setActiveLayer(lid);
+                  if (
+                    activeTool !== 'draw' &&
+                    activeTool !== 'label' &&
+                    !(
+                      activeTool === 'wire' &&
+                      (lid === 'poly' ||
+                        lid === 'ndiff' ||
+                        lid === 'pdiff' ||
+                        lid.startsWith('metal'))
+                    )
+                  ) {
+                    setActiveTool('draw');
+                  }
+                };
+
                 return (
                   <div
                     key={lid}
-                    onClick={() => {
-                      setActiveLayer(lid);
-                      if (
-                        activeTool !== 'draw' &&
-                        activeTool !== 'label' &&
-                        !(
-                          activeTool === 'wire' &&
-                          (lid === 'poly' ||
-                            lid === 'ndiff' ||
-                            lid === 'pdiff' ||
-                            lid.startsWith('metal'))
-                        )
-                      ) {
-                        setActiveTool('draw');
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={isSelected}
+                    onClick={activateLayerRow}
+                    onKeyDown={(e) => {
+                      if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault();
+                        activateLayerRow();
                       }
                     }}
                     title={`${getLayerDisplayName(l, lang)}${l.pdkLayerName ? ` [${l.pdkLayerName}]` : ''}${typeof l.gdsLayer === 'number' ? ` · GDS ${l.gdsLayer}/${l.gdsDatatype ?? 0}` : ''} • min:${l.minWidthLambda}λ (${(
@@ -4063,11 +5186,17 @@ export function App() {
                     ).toFixed(3)}µm) • space:${l.minSpacingLambda}λ`}
                     className={`group flex items-center justify-between px-2 py-1.5 rounded-lg cursor-pointer border transition ${
                       isSelected
-                        ? 'bg-slate-800 border-sky-500/80 shadow-sm'
-                        : 'bg-slate-900/40 border-transparent hover:bg-slate-800/60'
+                        ? 'bg-sky-500/12 border-sky-500/70 shadow-xs'
+                        : 'bg-slate-900/40 border-transparent hover:bg-slate-800/70 hover:border-slate-700/60'
                     }`}
                   >
                     <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        aria-hidden="true"
+                        className={`w-0.5 h-3.5 rounded-full shrink-0 transition-opacity ${
+                          isSelected ? 'bg-sky-400 opacity-100' : 'opacity-0'
+                        }`}
+                      />
                       <span
                         className="w-3.5 h-3.5 rounded shrink-0 border shadow-inner flex items-center justify-center text-[9px] font-bold"
                         style={{
@@ -4124,7 +5253,13 @@ export function App() {
                         </button>
                       )}
                       {l.shortcut && soloLayerId !== lid ? (
-                        <span className="w-[18px] h-[18px] inline-flex items-center justify-center text-[10px] font-mono rounded bg-slate-800/90 text-slate-400 group-hover:hidden shrink-0">
+                        <span
+                          className={`w-[18px] h-[18px] inline-flex items-center justify-center text-[10px] vlsi-kbd-cap rounded border group-hover:hidden shrink-0 ${
+                            isSelected
+                              ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
+                              : 'bg-slate-800/90 border-slate-700/80 text-slate-400'
+                          }`}
+                        >
                           {l.shortcut}
                         </span>
                       ) : null}
@@ -4136,7 +5271,7 @@ export function App() {
                         }}
                         className={`w-[18px] h-[18px] items-center justify-center rounded text-[10px] font-extrabold font-mono transition cursor-pointer shrink-0 ${
                           soloLayerId === lid
-                            ? 'inline-flex bg-amber-500 text-slate-950 shadow-[0_0_8px_rgba(245,158,11,0.5)]'
+                            ? 'inline-flex bg-amber-500 text-slate-950 shadow-sm'
                             : 'hidden group-hover:inline-flex bg-slate-800 hover:bg-amber-500/30 border border-slate-700 hover:border-amber-400/70 text-amber-300'
                         }`}
                         title={
@@ -4245,7 +5380,8 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => setSecondaryLayersOpen((v) => !v)}
-                      className="w-full flex items-center justify-between px-1.5 py-1 rounded-md hover:bg-slate-800/60 text-[10px] font-bold uppercase tracking-wider text-fuchsia-300/90 transition"
+                      aria-expanded={secondaryLayersOpen}
+                      className="w-full flex items-center justify-between px-1.5 py-1 rounded-md hover:bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-300 transition"
                     >
                       <span className="flex items-center gap-1 min-w-0 truncate">
                         {secondaryLayersOpen ? (
@@ -4274,7 +5410,8 @@ export function App() {
                     <button
                       type="button"
                       onClick={() => setTertiaryLayersOpen((v) => !v)}
-                      className="w-full flex items-center justify-between px-1.5 py-1 rounded-md hover:bg-slate-800/60 text-[10px] font-bold uppercase tracking-wider text-teal-300/90 transition"
+                      aria-expanded={tertiaryLayersOpen}
+                      className="w-full flex items-center justify-between px-1.5 py-1 rounded-md hover:bg-slate-800/60 text-[11px] font-bold uppercase tracking-wider text-slate-300 transition"
                     >
                       <span className="flex items-center gap-1 min-w-0 truncate">
                         {tertiaryLayersOpen ? (
@@ -4437,9 +5574,19 @@ export function App() {
                     return (
                       <div
                         key={inst.id}
+                        role="button"
+                        tabIndex={0}
+                        aria-pressed={isSel}
                         onClick={() => {
                           setActiveTool('select');
                           setSelectedInstanceId(inst.id);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                            e.preventDefault();
+                            setActiveTool('select');
+                            setSelectedInstanceId(inst.id);
+                          }
                         }}
                         className={`flex items-center justify-between gap-1 px-2 py-1 rounded border text-[11px] cursor-pointer transition ${
                           isSel
@@ -4501,6 +5648,19 @@ export function App() {
                     ? `Ports (${labels.length})`
                     : `Portlar (${labels.length})`}
                 </span>
+                {schematicLabelStatus.unplaced.length > 0 && (
+                  <span
+                    data-testid="sidebar-unplaced-ports-badge"
+                    className="px-1.5 py-0.2 rounded-full bg-amber-500/20 border border-amber-400/50 text-amber-300 font-mono text-[9.5px] font-bold"
+                    title={
+                      lang === 'en'
+                        ? `${schematicLabelStatus.unplaced.length} schematic port(s) not yet placed on layout`
+                        : `Şematikte olup henüz Layout’a yerleşmemiş ${schematicLabelStatus.unplaced.length} port`
+                    }
+                  >
+                    +{schematicLabelStatus.unplaced.length}
+                  </span>
+                )}
               </button>
               <button
                 onClick={() => setActiveTool('label')}
@@ -4510,7 +5670,38 @@ export function App() {
               </button>
             </div>
             {(!isClean || leftPortsOpen) && (
-              <div className="space-y-1 max-h-32 overflow-y-auto pr-1 mt-1.5">
+              <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1 mt-1.5">
+                {schematicLabelStatus.unplaced.length > 0 && (
+                  <div className="p-1.5 rounded-lg bg-amber-950/35 border border-amber-500/35 space-y-1">
+                    <div className="text-[9.5px] font-bold text-amber-300 uppercase tracking-wider">
+                      {lang === 'en'
+                        ? 'Missing from Layout (Click to Stamp):'
+                        : 'Layout’ta Eksik Şema Portları:'}
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {schematicLabelStatus.unplaced.map((nm) => (
+                        <button
+                          key={nm}
+                          type="button"
+                          data-testid={`sidebar-missing-port-${nm}`}
+                          onClick={() => {
+                            setActiveTool('label');
+                            setActiveStampLabel(nm);
+                            setQuickStampLabelMode(true);
+                          }}
+                          className="px-1.5 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/40 border border-amber-400/50 text-amber-100 font-mono text-[10px] font-bold transition cursor-pointer"
+                          title={
+                            lang === 'en'
+                              ? `Activate Quick-Stamp for "${nm}" and click any wire/pad`
+                              : `"${nm}" hızlı damga modunu aç ve tel/ped üzerine tıkla`
+                          }
+                        >
+                          + {nm}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 {labels.length === 0 ? (
                   <p className="text-[11px] text-slate-500 italic">
                     {lang === 'en'
@@ -4521,11 +5712,21 @@ export function App() {
                   labels.map((lbl) => (
                     <div
                       key={lbl.id}
+                      role="button"
+                      tabIndex={0}
                       onClick={() =>
                         setHighlightedNetId((prev) =>
                           prev === lbl.text ? null : lbl.text
                         )
                       }
+                      onKeyDown={(e) => {
+                        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                          e.preventDefault();
+                          setHighlightedNetId((prev) =>
+                            prev === lbl.text ? null : lbl.text
+                          );
+                        }
+                      }}
                       className="flex items-center justify-between px-2 py-1 rounded bg-slate-800/80 hover:bg-slate-800 border border-slate-700/60 text-xs cursor-pointer"
                     >
                       <div className="flex items-center gap-1.5 truncate">
@@ -4680,6 +5881,76 @@ export function App() {
             </div>
           )}
 
+          {/* Floating Label Tool Quick-Stamp Bar (surfaces unplaced schematic ports for 1-click contest-speed stamping!) */}
+          {activeTool === 'label' && (schematicLabelStatus.unplaced.length > 0 || quickStampLabelMode) && (
+            <div
+              data-testid="label-quick-stamp-bar"
+              className="absolute top-[52px] left-1/2 -translate-x-1/2 z-20 bg-slate-900/95 border border-amber-400/60 rounded-xl px-2.5 py-1.5 shadow-2xl backdrop-blur-md flex items-center gap-2 max-w-[94%] overflow-x-auto no-scrollbar text-[11px]"
+            >
+              <button
+                type="button"
+                data-testid="label-quick-stamp-toggle"
+                onClick={() => {
+                  setQuickStampLabelMode((v) => {
+                    const next = !v;
+                    if (next && !activeStampLabel && schematicLabelStatus.unplaced[0]) {
+                      setActiveStampLabel(schematicLabelStatus.unplaced[0]);
+                    }
+                    return next;
+                  });
+                }}
+                className={`px-2 py-0.5 rounded-lg font-bold text-[10.5px] border whitespace-nowrap shrink-0 transition cursor-pointer ${
+                  quickStampLabelMode
+                    ? 'bg-amber-500 border-amber-300 text-slate-950 shadow'
+                    : 'bg-slate-800 border-slate-700 text-amber-300 hover:bg-slate-700'
+                }`}
+                title={
+                  lang === 'en'
+                    ? 'When ON, clicking any wire stamps the highlighted schematic pin immediately without opening the dialog'
+                    : 'AÇIK iken iletkene tıkladığınızda pencere açılmadan seçili şema portu anında yerleştirilir'
+                }
+              >
+                ⚡ {lang === 'en' ? `Quick-Stamp: ${quickStampLabelMode ? 'ON' : 'OFF'}` : `Hızlı Damga: ${quickStampLabelMode ? 'AÇIK' : 'KAPALI'}`}
+              </button>
+
+              {schematicLabelStatus.unplaced.length > 0 ? (
+                <div className="flex items-center gap-1 min-w-0">
+                  <span className="text-[10px] text-slate-400 whitespace-nowrap hidden sm:inline">
+                    {lang === 'en' ? 'Unplaced:' : 'Eksik:'}
+                  </span>
+                  {schematicLabelStatus.unplaced.map((nm) => {
+                    const isCur =
+                      (activeStampLabel && schematicLabelStatus.unplaced.includes(activeStampLabel)
+                        ? activeStampLabel
+                        : schematicLabelStatus.unplaced[0]) === nm;
+                    return (
+                      <button
+                        key={nm}
+                        type="button"
+                        data-testid={`quick-stamp-bar-chip-${nm}`}
+                        onClick={() => {
+                          setActiveStampLabel(nm);
+                          setQuickStampLabelMode(true);
+                        }}
+                        className={`px-2 py-0.5 rounded-md font-mono text-[10.5px] font-bold border whitespace-nowrap shrink-0 transition cursor-pointer ${
+                          quickStampLabelMode && isCur
+                            ? 'bg-emerald-500 border-emerald-300 text-slate-950 shadow'
+                            : 'bg-amber-950/60 hover:bg-amber-900/70 border-amber-500/45 text-amber-200'
+                        }`}
+                      >
+                        {nm}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <span className="text-[10.5px] font-semibold text-emerald-300 whitespace-nowrap">
+                  {lang === 'en' ? 'All schematic ports placed ✓' : 'Tüm şema portları yerleşti ✓'}
+                </span>
+              )}
+            </div>
+          )}
+
           <LayoutCanvas
             lang={lang}
             boxes={activeBoxes}
@@ -4724,6 +5995,8 @@ export function App() {
             onMakeSubcellFromSelection={handleMakeSubcellFromSelection}
             onFlattenInstance={handleFlattenInstance}
             onMakeInstanceUnique={handleMakeInstanceUnique}
+            onUpdatePCellInstance={handleUpdatePCellInstance}
+            onUpdateGroupedPCell={handleUpdateGroupedPCell}
             signoffReport={signoffReport}
             signoffHeatmapMode={signoffHeatmapMode}
             crossSectionCut={crossSectionCut}
@@ -4761,6 +6034,9 @@ export function App() {
             daVinciSubtitle={daVinciSubtitle}
             showDcOpOverlay={annotateOpOnLayout}
             dcOpOverlay={latestOpResult}
+            spiceReplayFrame={spiceReplayFrame}
+            spiceReplaySummary={spiceReplaySummary}
+            spiceReplayOptions={spiceReplayOptions}
             cellName={cellName}
             passives={extraction.passives ?? []}
             simResult={simResult}
@@ -4770,13 +6046,46 @@ export function App() {
             arcadeSettings={arcadeSettings}
             lvsStatus={lvsReport.status}
             isCompactMobile={isMobileViewport}
+            suspendBackgroundLoops={isHeavyFullscreenViewOpen}
           />
+
+          {/* ==================== FLOATING REPLAY SPICE ON SILICON TRANSPORT HUD ==================== */}
+          {isSpiceReplayActive && isTranPayloadFresh && spiceReplayFrame && spiceReplaySummary && latestTranPayload && (
+            <SpiceReplayHud
+              lang={lang}
+              frame={spiceReplayFrame}
+              summary={spiceReplaySummary}
+              engineLabel={latestTranPayload.engineLabel}
+              isPlaying={isSpiceReplayPlaying}
+              loop={spiceReplayLoop}
+              speed={spiceReplaySpeed}
+              options={spiceReplayOptions}
+              onTogglePlay={() => {
+                if (!isSpiceReplayPlaying && spiceReplayFrac >= 0.995) {
+                  setSpiceReplayFrac(0);
+                }
+                setIsSpiceReplayPlaying((v) => !v);
+              }}
+              onSeekFrac={(f) => {
+                setIsSpiceReplayPlaying(false);
+                setSpiceReplayFrac(f);
+              }}
+              onStepFrame={handleStepSiliconReplayFrame}
+              onToggleLoop={() => setSpiceReplayLoop((v) => !v)}
+              onChangeSpeed={setSpiceReplaySpeed}
+              onChangeOptions={(patch) =>
+                setSpiceReplayOptions((prev) => ({ ...prev, ...patch }))
+              }
+              onClose={handleStopSiliconReplay}
+            />
+          )}
 
           {/* ==================== UNIFIED LAB MODES POPOVER (OPTION A: CLEAN WORKSPACE + COMPACT OVERLAYS) ==================== */}
           {isModesMenuOpen && (() => {
             const hasAnyActiveMode =
               (!isMobileViewport && isZenMode) ||
               isShannonMode ||
+              isSpiceReplayActive ||
               isDaVinciMode ||
               isNeonGridMode ||
               isStormMode ||
@@ -4802,7 +6111,7 @@ export function App() {
                 >
                   <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800">
                     <div className="flex items-center gap-2 min-w-0">
-                      <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-indigo-500 via-amber-500 to-fuchsia-500 flex items-center justify-center shrink-0 shadow">
+                      <div className="w-6 h-6 rounded-lg bg-sky-700 border border-sky-500/50 flex items-center justify-center shrink-0 shadow-sm">
                         <Sparkles className="w-3.5 h-3.5 text-white" />
                       </div>
                       <div className="truncate">
@@ -4827,6 +6136,7 @@ export function App() {
                           onClick={() => {
                             if (!isMobileViewport) setIsZenMode(false);
                             setIsShannonMode(false);
+                            handleStopSiliconReplay();
                             setIsDaVinciMode(false);
                             setIsNeonGridMode(false);
                             setIsStormMode(false);
@@ -4965,6 +6275,70 @@ export function App() {
                       <span
                         className={`w-8 h-4.5 rounded-full p-0.5 flex items-center transition shrink-0 ${
                           isShannonMode ? 'bg-amber-500 justify-end' : 'bg-slate-700 justify-start'
+                        }`}
+                      >
+                        <span className="w-3.5 h-3.5 rounded-full bg-white shadow" />
+                      </span>
+                    </button>
+
+                    {/* Replay SPICE on Silicon — Animate Real BSIM4 / .TRAN Waveforms on Physical Silicon! */}
+                    <button
+                      type="button"
+                      data-testid="modes-spice-replay-btn"
+                      onClick={() => {
+                        dismissModesTip();
+                        setIsModesMenuOpen(false);
+                        handleLaunchSiliconReplayFromMenu();
+                      }}
+                      className={`w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border text-left transition cursor-pointer ${
+                        isSpiceReplayActive
+                          ? 'bg-gradient-to-r from-amber-500/25 via-orange-500/20 to-rose-500/20 border-amber-400/80 shadow-[0_0_14px_rgba(251,191,36,0.22)]'
+                          : hasUserEditedSinceTran && !isTranPayloadFresh
+                          ? 'bg-slate-950/85 border-amber-500/35 hover:border-amber-400/70 opacity-90'
+                          : 'bg-gradient-to-r from-amber-950/60 via-slate-950/90 to-rose-950/45 border-amber-400/45 hover:border-amber-300'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div
+                          className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                            isSpiceReplayActive
+                              ? 'bg-amber-400 text-slate-950 shadow'
+                              : hasUserEditedSinceTran && !isTranPayloadFresh
+                              ? 'bg-slate-800 text-amber-300/80 border border-amber-500/35'
+                              : 'bg-amber-500/20 text-amber-300 border border-amber-400/35'
+                          }`}
+                        >
+                          <Activity className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-slate-100 leading-tight">
+                            <span>
+                              {lang === 'en' ? 'Replay SPICE on Silicon' : 'Silikonda SPICE Oynat'}
+                            </span>
+                            {hasUserEditedSinceTran && !isTranPayloadFresh ? (
+                              <span className="px-1 rounded bg-amber-500/25 border border-amber-400/60 text-[8.5px] font-mono text-amber-200">
+                                {lang === 'en' ? 'Run .TRAN' : 'Önce .TRAN'}
+                              </span>
+                            ) : (
+                              <span className="px-1 rounded bg-amber-500/25 border border-amber-400/45 text-[8.5px] font-mono text-amber-200">
+                                .TRAN
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] text-slate-400 truncate">
+                            {hasUserEditedSinceTran && !isTranPayloadFresh
+                              ? lang === 'en'
+                                ? 'Circuit modified — re-run .TRAN first'
+                                : 'Devre değişti — önce .TRAN çalıştırın'
+                              : lang === 'en'
+                              ? 'Color = V(t) · Drude e⁻ drift (auto-clears overlays)'
+                              : 'Renk = V(t) · Drude e⁻ akışı (çakışanları kapatır)'}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        className={`w-8 h-4.5 rounded-full p-0.5 flex items-center transition shrink-0 ${
+                          isSpiceReplayActive ? 'bg-amber-400 justify-end' : 'bg-slate-700 justify-start'
                         }`}
                       >
                         <span className="w-3.5 h-3.5 rounded-full bg-white shadow" />
@@ -5511,6 +6885,19 @@ export function App() {
                       </span>
                       <button
                         type="button"
+                        data-testid="shannon-story-btn"
+                        onClick={() => setIsShannonStoryOpen(true)}
+                        className="px-1.5 py-0.5 rounded bg-amber-400/15 hover:bg-amber-400/30 border border-amber-400/50 text-[9.5px] font-mono font-bold text-amber-200 whitespace-nowrap transition cursor-pointer"
+                        title={
+                          lang === 'en'
+                            ? 'Why “Shannon (1937)”? View Claude Shannon’s story & live Boolean switching equation'
+                            : 'Neden “Shannon (1937)”? Claude Shannon’ın hikayesi ve canlı Boole anahtarlama denklemi'
+                        }
+                      >
+                        ⓘ 1937
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => setIsTechModalOpen(true)}
                         className="px-1.5 py-0.5 rounded bg-slate-800/90 hover:bg-slate-700 border border-slate-600/70 text-[9.5px] font-mono font-bold text-emerald-300 whitespace-nowrap transition"
                         title={`${tech.name} · VDD=${vddLabel} · Vthn=${vthNDisp}V · |Vthp|=${vthPDisp}V (${
@@ -5751,7 +7138,7 @@ export function App() {
           {isMobileViewport && !placingCell && (
           <div
             aria-hidden={!isZenMode}
-            className={`absolute vlsi-top-safe left-2 z-20 flex items-center gap-1 px-1.5 py-1 rounded-full bg-slate-900/90 border border-slate-700/65 shadow-2xl backdrop-blur-md max-w-[calc(100vw-116px)] zen-hud-item ${
+            className={`absolute vlsi-top-safe left-2 z-20 flex items-center gap-0.5 px-1.5 py-1 rounded-full bg-slate-900/90 border border-slate-700/65 shadow-2xl backdrop-blur-md max-w-[calc(100vw-118px)] zen-hud-item ${
               isZenMode
                 ? 'zen-hud-enter-1 opacity-100 translate-y-0 translate-x-0 scale-100 pointer-events-auto'
                 : 'zen-hud-leave opacity-0 -translate-y-4 -translate-x-2 scale-95 pointer-events-none'
@@ -5761,7 +7148,7 @@ export function App() {
                   value={currentExampleId}
                   onChange={(e) => handleLoadExample(e.target.value)}
                   aria-label={lang === 'en' ? 'Select circuit preset' : 'Devre örneği seç'}
-                  className="bg-transparent text-[11px] font-semibold text-slate-100 pl-1.5 pr-1 py-0.5 max-w-[102px] sm:max-w-[140px] truncate focus:outline-none"
+                  className="bg-transparent text-[11px] font-semibold text-slate-100 pl-1.5 pr-0.5 py-1 min-h-[30px] min-w-0 flex-1 max-w-[96px] sm:max-w-[148px] truncate rounded-full focus-visible:ring-2 focus-visible:ring-sky-400"
                 >
                   {currentExampleId === 'custom' && (
                     <option value="custom" disabled className="bg-slate-900">
@@ -5779,9 +7166,9 @@ export function App() {
                   onClick={handleNewBlankCircuit}
                   title={lang === 'en' ? 'New Blank Circuit' : 'Yeni Boş Devre'}
                   aria-label={lang === 'en' ? 'New Blank Circuit' : 'Yeni Boş Devre'}
-                  className="p-1.5 rounded-full text-emerald-300 hover:text-white hover:bg-slate-800/90 transition shrink-0"
+                  className="min-w-[30px] min-h-[30px] inline-flex items-center justify-center rounded-full text-emerald-300 hover:text-white hover:bg-slate-800/90 transition shrink-0"
                 >
-                  <FilePlus2 className="w-3.5 h-3.5" />
+                  <FilePlus2 className="w-4 h-4" />
                 </button>
                 <div className="w-px h-3.5 bg-slate-700/80 shrink-0" />
                 <button
@@ -5792,13 +7179,15 @@ export function App() {
                     setIsMobileLayersOpen((v) => !v);
                   }}
                   title={lang === 'en' ? 'Layers & Active PDK' : 'Katmanlar & Aktif PDK'}
-                  className={`p-1.5 rounded-full transition shrink-0 ${
+                  aria-label={lang === 'en' ? 'Layers & Active PDK' : 'Katmanlar & Aktif PDK'}
+                  aria-expanded={isMobileLayersOpen}
+                  className={`min-w-[30px] min-h-[30px] inline-flex items-center justify-center rounded-full transition shrink-0 ${
                     isMobileLayersOpen
-                      ? 'bg-sky-500 text-white'
+                      ? 'bg-sky-600 text-white'
                       : 'text-sky-300 hover:text-white hover:bg-slate-800/90'
                   }`}
                 >
-                  <Layers className="w-3.5 h-3.5" />
+                  <Layers className="w-4 h-4" />
                 </button>
                 <button
                   type="button"
@@ -5811,13 +7200,14 @@ export function App() {
                     setIsMobileInspectorOpen((v) => !v);
                   }}
                   title={lang === 'en' ? 'SPICE Simulator / LVS / DRC' : 'SPICE Simülatör / LVS / DRC'}
-                  className={`flex items-center gap-1 px-2 py-1 rounded-full text-[10.5px] font-bold transition shrink-0 ${
+                  aria-expanded={isMobileInspectorOpen}
+                  className={`flex items-center gap-1 px-2.5 min-h-[30px] rounded-full text-[11px] font-bold transition shrink-0 ${
                     isMobileInspectorOpen
                       ? 'bg-emerald-500 text-slate-950'
                       : 'bg-slate-800/90 text-slate-100 hover:text-white'
                   }`}
                 >
-                  <Activity className={`w-3 h-3 ${isMobileInspectorOpen ? 'text-slate-950' : 'text-emerald-400'}`} />
+                  <Activity className={`w-3.5 h-3.5 ${isMobileInspectorOpen ? 'text-slate-950' : 'text-emerald-400'}`} />
                   <span>SPICE</span>
                 </button>
               </div>
@@ -5826,8 +7216,14 @@ export function App() {
               {/* Left-Edge Tactile Artist Paint Swatch Beads (Core CMOS by default + subtle toggle for Secondary/Custom PDK masks!) */}
               <div
                 aria-hidden={!isZenMode}
-                className={`absolute left-1.5 sm:left-3.5 top-1/2 -translate-y-1/2 z-20 flex flex-col items-center gap-1.5 py-2 sm:py-2.5 px-1.5 rounded-full bg-slate-900/75 sm:bg-slate-900/55 hover:bg-slate-900/90 border border-slate-700/45 shadow-2xl backdrop-blur-md ${
-                  isLandscapePhone ? 'max-h-[48dvh]' : isMobileViewport ? 'max-h-[52dvh]' : 'max-h-[82dvh]'
+                className={`absolute left-1.5 sm:left-3.5 top-1/2 -translate-y-1/2 z-20 flex flex-col items-center gap-1.5 py-2 sm:py-2.5 pb-2.5 px-1.5 rounded-full bg-slate-900/75 sm:bg-slate-900/55 hover:bg-slate-900/90 border border-slate-700/45 shadow-2xl backdrop-blur-md ${
+                  isLandscapePhone
+                    ? 'max-h-[48dvh]'
+                    : isMobileViewport
+                    ? isSpiceReplayActive
+                      ? 'max-h-[46dvh]'
+                      : 'max-h-[60dvh]'
+                    : 'max-h-[82dvh]'
                 } overflow-y-auto vlsi-no-scrollbar zen-hud-item ${
                   isZenMode
                     ? 'zen-hud-enter-1 opacity-90 sm:opacity-80 hover:opacity-100 translate-x-0 scale-100 pointer-events-auto'
@@ -5879,26 +7275,34 @@ export function App() {
                           }
                         }}
                         onDoubleClick={() => handleSoloLayer(lid)}
+                        aria-label={getLayerDisplayName(lDef, lang)}
+                        aria-pressed={isAct}
                         title={`${getLayerDisplayName(lDef, lang)}${lDef.pdkLayerName ? ` (${lDef.pdkLayerName})` : ''}${lDef.shortcut ? ` [${lDef.shortcut.toUpperCase()}]` : ''} · ${lang === 'en' ? 'Double-click: Solo layer' : 'Çift tık: Sadece bu katman'}`}
-                        className={`group relative w-5 h-5 sm:w-4 sm:h-4 shrink-0 rounded-full border border-slate-500/45 transition-all duration-150 ${
+                        className={`group relative w-7 h-7 sm:w-5 sm:h-5 shrink-0 rounded-full inline-flex items-center justify-center transition-transform duration-150 ${
                           animateBloom ? 'zen-bead-bloom' : ''
-                        } ${
-                          isSolo
-                            ? 'scale-125 ring-2 ring-amber-400 border-transparent shadow-lg'
-                            : isAct
-                            ? 'scale-125 ring-2 ring-slate-100 border-transparent shadow-lg'
-                            : isVis
-                            ? 'opacity-85 hover:opacity-100 hover:scale-110'
-                            : 'opacity-25 hover:opacity-75'
                         }`}
-                        style={{
-                          backgroundColor: lDef.color,
-                          boxShadow: isAct ? `0 0 10px ${lDef.color}` : undefined,
-                          ...(animateBloom
+                        style={
+                          animateBloom
                             ? { animationDelay: `${250 + Math.min(idx, 20) * 24}ms` }
-                            : {}),
-                        }}
-                      />
+                            : undefined
+                        }
+                      >
+                        <span
+                          className={`block w-4 h-4 sm:w-3.5 sm:h-3.5 rounded-full border border-slate-500/45 transition-all duration-150 ${
+                            isSolo
+                              ? 'scale-125 ring-2 ring-amber-400 border-transparent shadow-lg'
+                              : isAct
+                              ? 'scale-125 ring-2 ring-slate-100 border-transparent shadow-lg'
+                              : isVis
+                              ? 'opacity-85 group-hover:opacity-100 group-hover:scale-110'
+                              : 'opacity-25 group-hover:opacity-75'
+                          }`}
+                          style={{
+                            backgroundColor: lDef.color,
+                            boxShadow: isAct ? `0 0 10px ${lDef.color}` : undefined,
+                          }}
+                        />
+                      </button>
                     );
                   };
                   return (
@@ -5912,6 +7316,15 @@ export function App() {
                       <button
                         type="button"
                         onClick={() => setZenExtraLayersOpen((v) => !v)}
+                        aria-label={
+                          showExtras
+                            ? lang === 'en'
+                              ? 'Hide Secondary & Custom PDK Masks'
+                              : 'İkincil & Özel PDK Maskelerini Gizle'
+                            : lang === 'en'
+                            ? `Show Device, Analog & Custom PDK Masks (+${extraBeads.length})`
+                            : `Cihaz, Analog & Özel PDK Maskelerini Göster (+${extraBeads.length})`
+                        }
                         title={
                           showExtras
                             ? lang === 'en'
@@ -5921,7 +7334,7 @@ export function App() {
                             ? `Show Device, Analog & Custom PDK Masks (+${extraBeads.length})`
                             : `Cihaz, Analog & Özel PDK Maskelerini Göster (+${extraBeads.length})`
                         }
-                        className="w-5 h-5 sm:w-4 sm:h-4 shrink-0 rounded-full bg-slate-800/90 hover:bg-slate-700 border border-slate-600/80 text-slate-300 hover:text-white flex items-center justify-center text-[10px] font-bold transition"
+                        className="w-7 h-7 sm:w-5 sm:h-5 shrink-0 rounded-full bg-slate-800/90 hover:bg-slate-700 border border-slate-600/80 text-slate-300 hover:text-white flex items-center justify-center text-xs font-bold transition"
                       >
                         {showExtras ? '−' : '+'}
                       </button>
@@ -5930,15 +7343,16 @@ export function App() {
                 })()}
               </div>
 
-              {/* Minimalist Tool Dock: Safe-area Bottom-Center thumb bar on Mobile/Compact, Top-Center whisper bar on Desktop */}
+              {/* Minimalist Tool Dock: Safe-area Bottom-Center thumb bar on Mobile/Compact, Top-Center whisper bar on Desktop
+                  (Auto-hides cleanly on mobile while Replay SPICE on Silicon HUD owns the bottom slot -> zero overlap!) */}
               <div
-                aria-hidden={!isZenMode}
+                aria-hidden={!isZenMode || (isMobileViewport && isSpiceReplayActive)}
                 className={`absolute ${
                   isMobileViewport
                     ? 'vlsi-bottom-dock max-w-[calc(100vw-14px)] overflow-x-auto vlsi-no-scrollbar'
                     : 'top-3.5 max-w-[94vw]'
                 } left-1/2 -translate-x-1/2 z-20 flex items-center gap-0.5 sm:gap-1 px-1.5 sm:px-2 py-1.5 rounded-full bg-slate-900/90 sm:bg-slate-900/60 hover:bg-slate-900/95 border border-slate-700/60 shadow-2xl backdrop-blur-md zen-hud-item ${
-                  isZenMode
+                  isZenMode && !(isMobileViewport && isSpiceReplayActive)
                     ? 'zen-hud-enter-2 opacity-95 sm:opacity-75 hover:opacity-100 translate-y-0 scale-100 pointer-events-auto'
                     : 'zen-hud-leave opacity-0 translate-y-6 sm:-translate-y-6 scale-95 pointer-events-none'
                 }`}
@@ -5960,9 +7374,9 @@ export function App() {
                       type="button"
                       onClick={() => setActiveTool(id)}
                       title={tip}
-                      className={`${mobile ? 'inline-flex' : 'hidden sm:inline-flex'} p-2 sm:p-1.5 rounded-full transition ${
+                      className={`${mobile ? 'inline-flex' : 'hidden sm:inline-flex'} min-w-[34px] min-h-[36px] sm:min-w-0 sm:min-h-0 items-center justify-center p-2 sm:p-1.5 rounded-full transition ${
                         on
-                          ? 'bg-sky-500/90 text-white shadow'
+                          ? 'bg-sky-600 text-white shadow'
                           : 'text-slate-300 hover:text-white hover:bg-slate-800/80'
                       }`}
                     >
@@ -5971,6 +7385,30 @@ export function App() {
                   );
                 })}
 
+                <button
+                  type="button"
+                  data-testid="dock-pdk-insert-btn"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setIsModesMenuOpen(false);
+                    setIsPdkMenuOpen((v) => !v);
+                  }}
+                  title={
+                    lang === 'en'
+                      ? 'Add PDK Device (NMOS, PMOS, High-R Resistor, MIM/MOM Cap, Tap — Shortcut: A)'
+                      : 'PDK Elemanı Ekle (NMOS, PMOS, Direnç, MIM/MOM Kapasitör, Tap — Kısayol: A)'
+                  }
+                  className={`inline-flex items-center justify-center gap-1 min-w-[34px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-2 sm:px-2 sm:py-1 rounded-full transition cursor-pointer ${
+                    isPdkMenuOpen || placingCell
+                      ? 'bg-sky-600 text-white shadow'
+                      : 'bg-sky-600/20 text-sky-200 hover:bg-sky-600 hover:text-white border border-sky-400/45'
+                  }`}
+                >
+                  <Plus className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                  <span className="hidden sm:inline text-[10.5px] font-bold">PDK</span>
+                </button>
+
                 <div className="w-px h-4 bg-slate-700/70 mx-0.5" />
 
                 <button
@@ -5978,7 +7416,7 @@ export function App() {
                   onClick={handleUndo}
                   disabled={past.length === 0}
                   title={lang === 'en' ? 'Undo (Ctrl+Z)' : 'Geri Al (Ctrl+Z)'}
-                  className="p-2 sm:p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 disabled:opacity-25 transition"
+                  className="min-w-[34px] min-h-[36px] sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center p-2 sm:p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 disabled:opacity-25 transition"
                 >
                   <Undo2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                 </button>
@@ -5993,10 +7431,15 @@ export function App() {
                 </button>
                 <button
                   type="button"
+                  data-testid="zen-modes-menu-btn"
                   onMouseDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
                     dismissModesTip();
+                    setIs3DMenuOpen(false);
+                    setIsFabMenuOpen(false);
+                    setIsFileMenuOpen(false);
+                    setIsBuildMenuOpen(false);
                     setIsModesMenuOpen((v) => !v);
                   }}
                   title={
@@ -6004,16 +7447,16 @@ export function App() {
                       ? 'Lab Modes — Zen, Shannon, Da Vinci, Neon Grid, Storm & Leaves, Arcade FX'
                       : 'Stüdyo Modları — Zen, Shannon, Da Vinci, Neon Izgara, Yağmur & Fırtına, Arcade FX'
                   }
-                  className={`flex items-center gap-1 px-2 py-1.5 sm:px-2 sm:py-1 rounded-full transition ${
+                  className={`flex items-center justify-center gap-1 min-w-[34px] min-h-[36px] sm:min-w-0 sm:min-h-0 px-2 py-1.5 sm:px-2 sm:py-1 rounded-full transition ${
                     isModesMenuOpen ||
                     isShannonMode ||
                     isDaVinciMode ||
                     isNeonGridMode ||
                     isStormMode ||
                     arcadeSettings.enabled
-                      ? 'bg-fuchsia-500/22 text-white ring-1 ring-fuchsia-400/65 shadow'
+                      ? 'bg-sky-700 text-white ring-1 ring-sky-400/65 shadow'
                       : isMobileViewport && showModesTip && !isWelcomeOpen && !isAnyModalOpen
-                      ? 'bg-indigo-600/40 text-white ring-2 ring-indigo-400/80 shadow-[0_0_16px_rgba(129,140,248,0.55)] animate-pulse'
+                      ? 'bg-sky-700/45 text-white ring-2 ring-sky-400/80 animate-pulse'
                       : 'text-slate-300 hover:text-white hover:bg-slate-800/80'
                   }`}
                 >
@@ -6040,7 +7483,7 @@ export function App() {
                   type="button"
                   onClick={() => setFitRequestKey((k) => k + 1)}
                   title={lang === 'en' ? 'Fit Canvas (F)' : 'Tuvale Sığdır (F)'}
-                  className="p-2 sm:p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
+                  className="min-w-[34px] min-h-[36px] sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center p-2 sm:p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
                 >
                   <Maximize2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
                 </button>
@@ -6053,7 +7496,7 @@ export function App() {
                     setThemeId((cur) => (isLightTheme(cur) ? lastDarkThemeRef.current : lastLightThemeRef.current))
                   }
                   title={lang === 'en' ? 'Quick Light / Dark Toggle' : 'Hızlı Aydınlık / Koyu Geçişi'}
-                  className="p-2 sm:p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
+                  className="min-w-[34px] min-h-[36px] sm:min-w-0 sm:min-h-0 inline-flex items-center justify-center p-2 sm:p-1.5 rounded-full text-slate-300 hover:text-white hover:bg-slate-800/80 transition"
                 >
                   {isCurrentThemeLight ? (
                     <Moon className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-indigo-400" />
@@ -6074,14 +7517,14 @@ export function App() {
               {/* Top-Right Quiet Whisper Status & Menu/Exit Pill (hidden on mobile while placing so Placing bar has full width) */}
               <div
                 aria-hidden={!isZenMode}
-                className={`${placingCell && isMobileViewport ? 'hidden' : 'flex'} absolute vlsi-top-safe right-2 sm:top-3.5 sm:right-3.5 z-20 items-center gap-1.5 sm:gap-2 px-2 sm:px-2.5 py-1.5 rounded-full bg-slate-900/90 sm:bg-slate-900/50 hover:bg-slate-900/90 border border-slate-700/60 sm:border-slate-700/45 shadow-xl backdrop-blur-md text-[11px] text-slate-300 zen-hud-item ${
+                className={`${placingCell && isMobileViewport ? 'hidden' : 'flex'} absolute vlsi-top-safe right-2 sm:top-3.5 sm:right-3.5 z-20 items-center gap-1 sm:gap-2 px-1.5 sm:px-2.5 py-1 rounded-full bg-slate-900/90 sm:bg-slate-900/50 hover:bg-slate-900/90 border border-slate-700/60 sm:border-slate-700/45 shadow-xl backdrop-blur-md text-[11px] text-slate-300 zen-hud-item ${
                   isZenMode
                     ? 'zen-hud-enter-3 opacity-95 sm:opacity-60 hover:opacity-100 translate-y-0 translate-x-0 scale-100 pointer-events-auto'
                     : 'zen-hud-leave opacity-0 -translate-y-4 translate-x-3 scale-95 pointer-events-none'
                 }`}
               >
                 <span
-                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                  className="hidden sm:block w-2.5 h-2.5 rounded-full shrink-0"
                   style={{ backgroundColor: tech.layers[activeLayer]?.color }}
                   title={getLayerDisplayName(tech.layers[activeLayer], lang)}
                 />
@@ -6105,7 +7548,12 @@ export function App() {
                       setIsRightPanelOpen(true);
                     }
                   }}
-                  className="p-0.5 rounded-full hover:bg-slate-800 transition"
+                  aria-label={
+                    extraction.drcViolations.length === 0
+                      ? 'DRC: 0'
+                      : `DRC: ${extraction.drcViolations.length}`
+                  }
+                  className="min-w-[28px] min-h-[30px] inline-flex items-center justify-center rounded-full hover:bg-slate-800 transition"
                   title={
                     extraction.drcViolations.length === 0
                       ? 'DRC: 0'
@@ -6113,9 +7561,13 @@ export function App() {
                   }
                 >
                   <span
-                    className={`block w-2 h-2 rounded-full shrink-0 ${
-                      extraction.drcViolations.length === 0 && lvsReport.status !== 'fail'
-                        ? 'bg-emerald-400'
+                    className={`block w-2.5 h-2.5 rounded-full shrink-0 ${
+                      extraction.drcViolations.length === 0 &&
+                      signoffHardErrorCount === 0 &&
+                      lvsReport.status !== 'fail'
+                        ? signoffWarnCount > 0
+                          ? 'bg-amber-400'
+                          : 'bg-emerald-400'
                         : 'bg-rose-400 animate-pulse'
                     }`}
                   />
@@ -6133,7 +7585,8 @@ export function App() {
                       setIsZenMode(false);
                     }
                   }}
-                  className="flex items-center gap-1 pl-1.5 ml-0.5 border-l border-slate-700/70 text-slate-100 hover:text-white font-semibold transition"
+                  aria-expanded={isMobileViewport ? isMobileMenuOpen : undefined}
+                  className="flex items-center gap-1 pl-1.5 pr-1 min-h-[30px] border-l border-slate-700/70 text-slate-100 hover:text-white font-semibold transition"
                   title={
                     isMobileViewport
                       ? lang === 'en'
@@ -6187,7 +7640,7 @@ export function App() {
                     dismissModesTip();
                     setIsModesMenuOpen(true);
                   }}
-                  className="px-2 py-0.5 rounded-lg bg-gradient-to-r from-indigo-500 to-fuchsia-500 text-white font-bold text-[10.5px] shrink-0"
+                  className="px-2 py-0.5 rounded-lg bg-sky-700 hover:bg-sky-600 text-white font-bold text-[11px] shrink-0"
                 >
                   {lang === 'en' ? 'Open' : 'Aç'}
                 </button>
@@ -6325,6 +7778,51 @@ export function App() {
                     </button>
                     <button
                       type="button"
+                      data-testid="mobile-menu-explorer-3d-btn"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setIsSiliconWalkOpen(true);
+                      }}
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-cyan-950/65 border border-cyan-500/45 text-cyan-200 font-semibold text-left"
+                    >
+                      <Compass className="w-4 h-4 text-cyan-400 shrink-0" />
+                      <span>{lang === 'en' ? 'Explorer 3D' : 'Keşif 3B'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setIsFabProcessOpen(true);
+                      }}
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-amber-950/60 border border-amber-500/45 text-amber-200 font-semibold text-left"
+                    >
+                      <Factory className="w-4 h-4 text-amber-400 shrink-0" />
+                      <span>{lang === 'en' ? 'Fab Anim.' : 'Fabrika'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setIsLithoSimOpen(true);
+                      }}
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-fuchsia-950/60 border border-fuchsia-500/45 text-fuchsia-200 font-semibold text-left"
+                    >
+                      <Sun className="w-4 h-4 text-fuchsia-400 shrink-0" />
+                      <span>{lang === 'en' ? 'Litho & OPC' : 'Litografi'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setIsMicroscopeOpen(true);
+                      }}
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-emerald-950/60 border border-emerald-500/45 text-emerald-200 font-semibold text-left"
+                    >
+                      <Microscope className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>{lang === 'en' ? 'FIB-SEM' : 'Mikroskop'}</span>
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => {
                         setIsMobileMenuOpen(false);
                         setIsFullChipModalOpen(true);
@@ -6366,6 +7864,18 @@ export function App() {
                     {lang === 'en' ? 'Design & Generators' : 'Tasarım & Üreticiler'}
                   </div>
                   <div className="grid grid-cols-2 gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="mobile-menu-pdk-insert-btn"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setIsPdkMenuOpen(true);
+                      }}
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-fuchsia-600/25 border border-fuchsia-400/55 text-fuchsia-100 font-bold text-left"
+                    >
+                      <Plus className="w-4 h-4 text-fuchsia-300 shrink-0" />
+                      <span>{lang === 'en' ? 'PDK Devices' : 'PDK Ekle'}</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -6569,12 +8079,25 @@ export function App() {
                     return (
                       <div
                         key={lid}
+                        role="button"
+                        tabIndex={0}
+                        aria-pressed={isSel}
                         onClick={() => {
                           setActiveLayer(lid);
                           if (activeTool === 'select' || activeTool === 'erase') {
                             setActiveTool('draw');
                           }
                           setIsMobileLayersOpen(false);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                            e.preventDefault();
+                            setActiveLayer(lid);
+                            if (activeTool === 'select' || activeTool === 'erase') {
+                              setActiveTool('draw');
+                            }
+                            setIsMobileLayersOpen(false);
+                          }
                         }}
                         className={`flex items-center justify-between px-2.5 py-2 rounded-xl border transition ${
                           isSel
@@ -6663,14 +8186,24 @@ export function App() {
 
         {/* ---------- SIDE-BY-SIDE VLSI TEXTBOOK (DOCKED RIGHT — KEEPS LAYER PALETTE + CANVAS VISIBLE!) ---------- */}
         {isTextbookOpen && textbookViewMode === 'dock-right' && (
-          <VlsiTextbookModal
-            lang={lang}
-            viewMode={textbookViewMode}
-            onChangeViewMode={setTextbookViewMode}
-            onClose={() => setIsTextbookOpen(false)}
-            onExecuteAction={handleExecuteTextbookAction}
-            justLaunchedActionId={justLaunchedTextbookActionId}
-          />
+          <ChunkErrorBoundary lang={lang} variant="inline" onDismiss={() => setIsTextbookOpen(false)}>
+          <React.Suspense
+            fallback={
+              <div className="w-[430px] shrink-0 bg-slate-900 border-l border-slate-800 flex items-center justify-center text-xs text-slate-400">
+                {lang === 'en' ? 'Loading VLSI 101 Textbook…' : 'VLSI 101 Ders Kitabı Yükleniyor…'}
+              </div>
+            }
+          >
+            <VlsiTextbookModal
+              lang={lang}
+              viewMode={textbookViewMode}
+              onChangeViewMode={setTextbookViewMode}
+              onClose={() => setIsTextbookOpen(false)}
+              onExecuteAction={handleExecuteTextbookAction}
+              justLaunchedActionId={justLaunchedTextbookActionId}
+            />
+          </React.Suspense>
+          </ChunkErrorBoundary>
         )}
 
         {/* ---------- RIGHT SIDEBAR: SPICE NETLIST, MOSFETS, NETS, DRC, SIM (Desktop curtain; 2-Stage Bottom Sheet on Portrait Phone; Right Sheet on Landscape Phone!) ---------- */}
@@ -6690,7 +8223,7 @@ export function App() {
                   ? 'fixed inset-y-0 right-0 z-40 w-[64vw] max-w-[460px] bg-slate-900 border-l border-slate-700 flex flex-col shadow-2xl vlsi-drawer-right-in vlsi-safe-bottom'
                   : `fixed inset-x-0 bottom-0 z-40 ${
                       mobileInspectorExpanded ? 'h-[92dvh]' : 'h-[62dvh]'
-                    } bg-slate-900 border-t-2 border-sky-500/60 rounded-t-2xl flex flex-col shadow-[0_-18px_50px_rgba(0,0,0,0.75)] transition-[height] duration-200 ease-out vlsi-sheet-up-in vlsi-safe-bottom`
+                    } bg-slate-900 border-t border-slate-700 rounded-t-2xl flex flex-col shadow-[0_-18px_50px_rgba(0,0,0,0.75)] transition-[height] duration-200 ease-out vlsi-sheet-up-in vlsi-safe-bottom`
                 : `zen-chrome-side bg-slate-900 flex flex-col shrink-0 overflow-hidden ${
                     showRightSidebar
                       ? 'zen-exiting w-[435px] xl:w-[455px] border-l border-slate-800 opacity-100'
@@ -6708,7 +8241,13 @@ export function App() {
             }
           >
           {isMobileViewport && (
-            <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-800 bg-slate-950/90 rounded-t-2xl shrink-0">
+            <div className="bg-slate-950/90 border-b border-slate-800 rounded-t-2xl shrink-0">
+              {!isLandscapePhone && (
+                <div className="flex justify-center pt-1.5">
+                  <span className="w-9 h-1 rounded-full bg-slate-600/80" aria-hidden="true" />
+                </div>
+              )}
+              <div className="flex items-center justify-between gap-2 px-3 py-1.5">
               <span className="text-xs font-bold text-slate-100 flex items-center gap-1.5 truncate">
                 <Activity className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                 <span className="truncate">
@@ -6720,7 +8259,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => setMobileInspectorExpanded((v) => !v)}
-                    className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-[11px] font-bold"
+                    className="flex items-center gap-1 px-2.5 min-h-[30px] rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 text-[11px] font-bold"
                     title={mobileInspectorExpanded ? 'Split View' : 'Full Height'}
                   >
                     {mobileInspectorExpanded ? (
@@ -6739,20 +8278,21 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => setIsMobileInspectorOpen(false)}
-                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold"
+                  className="flex items-center gap-1 px-2.5 min-h-[30px] rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-semibold"
                 >
                   <X className="w-3.5 h-3.5" />
                   <span>{lang === 'en' ? 'Close' : 'Kapat'}</span>
                 </button>
               </div>
+              </div>
             </div>
           )}
-          {/* Right Panel Navigation Tabs (Horizontally scrollable readable pills on Mobile; 7-col grid on Desktop!) */}
+          {/* Right Panel Navigation Tabs (Horizontally scrollable readable pills on Mobile; 7-col flush hairline tabs on Desktop!) */}
           <div
             className={
               isMobileViewport
-                ? 'flex items-center gap-1 overflow-x-auto vlsi-no-scrollbar border-b border-slate-800 bg-slate-950/75 px-2 py-1.5 shrink-0'
-                : 'grid grid-cols-7 border-b border-slate-800 bg-slate-950/60 px-1 pt-1.5 gap-0.5 shrink-0'
+                ? 'flex items-center gap-1 overflow-x-auto vlsi-no-scrollbar vlsi-tab-fade-r border-b border-slate-800 bg-slate-950/75 px-2 pr-6 py-1.5 shrink-0'
+                : 'grid grid-cols-7 border-b border-slate-800 bg-slate-950/70 shrink-0'
             }
           >
             <button
@@ -6764,10 +8304,10 @@ export function App() {
                         ? 'bg-sky-500/20 border-sky-400 text-sky-300'
                         : 'bg-slate-900 border-slate-800 text-slate-400'
                     }`
-                  : `flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                  : `flex items-center justify-center gap-1 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer ${
                       rightTab === 'spice'
                         ? 'border-sky-400 text-sky-400 bg-slate-900'
-                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                        : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
                     }`
               }
             >
@@ -6776,6 +8316,7 @@ export function App() {
             </button>
 
             <button
+              onPointerEnter={() => prefetchChunk(loadSpiceSimTab)}
               onClick={() => setRightTab('sim')}
               className={
                 isMobileViewport
@@ -6784,10 +8325,10 @@ export function App() {
                         ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
                         : 'bg-slate-900 border-slate-800 text-slate-300'
                     }`
-                  : `order-last flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                  : `order-last flex items-center justify-center gap-1 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer ${
                       rightTab === 'sim'
                         ? 'border-emerald-400 text-emerald-400 bg-slate-900'
-                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                        : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
                     }`
               }
               title={
@@ -6809,10 +8350,10 @@ export function App() {
                         ? 'bg-amber-500/20 border-amber-400 text-amber-300'
                         : 'bg-slate-900 border-slate-800 text-slate-400'
                     }`
-                  : `flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                  : `flex items-center justify-center gap-0.5 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer ${
                       rightTab === 'schematic'
                         ? 'border-amber-400 text-amber-300 bg-slate-900'
-                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                        : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
                     }`
               }
               title={
@@ -6833,10 +8374,10 @@ export function App() {
                         ? 'bg-fuchsia-500/20 border-fuchsia-400 text-fuchsia-300'
                         : 'bg-slate-900 border-slate-800 text-slate-400'
                     }`
-                  : `flex items-center justify-center gap-1 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                  : `flex items-center justify-center gap-1 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer ${
                       rightTab === 'lvs'
                         ? 'border-fuchsia-400 text-fuchsia-300 bg-slate-900'
-                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                        : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
                     }`
               }
               title={
@@ -6866,10 +8407,10 @@ export function App() {
                         ? 'bg-sky-500/20 border-sky-400 text-sky-300'
                         : 'bg-slate-900 border-slate-800 text-slate-400'
                     }`
-                  : `flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                  : `flex items-center justify-center gap-0.5 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer tabular-nums ${
                       rightTab === 'mosfets'
                         ? 'border-sky-400 text-sky-400 bg-slate-900'
-                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                        : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
                     }`
               }
             >
@@ -6885,10 +8426,10 @@ export function App() {
                         ? 'bg-sky-500/20 border-sky-400 text-sky-300'
                         : 'bg-slate-900 border-slate-800 text-slate-400'
                     }`
-                  : `flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                  : `flex items-center justify-center gap-0.5 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer tabular-nums ${
                       rightTab === 'nets'
                         ? 'border-sky-400 text-sky-400 bg-slate-900'
-                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                        : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
                     }`
               }
             >
@@ -6901,19 +8442,35 @@ export function App() {
               onClick={() => setRightTab('drc')}
               className={
                 isMobileViewport
-                  ? `shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition whitespace-nowrap ${
+                  ? `shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition whitespace-nowrap flex items-center gap-1 ${
                       rightTab === 'drc'
                         ? 'bg-sky-500/20 border-sky-400 text-sky-300'
+                        : signoffHardErrorCount > 0 || extraction.drcViolations.length > 0
+                        ? 'bg-rose-950/60 border-rose-500/60 text-rose-300'
                         : 'bg-slate-900 border-slate-800 text-slate-400'
                     }`
-                  : `flex items-center justify-center gap-0.5 px-1 py-2 rounded-t-lg text-[10.5px] font-bold border-b-2 transition whitespace-nowrap ${
+                  : `flex items-center justify-center gap-1 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer tabular-nums ${
                       rightTab === 'drc'
                         ? 'border-sky-400 text-sky-400 bg-slate-900'
-                        : 'border-transparent text-slate-400 hover:text-slate-200'
+                        : extraction.drcViolations.length > 0 || signoffHardErrorCount > 0
+                        ? 'border-transparent text-rose-300 hover:text-rose-200 hover:bg-slate-900/45'
+                        : signoffWarnCount > 0
+                        ? 'border-transparent text-amber-300 hover:text-amber-200 hover:bg-slate-900/45'
+                        : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
                     }`
               }
             >
-              <span>DRC({extraction.drcViolations.length})</span>
+              {(extraction.drcViolations.length > 0 || signoffHardErrorCount > 0) && (
+                <span className="w-1.5 h-1.5 rounded-full bg-rose-400 shrink-0" />
+              )}
+              {extraction.drcViolations.length === 0 &&
+                signoffHardErrorCount === 0 &&
+                signoffWarnCount > 0 && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
+                )}
+              <span>
+                DRC({extraction.drcViolations.length + signoffHardErrorCount})
+              </span>
             </button>
           </div>
 
@@ -6956,13 +8513,13 @@ export function App() {
           {rightTab === 'spice' && (
             <div className="flex-1 flex flex-col min-h-0">
               {/* Crisp 2-Way Mode Switcher: Export vs. Generate */}
-              <div className="px-3.5 pt-3 pb-2 border-b border-slate-800/80 bg-slate-950/40 shrink-0">
-                <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-950 border border-slate-800">
+              <div className="px-3.5 pt-3 pb-2.5 border-b border-slate-800/80 bg-slate-950/35 shrink-0">
+                <div className="grid grid-cols-2 gap-1 p-1 rounded-xl vlsi-tool-group">
                   <button
                     onClick={() => setSpiceSubTab('export')}
-                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
                       spiceSubTab === 'export'
-                        ? 'bg-sky-600 text-white shadow'
+                        ? 'bg-sky-600 text-white shadow-sm'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
@@ -6973,9 +8530,9 @@ export function App() {
                   </button>
                   <button
                     onClick={() => setSpiceSubTab('generate')}
-                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
+                    className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
                       spiceSubTab === 'generate'
-                        ? 'bg-emerald-600 text-white shadow'
+                        ? 'bg-emerald-700 text-white shadow-sm'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
@@ -7156,22 +8713,22 @@ export function App() {
                 </div>
               </div>
 
-              {/* Action Buttons */}
-              <div className="flex items-center gap-2">
+              {/* Action Buttons (Secondary export strip so Run SPICE Simulator owns primary CTA focus) */}
+              <div className="flex items-center gap-1.5">
                 <button
                   onClick={copySpiceToClipboard}
-                  className="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-semibold text-slate-100 transition"
+                  className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/90 text-xs font-semibold text-slate-100 transition cursor-pointer"
                 >
                   {copiedSpice ? (
                     <>
-                      <Check className="w-4 h-4 text-emerald-400" />
+                      <Check className="w-3.5 h-3.5 text-emerald-400" />
                       <span className="text-emerald-300">
                         {lang === 'en' ? 'Copied!' : 'Kopyalandı!'}
                       </span>
                     </>
                   ) : (
                     <>
-                      <Copy className="w-4 h-4 text-sky-400" />
+                      <Copy className="w-3.5 h-3.5 text-sky-400" />
                       <span>{lang === 'en' ? 'Copy' : 'Kopyala'}</span>
                     </>
                   )}
@@ -7181,15 +8738,15 @@ export function App() {
                   onClick={() =>
                     downloadTextFile(`${cellName.toLowerCase()}.cir`, spiceNetlist)
                   }
-                  className="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-semibold text-white shadow transition"
+                  className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/90 text-xs font-semibold text-slate-100 transition cursor-pointer"
                   title={
                     lang === 'en'
                       ? 'Download standard SPICE .cir netlist file'
                       : 'Standart SPICE simülatörleri için .cir dosyası indir'
                   }
                 >
-                  <Download className="w-4 h-4" />
-                  <span>.cir (SPICE)</span>
+                  <Download className="w-3.5 h-3.5 text-sky-400" />
+                  <span>.cir</span>
                 </button>
 
                 <button
@@ -7199,24 +8756,25 @@ export function App() {
                       spiceNetlist
                     )
                   }
-                  className="flex items-center justify-center gap-1 py-2 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-semibold text-white shadow transition"
+                  className="flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/90 text-xs font-semibold text-slate-100 transition cursor-pointer"
                   title={
                     lang === 'en'
                       ? 'Download .spice netlist for ngspice / standard SPICE'
                       : 'ngspice / standart SPICE uyumlu .spice indir'
                   }
                 >
-                  <Download className="w-4 h-4" />
+                  <Download className="w-3.5 h-3.5 text-emerald-400" />
                   <span>.spice</span>
                 </button>
               </div>
 
-              {/* Quick Launch Built-in SPICE Simulator Banner */}
+              {/* Primary CTA: Launch Built-in SPICE Simulator */}
               <button
+                onPointerEnter={() => prefetchChunk(loadSpiceSimTab)}
                 onClick={() => setRightTab('sim')}
-                className="w-full flex items-center justify-center gap-2 py-2 px-3 rounded-lg bg-gradient-to-r from-emerald-600 to-sky-600 hover:from-emerald-500 hover:to-sky-500 text-xs font-bold text-white shadow-md shadow-emerald-950/50 transition"
+                className="w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-lg bg-emerald-700 hover:bg-emerald-600 border border-emerald-500/40 text-xs font-bold text-white shadow-sm transition cursor-pointer"
               >
-                <Activity className="w-4 h-4" />
+                <Activity className="w-4 h-4 shrink-0" />
                 <span>
                   {lang === 'en'
                     ? 'Run Built-in SPICE Simulator (.TRAN / .DC / .OP)'
@@ -7225,18 +8783,18 @@ export function App() {
               </button>
 
               {/* Live SPICE Code Area */}
-              <div className="flex-1 flex flex-col min-h-0">
-                <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1">
-                  <span>
+              <div className="flex-1 flex flex-col min-h-0 rounded-xl border border-slate-800 bg-slate-950 overflow-hidden">
+                <div className="flex items-center justify-between px-3 py-1.5 bg-slate-900/75 border-b border-slate-800 text-[11px] text-slate-400 shrink-0">
+                  <span className="font-semibold text-slate-300">
                     {lang === 'en'
-                      ? 'Live Extracted SPICE Netlist:'
-                      : 'Canlı Çıkarılan SPICE Netlist:'}
+                      ? 'Live Extracted SPICE Netlist'
+                      : 'Canlı Çıkarılan SPICE Netlist'}
                   </span>
-                  <span className="font-mono text-sky-400">
+                  <span className="font-mono text-sky-400 tabular-nums">
                     1λ = {tech.lambdaUm} µm
                   </span>
                 </div>
-                <pre className="flex-1 bg-slate-950 border border-slate-800 rounded-lg p-3 text-xs font-mono text-emerald-300 overflow-auto leading-relaxed select-text">
+                <pre className="flex-1 p-3 text-xs font-mono text-emerald-300 overflow-auto leading-relaxed select-text">
                   {spiceNetlist}
                 </pre>
               </div>
@@ -7387,7 +8945,16 @@ export function App() {
                 return (
                   <div
                     key={net.id}
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={isSel}
                     onClick={() => setHighlightedNetId(isSel ? null : net.id)}
+                    onKeyDown={(e) => {
+                      if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault();
+                        setHighlightedNetId(isSel ? null : net.id);
+                      }
+                    }}
                     className={`p-2.5 rounded-lg border cursor-pointer transition text-xs ${
                       isSel
                         ? 'bg-sky-950/60 border-sky-400'
@@ -7434,48 +9001,134 @@ export function App() {
           {/* TAB 4: DESIGN RULE CHECK (DRC) & PHYSICAL FOUNDRY SIGN-OFF */}
           {rightTab === 'drc' && (
             <div className="flex-1 flex flex-col min-h-0">
-              <div className="px-3.5 pt-3 pb-2 border-b border-slate-800/80 bg-slate-950/40 shrink-0">
-                <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-950 border border-slate-800">
-                  <button
-                    onClick={() => setDrcSubTab('drc')}
-                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
-                      drcSubTab === 'drc'
-                        ? 'bg-sky-600 text-white shadow'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <span>
-                      {lang === 'en'
-                        ? `DRC Rules (${extraction.drcViolations.length})`
-                        : `DRC Kuralları (${extraction.drcViolations.length})`}
-                    </span>
-                  </button>
-                  <button
-                    onClick={() => setDrcSubTab('signoff')}
-                    className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
-                      drcSubTab === 'signoff'
-                        ? 'bg-amber-600 text-white shadow'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                    <span>{lang === 'en' ? 'Sign-Off' : 'Sign-Off'}</span>
-                    {signoffReport.issues.length > 0 && (
-                      <span
-                        className={`px-1.5 py-0.2 rounded-full text-[9.5px] font-mono font-extrabold ${
-                          signoffReport.status === 'fail'
-                            ? 'bg-rose-500 text-white'
-                            : 'bg-amber-400 text-slate-950'
-                        }`}
-                      >
-                        {signoffReport.issues.length}
+              <div className="px-3.5 pt-3 pb-2 border-b border-slate-800/80 bg-slate-950/40 shrink-0 space-y-2">
+                <div className="flex items-center gap-1.5">
+                  <div className="flex-1 grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-950 border border-slate-800">
+                    <button
+                      onClick={() => {
+                        setDrcSubTab('drc');
+                        setShowDrcGlossary(false);
+                      }}
+                      className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
+                        drcSubTab === 'drc' && !showDrcGlossary
+                          ? 'bg-sky-600 text-white shadow'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <span>
+                        {lang === 'en'
+                          ? `DRC Rules (${extraction.drcViolations.length})`
+                          : `DRC Kuralları (${extraction.drcViolations.length})`}
                       </span>
-                    )}
+                    </button>
+                    <button
+                      onClick={() => {
+                        setDrcSubTab('signoff');
+                        setShowDrcGlossary(false);
+                      }}
+                      className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
+                        drcSubTab === 'signoff' && !showDrcGlossary
+                          ? 'bg-amber-600 text-white shadow'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                      <span>{lang === 'en' ? 'Sign-Off' : 'Sign-Off'}</span>
+                      {signoffReport.issues.length > 0 && (
+                        <span
+                          className={`px-1.5 py-0.2 rounded-full text-[9.5px] font-mono font-extrabold ${
+                            signoffReport.status === 'fail'
+                              ? 'bg-rose-500 text-white'
+                              : 'bg-amber-400 text-slate-950'
+                          }`}
+                        >
+                          {signoffReport.issues.length}
+                        </span>
+                      )}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowDrcGlossary((v) => !v)}
+                    data-testid="drc-glossary-btn"
+                    className={`p-2 rounded-xl border transition shrink-0 ${
+                      showDrcGlossary
+                        ? 'bg-sky-600 border-sky-400 text-white shadow'
+                        : 'bg-slate-950 border-slate-800 text-sky-300 hover:border-sky-400 hover:text-white'
+                    }`}
+                    title={
+                      lang === 'en'
+                        ? 'Beginner’s Guide: What do DRC, ERC, Latch-Up, CMP Dummy Fill & Antenna mean?'
+                        : 'Başlangıç Rehberi: DRC, ERC, Latch-Up, CMP Dummy Fill ve Anten nedir?'
+                    }
+                  >
+                    <HelpCircle className="w-4 h-4" />
                   </button>
                 </div>
               </div>
 
-              {drcSubTab === 'signoff' ? (
+              {showDrcGlossary ? (
+                <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5 text-xs">
+                  <div className="p-3 rounded-xl bg-sky-950/40 border border-sky-500/50 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-sm text-sky-200 flex items-center gap-1.5">
+                        <HelpCircle className="w-4 h-4 text-sky-400" />
+                        <span>
+                          {lang === 'en'
+                            ? 'Foundry DRC, Sign-Off & ERC Guide'
+                            : 'Dökümhane DRC, Sign-Off ve ERC Rehberi'}
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowDrcGlossary(false)}
+                        className="px-2 py-0.5 rounded-lg bg-slate-900 border border-slate-700 text-[10px] font-bold text-slate-300 hover:text-white"
+                      >
+                        {lang === 'en' ? 'Back' : 'Geri'}
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-slate-300 leading-relaxed">
+                      {lang === 'en'
+                        ? 'Every rule below reflects real CMOS silicon fabrication physics — why a chip fails in the fab and how to fix it.'
+                        : 'Aşağıdaki her kural gerçek CMOS silisyum üretim fiziğini açıklar — çipin fabrikada neden bozulacağını ve nasıl düzeltileceğini gösterir.'}
+                    </p>
+                  </div>
+                  {GLOSSARY_GUIDE_LIST.map((g) => {
+                    const txt = getGuideText(g, lang);
+                    return (
+                      <div
+                        key={g.id}
+                        className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 space-y-1.5 text-[11px]"
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="font-bold text-sky-200">{txt.title}</span>
+                          <span className="px-1.5 py-0.2 rounded bg-sky-500/20 border border-sky-400/35 text-[9px] font-mono font-bold text-sky-200 shrink-0">
+                            {g.badge}
+                          </span>
+                        </div>
+                        <p className="text-slate-300 leading-relaxed">
+                          <b className="text-slate-100">
+                            {lang === 'en' ? 'What: ' : 'Nedir: '}
+                          </b>
+                          {txt.what}
+                        </p>
+                        <p className="text-slate-300 leading-relaxed">
+                          <b className="text-amber-300">
+                            {lang === 'en' ? 'Why it fails: ' : 'Neden hata: '}
+                          </b>
+                          {txt.why}
+                        </p>
+                        <p className="text-emerald-200/95 leading-relaxed">
+                          <b className="text-emerald-300">
+                            {lang === 'en' ? 'Fix: ' : 'Çözüm: '}
+                          </b>
+                          {txt.fix}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : drcSubTab === 'signoff' ? (
                 <SignoffPanel
                   lang={lang}
                   report={signoffReport}
@@ -7483,24 +9136,238 @@ export function App() {
                   onChangeHeatmapMode={setSignoffHeatmapMode}
                   hasDummyFill={hasDummyFill}
                   onGenerateDummyFill={handleGenerateDummyFill}
+                  onGenerateDummyFillLayers={handleGenerateDummyFillLayers}
                   onClearDummyFill={handleClearDummyFill}
                   onFocusRect={triggerFocusRect}
                 />
               ) : (
                 <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5">
                   {extraction.drcViolations.length === 0 ? (
-                    <div className="p-5 rounded-xl bg-emerald-950/40 border border-emerald-700/60 text-center space-y-2">
-                      <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto" />
-                      <div className="text-sm font-bold text-emerald-300">
-                        {lang === 'en'
-                          ? 'Design Rules Clean (0 DRC Violations)'
-                          : 'Tasarım Kuralları Temiz (0 DRC İhlali)'}
-                      </div>
-                      <p className="text-xs text-slate-300">
-                        {lang === 'en'
-                          ? 'All minimum width, spacing, gate overhang, and N-Well enclosure rules are satisfied.'
-                          : 'Tüm minimum genişlik, boşluk, kapı taşma (overhang) ve N-Well kuşatma kuralları sağlanıyor.'}
-                      </p>
+                    <div className="space-y-2.5">
+                      {signoffHardErrorCount > 0 ? (
+                        <div className="p-4 rounded-xl bg-rose-950/45 border border-rose-500/70 space-y-2">
+                          <div className="flex items-center gap-2 text-rose-300 font-bold text-sm">
+                            <AlertTriangle className="w-5 h-5 text-rose-400 shrink-0" />
+                            <span>
+                              {lang === 'en'
+                                ? `Foundry Latch-Up / Sign-Off FAILED (${signoffHardErrorCount} Err)`
+                                : `Dökümhane Latch-Up / Sign-Off HATASI (${signoffHardErrorCount} Hata)`}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-200 leading-relaxed">
+                            {lang === 'en'
+                              ? 'Mask geometry width/spacing DRC is 0, but hard foundry Latch-Up / Floating Well / Antenna rules failed. Click (?) on any error to learn why.'
+                              : 'Maske geometri (genişlik/boşluk) DRC 0 ancak zorunlu dökümhane Latch-Up / Yüzen Kuyu / Anten kuralları ihlal edildi! Nedenini görmek için (?) simgesine tıklayın.'}
+                          </p>
+                          <div className="space-y-1.5">
+                            {signoffReport.issues
+                              .filter((i) => i.severity === 'error')
+                              .slice(0, 6)
+                              .map((iss) => {
+                                const hKey = `drc-so-err-${iss.id}`;
+                                const gTxt = getGuideText(
+                                  resolveVerificationGuide(iss.ruleCode, iss.message),
+                                  lang
+                                );
+                                return (
+                                  <div
+                                    key={iss.id}
+                                    className="rounded-lg bg-slate-950/85 border border-rose-500/50 overflow-hidden"
+                                  >
+                                    <div className="p-2 flex items-start justify-between gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => triggerFocusRect(iss.bbox)}
+                                        className="flex-1 text-left space-y-0.5 hover:opacity-90 min-w-0"
+                                      >
+                                        <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-rose-200">
+                                          <span className="truncate">{iss.title}</span>
+                                          <span className="font-mono text-[9.5px] text-rose-400 shrink-0">
+                                            {iss.ruleCode} ↗
+                                          </span>
+                                        </div>
+                                        <div className="text-[10.5px] text-slate-300 leading-snug">
+                                          {iss.message}
+                                        </div>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setOpenDrcHelpId((cur) => (cur === hKey ? null : hKey))
+                                        }
+                                        className={`p-1 rounded-md border shrink-0 transition ${
+                                          openDrcHelpId === hKey
+                                            ? 'bg-sky-600 border-sky-400 text-white'
+                                            : 'bg-slate-900 border-slate-700 text-sky-300 hover:border-sky-400'
+                                        }`}
+                                        title={
+                                          lang === 'en'
+                                            ? 'Why is this a silicon error & how to fix?'
+                                            : 'Bu neden hata ve nasıl düzeltilir?'
+                                        }
+                                      >
+                                        <HelpCircle className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                    {openDrcHelpId === hKey && (
+                                      <div className="px-2.5 pb-2.5 pt-1 border-t border-rose-500/30 bg-slate-950 text-[10.5px] space-y-1 text-slate-300 leading-relaxed">
+                                        <div>
+                                          <b className="text-sky-300">{gTxt.title}</b>
+                                        </div>
+                                        <div>
+                                          <b className="text-amber-300">
+                                            {lang === 'en' ? 'Why: ' : 'Neden: '}
+                                          </b>
+                                          {gTxt.why}
+                                        </div>
+                                        <div>
+                                          <b className="text-emerald-300">
+                                            {lang === 'en' ? 'Fix: ' : 'Çözüm: '}
+                                          </b>
+                                          {gTxt.fix}
+                                        </div>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDrcSubTab('signoff');
+                              setSignoffHeatmapMode('latchup');
+                            }}
+                            className="w-full py-1.5 px-3 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold text-[11px] transition shadow"
+                          >
+                            {lang === 'en'
+                              ? `Open Sign-Off & Latch-Up Heatmap (${signoffReport.issues.length}) →`
+                              : `Sign-Off ve Latch-Up Isı Haritasını Aç (${signoffReport.issues.length}) →`}
+                          </button>
+                        </div>
+                      ) : signoffWarnCount > 0 ? (
+                        <div className="p-4 rounded-xl bg-amber-950/35 border border-amber-500/60 space-y-2">
+                          <div className="flex items-center gap-2 text-amber-200 font-bold text-sm">
+                            <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0" />
+                            <span>
+                              {lang === 'en'
+                                ? `Geometry DRC Clean — ${signoffWarnCount} ERC / Sign-Off Warning(s)`
+                                : `Geometri DRC Temiz — ${signoffWarnCount} ERC / Sign-Off Uyarısı`}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-300 leading-relaxed">
+                            {lang === 'en'
+                              ? 'Mask width, spacing, overhang, and enclosure rules pass (0), with foundry ERC / CMP density warnings. Click (?) to learn what each warning means:'
+                              : 'Maske genişlik, boşluk ve kuşatma kuralları temiz (0), ancak ERC / CMP yoğunluk uyarıları var. Anlamını görmek için (?) simgesine tıklayın:'}
+                          </p>
+                          <div className="space-y-1.5">
+                            {signoffReport.issues.slice(0, 4).map((iss) => {
+                              const hKey = `drc-so-warn-${iss.id}`;
+                              const gTxt = getGuideText(
+                                resolveVerificationGuide(iss.ruleCode, iss.message),
+                                lang
+                              );
+                              const dm = /^DENSITY\.MIN\.(METAL[1-6])$/i.exec(iss.ruleCode);
+                              const fillLayer = dm ? (dm[1].toLowerCase() as LayerId) : null;
+                              return (
+                                <div
+                                  key={iss.id}
+                                  className="rounded-lg bg-slate-950/85 border border-amber-500/45 overflow-hidden"
+                                >
+                                  <div className="p-2 flex items-start justify-between gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => triggerFocusRect(iss.bbox)}
+                                      className="flex-1 text-left space-y-0.5 hover:opacity-90 min-w-0"
+                                    >
+                                      <div className="flex items-center justify-between gap-1 text-[11px] font-bold text-amber-200">
+                                        <span className="truncate">{iss.title}</span>
+                                        <span className="font-mono text-[9.5px] text-amber-400 shrink-0">
+                                          {iss.ruleCode} ↗
+                                        </span>
+                                      </div>
+                                      <div className="text-[10.5px] text-slate-300 leading-snug">
+                                        {iss.message}
+                                      </div>
+                                    </button>
+                                    <div className="flex items-center gap-1 shrink-0">
+                                      {fillLayer && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleGenerateDummyFill(fillLayer)}
+                                          className="px-1.5 py-0.5 rounded bg-sky-600 hover:bg-sky-500 text-white font-bold text-[9.5px] transition"
+                                        >
+                                          + Fill {fillLayer.replace('metal', 'M')}
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setOpenDrcHelpId((cur) => (cur === hKey ? null : hKey))
+                                        }
+                                        className={`p-1 rounded-md border transition ${
+                                          openDrcHelpId === hKey
+                                            ? 'bg-sky-600 border-sky-400 text-white'
+                                            : 'bg-slate-900 border-slate-700 text-sky-300 hover:border-sky-400'
+                                        }`}
+                                        title={
+                                          lang === 'en'
+                                            ? 'Why is this a warning & how to fix?'
+                                            : 'Bu neden uyarı ve nasıl düzeltilir?'
+                                        }
+                                      >
+                                        <HelpCircle className="w-3.5 h-3.5" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                  {openDrcHelpId === hKey && (
+                                    <div className="px-2.5 pb-2.5 pt-1 border-t border-amber-500/30 bg-slate-950 text-[10.5px] space-y-1 text-slate-300 leading-relaxed">
+                                      <div>
+                                        <b className="text-sky-300">{gTxt.title}</b>
+                                      </div>
+                                      <div>
+                                        <b className="text-amber-300">
+                                          {lang === 'en' ? 'Why: ' : 'Neden: '}
+                                        </b>
+                                        {gTxt.why}
+                                      </div>
+                                      <div>
+                                        <b className="text-emerald-300">
+                                          {lang === 'en' ? 'Fix: ' : 'Çözüm: '}
+                                        </b>
+                                        {gTxt.fix}
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setDrcSubTab('signoff')}
+                            className="w-full py-1.5 px-3 rounded-lg bg-amber-600/80 hover:bg-amber-500 text-white font-bold text-[11px] transition"
+                          >
+                            {lang === 'en'
+                              ? `Inspect Sign-Off & Layout ERC (${signoffReport.issues.length}) →`
+                              : `Sign-Off ve Layout ERC Detaylarını Gör (${signoffReport.issues.length}) →`}
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="p-5 rounded-xl bg-emerald-950/40 border border-emerald-700/60 text-center space-y-2">
+                          <CheckCircle2 className="w-8 h-8 text-emerald-400 mx-auto" />
+                          <div className="text-sm font-bold text-emerald-300">
+                            {lang === 'en'
+                              ? 'DRC & Foundry Sign-Off Clean (0 Violations)'
+                              : 'DRC ve Dökümhane Sign-Off Temiz (0 İhlal)'}
+                          </div>
+                          <p className="text-xs text-slate-300">
+                            {lang === 'en'
+                              ? 'All mask geometry, Latch-Up well-tap distance, CMP density, Antenna, and Layout ERC rules are satisfied.'
+                              : 'Tüm maske geometri, Latch-Up kuyu-tap mesafesi, CMP yoğunluk, Anten ve Layout ERC kuralları sağlanıyor.'}
+                          </p>
+                        </div>
+                      )}
                     </div>
                   ) : (
                     <>
@@ -7527,19 +9394,32 @@ export function App() {
                       )}
                       {extraction.drcViolations.map((v) => {
                         const fixable = isDrcViolationAutoFixable(v);
+                        const hKey = `drc-v-${v.id}`;
+                        const gTxt = getGuideText(
+                          resolveVerificationGuide(v.ruleCode, v.message),
+                          lang
+                        );
                         return (
                           <div
                             key={v.id}
+                            role="button"
+                            tabIndex={0}
                             onClick={() => triggerFocusRect(v.bbox)}
+                            onKeyDown={(e) => {
+                              if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                                e.preventDefault();
+                                triggerFocusRect(v.bbox);
+                              }
+                            }}
                             onMouseEnter={() => setHighlightedDrcId(v.id)}
                             onMouseLeave={() => setHighlightedDrcId(null)}
-                            className={`p-3 rounded-lg border text-xs cursor-pointer transition ${
+                            className={`p-3 rounded-lg border text-xs cursor-pointer transition space-y-1.5 ${
                               v.severity === 'error'
                                 ? 'bg-red-950/40 border-red-700/70 hover:border-red-400'
                                 : 'bg-amber-950/40 border-amber-700/70 hover:border-amber-400'
                             }`}
                           >
-                            <div className="flex items-center justify-between gap-2 font-bold mb-1">
+                            <div className="flex items-center justify-between gap-2 font-bold">
                               <span
                                 className={
                                   v.severity === 'error'
@@ -7567,12 +9447,51 @@ export function App() {
                                     <span>{lang === 'en' ? 'Fix' : 'Düzelt'}</span>
                                   </button>
                                 )}
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setOpenDrcHelpId((cur) => (cur === hKey ? null : hKey));
+                                  }}
+                                  className={`p-0.5 rounded-md border transition ${
+                                    openDrcHelpId === hKey
+                                      ? 'bg-sky-600 border-sky-400 text-white'
+                                      : 'bg-slate-900/90 border-slate-700 text-sky-300 hover:border-sky-400'
+                                  }`}
+                                  title={
+                                    lang === 'en'
+                                      ? 'Why is this a DRC violation?'
+                                      : 'Bu neden DRC ihlali?'
+                                  }
+                                >
+                                  <HelpCircle className="w-3.5 h-3.5" />
+                                </button>
                                 <span className="font-mono text-[10px] text-sky-400">
                                   ({v.bbox.x1}λ, {v.bbox.y1}λ) ↗
                                 </span>
                               </div>
                             </div>
                             <p className="text-slate-200 leading-relaxed">{v.message}</p>
+                            {openDrcHelpId === hKey && (
+                              <div
+                                onClick={(e) => e.stopPropagation()}
+                                className="p-2 rounded-lg bg-slate-950/95 border border-sky-500/45 text-[10.5px] space-y-1 text-slate-300 leading-relaxed"
+                              >
+                                <div className="font-bold text-sky-300">{gTxt.title}</div>
+                                <div>
+                                  <b className="text-amber-300">
+                                    {lang === 'en' ? 'Why: ' : 'Neden: '}
+                                  </b>
+                                  {gTxt.why}
+                                </div>
+                                <div>
+                                  <b className="text-emerald-300">
+                                    {lang === 'en' ? 'Fix: ' : 'Çözüm: '}
+                                  </b>
+                                  {gTxt.fix}
+                                </div>
+                              </div>
+                            )}
                           </div>
                         );
                       })}
@@ -7585,30 +9504,49 @@ export function App() {
 
           {/* TAB 5: BUILT-IN ANALOG SPICE SIMULATOR (.TRAN, .DC, .OP) */}
           {rightTab === 'sim' && (
-            <SpiceSimTab
-              lang={lang}
-              cellName={cellName}
-              mosfets={extraction.mosfets}
-              nets={extraction.nets}
-              passives={extraction.passives}
-              tech={tech}
-              vddVoltage={spiceOptions.vddVoltage}
-              simInputMap={simInputMap}
-              onToggleSimInput={(netName) =>
-                setSimInputMap((prev) => ({
-                  ...prev,
-                  [netName]: !prev[netName],
-                }))
+            <ChunkErrorBoundary lang={lang} variant="inline" onDismiss={() => setRightTab('spice')}>
+            <React.Suspense
+              fallback={
+                <div className="flex-1 flex items-center justify-center p-6 text-xs text-slate-400">
+                  {lang === 'en' ? 'Loading Pro SPICE Workbench…' : 'Pro SPICE Laboratuvarı Yükleniyor…'}
+                </div>
               }
-              highlightedNetId={highlightedNetId}
-              highlightedMosfetId={highlightedMosfetId}
-              onSelectNet={setHighlightedNetId}
-              onSelectMosfet={setHighlightedMosfetId}
-              requestedModeSignal={requestedSpiceModeSignal}
-              annotateOpOnLayout={annotateOpOnLayout}
-              onToggleAnnotateOpOnLayout={() => setAnnotateOpOnLayout((v) => !v)}
-              onLatestOpResult={setLatestOpResult}
-            />
+            >
+              <SpiceSimTab
+                lang={lang}
+                cellName={cellName}
+                mosfets={extraction.mosfets}
+                nets={extraction.nets}
+                passives={extraction.passives}
+                tech={tech}
+                vddVoltage={spiceOptions.vddVoltage}
+                simInputMap={simInputMap}
+                onToggleSimInput={(netName) =>
+                  setSimInputMap((prev) => ({
+                    ...prev,
+                    [netName]: !prev[netName],
+                  }))
+                }
+                highlightedNetId={highlightedNetId}
+                highlightedMosfetId={highlightedMosfetId}
+                onSelectNet={setHighlightedNetId}
+                onSelectMosfet={setHighlightedMosfetId}
+                requestedModeSignal={requestedSpiceModeSignal}
+                importedSpiceSourcesSignal={importedSpiceSourcesSignal}
+                circuitSignature={liveCircuitSignature}
+                suspendSimulations={isHeavyFullscreenViewOpen}
+                annotateOpOnLayout={annotateOpOnLayout}
+                onToggleAnnotateOpOnLayout={() => setAnnotateOpOnLayout((v) => !v)}
+                onLatestOpResult={setLatestOpResult}
+                isSiliconReplayActive={isSpiceReplayActive}
+                siliconReplayTimeNs={spiceReplayFrame?.timeNs ?? null}
+                onStartSiliconReplay={handleStartSiliconReplay}
+                onStopSiliconReplay={handleStopSiliconReplay}
+                onSeekSiliconReplayTimeNs={handleSeekSiliconReplayTimeNs}
+                onLatestTranResult={handleLatestTranResult}
+              />
+            </React.Suspense>
+            </ChunkErrorBoundary>
           )}
           </div>
         </aside>
@@ -7625,59 +9563,115 @@ export function App() {
             : 'zen-exiting max-h-9 opacity-100 translate-y-0'
         }`}
       >
-      <footer className="h-7 px-3 bg-slate-900 border-t border-slate-800 flex items-center justify-between gap-3 text-[10.5px] text-slate-300 shrink-0 overflow-hidden">
+      <footer className="h-7.5 px-3 vlsi-statusbar border-t border-slate-800/90 flex items-center justify-between gap-3 text-[11px] text-slate-300 shrink-0 overflow-hidden">
         <div className="flex items-center gap-2 min-w-0 overflow-hidden">
-          <span className="font-mono text-sky-400 font-semibold whitespace-nowrap">
+          <span className="font-mono tabular-nums text-sky-400 font-semibold whitespace-nowrap">
             {cursorPos.x}λ, {cursorPos.y}λ ({(cursorPos.x * tech.lambdaUm).toFixed(2)},{' '}
             {(cursorPos.y * tech.lambdaUm).toFixed(2)}µm)
           </span>
-          <span className="text-slate-600 shrink-0">|</span>
-          <span className="truncate font-semibold text-white">
-            {getLayerDisplayName(tech.layers[activeLayer], lang)}
+          <span className="h-3 w-px bg-slate-700/80 shrink-0" aria-hidden="true" />
+          <span className="inline-flex items-center gap-1.5 min-w-0">
+            <span
+              className="w-2.5 h-2.5 rounded-[3px] border shrink-0"
+              style={{
+                backgroundColor: tech.layers[activeLayer]?.color,
+                borderColor: tech.layers[activeLayer]?.borderColor,
+              }}
+              aria-hidden="true"
+            />
+            <span className="truncate font-semibold text-white">
+              {getLayerDisplayName(tech.layers[activeLayer], lang)}
+            </span>
           </span>
-          <span className="text-slate-600 shrink-0">|</span>
-          <span className="text-emerald-400 font-semibold whitespace-nowrap">
+          <span className="h-3 w-px bg-slate-700/80 shrink-0" aria-hidden="true" />
+          <span className="font-mono tabular-nums text-emerald-400 font-semibold whitespace-nowrap">
             {extraction.mosfets.length} MOS
           </span>
           {(extraction.passives?.length ?? 0) > 0 && (
-            <span className="text-amber-300 font-semibold whitespace-nowrap">
+            <span className="font-mono tabular-nums text-amber-300 font-semibold whitespace-nowrap">
               {extraction.passives!.length} R/C
             </span>
           )}
-          <span className="text-sky-400 font-semibold whitespace-nowrap">
+          <span className="font-mono tabular-nums text-sky-400 font-semibold whitespace-nowrap">
             {extraction.nets.length} {lang === 'en' ? 'Nets' : 'Düğ'}
           </span>
           <button
             onClick={() => {
               setIsRightPanelOpen(true);
               setRightTab('drc');
+              setDrcSubTab(
+                extraction.drcViolations.length === 0 && signoffHardErrorCount > 0
+                  ? 'signoff'
+                  : 'drc'
+              );
             }}
-            className={`flex items-center gap-1 px-1.5 py-0.2 rounded font-semibold whitespace-nowrap cursor-pointer ${
-              extraction.drcViolations.length === 0
-                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+            className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md font-mono tabular-nums text-[10.5px] font-semibold whitespace-nowrap cursor-pointer transition ${
+              extraction.drcViolations.length === 0 && signoffHardErrorCount === 0
+                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 hover:bg-emerald-500/25'
                 : 'bg-red-500/20 text-red-300 border border-red-500/40 animate-pulse'
             }`}
           >
-            {extraction.drcViolations.length === 0 ? (
+            {extraction.drcViolations.length === 0 && signoffHardErrorCount === 0 ? (
               <>
                 <CheckCircle2 className="w-3 h-3" />
-                <span>{lang === 'en' ? 'DRC: 0' : 'DRC: 0'}</span>
+                <span>DRC: 0</span>
               </>
-            ) : (
+            ) : extraction.drcViolations.length > 0 ? (
               <>
                 <AlertTriangle className="w-3 h-3" />
                 <span>DRC: {extraction.drcViolations.length}</span>
               </>
+            ) : (
+              <>
+                <AlertTriangle className="w-3 h-3" />
+                <span>
+                  {lang === 'en'
+                    ? `LU/SO: ${signoffHardErrorCount} Err`
+                    : `LU/SO: ${signoffHardErrorCount} Hata`}
+                </span>
+              </>
             )}
           </button>
+          {signoffReport.issues.length > 0 &&
+            !(extraction.drcViolations.length === 0 && signoffHardErrorCount > 0) && (
+              <button
+                onClick={() => {
+                  setIsRightPanelOpen(true);
+                  setRightTab('drc');
+                  setDrcSubTab('signoff');
+                  if (signoffHardErrorCount > 0) setSignoffHeatmapMode('latchup');
+                }}
+                className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md font-mono tabular-nums text-[10.5px] font-semibold whitespace-nowrap cursor-pointer transition ${
+                  signoffHardErrorCount > 0
+                    ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40 animate-pulse'
+                    : 'bg-amber-500/15 text-amber-200 border border-amber-500/40 hover:bg-amber-500/25'
+                }`}
+                title={
+                  lang === 'en'
+                    ? 'Foundry Sign-Off (Latch-Up, CMP Density, Antenna) & Layout ERC'
+                    : 'Dökümhane Sign-Off (Latch-Up, CMP Yoğunluk, Anten) ve Layout ERC'
+                }
+              >
+                <ShieldCheck className="w-3 h-3" />
+                <span>
+                  {signoffHardErrorCount > 0
+                    ? lang === 'en'
+                      ? `SO: ${signoffHardErrorCount} Err`
+                      : `SO: ${signoffHardErrorCount} Hata`
+                    : lang === 'en'
+                    ? `ERC/SO: ${signoffWarnCount}`
+                    : `ERC/SO: ${signoffWarnCount}`}
+                </span>
+              </button>
+            )}
           <button
             onClick={() => {
               setIsRightPanelOpen(true);
               setRightTab('lvs');
             }}
-            className={`flex items-center gap-1 px-1.5 py-0.2 rounded font-semibold whitespace-nowrap cursor-pointer ${
+            className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md font-mono tabular-nums text-[10.5px] font-semibold whitespace-nowrap cursor-pointer transition ${
               lvsReport.status === 'pass'
-                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 hover:bg-emerald-500/25'
                 : lvsReport.status === 'fail'
                 ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
                 : 'bg-slate-800 text-slate-400 border border-slate-700'
@@ -7700,9 +9694,9 @@ export function App() {
           {flylines.length > 0 && (
             <button
               onClick={() => setShowFlylines((v) => !v)}
-              className={`flex items-center gap-1 px-1.5 py-0.2 rounded font-semibold whitespace-nowrap cursor-pointer border transition ${
+              className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md font-mono tabular-nums text-[10.5px] font-semibold whitespace-nowrap cursor-pointer border transition ${
                 showFlylines
-                  ? 'bg-amber-500/20 text-amber-200 border-amber-400/50'
+                  ? 'bg-amber-500/15 text-amber-200 border-amber-400/50'
                   : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-amber-200'
               }`}
               title={
@@ -7756,12 +9750,32 @@ export function App() {
       </footer>
       </div>
 
+      {/* ==================== UNIFIED PDK DEVICE QUICK-INSERT MENU (DESKTOP POPOVER + MOBILE SHEET) ==================== */}
+      {isPdkMenuOpen && (
+        <PdkDeviceMenuPopover
+          lang={lang}
+          tech={tech}
+          isMobileViewport={isMobileViewport}
+          anchorClassName={
+            isZenMode
+              ? 'fixed top-14 left-1/2 -translate-x-1/2 w-[min(372px,calc(100vw-24px))] max-h-[76vh] z-50 rounded-2xl'
+              : 'fixed top-11 left-[360px] w-[min(372px,calc(100vw-24px))] max-h-[78vh] z-50 rounded-2xl'
+          }
+          onStartPlaceDevice={(cell) => {
+            setPlacingCell(cell);
+            setActiveTool('select');
+          }}
+          onOpenFullPCellModal={() => setIsPCellModalOpen(true)}
+          onClose={() => setIsPdkMenuOpen(false)}
+        />
+      )}
+
       {/* ==================== LABEL INPUT MODAL ==================== */}
       {pendingLabelCoord && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-3">
           <form
             onSubmit={handleConfirmAddLabel}
-            className="bg-slate-900 border border-slate-700 rounded-xl p-5 w-96 shadow-2xl space-y-3.5"
+            className="bg-slate-900 border border-slate-700 rounded-xl p-4 sm:p-5 w-[min(384px,calc(100vw-24px))] shadow-2xl space-y-3.5"
           >
             <h3 className="text-sm font-bold text-white">
               {lang === 'en'
@@ -7857,18 +9871,112 @@ export function App() {
                 className="w-full bg-slate-800 border border-slate-600 rounded-lg px-3 py-1.5 text-sm font-mono text-white"
               />
             </div>
-            <div className="flex flex-wrap gap-1 pt-1">
-              {['VDD', 'GND', 'IN', 'OUT', 'A', 'B', 'Y', 'CLK'].map((preset) => (
-                <button
-                  type="button"
-                  key={preset}
-                  onClick={() => setPendingLabelText(preset)}
-                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-xs font-mono text-sky-300 border border-slate-700"
-                >
-                  {preset}
-                </button>
-              ))}
-            </div>
+            {schematicLabelStatus.unplaced.length > 0 && (
+              <div
+                data-testid="label-modal-unplaced-section"
+                className="space-y-1.5 p-2.5 rounded-lg bg-amber-950/35 border border-amber-500/45"
+              >
+                <div className="flex items-center justify-between text-[10px] font-bold text-amber-300 uppercase tracking-wider">
+                  <span>
+                    {lang === 'en'
+                      ? `From Schematic — Not Yet on Layout (${schematicLabelStatus.unplaced.length})`
+                      : `Şematikte Olup Layout’a Yerleşmeyenler (${schematicLabelStatus.unplaced.length})`}
+                  </span>
+                  {schematicLabelStatus.suggestedAtPoint && (
+                    <span className="px-1.5 py-0.2 rounded bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 font-mono text-[9.5px] normal-case">
+                      ★ {schematicLabelStatus.suggestedAtPoint}
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {schematicLabelStatus.unplaced.map((pinNm) => {
+                    const isSuggested = schematicLabelStatus.suggestedAtPoint === pinNm;
+                    const isTyped = pendingLabelText.trim().toUpperCase() === pinNm;
+                    return (
+                      <button
+                        type="button"
+                        data-testid={`unplaced-label-chip-${pinNm}`}
+                        key={pinNm}
+                        onClick={() => commitPendingLabel(pinNm)}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-mono font-bold border transition cursor-pointer flex items-center gap-1 ${
+                          isSuggested
+                            ? 'bg-emerald-600 border-emerald-300 text-white shadow-md shadow-emerald-950/60'
+                            : isTyped
+                            ? 'bg-amber-500 border-amber-300 text-slate-950 shadow'
+                            : 'bg-amber-950/65 hover:bg-amber-500/30 text-amber-200 hover:text-white border-amber-500/50 hover:border-amber-300'
+                        }`}
+                        title={
+                          isSuggested
+                            ? lang === 'en'
+                              ? `Matches active Ratsnest flyline here — click to stamp "${pinNm}"`
+                              : `Buradaki Ratsnest kılavuzuyla eşleşiyor — "${pinNm}" koymak için tıklayın`
+                            : lang === 'en'
+                            ? `Instantly stamp unplaced schematic port "${pinNm}"`
+                            : `Yerleşmemiş şema portu "${pinNm}" etiketini tek tıkla ekle`
+                        }
+                      >
+                        {isSuggested && <span className="text-amber-200">★</span>}
+                        <span>{pinNm}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {schematicLabelStatus.placed.length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[10px] text-slate-400">
+                  {lang === 'en'
+                    ? 'Already on Layout (tap to add 2nd tie-off label):'
+                    : 'Layout’ta Mevcut (2. etiket eklemek için tıklayın):'}
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {schematicLabelStatus.placed.map((pinNm) => (
+                    <button
+                      type="button"
+                      key={pinNm}
+                      onClick={() => commitPendingLabel(pinNm)}
+                      className="px-2 py-0.5 rounded-md text-[11px] font-mono font-semibold bg-slate-800/80 hover:bg-slate-700 text-emerald-300/85 border border-emerald-500/30 transition cursor-pointer"
+                    >
+                      ✓ {pinNm}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {schematicLabelStatus.standardFallback.length > 0 && (
+              <div className="space-y-1 pt-0.5">
+                <div className="text-[10px] text-slate-400">
+                  {lang === 'en'
+                    ? '1-Click Standard Ports:'
+                    : 'Tek Tıkla Standart Portlar:'}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {schematicLabelStatus.standardFallback.map((preset) => (
+                    <button
+                      type="button"
+                      data-testid={`quick-label-chip-${preset}`}
+                      key={preset}
+                      onClick={() => commitPendingLabel(preset)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-mono font-bold border transition cursor-pointer ${
+                        pendingLabelText.trim().toUpperCase() === preset
+                          ? 'bg-sky-600 border-sky-400 text-white shadow'
+                          : 'bg-slate-800 hover:bg-sky-600/35 text-sky-300 hover:text-white border-slate-700 hover:border-sky-400/70'
+                      }`}
+                      title={
+                        lang === 'en'
+                          ? `Instantly place "${preset}" port label`
+                          : `"${preset}" port etiketini tek tıkla yerleştir`
+                      }
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
@@ -7888,6 +9996,37 @@ export function App() {
         </div>
       )}
 
+      {/* ==================== LAZY-LOADED ON-DEMAND STUDIO MODALS ==================== */}
+      <ChunkErrorBoundary
+        lang={lang}
+        variant="modal"
+        onDismiss={() => {
+          setIsTechModalOpen(false);
+          setIsPCellModalOpen(false);
+          setPendingGdsImport(null);
+          setIsSubcircuitModalOpen(false);
+          setIsRtlSynthModalOpen(false);
+          setIsLabReportModalOpen(false);
+          setIs3DModalOpen(false);
+          setIsSiliconWalkOpen(false);
+          setIsShannonStoryOpen(false);
+          setIsLithoSimOpen(false);
+          setIsMicroscopeOpen(false);
+          setIsFabProcessOpen(false);
+          setIsFullChipModalOpen(false);
+          setIsSettingsOpen(false);
+          setIsTextbookOpen(false);
+        }}
+      >
+      <React.Suspense
+        fallback={
+          <div className="fixed inset-0 z-[95] flex items-center justify-center bg-slate-950/60 backdrop-blur-sm pointer-events-none">
+            <div className="px-4 py-2.5 rounded-xl bg-slate-900 border border-slate-700 text-xs font-semibold text-slate-200 shadow-2xl">
+              {lang === 'en' ? 'Loading studio module…' : 'Stüdyo modülü yükleniyor…'}
+            </div>
+          </div>
+        }
+      >
       {/* ==================== TECH FILE MODAL ==================== */}
       {isTechModalOpen && (
         <TechFileModal
@@ -7925,6 +10064,74 @@ export function App() {
       )}
 
       {/* ==================== 3D SILICON STACK VISUALIZER MODAL ==================== */}
+      {isSiliconWalkOpen && (
+        <SiliconWalkFpvOverlay
+          lang={lang}
+          cellName={cellName}
+          boxes={flattened.boxes}
+          labels={flattened.labels}
+          mosfets={extraction.mosfets}
+          nets={extraction.nets}
+          flylines={flylines}
+          drcViolations={extraction.drcViolations}
+          tech={tech}
+          simResult={simResult}
+          simInputMap={effectiveSimInputMap}
+          onToggleSimInput={handleToggleSimInput}
+          onExit={() => setIsSiliconWalkOpen(false)}
+        />
+      )}
+
+      {/* ==================== CLAUDE SHANNON (1937) STORY & LIVE SWITCHING ALGEBRA ==================== */}
+      {isShannonStoryOpen && (
+        <ShannonStoryModal
+          lang={lang}
+          cellName={cellName}
+          mosfets={extraction.mosfets}
+          inputNets={shannonNets.inputNets}
+          outputNets={shannonNets.outputNets}
+          activeInputs={effectiveSimInputMap}
+          onApplyInputVector={(vec) => {
+            setSimInputMap((prev) => ({ ...prev, ...vec }));
+          }}
+          onClose={() => setIsShannonStoryOpen(false)}
+        />
+      )}
+
+      {/* ==================== 2D FFT 193nm DUV / EUV PHOTOLITHOGRAPHY & AUTO-OPC LAB ==================== */}
+      {isLithoSimOpen && (
+        <LithoSimModal
+          lang={lang}
+          cellName={cellName}
+          boxes={flattened.boxes}
+          tech={tech}
+          onClose={() => setIsLithoSimOpen(false)}
+        />
+      )}
+
+      {/* ==================== DECAP OPTICAL MICROSCOPE & FIB-SEM PHOTO STUDIO ==================== */}
+      {isMicroscopeOpen && (
+        <MicroscopePhotoModal
+          lang={lang}
+          cellName={cellName}
+          boxes={flattened.boxes}
+          tech={tech}
+          onClose={() => setIsMicroscopeOpen(false)}
+        />
+      )}
+
+      {/* ==================== CLEANROOM FAB TIME-MACHINE ANIMATION ==================== */}
+      {isFabProcessOpen && (
+        <FabProcessModal
+          lang={lang}
+          cellName={cellName}
+          boxes={flattened.boxes}
+          tech={tech}
+          onOpenFullChip={() => setIsFullChipModalOpen(true)}
+          onClose={() => setIsFabProcessOpen(false)}
+        />
+      )}
+
       {is3DModalOpen && (
         <Layout3DModal
           lang={lang}
@@ -8283,6 +10490,10 @@ export function App() {
           extraction={extraction}
           layoutBoxes={flattened.boxes}
           layoutLabels={flattened.labels}
+          layoutTopBoxes={activeBoxes}
+          layoutTopLabels={activeLabels}
+          layoutInstances={activeInstances}
+          layoutCellLibrary={cellLibrary}
           currentCellName={cellName}
           hasExistingLayout={activeBoxes.length > 0 || activeInstances.length > 0}
           onPushSchematicToLayout={handlePushSchematicToLayout}
@@ -8334,10 +10545,17 @@ export function App() {
           justLaunchedActionId={justLaunchedTextbookActionId}
         />
       )}
+      </React.Suspense>
+      </ChunkErrorBoundary>
 
       {/* ==================== STUDENT QUICK GUIDE & ABOUT MODAL ==================== */}
       {isHelpOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="VLSI Studio Quick Guide & About"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+        >
           <div className="bg-slate-900 border border-slate-700 rounded-xl max-w-2xl w-full p-6 space-y-4 text-xs text-slate-200 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <div>

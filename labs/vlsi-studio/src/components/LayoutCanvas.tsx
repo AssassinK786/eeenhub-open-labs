@@ -34,6 +34,21 @@ import {
 import type { CanvasSurfaceColors } from '../data/themes';
 import type { DcOpResult } from '../engine/spiceSimulator';
 import {
+  lookupReplayVoltage,
+  SpiceReplayFrame,
+  SpiceReplaySummary,
+  voltageToSiliconColor,
+} from '../engine/spiceReplayEngine';
+import {
+  buildSiliconFlowNetwork,
+  SiliconFlowNetwork,
+  solveSiliconFlowCurrents,
+} from '../engine/siliconCurrentFlow';
+import type { SpiceReplayOptions } from './SpiceReplayHud';
+import { LivePCellEditorPopover } from './LivePCellEditorPopover';
+import { countPCellMasterRefs } from '../engine/pcellGenerator';
+import { resolvePhysicalLayer } from '../engine/pdkStackResolver';
+import {
   AlignCenterHorizontal,
   AlignCenterVertical,
   AlignEndHorizontal,
@@ -60,6 +75,7 @@ import {
   Magnet,
   RotateCw,
   Route,
+  Sliders,
   Sparkles,
   Tag,
   Trash2,
@@ -69,6 +85,7 @@ import {
 } from 'lucide-react';
 import {
   AlignMode,
+  AnyPCellParams,
   CellDefinition,
   CellInstance,
   CrossSectionCut,
@@ -111,7 +128,6 @@ import {
   computeCellLocalBounds,
   computeInstanceBounds,
   findClickedArrayTile,
-  flattenHierarchy,
   invertTransform,
   transformPoint,
   transformRect,
@@ -125,8 +141,17 @@ import {
 import {
   findIntersectingSameLayerBoxIds,
   mergeSameLayerBoxes,
-  subtractIntervals1D,
 } from '../engine/extractor';
+import {
+  buildGroupBoundsCache,
+  buildInstanceRenderCache,
+  buildLayerRenderCache,
+  computeCanvasLodTier,
+  computeViewportWorldBounds,
+  getCachedHatchPattern,
+  isRectInViewport,
+  type RenderLodTier,
+} from '../engine/layoutRenderCache';
 import {
   alignSelection,
   ArrayLabelMode,
@@ -687,6 +712,13 @@ interface LayoutCanvasProps {
   ) => void;
   onFlattenInstance?: (instanceId: string) => void;
   onMakeInstanceUnique?: (instanceId: string) => void;
+  /** Live post-placement PCell parameter editing hooks (hierarchical SREF/AREF & grouped SDL PCells!) */
+  onUpdatePCellInstance?: (
+    instanceId: string,
+    nextParams: AnyPCellParams,
+    scope: 'this' | 'all'
+  ) => void;
+  onUpdateGroupedPCell?: (groupId: string, nextParams: AnyPCellParams) => string[] | null;
   // Physical Sign-Off, Live DRC Halo & 2D Cross-Section Cut Line
   signoffReport?: SignoffReport;
   signoffHeatmapMode?: 'none' | 'latchup' | 'density';
@@ -738,6 +770,10 @@ interface LayoutCanvasProps {
   /** Live DC Operating Point Back-Annotation overlay (Id, gm/Id, Vov, SAT/SUBTH/LIN/OFF on MOSFETs) */
   showDcOpOverlay?: boolean;
   dcOpOverlay?: DcOpResult | null;
+  /** Live Replay SPICE on Silicon transient playback frame, summary & overlay options */
+  spiceReplayFrame?: SpiceReplayFrame | null;
+  spiceReplaySummary?: SpiceReplaySummary | null;
+  spiceReplayOptions?: SpiceReplayOptions;
   /** Active cell name for Da Vinci folio cartouche */
   cellName?: string;
   passives?: ExtractedPassive[];
@@ -750,6 +786,8 @@ interface LayoutCanvasProps {
   lvsStatus?: string;
   /** True on portrait phones (<768px) and compact landscape phones (<520px height) */
   isCompactMobile?: boolean;
+  /** True while a full-screen 3D/Fab/Litho/SEM/Schematic modal covers the canvas — sleeps all 2D rAF loops at 0% CPU/GPU */
+  suspendBackgroundLoops?: boolean;
 }
 
 export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
@@ -793,6 +831,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   onMakeSubcellFromSelection,
   onFlattenInstance,
   onMakeInstanceUnique,
+  onUpdatePCellInstance,
+  onUpdateGroupedPCell,
   signoffReport,
   signoffHeatmapMode = 'none',
   crossSectionCut = null,
@@ -830,6 +870,9 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   daVinciSubtitle = '',
   showDcOpOverlay = false,
   dcOpOverlay = null,
+  spiceReplayFrame = null,
+  spiceReplaySummary = null,
+  spiceReplayOptions,
   cellName = 'CMOS_CELL',
   passives = [],
   simResult,
@@ -839,10 +882,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   arcadeSettings = DEFAULT_ARCADE_FX_SETTINGS,
   lvsStatus,
   isCompactMobile = false,
+  suspendBackgroundLoops = false,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const arcadeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [showMobileGeoEdit, setShowMobileGeoEdit] = useState<boolean>(false);
+  const [isPCellEditorOpen, setIsPCellEditorOpen] = useState<boolean>(false);
+  const [pcellEditScope, setPCellEditScope] = useState<'this' | 'all'>('this');
   const isTouchPrimaryNow = () =>
     typeof window !== 'undefined' &&
     (Boolean(window.matchMedia?.('(pointer: coarse)').matches) ||
@@ -901,6 +947,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       setShannonHoverTarget(null);
       return;
     }
+    if (suspendBackgroundLoops) return;
     const anim = shannonAnimRef.current;
     const prog = anim.progress;
     const motionDisabled =
@@ -965,7 +1012,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     };
     rafId = requestAnimationFrame(step);
     return () => cancelAnimationFrame(rafId);
-  }, [shannonMode, mosfets, simResult]);
+  }, [shannonMode, mosfets, simResult, suspendBackgroundLoops]);
 
   const [isPanning, setIsPanning] = useState(false);
   const [panStart, setPanStart] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -1620,6 +1667,83 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     return Array.from(gSet);
   }, [boxes, instances, selectedBoxIds, selectedInstanceIds]);
 
+  // Detect if the current selection is a single editable live PCell (either hierarchical SREF/AREF or grouped SDL PCell)
+  const activeSelectedPCellTarget = useMemo(() => {
+    if (
+      selectedInstanceIds.length === 1 &&
+      selectedBoxIds.length === 0 &&
+      selectedLabelIds.length === 0 &&
+      selectedGroupIds.length === 0
+    ) {
+      const inst = instances.find((i) => i.id === selectedInstanceIds[0]);
+      if (!inst) return null;
+      const master = cellLibrary[inst.cellId];
+      if (!master?.pcellParams) return null;
+      return {
+        targetType: 'instance' as const,
+        key: `inst:${inst.id}`,
+        inst,
+        master,
+        title: inst.name,
+        params: master.pcellParams,
+        sharedCount: countPCellMasterRefs(inst.cellId, instances, cellLibrary),
+      };
+    }
+    if (
+      selectedGroupIds.length === 1 &&
+      selectedInstanceIds.length === 0 &&
+      selectedBoxIds.length > 0
+    ) {
+      const gid = selectedGroupIds[0];
+      const grpBoxes = boxes.filter((b) => b.groupId === gid);
+      const pcellBox = grpBoxes.find((b) => Boolean(b.pcellParams));
+      if (!pcellBox?.pcellParams) return null;
+      return {
+        targetType: 'group' as const,
+        key: `grp:${gid}`,
+        groupId: gid,
+        title: pcellBox.groupName || gid,
+        params: pcellBox.pcellParams,
+        sharedCount: 1,
+      };
+    }
+    return null;
+  }, [
+    selectedInstanceIds,
+    selectedBoxIds.length,
+    selectedLabelIds.length,
+    selectedGroupIds,
+    instances,
+    cellLibrary,
+    boxes,
+  ]);
+
+  const prevPCellTargetKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const nextKey = activeSelectedPCellTarget?.key ?? null;
+    if (!nextKey) {
+      setIsPCellEditorOpen(false);
+    } else if (prevPCellTargetKeyRef.current && prevPCellTargetKeyRef.current !== nextKey) {
+      setPCellEditScope('this');
+    }
+    prevPCellTargetKeyRef.current = nextKey;
+  }, [activeSelectedPCellTarget?.key]);
+
+  const handleApplyActivePCellParams = useCallback(
+    (nextParams: AnyPCellParams) => {
+      if (!activeSelectedPCellTarget) return;
+      if (activeSelectedPCellTarget.targetType === 'instance') {
+        onUpdatePCellInstance?.(activeSelectedPCellTarget.inst.id, nextParams, pcellEditScope);
+      } else {
+        const nextBoxIds = onUpdateGroupedPCell?.(activeSelectedPCellTarget.groupId, nextParams);
+        if (nextBoxIds && nextBoxIds.length > 0) {
+          setSelectedBoxIds(nextBoxIds);
+        }
+      }
+    },
+    [activeSelectedPCellTarget, onUpdatePCellInstance, onUpdateGroupedPCell, pcellEditScope]
+  );
+
   const hitTestMultiStretchHandle = useCallback(
     (clientX: number, clientY: number): 'n' | 's' | 'e' | 'w' | null => {
       if (
@@ -1685,8 +1809,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     const viewW = canvas.parentElement?.clientWidth || canvas.width || 800;
     const viewH = canvas.parentElement?.clientHeight || canvas.height || 600;
     if (boxes.length === 0 && instances.length === 0) {
-      setZoom(18);
-      setPan({ x: 120, y: viewH - 100 });
+      setZoom(isCompactMobile ? 7 : 10);
+      setPan({ x: Math.round(viewW * 0.14), y: Math.round(viewH * 0.78) });
       return;
     }
     let minX = Infinity;
@@ -1721,8 +1845,9 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     }
     const rawW = Math.max(14, maxX - minX);
     const rawH = Math.max(14, maxY - minY);
-    const padX = Math.max(14, rawW * 0.22);
-    const padY = Math.max(14, rawH * 0.22);
+    const isSingleStarterCell = boxes.length === 0 && instances.length === 1;
+    const padX = isSingleStarterCell ? Math.max(28, rawW * 0.9) : Math.max(14, rawW * 0.22);
+    const padY = isSingleStarterCell ? Math.max(24, rawH * 0.7) : Math.max(14, rawH * 0.22);
     const spanX = rawW + padX;
     const spanY = rawH + padY;
     const usableHeight = Math.max(200, viewH - 76);
@@ -1745,7 +1870,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       x: Math.round(viewW / 2 - centerX * newZoom),
       y: Math.round((viewH + 36) / 2 + centerY * newZoom),
     });
-  }, [boxes, labels, instances, cellLibrary]);
+  }, [boxes, labels, instances, cellLibrary, isCompactMobile]);
 
   // Active Edit-in-Place world <-> local transforms:
   // Extraction overlays (MOSFETs, Nets, DRC, Flylines, Sign-Off, Cut Line) are computed in
@@ -2113,30 +2238,40 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     };
   }, [highlightedNetId, nets, worldRectToLocal, buildMonolithicUnion]);
 
-  // Precompute seamless single-piece unified fills + outer-only perimeter contours per net for Shannon View!
-  // Separates Polysilicon gates from Metal/Diffusion so students never confuse Gate Poly with Metal busbars,
-  // while keeping each layer monolithic and cached strictly on layout geometry changes.
+  const isSpiceReplayActive = Boolean(spiceReplayFrame);
+
+  // Precompute seamless single-piece unified fills + outer-only perimeter contours per net
+  // for BOTH Shannon Switch View AND Replay SPICE on Silicon (works across ANY PDK!).
   const shannonNetGeometries = useMemo(() => {
     type UnionGeom = {
       fillRects: Array<{ x1: number; y1: number; x2: number; y2: number }>;
       outlineSegments: Array<{ x1: number; y1: number; x2: number; y2: number }>;
     };
     const map = new Map<string, { body: UnionGeom; poly: UnionGeom }>();
-    if (!shannonMode) return map;
+    if (!shannonMode && !isSpiceReplayActive) return map;
 
     for (const net of nets) {
       const bodyRects: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
       const polyRects: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
 
       for (const t of net.tiles) {
-        if (t.layer === 'nwell' || t.layer === 'ntap' || t.layer === 'ptap') continue;
+        const rl = resolvePhysicalLayer(t.layer, tech);
+        if (
+          !rl.isPhysical ||
+          rl.stageGroup === 'well' ||
+          rl.stageGroup === 'deep_well' ||
+          rl.stageGroup === 'passivation' ||
+          rl.role === 'tap'
+        ) {
+          continue;
+        }
         const rt = worldRectToLocal(t);
         const x1 = Math.min(rt.x1, rt.x2);
         const x2 = Math.max(rt.x1, rt.x2);
         const y1 = Math.min(rt.y1, rt.y2);
         const y2 = Math.max(rt.y1, rt.y2);
         if (x2 - x1 <= 1e-4 || y2 - y1 <= 1e-4) continue;
-        if (t.layer === 'poly') {
+        if (rl.stageGroup === 'poly') {
           polyRects.push({ x1, y1, x2, y2 });
         } else {
           bodyRects.push({ x1, y1, x2, y2 });
@@ -2151,7 +2286,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     }
 
     return map;
-  }, [shannonMode, nets, worldRectToLocal, buildMonolithicUnion]);
+  }, [shannonMode, isSpiceReplayActive, nets, tech, worldRectToLocal, buildMonolithicUnion]);
 
   // Smooth Zoom-to-Violation when user clicks a DRC or Sign-Off issue
   const lastFocusKeyRef = useRef<number>(0);
@@ -2355,6 +2490,64 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     stormMode,
     isLightCanvas: daVinciMode || (canvasColors?.isLightPaper ?? false),
   });
+  // Precompute physical Kirchhoff wire/channel/passive skeleton once per layout when SPICE Replay is active!
+  const isFalstadParticlesActive = Boolean(
+    spiceReplayFrame && (spiceReplayOptions?.showCurrentParticles ?? true)
+  );
+  const siliconFlowNetwork = useMemo<SiliconFlowNetwork | null>(() => {
+    if (!isFalstadParticlesActive) return null;
+    return buildSiliconFlowNetwork(nets, mosfets, passives, labels, tech, worldRectToLocal);
+  }, [isFalstadParticlesActive, nets, mosfets, passives, labels, tech, worldRectToLocal]);
+
+  const isAcSmallSignalFlow = Boolean(spiceReplayOptions?.acSmallSignalFlow);
+
+  const siliconFlowCurrents = useMemo<Map<string, number> | null>(() => {
+    if (!siliconFlowNetwork || !spiceReplayFrame) return null;
+    return solveSiliconFlowCurrents(siliconFlowNetwork, spiceReplayFrame, {
+      acSmallSignalOnly: isAcSmallSignalFlow,
+      summary: spiceReplaySummary,
+    });
+  }, [siliconFlowNetwork, spiceReplayFrame, isAcSmallSignalFlow, spiceReplaySummary]);
+
+  const falstadFlowRef = useRef<{
+    active: boolean;
+    network: SiliconFlowNetwork | null;
+    currents: Map<string, number> | null;
+    frame: SpiceReplayFrame | null;
+    electronFlow: boolean;
+    acSmallSignalFlow: boolean;
+    peakCurrentUa: number;
+    phaseBySeg: Map<string, number>;
+  }>({
+    active: false,
+    network: null,
+    currents: null,
+    frame: null,
+    electronFlow: true,
+    acSmallSignalFlow: false,
+    peakCurrentUa: 50,
+    phaseBySeg: new Map<string, number>(),
+  });
+  falstadFlowRef.current.active = isFalstadParticlesActive;
+  falstadFlowRef.current.network = siliconFlowNetwork;
+  falstadFlowRef.current.currents = siliconFlowCurrents;
+  falstadFlowRef.current.frame = spiceReplayFrame;
+  falstadFlowRef.current.electronFlow = spiceReplayOptions?.electronFlow ?? true;
+  falstadFlowRef.current.acSmallSignalFlow = isAcSmallSignalFlow;
+  falstadFlowRef.current.peakCurrentUa = isAcSmallSignalFlow
+    ? Math.max(1.5, spiceReplaySummary?.peakAcCurrentUa ?? 8)
+    : Math.max(15, spiceReplaySummary?.peakIddUa ?? spiceReplayFrame?.peakIddUa ?? 50);
+
+  // Clear accumulated phases when leaving Replay mode or toggling Total vs AC ΔI mode
+  useEffect(() => {
+    if (!isFalstadParticlesActive) {
+      falstadFlowRef.current.phaseBySeg.clear();
+    }
+  }, [isFalstadParticlesActive]);
+  useEffect(() => {
+    falstadFlowRef.current.phaseBySeg.clear();
+  }, [isAcSmallSignalFlow]);
+
   arcadeCameraRef.current.panX = pan.x;
   arcadeCameraRef.current.panY = pan.y;
   arcadeCameraRef.current.zoom = zoom;
@@ -2394,6 +2587,299 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         targetH
       );
     }
+
+    // ---- SILICON-NATIVE DRUDE CHARGE CARRIERS (STANDING AT REST, CALM DRIFT + TAILS, MULTI-LANE CHANNELS & MAXWELL CAP E-FIELD!) ----
+    const ff = falstadFlowRef.current;
+    if (ff.active && ff.network && ff.currents) {
+      const z = Math.max(0.25, cam.zoom);
+      const baseSpacingLambda = Math.max(1.8, 21 / z); // Calm ~21px lattice spacing at any zoom!
+      const isElectron = ff.electronFlow;
+      const isAcOnly = ff.acSmallSignalFlow;
+      const dirFlip = isElectron ? -1 : 1;
+      const beadColor = isAcOnly
+        ? '#6ee7b7'
+        : isElectron
+        ? '#67e8f9'
+        : '#fde047';
+      const restColor = isAcOnly
+        ? 'rgba(110, 231, 183, 0.72)'
+        : isElectron
+        ? 'rgba(165, 235, 252, 0.75)'
+        : 'rgba(254, 240, 138, 0.75)';
+      const tailColor = isAcOnly
+        ? 'rgba(52, 211, 153, 0.72)'
+        : isElectron
+        ? 'rgba(34, 211, 238, 0.75)'
+        : 'rgba(250, 204, 21, 0.75)';
+      const haloColor = isAcOnly
+        ? 'rgba(52, 211, 153, 0.24)'
+        : isElectron
+        ? 'rgba(34, 211, 238, 0.24)'
+        : 'rgba(250, 204, 21, 0.25)';
+      const rimColor = cam.isLightCanvas ? 'rgba(15, 23, 42, 0.78)' : 'rgba(2, 6, 23, 0.86)';
+      const refI = isAcOnly
+        ? Math.max(1.0, ff.peakCurrentUa * 0.65)
+        : Math.max(12, ff.peakCurrentUa * 0.55);
+
+      const drawCarrierDot = (
+        px: number,
+        py: number,
+        ux: number,
+        uy: number,
+        motion: number, // 0 = calm resting Drude electron, 0..1 = moving intensity
+        rBase = 1.65
+      ) => {
+        if (px < -16 || px > targetW + 16 || py < -16 || py > targetH + 16) return;
+        const rPx = Math.min(3.1, rBase + motion * 1.15);
+
+        // Sleek directional velocity tail ONLY when actually moving (shows speed & direction even while paused!)
+        if (motion >= 0.05) {
+          const tailPx = Math.min(11.5, 2.5 + motion * 9.0);
+          ctx.save();
+          ctx.globalAlpha = Math.min(0.85, 0.25 + motion * 0.6);
+          ctx.strokeStyle = tailColor;
+          ctx.lineWidth = Math.max(1.2, rPx * 0.85);
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(px - ux * tailPx, py - uy * tailPx);
+          ctx.lineTo(px, py);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Gentle aura ONLY on active strong current (zero loud halo at rest!)
+        if (motion > 0.14) {
+          ctx.globalAlpha = Math.min(0.8, motion * 0.75);
+          ctx.fillStyle = haloColor;
+          ctx.beginPath();
+          ctx.arc(px, py, rPx * 1.55, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Crisp dark micro-rim + standing/drifting carrier body (clearly legible at rest, zero halo clutter!)
+        ctx.globalAlpha = 0.48 + motion * 0.50;
+        ctx.fillStyle = rimColor;
+        ctx.beginPath();
+        ctx.arc(px, py, rPx + 0.85, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = motion > 0.06 ? beadColor : restColor;
+        ctx.beginPath();
+        ctx.arc(px, py, rPx, 0, Math.PI * 2);
+        ctx.fill();
+
+        if (motion > 0.12) {
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(px, py, rPx * 0.38, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      };
+
+      ctx.save();
+
+      // 1. REAL MAXWELL CAPACITOR DIELECTRIC DISPLACEMENT FIELD (NO FAKE ELECTRONS JUMPING THROUGH OXIDE!)
+      if (ff.frame && ff.network.capacitors.length > 0) {
+        const vddCap = Math.max(0.2, ff.frame.vdd || 1.8);
+        for (const cap of ff.network.capacitors) {
+          const sx1 = cam.panX + cap.rect.x1 * z;
+          const sy1 = cam.panY - cap.rect.y2 * z;
+          const sx2 = cam.panX + cap.rect.x2 * z;
+          const sy2 = cam.panY - cap.rect.y1 * z;
+          const cw = sx2 - sx1;
+          const ch = sy2 - sy1;
+          if (cw < 10 || ch < 10 || sx2 < 0 || sx1 > targetW || sy2 < 0 || sy1 > targetH) continue;
+
+          const vA = lookupReplayVoltage(ff.frame.nodeVoltages, cap.netA, vddCap) ?? 0;
+          const vB = lookupReplayVoltage(ff.frame.nodeVoltages, cap.netB, vddCap) ?? 0;
+          const dV = vA - vB;
+          const iCap = ff.currents.get(cap.refSegId) ?? 0;
+          const fieldMag = Math.min(1, Math.abs(dV) / (vddCap * 0.75));
+          const dispMag = Math.min(1, Math.abs(iCap) / Math.max(0.5, refI * 0.25));
+
+          ctx.save();
+          // Subtle parallel dielectric E-field flux lines spanning Plate A <-> Plate B
+          const lineCount = Math.max(3, Math.min(5, Math.round((cap.horizontal ? ch : cw) / 14)));
+          const aFirst = cap.horizontal ? cap.ptA.x <= cap.ptB.x : cap.ptA.y >= cap.ptB.y;
+          const fieldDir = (dV >= 0 ? 1 : -1) * (aFirst ? 1 : -1);
+
+          const fieldIntensity = Math.max(dispMag, fieldMag * 0.85);
+          ctx.strokeStyle =
+            fieldIntensity > 0.12
+              ? `rgba(196, 181, 253, ${(0.38 + fieldIntensity * 0.52).toFixed(2)})`
+              : 'rgba(148, 163, 184, 0.38)';
+          ctx.lineWidth = 1.15 + fieldIntensity * 0.75;
+          ctx.setLineDash([4, 3]);
+          const phaseShift = ((ff.phaseBySeg.get(`cap_${cap.id}`) ?? 0) * 7) % 7;
+          ctx.lineDashOffset = -phaseShift;
+
+          for (let k = 0; k < lineCount; k++) {
+            const f = (k + 0.5) / lineCount;
+            ctx.beginPath();
+            if (cap.horizontal) {
+              const ly = sy1 + ch * (0.16 + 0.68 * f);
+              ctx.moveTo(sx1 + 6, ly);
+              ctx.lineTo(sx2 - 6, ly);
+            } else {
+              const lx = sx1 + cw * (0.16 + 0.68 * f);
+              ctx.moveTo(lx, sy1 + 6);
+              ctx.lineTo(lx, sy2 - 6);
+            }
+            ctx.stroke();
+          }
+          ctx.setLineDash([]);
+
+          // Live surface charge polarity markers (+ / -) on the two metal plates (breathing with V_A - V_B!)
+          if (cw >= 28 && ch >= 16) {
+            const leftPositive = (aFirst && dV >= 0) || (!aFirst && dV < 0);
+            ctx.font = 'bold 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            const chargeAlpha = Math.max(0.35, 0.35 + fieldMag * 0.55 + dispMag * 0.2);
+            if (cap.horizontal) {
+              ctx.fillStyle = leftPositive
+                ? `rgba(251, 191, 36, ${chargeAlpha.toFixed(2)})`
+                : `rgba(56, 189, 248, ${chargeAlpha.toFixed(2)})`;
+              ctx.fillText(leftPositive ? '+' : '−', sx1 + 7, sy1 + ch * 0.5);
+              ctx.fillStyle = leftPositive
+                ? `rgba(56, 189, 248, ${chargeAlpha.toFixed(2)})`
+                : `rgba(251, 191, 36, ${chargeAlpha.toFixed(2)})`;
+              ctx.fillText(leftPositive ? '−' : '+', sx2 - 7, sy1 + ch * 0.5);
+            } else {
+              ctx.fillStyle = leftPositive
+                ? `rgba(251, 191, 36, ${chargeAlpha.toFixed(2)})`
+                : `rgba(56, 189, 248, ${chargeAlpha.toFixed(2)})`;
+              ctx.fillText(leftPositive ? '+' : '−', sx1 + cw * 0.5, sy1 + 7);
+              ctx.fillStyle = leftPositive
+                ? `rgba(56, 189, 248, ${chargeAlpha.toFixed(2)})`
+                : `rgba(251, 191, 36, ${chargeAlpha.toFixed(2)})`;
+              ctx.fillText(leftPositive ? '−' : '+', sx1 + cw * 0.5, sy2 - 7);
+            }
+
+            // Tiny E-field direction chevron in the center of the dielectric when V_A != V_B
+            if (Math.abs(dV) > 0.015) {
+              const mx = (sx1 + sx2) * 0.5;
+              const my = (sy1 + sy2) * 0.5;
+              ctx.strokeStyle = `rgba(196, 181, 253, ${(0.45 + fieldMag * 0.45).toFixed(2)})`;
+              ctx.lineWidth = 1.4;
+              ctx.beginPath();
+              if (cap.horizontal) {
+                ctx.moveTo(mx - fieldDir * 3, my - 3.5);
+                ctx.lineTo(mx + fieldDir * 3, my);
+                ctx.lineTo(mx - fieldDir * 3, my + 3.5);
+              } else {
+                ctx.moveTo(mx - 3.5, my - fieldDir * 3);
+                ctx.lineTo(mx, my + fieldDir * 3);
+                ctx.lineTo(mx + 3.5, my - fieldDir * 3);
+              }
+              ctx.stroke();
+            }
+          }
+          ctx.restore();
+        }
+      }
+
+      // 2. QUIET STANDING FREE-ELECTRON SEA ON ALL ZERO-CURRENT / INPUT / DEAD-END METAL TRACES (ALWAYS AT REST!)
+      for (const rChain of ff.network.restingWireChains) {
+        if (rChain.totalLength < 1.2) continue;
+        const pts = rChain.points;
+        const cum = rChain.cumLengths;
+        let legIdx = 0;
+        for (let d = baseSpacingLambda * 0.5; d < rChain.totalLength; d += baseSpacingLambda) {
+          while (legIdx < cum.length - 2 && cum[legIdx + 1] < d) legIdx++;
+          const legStart = cum[legIdx];
+          const legLen = Math.max(1e-6, cum[legIdx + 1] - legStart);
+          const t = (d - legStart) / legLen;
+          const wx = pts[legIdx].x + (pts[legIdx + 1].x - pts[legIdx].x) * t;
+          const wy = pts[legIdx].y + (pts[legIdx + 1].y - pts[legIdx].y) * t;
+          drawCarrierDot(cam.panX + wx * z, cam.panY - wy * z, 0, 0, 0, 1.85);
+        }
+      }
+
+      // 3. LIVE STANDING + SMOOTHLY DRIFTING / SLOSHING CARRIERS ON ALL ACTIVE WIRES, RESISTORS & MULTI-LANE MOSFET CHANNELS!
+      for (const chain of ff.network.chains) {
+        if (chain.kind === 'cap_dielectric') continue;
+        if (chain.totalLength < (chain.kind === 'channel' ? 0.3 : 0.65)) continue;
+
+        const iUa = (ff.currents.get(chain.refSegId) ?? 0) * chain.refSign;
+        const absI = Math.abs(iUa);
+        const motionSign = (iUa >= 0 ? 1 : -1) * dirFlip;
+        const stopFloor = isAcOnly ? 0.03 : 0.05;
+        const motion =
+          absI <= stopFloor ? 0 : Math.min(1, Math.pow(absI / refI, 0.62));
+
+        // 3A. SILICON EXCLUSIVE: Multi-lane parallel carriers across real MOSFET channel width W!
+        if (chain.kind === 'channel' && chain.channelRect && ff.frame) {
+          const ms = chain.deviceId ? ff.frame.mosfetStates[chain.deviceId] : undefined;
+          // When MOSFET is OFF, depleted gate blocks carriers (resting electrons wait outside on diffusion!)
+          if (!ms || ms.region === 'OFF') continue;
+
+          const ch = chain.channelRect;
+          const isVert = chain.isVerticalGate ?? ch.y2 - ch.y1 >= ch.x2 - ch.x1;
+          const chW = isVert ? ch.y2 - ch.y1 : ch.x2 - ch.x1;
+          const lanes = Math.max(1, Math.min(4, Math.round((chW * z) / 13)));
+          const spacingLambda = Math.min(baseSpacingLambda, Math.max(1.2, chain.totalLength * 0.9));
+          const rawPhase = ff.phaseBySeg.get(chain.id) ?? 0;
+
+          const p0 = chain.points[0];
+          const p1 = chain.points[1];
+          const dxS = p1.x - p0.x;
+          const dyS = -(p1.y - p0.y);
+          const dLen = Math.max(1e-6, Math.hypot(dxS, dyS));
+          const ux = (dxS / dLen) * motionSign;
+          const uy = (dyS / dLen) * motionSign;
+
+          for (let lane = 0; lane < lanes; lane++) {
+            const fW = (lane + 0.5) / lanes; // 0..1 uniformly across full physical transistor width W!
+            const laneShift = (lane / lanes) * spacingLambda * 0.45;
+            const startOffset =
+              (((rawPhase + laneShift) % spacingLambda) + spacingLambda) % spacingLambda;
+            const offsetNorm = (fW - 0.5) * 0.80; // -0.40 .. +0.40 of channel width W
+
+            for (let d = startOffset; d < chain.totalLength; d += spacingLambda) {
+              const t = d / chain.totalLength; // 0 at p0, 1 at p1
+              let wx = p0.x + (p1.x - p0.x) * t;
+              let wy = p0.y + (p1.y - p0.y) * t;
+              if (isVert) {
+                wy = (ch.y1 + ch.y2) * 0.5 + chW * offsetNorm;
+              } else {
+                wx = (ch.x1 + ch.x2) * 0.5 + chW * offsetNorm;
+              }
+              drawCarrierDot(cam.panX + wx * z, cam.panY - wy * z, ux, uy, motion, 1.6);
+            }
+          }
+          continue;
+        }
+
+        // 3B. Active Metal/Diff Wires & Conductive Resistors (ALWAYS visible — calm standing dots when I=0, drifting/sloshing when I!=0!)
+        const spacingLambda = baseSpacingLambda;
+        const rawPhase = ff.phaseBySeg.get(chain.id) ?? 0;
+        const startOffset = ((rawPhase % spacingLambda) + spacingLambda) % spacingLambda;
+        const pts = chain.points;
+        const cum = chain.cumLengths;
+        let legIdx = 0;
+
+        for (let d = startOffset; d < chain.totalLength; d += spacingLambda) {
+          while (legIdx < cum.length - 2 && cum[legIdx + 1] < d) {
+            legIdx++;
+          }
+          const legStart = cum[legIdx];
+          const legLen = Math.max(1e-6, cum[legIdx + 1] - legStart);
+          const t = (d - legStart) / legLen;
+          const wx = pts[legIdx].x + (pts[legIdx + 1].x - pts[legIdx].x) * t;
+          const wy = pts[legIdx].y + (pts[legIdx + 1].y - pts[legIdx].y) * t;
+          const dxS = pts[legIdx + 1].x - pts[legIdx].x;
+          const dyS = -(pts[legIdx + 1].y - pts[legIdx].y);
+          const dLen = Math.max(1e-6, Math.hypot(dxS, dyS));
+          const ux = (dxS / dLen) * motionSign;
+          const uy = (dyS / dLen) * motionSign;
+
+          drawCarrierDot(cam.panX + wx * z, cam.panY - wy * z, ux, uy, motion, 1.85);
+        }
+      }
+      ctx.restore();
+    }
+
     if (!cam.settings.enabled) return;
     renderArcadeFx(
       ctx,
@@ -2477,17 +2963,33 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   // Keep overlay locked to pan/zoom/resize in the same paint frame (zero camera lag!)
   useLayoutEffect(() => {
     const hasAtmo = (neonGridMode && !daVinciMode) || stormMode;
-    if (!hasAtmo && (!arcadeSettings.enabled || !isArcadeFxActive(arcadeFxRef.current, arcadeSettings))) {
+    if (
+      !hasAtmo &&
+      !isFalstadParticlesActive &&
+      (!arcadeSettings.enabled || !isArcadeFxActive(arcadeFxRef.current, arcadeSettings))
+    ) {
       return;
     }
     drawArcadeOverlayFrame();
-  }, [pan, zoom, canvasSize, arcadeSettings, neonGridMode, stormMode, daVinciMode, drawArcadeOverlayFrame]);
+  }, [
+    pan,
+    zoom,
+    canvasSize,
+    arcadeSettings,
+    neonGridMode,
+    stormMode,
+    daVinciMode,
+    isFalstadParticlesActive,
+    suspendBackgroundLoops,
+    drawArcadeOverlayFrame,
+  ]);
 
-  // Dedicated overlay rAF loop: ZERO React state updates, pauses on tab hidden, auto-sleeps at 0% CPU
+  // Dedicated overlay rAF loop: ZERO React state updates, pauses on tab hidden or 3D/fullscreen modals, auto-sleeps at 0% CPU
   useEffect(() => {
+    if (suspendBackgroundLoops) return;
     const hasAtmo = (neonGridMode && !daVinciMode) || stormMode;
     const hasArcade = arcadeSettings.enabled && isArcadeFxActive(arcadeFxRef.current, arcadeSettings);
-    if (!hasAtmo && !hasArcade) {
+    if (!hasAtmo && !hasArcade && !isFalstadParticlesActive) {
       drawArcadeOverlayFrame();
       return;
     }
@@ -2518,6 +3020,39 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         maxY: cam.panY / z + padLambda,
       };
 
+      // Smoothly integrate calm Drude carrier displacement along every continuous FlowChain!
+      // Calm, watchable drift velocity (0 at I = 0 -> smooth forward/back AC slosh & gentle deceleration to a dead stop!)
+      const ff = falstadFlowRef.current;
+      if (ff.active && ff.network && ff.currents) {
+        const dirFlip = ff.electronFlow ? -1 : 1;
+        const isAcOnly = ff.acSmallSignalFlow;
+        const refI = isAcOnly
+          ? Math.max(1.0, ff.peakCurrentUa * 0.65)
+          : Math.max(12, ff.peakCurrentUa * 0.55);
+        const stopFloor = isAcOnly ? 0.03 : 0.05;
+
+        for (const chain of ff.network.chains) {
+          const iUa = (ff.currents.get(chain.refSegId) ?? 0) * chain.refSign;
+          const absI = Math.abs(iUa);
+          if (absI <= stopFloor) continue;
+          const sign = (iUa >= 0 ? 1 : -1) * dirFlip;
+          const norm = absI / refI;
+          // Zen, watchable drift speed in lambda/sec (never frantic strobing!)
+          const speedLambdaPerSec = Math.min(9.5, 6.0 * Math.pow(norm, 0.72));
+          const prev = ff.phaseBySeg.get(chain.id) ?? 0;
+          ff.phaseBySeg.set(chain.id, prev + sign * speedLambdaPerSec * dt);
+        }
+        // Subtle displacement E-field phase inside MIM/MOM capacitors
+        for (const cap of ff.network.capacitors) {
+          const iCap = ff.currents.get(cap.refSegId) ?? 0;
+          if (Math.abs(iCap) <= stopFloor) continue;
+          const sgn = iCap >= 0 ? 1 : -1;
+          const spd = Math.min(5.0, 3.2 * Math.pow(Math.abs(iCap) / Math.max(0.5, refI * 0.3), 0.7));
+          const prev = ff.phaseBySeg.get(`cap_${cap.id}`) ?? 0;
+          ff.phaseBySeg.set(`cap_${cap.id}`, prev + sgn * spd * dt);
+        }
+      }
+
       if (cam.neonGridMode || cam.stormMode) {
         stepAtmosphereOverlay(atmoFxRef.current, cam.neonGridMode, cam.stormMode, dt, w, h);
       }
@@ -2526,7 +3061,12 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       }
       drawArcadeOverlayFrame();
 
-      if (cam.neonGridMode || cam.stormMode || isArcadeFxActive(arcadeFxRef.current, cam.settings)) {
+      if (
+        cam.neonGridMode ||
+        cam.stormMode ||
+        ff.active ||
+        isArcadeFxActive(arcadeFxRef.current, cam.settings)
+      ) {
         scheduleNext();
       }
     };
@@ -2542,7 +3082,10 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         lastTime = performance.now();
         const cam = arcadeCameraRef.current;
         if (
-          (cam.neonGridMode || cam.stormMode || isArcadeFxActive(arcadeFxRef.current, cam.settings)) &&
+          (cam.neonGridMode ||
+            cam.stormMode ||
+            falstadFlowRef.current.active ||
+            isArcadeFxActive(arcadeFxRef.current, cam.settings)) &&
           !rafId
         ) {
           scheduleNext();
@@ -2558,7 +3101,16 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       document.removeEventListener('visibilitychange', onVisibilityChange);
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [arcadeSettings, arcadeWakeSeq, neonGridMode, stormMode, daVinciMode, drawArcadeOverlayFrame]);
+  }, [
+    arcadeSettings,
+    arcadeWakeSeq,
+    neonGridMode,
+    stormMode,
+    daVinciMode,
+    isFalstadParticlesActive,
+    suspendBackgroundLoops,
+    drawArcadeOverlayFrame,
+  ]);
 
   const handleSelectIntersectingSameLayer = useCallback(() => {
     if (selectedBoxIds.length === 0) return;
@@ -3484,73 +4036,58 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     }
   }, [activeTool, onMagicBoxChange]);
 
+  // Precomputed 60 FPS Geometry Caches & 3-Tier LOD (O(N) edge-hash seam removal, cached hierarchy & groups!)
+  const layerRenderCache = useMemo(
+    () => buildLayerRenderCache(boxes, tech),
+    [boxes, tech]
+  );
+
+  const instanceRenderCache = useMemo(
+    () =>
+      buildInstanceRenderCache(
+        instances,
+        cellLibrary,
+        tech,
+        hierarchyDisplayMode === 'expanded'
+      ),
+    [instances, cellLibrary, tech, hierarchyDisplayMode]
+  );
+
+  const groupBoundsCache = useMemo(
+    () => buildGroupBoundsCache(boxes, instances, cellLibrary),
+    [boxes, instances, cellLibrary]
+  );
+
+  const boxByIdMap = useMemo(() => {
+    const m = new Map<string, LayoutBox>();
+    for (let i = 0; i < boxes.length; i++) m.set(boxes[i].id, boxes[i]);
+    return m;
+  }, [boxes]);
+
+  const selectedBoxIdSet = useMemo(() => new Set(selectedBoxIds), [selectedBoxIds]);
+  const selectedInstIdSet = useMemo(() => new Set(selectedInstanceIds), [selectedInstanceIds]);
+
+  const activeLodTier: RenderLodTier = useMemo(
+    () =>
+      computeCanvasLodTier(
+        zoom,
+        layerRenderCache.totalBoxCount + instanceRenderCache.totalInstanceBoxes,
+        layerRenderCache.dummyBoxCount
+      ),
+    [
+      zoom,
+      layerRenderCache.totalBoxCount,
+      layerRenderCache.dummyBoxCount,
+      instanceRenderCache.totalInstanceBoxes,
+    ]
+  );
+
   const createHatchPattern = useCallback(
     (
       ctx: CanvasRenderingContext2D,
       color: string,
       patternType: string
-    ): CanvasPattern | string => {
-      const pCanvas = document.createElement('canvas');
-      pCanvas.width = 16;
-      pCanvas.height = 16;
-      const pCtx = pCanvas.getContext('2d');
-      if (!pCtx) return color;
-
-      pCtx.fillStyle = color + '44';
-      pCtx.fillRect(0, 0, 16, 16);
-
-      pCtx.strokeStyle = color;
-      pCtx.lineWidth = 1.5;
-
-      if (patternType === 'diag-right') {
-        pCtx.beginPath();
-        pCtx.moveTo(0, 16);
-        pCtx.lineTo(16, 0);
-        pCtx.moveTo(-8, 8);
-        pCtx.lineTo(8, -8);
-        pCtx.moveTo(8, 24);
-        pCtx.lineTo(24, 8);
-        pCtx.stroke();
-      } else if (patternType === 'diag-left') {
-        pCtx.beginPath();
-        pCtx.moveTo(0, 0);
-        pCtx.lineTo(16, 16);
-        pCtx.moveTo(-8, 8);
-        pCtx.lineTo(8, 24);
-        pCtx.moveTo(8, -8);
-        pCtx.lineTo(24, 8);
-        pCtx.stroke();
-      } else if (patternType === 'cross') {
-        pCtx.beginPath();
-        pCtx.moveTo(0, 16);
-        pCtx.lineTo(16, 0);
-        pCtx.moveTo(0, 0);
-        pCtx.lineTo(16, 16);
-        pCtx.stroke();
-      } else if (patternType === 'dots') {
-        pCtx.fillStyle = color;
-        pCtx.fillRect(3, 3, 3, 3);
-        pCtx.fillRect(11, 11, 3, 3);
-        pCtx.fillRect(3, 11, 2, 2);
-        pCtx.fillRect(11, 3, 2, 2);
-      } else if (patternType === 'well') {
-        pCtx.fillStyle = color + '28';
-        pCtx.fillRect(0, 0, 16, 16);
-        pCtx.strokeStyle = color + '88';
-        pCtx.lineWidth = 1;
-        pCtx.beginPath();
-        pCtx.moveTo(0, 8);
-        pCtx.lineTo(6, 8);
-        pCtx.moveTo(10, 8);
-        pCtx.lineTo(16, 8);
-        pCtx.stroke();
-      } else {
-        pCtx.fillStyle = color + '99';
-        pCtx.fillRect(0, 0, 16, 16);
-      }
-
-      return ctx.createPattern(pCanvas, 'repeat') || color;
-    },
+    ): CanvasPattern | string => getCachedHatchPattern(ctx, color, patternType),
     []
   );
 
@@ -3737,17 +4274,18 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         ctx.stroke();
       }
 
+      const majorStep = zoom < 1.2 ? 50 : zoom < 2.6 ? 25 : zoom < 5.5 ? 10 : 5;
+      const startMajorX = Math.ceil(minLambdaX / majorStep) * majorStep;
+      const startMajorY = Math.ceil(minLambdaY / majorStep) * majorStep;
       ctx.strokeStyle = cMajor;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      for (let lx = minLambdaX; lx <= maxLambdaX; lx++) {
-        if (lx % 5 !== 0) continue;
+      for (let lx = startMajorX; lx <= maxLambdaX; lx += majorStep) {
         const sx = Math.round(pan.x + lx * zoom) + 0.5;
         ctx.moveTo(sx, 0);
         ctx.lineTo(sx, height);
       }
-      for (let ly = minLambdaY; ly <= maxLambdaY; ly++) {
-        if (ly % 5 !== 0) continue;
+      for (let ly = startMajorY; ly <= maxLambdaY; ly += majorStep) {
         const sy = Math.round(pan.y - ly * zoom) + 0.5;
         ctx.moveTo(0, sy);
         ctx.lineTo(width, sy);
@@ -3768,11 +4306,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       if (showGridNumbers && zoom >= 11) {
         ctx.fillStyle = cGridText;
         ctx.font = '10px monospace';
-        for (let lx = minLambdaX; lx <= maxLambdaX; lx += 5) {
+        const labelStartX = Math.ceil(minLambdaX / 5) * 5;
+        const labelStartY = Math.ceil(minLambdaY / 5) * 5;
+        for (let lx = labelStartX; lx <= maxLambdaX; lx += 5) {
           const sx = pan.x + lx * zoom;
           ctx.fillText(`${lx}λ`, sx + 2, Math.min(height - 6, Math.max(14, oy + 12)));
         }
-        for (let ly = minLambdaY; ly <= maxLambdaY; ly += 5) {
+        for (let ly = labelStartY; ly <= maxLambdaY; ly += 5) {
           if (ly === 0) continue;
           const sy = pan.y - ly * zoom;
           ctx.fillText(`${ly}λ`, Math.min(width - 28, Math.max(4, ox + 4)), sy - 3);
@@ -3780,16 +4320,9 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       }
     }
 
-    const allRenderableLayers = Array.from(
-      new Set<LayerId>([
-        ...LAYER_ORDER,
-        ...Object.keys(tech.layers || {}),
-        ...boxes.map((b) => b.layer),
-      ])
-    );
-    const sortedLayers = allRenderableLayers.sort(
-      (a, b) => getLayerDefSafe(tech, a).zOrder - getLayerDefSafe(tech, b).zOrder
-    );
+    const vpWorld = computeViewportWorldBounds(pan.x, pan.y, zoom, width, height, 24);
+    const lodTier = activeLodTier;
+    const sortedLayers = layerRenderCache.sortedLayers;
 
     const patternsCache = new Map<LayerId, CanvasPattern | string>();
     for (const lid of sortedLayers) {
@@ -3804,82 +4337,171 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       for (const lid of sortedLayers) {
         if (visibleLayers[lid] === false) continue;
         const lDef = getLayerDefSafe(tech, lid);
-        const fillStyle = patternsCache.get(lid) || lDef.color;
-        for (const cb of dimmedContextBoxes) {
+        const fillStyle =
+          lodTier >= 2 ? lDef.color + '88' : patternsCache.get(lid) || lDef.color;
+        ctx.fillStyle = fillStyle;
+        ctx.strokeStyle = lDef.borderColor;
+        ctx.lineWidth = 0.8;
+        const strokeDimmed = lodTier < 2 && zoom >= 2.5;
+        if (strokeDimmed) ctx.beginPath();
+        for (let i = 0; i < dimmedContextBoxes.length; i++) {
+          const cb = dimmedContextBoxes[i];
           if (cb.layer !== lid) continue;
-          const x1 = Math.min(cb.x1, cb.x2);
-          const y1 = Math.min(cb.y1, cb.y2);
-          const x2 = Math.max(cb.x1, cb.x2);
-          const y2 = Math.max(cb.y1, cb.y2);
-          const p1 = lambdaToScreen(x1, y2);
-          const p2 = lambdaToScreen(x2, y1);
-          const sw = p2.sx - p1.sx;
-          const sh = p2.sy - p1.sy;
-          if (p2.sx < 0 || p1.sx > width || p2.sy < 0 || p1.sy > height) continue;
-          ctx.fillStyle = fillStyle;
-          ctx.fillRect(p1.sx, p1.sy, sw, sh);
-          ctx.strokeStyle = lDef.borderColor;
-          ctx.lineWidth = 0.8;
-          ctx.strokeRect(p1.sx, p1.sy, sw, sh);
+          const x1 = cb.x1 < cb.x2 ? cb.x1 : cb.x2;
+          const x2 = cb.x1 < cb.x2 ? cb.x2 : cb.x1;
+          const y1 = cb.y1 < cb.y2 ? cb.y1 : cb.y2;
+          const y2 = cb.y1 < cb.y2 ? cb.y2 : cb.y1;
+          if (!isRectInViewport(x1, y1, x2, y2, vpWorld)) continue;
+          const sx = pan.x + x1 * zoom;
+          const sy = pan.y - y2 * zoom;
+          const sw = (x2 - x1) * zoom;
+          const sh = (y2 - y1) * zoom;
+          if (lodTier >= 2 && sw < 0.75 && sh < 0.75) continue;
+          ctx.fillRect(sx, sy, sw, sh);
+          if (strokeDimmed && (sw >= 2.5 || sh >= 2.5)) {
+            ctx.rect(sx, sy, sw, sh);
+          }
         }
+        if (strokeDimmed) ctx.stroke();
       }
       ctx.restore();
     }
 
-    // 0B. Hierarchical Cell Instances (Expanded Shift+F Mode — drawn by layer before top-level geometry)
+    // 0B. Hierarchical Cell Instances (Precomputed Expanded Cache + Automatic Macro BBox LOD!)
     if (instances.length > 0 && hierarchyDisplayMode === 'expanded') {
-      const instFlat = flattenHierarchy([], [], instances, cellLibrary, 20000);
-      for (const lid of sortedLayers) {
-        if (visibleLayers[lid] === false) continue;
-        const lDef = getLayerDefSafe(tech, lid);
-        const fillStyle = patternsCache.get(lid) || lDef.color;
-        for (const ib of instFlat.boxes) {
-          if (ib.layer !== lid) continue;
-          const x1 = Math.min(ib.x1, ib.x2);
-          const y1 = Math.min(ib.y1, ib.y2);
-          const x2 = Math.max(ib.x1, ib.x2);
-          const y2 = Math.max(ib.y1, ib.y2);
-          const p1 = lambdaToScreen(x1, y2);
-          const p2 = lambdaToScreen(x2, y1);
-          const sw = p2.sx - p1.sx;
-          const sh = p2.sy - p1.sy;
-          if (p2.sx < 0 || p1.sx > width || p2.sy < 0 || p1.sy > height) continue;
-          ctx.save();
-          if (daVinciMode) {
-            if (shannonMode) ctx.globalAlpha *= 0.25;
-            if (lDef.pattern === 'contact-cut' || lDef.pattern === 'via-cut') {
-              drawDaVinciContactRivet(ctx, p1.sx, p1.sy, sw, sh, x1, y1, lDef.pattern === 'via-cut');
-            } else {
-              fillDaVinciMaskBox(ctx, p1.sx, p1.sy, sw, sh, lid, x1, y1, lDef.color);
-              const dvSt = getDaVinciLayerStyle(lid, lDef.color);
-              ctx.strokeStyle = dvSt.ink;
-              ctx.lineWidth = 1;
-              if (dvSt.dashed) ctx.setLineDash([5, 4]);
-              ctx.strokeRect(p1.sx, p1.sy, sw, sh);
-              ctx.setLineDash([]);
+      const visibleInstIdxSet = new Set<number>();
+      const macroCollapsedIdxSet = new Set<number>();
+
+      for (let i = 0; i < instanceRenderCache.macros.length; i++) {
+        const m = instanceRenderCache.macros[i];
+        if (!isRectInViewport(m.bounds.x1, m.bounds.y1, m.bounds.x2, m.bounds.y2, vpWorld)) {
+          continue;
+        }
+        visibleInstIdxSet.add(m.idx);
+        const screenMaxDim = Math.max(m.bounds.w * zoom, m.bounds.h * zoom);
+        if ((lodTier >= 2 || zoom < 1.8) && screenMaxDim < 44 && m.boxCount >= 16) {
+          macroCollapsedIdxSet.add(m.idx);
+        }
+      }
+
+      // Draw Macro Cell LOD proxies for tiny distant subcells (zero sub-pixel thrash!)
+      if (macroCollapsedIdxSet.size > 0) {
+        ctx.save();
+        for (let i = 0; i < instanceRenderCache.macros.length; i++) {
+          const m = instanceRenderCache.macros[i];
+          if (!macroCollapsedIdxSet.has(m.idx)) continue;
+          const sx = pan.x + m.bounds.x1 * zoom;
+          const sy = pan.y - m.bounds.y2 * zoom;
+          const sw = Math.max(2, m.bounds.w * zoom);
+          const sh = Math.max(2, m.bounds.h * zoom);
+          ctx.globalAlpha = shannonMode ? 0.16 : 0.34;
+          ctx.fillStyle = m.dominantColor;
+          ctx.fillRect(sx, sy, sw, sh);
+          ctx.globalAlpha = shannonMode ? 0.28 : 0.78;
+          ctx.strokeStyle = m.dominantColor;
+          ctx.lineWidth = 1.1;
+          ctx.strokeRect(sx, sy, sw, sh);
+          if (sw >= 24 && sh >= 12) {
+            ctx.fillStyle = isLightPaper ? '#0f172a' : '#e2e8f0';
+            ctx.font = 'bold 9px monospace';
+            const tag = m.inst.name.slice(0, 10);
+            ctx.fillText(tag, sx + 3, sy + Math.min(sh - 3, 10));
+          }
+        }
+        ctx.restore();
+      }
+
+      // Draw expanded per-layer instance geometry for visible non-collapsed instances
+      if (visibleInstIdxSet.size > macroCollapsedIdxSet.size) {
+        for (const lid of sortedLayers) {
+          if (visibleLayers[lid] === false) continue;
+          const layerInstBoxes = instanceRenderCache.byLayer.get(lid);
+          if (!layerInstBoxes || layerInstBoxes.length === 0) continue;
+          const lDef = getLayerDefSafe(tech, lid);
+          const fillStyle =
+            lodTier >= 2 ? lDef.color + '99' : patternsCache.get(lid) || lDef.color;
+
+          if (daVinciMode || isNeonGrid) {
+            for (let i = 0; i < layerInstBoxes.length; i++) {
+              const ib = layerInstBoxes[i];
+              if (!visibleInstIdxSet.has(ib.instIdx) || macroCollapsedIdxSet.has(ib.instIdx)) {
+                continue;
+              }
+              if (!isRectInViewport(ib.x1, ib.y1, ib.x2, ib.y2, vpWorld)) continue;
+              const sx = pan.x + ib.x1 * zoom;
+              const sy = pan.y - ib.y2 * zoom;
+              const sw = (ib.x2 - ib.x1) * zoom;
+              const sh = (ib.y2 - ib.y1) * zoom;
+              if (lodTier >= 2 && sw < 0.75 && sh < 0.75) continue;
+              ctx.save();
+              if (daVinciMode) {
+                if (shannonMode) ctx.globalAlpha *= 0.25;
+                if (lDef.pattern === 'contact-cut' || lDef.pattern === 'via-cut') {
+                  drawDaVinciContactRivet(ctx, sx, sy, sw, sh, ib.x1, ib.y1, lDef.pattern === 'via-cut');
+                } else {
+                  fillDaVinciMaskBox(ctx, sx, sy, sw, sh, lid, ib.x1, ib.y1, lDef.color);
+                  const dvSt = getDaVinciLayerStyle(lid, lDef.color);
+                  ctx.strokeStyle = dvSt.ink;
+                  ctx.lineWidth = 1;
+                  if (dvSt.dashed) ctx.setLineDash([5, 4]);
+                  ctx.strokeRect(sx, sy, sw, sh);
+                  ctx.setLineDash([]);
+                }
+              } else {
+                if (shannonMode) ctx.globalAlpha *= 0.25;
+                fillNeonGridMaskBox(ctx, sx, sy, sw, sh, lid, lDef.color);
+                const ngSt = getNeonGridLayerStyle(lid, lDef.color);
+                if (ngSt.dashed) ctx.setLineDash([5, 4]);
+                ctx.strokeStyle = ngSt.glow;
+                ctx.lineWidth = 3.2;
+                ctx.strokeRect(sx, sy, sw, sh);
+                ctx.strokeStyle = ngSt.core;
+                ctx.lineWidth = 1.1;
+                ctx.strokeRect(sx, sy, sw, sh);
+                ctx.setLineDash([]);
+              }
+              ctx.restore();
             }
-          } else if (isNeonGrid) {
-            if (shannonMode) ctx.globalAlpha *= 0.25;
-            fillNeonGridMaskBox(ctx, p1.sx, p1.sy, sw, sh, lid, lDef.color);
-            const ngSt = getNeonGridLayerStyle(lid, lDef.color);
-            if (ngSt.dashed) ctx.setLineDash([5, 4]);
-            ctx.strokeStyle = ngSt.glow;
-            ctx.lineWidth = 3.2;
-            ctx.strokeRect(p1.sx, p1.sy, sw, sh);
-            ctx.strokeStyle = ngSt.core;
-            ctx.lineWidth = 1.1;
-            ctx.strokeRect(p1.sx, p1.sy, sw, sh);
-            ctx.setLineDash([]);
           } else {
+            // Fast batched standard instance rendering (zero per-box ctx.save/restore!)
+            ctx.save();
             ctx.globalAlpha = shannonMode ? lDef.opacity * 0.28 : lDef.opacity;
             ctx.fillStyle = fillStyle;
-            ctx.fillRect(p1.sx, p1.sy, sw, sh);
-            ctx.globalAlpha = shannonMode ? 0.2 : Math.min(1, lDef.opacity + 0.25);
-            ctx.strokeStyle = lDef.borderColor;
-            ctx.lineWidth = 1;
-            ctx.strokeRect(p1.sx, p1.sy, sw, sh);
+            const doStroke = lodTier < 2 && zoom >= 2.2;
+            const visibleScreenRects: number[] = [];
+            for (let i = 0; i < layerInstBoxes.length; i++) {
+              const ib = layerInstBoxes[i];
+              if (!visibleInstIdxSet.has(ib.instIdx) || macroCollapsedIdxSet.has(ib.instIdx)) {
+                continue;
+              }
+              if (!isRectInViewport(ib.x1, ib.y1, ib.x2, ib.y2, vpWorld)) continue;
+              const sx = pan.x + ib.x1 * zoom;
+              const sy = pan.y - ib.y2 * zoom;
+              const sw = (ib.x2 - ib.x1) * zoom;
+              const sh = (ib.y2 - ib.y1) * zoom;
+              if (lodTier >= 2 && sw < 0.75 && sh < 0.75) continue;
+              ctx.fillRect(sx, sy, sw, sh);
+              if (doStroke && (sw >= 2.5 || sh >= 2.5)) {
+                visibleScreenRects.push(sx, sy, sw, sh);
+              }
+            }
+            if (visibleScreenRects.length > 0) {
+              ctx.globalAlpha = shannonMode ? 0.2 : Math.min(1, lDef.opacity + 0.25);
+              ctx.strokeStyle = lDef.borderColor;
+              ctx.lineWidth = 1;
+              ctx.beginPath();
+              for (let k = 0; k < visibleScreenRects.length; k += 4) {
+                ctx.rect(
+                  visibleScreenRects[k],
+                  visibleScreenRects[k + 1],
+                  visibleScreenRects[k + 2],
+                  visibleScreenRects[k + 3]
+                );
+              }
+              ctx.stroke();
+            }
+            ctx.restore();
           }
-          ctx.restore();
         }
       }
     }
@@ -3892,9 +4514,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         ? 1
         : Math.max(0.04, shannonAnimRef.current.reveal)
       : 0;
-    if (shannonMode) {
+    if (shannonMode && !isSpiceReplayActive) {
       const targetDim = isLightPaper ? 0.18 : 0.14;
       ctx.globalAlpha = 1 - (1 - targetDim) * shannonReveal;
+    } else if (isSpiceReplayActive) {
+      ctx.globalAlpha = isLightPaper ? 0.28 : 0.24;
     }
     for (const lid of sortedLayers) {
       if (visibleLayers[lid] === false) continue;
@@ -3903,205 +4527,283 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       if (shannonMode && (lDef.pattern === 'contact-cut' || lDef.pattern === 'via-cut')) {
         continue;
       }
-      const layerBoxes = boxes.filter((b) => b.layer === lid);
-      if (layerBoxes.length === 0) continue;
+      const batch = layerRenderCache.byLayer.get(lid);
+      if (!batch) continue;
 
       if (lDef.pattern === 'contact-cut' || lDef.pattern === 'via-cut') {
-        for (const b of layerBoxes) {
-          const x1 = Math.min(b.x1, b.x2);
-          const y1 = Math.min(b.y1, b.y2);
-          const x2 = Math.max(b.x1, b.x2);
-          const y2 = Math.max(b.y1, b.y2);
-
-          const p1 = lambdaToScreen(x1, y2);
-          const p2 = lambdaToScreen(x2, y1);
-          const w = p2.sx - p1.sx;
-          const h = p2.sy - p1.sy;
-
-          if (daVinciMode) {
-            drawDaVinciContactRivet(
-              ctx,
-              p1.sx,
-              p1.sy,
-              w,
-              h,
-              x1,
-              y1,
-              lDef.pattern === 'via-cut'
-            );
-            continue;
-          }
-          if (isNeonGrid) {
-            fillNeonGridMaskBox(ctx, p1.sx, p1.sy, w, h, lid, lDef.color);
-            const ngSt = getNeonGridLayerStyle(lid, lDef.color);
-            ctx.strokeStyle = ngSt.glow;
-            ctx.lineWidth = 3.5;
-            ctx.strokeRect(p1.sx, p1.sy, w, h);
-            ctx.strokeStyle = ngSt.core;
-            ctx.lineWidth = 1.25;
-            ctx.strokeRect(p1.sx, p1.sy, w, h);
-            continue;
-          }
-
-          const invertContact = isLightPaper && lDef.pattern === 'contact-cut';
-          ctx.fillStyle = invertContact ? '#1e293bdd' : lDef.color + 'cc';
-          ctx.fillRect(p1.sx, p1.sy, w, h);
-          ctx.strokeStyle = invertContact ? '#f8fafc' : lDef.borderColor;
-          ctx.lineWidth = 1.5;
-          ctx.strokeRect(p1.sx, p1.sy, w, h);
-
-          ctx.beginPath();
-          ctx.moveTo(p1.sx, p1.sy);
-          ctx.lineTo(p2.sx, p2.sy);
-          ctx.moveTo(p2.sx, p1.sy);
-          ctx.lineTo(p1.sx, p2.sy);
-          ctx.stroke();
+        const regBoxes = batch.regularBoxes;
+        if (
+          regBoxes.length === 0 ||
+          (batch.regularBounds &&
+            !isRectInViewport(
+              batch.regularBounds.x1,
+              batch.regularBounds.y1,
+              batch.regularBounds.x2,
+              batch.regularBounds.y2,
+              vpWorld
+            ))
+        ) {
+          continue;
         }
-      } else {
-        const normBoxes = layerBoxes.map((b) => ({
-          id: b.id,
-          x1: Math.min(b.x1, b.x2),
-          y1: Math.min(b.y1, b.y2),
-          x2: Math.max(b.x1, b.x2),
-          y2: Math.max(b.y1, b.y2),
-        }));
 
-        // 1. Fill all boxes on this layer
-        if (daVinciMode) {
-          for (const nb of normBoxes) {
-            const p1 = lambdaToScreen(nb.x1, nb.y2);
-            const p2 = lambdaToScreen(nb.x2, nb.y1);
-            fillDaVinciMaskBox(
-              ctx,
-              p1.sx,
-              p1.sy,
-              p2.sx - p1.sx,
-              p2.sy - p1.sy,
-              lid,
-              nb.x1,
-              nb.y1,
-              lDef.color
-            );
-          }
-        } else if (isNeonGrid) {
-          for (const nb of normBoxes) {
-            const p1 = lambdaToScreen(nb.x1, nb.y2);
-            const p2 = lambdaToScreen(nb.x2, nb.y1);
-            fillNeonGridMaskBox(
-              ctx,
-              p1.sx,
-              p1.sy,
-              p2.sx - p1.sx,
-              p2.sy - p1.sy,
-              lid,
-              lDef.color
-            );
+        if (daVinciMode || isNeonGrid) {
+          for (let i = 0; i < regBoxes.length; i++) {
+            const b = regBoxes[i];
+            if (!isRectInViewport(b.x1, b.y1, b.x2, b.y2, vpWorld)) continue;
+            const sx = pan.x + b.x1 * zoom;
+            const sy = pan.y - b.y2 * zoom;
+            const w = b.w * zoom;
+            const h = b.h * zoom;
+            if (daVinciMode) {
+              drawDaVinciContactRivet(ctx, sx, sy, w, h, b.x1, b.y1, lDef.pattern === 'via-cut');
+            } else {
+              fillNeonGridMaskBox(ctx, sx, sy, w, h, lid, lDef.color);
+              const ngSt = getNeonGridLayerStyle(lid, lDef.color);
+              ctx.strokeStyle = ngSt.glow;
+              ctx.lineWidth = 3.5;
+              ctx.strokeRect(sx, sy, w, h);
+              ctx.strokeStyle = ngSt.core;
+              ctx.lineWidth = 1.25;
+              ctx.strokeRect(sx, sy, w, h);
+            }
           }
         } else {
-          ctx.fillStyle = patternsCache.get(lid) || lDef.color;
-          for (const nb of normBoxes) {
-            const p1 = lambdaToScreen(nb.x1, nb.y2);
-            const p2 = lambdaToScreen(nb.x2, nb.y1);
-            ctx.fillRect(p1.sx, p1.sy, p2.sx - p1.sx, p2.sy - p1.sy);
+          // Batched contact/via rendering with automatic LOD X-cross culling
+          const invertContact = isLightPaper && lDef.pattern === 'contact-cut';
+          ctx.fillStyle = invertContact ? '#1e293bdd' : lDef.color + 'cc';
+          const doCutStroke = lodTier < 2 && zoom >= 2.2;
+          const strokeRects: number[] = [];
+          for (let i = 0; i < regBoxes.length; i++) {
+            const b = regBoxes[i];
+            if (!isRectInViewport(b.x1, b.y1, b.x2, b.y2, vpWorld)) continue;
+            const sx = pan.x + b.x1 * zoom;
+            const sy = pan.y - b.y2 * zoom;
+            const w = b.w * zoom;
+            const h = b.h * zoom;
+            if (lodTier >= 2 && w < 0.7 && h < 0.7) continue;
+            ctx.fillRect(sx, sy, w, h);
+            if (doCutStroke && (w >= 2.5 || h >= 2.5)) {
+              strokeRects.push(sx, sy, w, h);
+            }
+          }
+          if (strokeRects.length > 0) {
+            ctx.strokeStyle = invertContact ? '#f8fafc' : lDef.borderColor;
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            for (let k = 0; k < strokeRects.length; k += 4) {
+              const sx = strokeRects[k];
+              const sy = strokeRects[k + 1];
+              const w = strokeRects[k + 2];
+              const h = strokeRects[k + 3];
+              ctx.rect(sx, sy, w, h);
+              if (lodTier === 0 && w >= 6 && h >= 6) {
+                ctx.moveTo(sx, sy);
+                ctx.lineTo(sx + w, sy + h);
+                ctx.moveTo(sx + w, sy);
+                ctx.lineTo(sx, sy + h);
+              }
+            }
+            ctx.stroke();
+          }
+        }
+      } else {
+        // 1A. Regular Circuit Geometry (viewport-culled fills + precomputed O(N) seam-free edges!)
+        const regBoxes = batch.regularBoxes;
+        const regInView =
+          regBoxes.length > 0 &&
+          (!batch.regularBounds ||
+            isRectInViewport(
+              batch.regularBounds.x1,
+              batch.regularBounds.y1,
+              batch.regularBounds.x2,
+              batch.regularBounds.y2,
+              vpWorld
+            ));
+
+        if (regInView) {
+          if (daVinciMode) {
+            for (let i = 0; i < regBoxes.length; i++) {
+              const nb = regBoxes[i];
+              if (!isRectInViewport(nb.x1, nb.y1, nb.x2, nb.y2, vpWorld)) continue;
+              const sx = pan.x + nb.x1 * zoom;
+              const sy = pan.y - nb.y2 * zoom;
+              fillDaVinciMaskBox(ctx, sx, sy, nb.w * zoom, nb.h * zoom, lid, nb.x1, nb.y1, lDef.color);
+            }
+          } else if (isNeonGrid) {
+            for (let i = 0; i < regBoxes.length; i++) {
+              const nb = regBoxes[i];
+              if (!isRectInViewport(nb.x1, nb.y1, nb.x2, nb.y2, vpWorld)) continue;
+              const sx = pan.x + nb.x1 * zoom;
+              const sy = pan.y - nb.y2 * zoom;
+              fillNeonGridMaskBox(ctx, sx, sy, nb.w * zoom, nb.h * zoom, lid, lDef.color);
+            }
+          } else {
+            ctx.fillStyle =
+              lodTier >= 2 ? lDef.color + '88' : patternsCache.get(lid) || lDef.color;
+            for (let i = 0; i < regBoxes.length; i++) {
+              const nb = regBoxes[i];
+              if (!isRectInViewport(nb.x1, nb.y1, nb.x2, nb.y2, vpWorld)) continue;
+              const sx = pan.x + nb.x1 * zoom;
+              const sy = pan.y - nb.y2 * zoom;
+              const sw = nb.w * zoom;
+              const sh = nb.h * zoom;
+              if (lodTier >= 2 && sw < 0.6 && sh < 0.6) continue;
+              ctx.fillRect(sx, sy, sw, sh);
+            }
+          }
+
+          // Stroke precomputed O(N) merged outer perimeter edges (ZERO per-frame O(N^2) seam search!)
+          const regEdges = batch.regularEdges;
+          const skipRegularEdges =
+            !daVinciMode && !isNeonGrid && lodTier >= 2 && zoom < 1.8 && lid !== 'nwell';
+          if (regEdges.length > 0 && !skipRegularEdges) {
+            const dvStyle = daVinciMode ? getDaVinciLayerStyle(lid, lDef.color) : null;
+            const ngStyle = isNeonGrid ? getNeonGridLayerStyle(lid, lDef.color) : null;
+            if (!daVinciMode) {
+              ctx.strokeStyle = ngStyle ? ngStyle.core : lDef.borderColor;
+              ctx.lineWidth = lid === 'nwell' ? 1.5 : 1.2;
+              if (lid === 'nwell' || ngStyle?.dashed) {
+                ctx.setLineDash([6, 4]);
+              }
+              ctx.beginPath();
+            }
+            for (let i = 0; i < regEdges.length; i++) {
+              const e = regEdges[i];
+              if (
+                e.x2 < vpWorld.minX ||
+                e.x1 > vpWorld.maxX ||
+                e.y2 < vpWorld.minY ||
+                e.y1 > vpWorld.maxY
+              ) {
+                continue;
+              }
+              const sx1 = pan.x + e.x1 * zoom;
+              const sy1 = pan.y - e.y1 * zoom;
+              const sx2 = pan.x + e.x2 * zoom;
+              const sy2 = pan.y - e.y2 * zoom;
+              if (dvStyle) {
+                strokeQuillSegment(
+                  ctx,
+                  sx1,
+                  sy1,
+                  sx2,
+                  sy2,
+                  e.x1,
+                  e.y1,
+                  dvStyle.ink,
+                  dvStyle.lineWidth,
+                  dvStyle.dashed
+                );
+              } else {
+                ctx.moveTo(sx1, sy1);
+                ctx.lineTo(sx2, sy2);
+              }
+            }
+            if (!daVinciMode) {
+              if (ngStyle) {
+                ctx.strokeStyle = ngStyle.glow;
+                ctx.lineWidth = 4.4;
+                ctx.stroke();
+                ctx.strokeStyle = ngStyle.core;
+                ctx.lineWidth = 1.35;
+                ctx.stroke();
+              } else {
+                ctx.stroke();
+              }
+              ctx.setLineDash([]);
+            }
           }
         }
 
-        // 2. Stroke outer perimeter edges (hide internal seam edges where merged same-layer boxes cleanly abut)
-        const dvStyle = daVinciMode ? getDaVinciLayerStyle(lid, lDef.color) : null;
-        const ngStyle = isNeonGrid ? getNeonGridLayerStyle(lid, lDef.color) : null;
-        if (!daVinciMode) {
-          ctx.strokeStyle = ngStyle ? ngStyle.core : lDef.borderColor;
-          ctx.lineWidth = lid === 'nwell' ? 1.5 : 1.2;
-          if (lid === 'nwell' || ngStyle?.dashed) {
-            ctx.setLineDash([6, 4]);
-          }
-          ctx.beginPath();
-        }
-        for (let i = 0; i < normBoxes.length; i++) {
-          const nb = normBoxes[i];
-          const topCuts: Array<[number, number]> = [];
-          const botCuts: Array<[number, number]> = [];
-          const leftCuts: Array<[number, number]> = [];
-          const rightCuts: Array<[number, number]> = [];
+        // 1B. Ultra-Fast Batched 3-Tier LOD Pass for Floating CMP Dummy Fill Tiles!
+        // Dummy tiles never abut each other so they need ZERO seam-removal and batch in 1 draw call.
+        const dummyBoxes = batch.dummyBoxes;
+        const dummyInView =
+          dummyBoxes.length > 0 &&
+          (!batch.dummyBounds ||
+            isRectInViewport(
+              batch.dummyBounds.x1,
+              batch.dummyBounds.y1,
+              batch.dummyBounds.x2,
+              batch.dummyBounds.y2,
+              vpWorld
+            ));
 
-          for (let j = 0; j < normBoxes.length; j++) {
-            if (i === j) continue;
-            const ob = normBoxes[j];
-            if (ob.y1 === nb.y2) {
-              topCuts.push([Math.max(nb.x1, ob.x1), Math.min(nb.x2, ob.x2)]);
+        if (dummyInView) {
+          if (daVinciMode && lodTier === 0) {
+            const dvStyle = getDaVinciLayerStyle(lid, lDef.color);
+            for (let i = 0; i < dummyBoxes.length; i++) {
+              const db = dummyBoxes[i];
+              if (!isRectInViewport(db.x1, db.y1, db.x2, db.y2, vpWorld)) continue;
+              const sx = pan.x + db.x1 * zoom;
+              const sy = pan.y - db.y2 * zoom;
+              const sw = db.w * zoom;
+              const sh = db.h * zoom;
+              fillDaVinciMaskBox(ctx, sx, sy, sw, sh, lid, db.x1, db.y1, lDef.color);
+              ctx.strokeStyle = dvStyle.ink;
+              ctx.lineWidth = 0.9;
+              ctx.strokeRect(sx, sy, sw, sh);
             }
-            if (ob.y2 === nb.y1) {
-              botCuts.push([Math.max(nb.x1, ob.x1), Math.min(nb.x2, ob.x2)]);
+          } else if (isNeonGrid && lodTier === 0) {
+            const ngStyle = getNeonGridLayerStyle(lid, lDef.color);
+            ctx.beginPath();
+            for (let i = 0; i < dummyBoxes.length; i++) {
+              const db = dummyBoxes[i];
+              if (!isRectInViewport(db.x1, db.y1, db.x2, db.y2, vpWorld)) continue;
+              const sx = pan.x + db.x1 * zoom;
+              const sy = pan.y - db.y2 * zoom;
+              const sw = db.w * zoom;
+              const sh = db.h * zoom;
+              fillNeonGridMaskBox(ctx, sx, sy, sw, sh, lid, lDef.color);
+              ctx.rect(sx, sy, sw, sh);
             }
-            if (ob.x2 === nb.x1) {
-              leftCuts.push([Math.max(nb.y1, ob.y1), Math.min(nb.y2, ob.y2)]);
-            }
-            if (ob.x1 === nb.x2) {
-              rightCuts.push([Math.max(nb.y1, ob.y1), Math.min(nb.y2, ob.y2)]);
-            }
-          }
-
-          for (const [sx1, sx2] of subtractIntervals1D(nb.x1, nb.x2, topCuts)) {
-            const pA = lambdaToScreen(sx1, nb.y2);
-            const pB = lambdaToScreen(sx2, nb.y2);
-            if (dvStyle) {
-              strokeQuillSegment(ctx, pA.sx, pA.sy, pB.sx, pB.sy, sx1, nb.y2, dvStyle.ink, dvStyle.lineWidth, dvStyle.dashed);
-            } else {
-              ctx.moveTo(pA.sx, pA.sy);
-              ctx.lineTo(pB.sx, pB.sy);
-            }
-          }
-          for (const [sx1, sx2] of subtractIntervals1D(nb.x1, nb.x2, botCuts)) {
-            const pA = lambdaToScreen(sx1, nb.y1);
-            const pB = lambdaToScreen(sx2, nb.y1);
-            if (dvStyle) {
-              strokeQuillSegment(ctx, pA.sx, pA.sy, pB.sx, pB.sy, sx1, nb.y1, dvStyle.ink, dvStyle.lineWidth, dvStyle.dashed);
-            } else {
-              ctx.moveTo(pA.sx, pA.sy);
-              ctx.lineTo(pB.sx, pB.sy);
-            }
-          }
-          for (const [sy1, sy2] of subtractIntervals1D(nb.y1, nb.y2, leftCuts)) {
-            const pA = lambdaToScreen(nb.x1, sy1);
-            const pB = lambdaToScreen(nb.x1, sy2);
-            if (dvStyle) {
-              strokeQuillSegment(ctx, pA.sx, pA.sy, pB.sx, pB.sy, nb.x1, sy1, dvStyle.ink, dvStyle.lineWidth, dvStyle.dashed);
-            } else {
-              ctx.moveTo(pA.sx, pA.sy);
-              ctx.lineTo(pB.sx, pB.sy);
-            }
-          }
-          for (const [sy1, sy2] of subtractIntervals1D(nb.y1, nb.y2, rightCuts)) {
-            const pA = lambdaToScreen(nb.x2, sy1);
-            const pB = lambdaToScreen(nb.x2, sy2);
-            if (dvStyle) {
-              strokeQuillSegment(ctx, pA.sx, pA.sy, pB.sx, pB.sy, nb.x2, sy1, dvStyle.ink, dvStyle.lineWidth, dvStyle.dashed);
-            } else {
-              ctx.moveTo(pA.sx, pA.sy);
-              ctx.lineTo(pB.sx, pB.sy);
-            }
-          }
-        }
-        if (!daVinciMode) {
-          if (ngStyle) {
-            // Double-pass zero-shadowBlur neon bloom + razor-bright luminous core!
             ctx.strokeStyle = ngStyle.glow;
-            ctx.lineWidth = 4.4;
+            ctx.lineWidth = 3.2;
             ctx.stroke();
             ctx.strokeStyle = ngStyle.core;
-            ctx.lineWidth = 1.35;
+            ctx.lineWidth = 1.0;
             ctx.stroke();
           } else {
-            ctx.stroke();
+            // LOD 0: crisp hatch + batched border | LOD 1: clean translucent fill + thin batched border | LOD 2: pure batched solid fill
+            ctx.fillStyle =
+              lodTier === 0
+                ? patternsCache.get(lid) || lDef.color
+                : lodTier === 1
+                  ? lDef.color + '5c'
+                  : lDef.color + '68';
+            const strokeDummy = lodTier === 0 || (lodTier === 1 && zoom >= 3.2);
+            if (strokeDummy) ctx.beginPath();
+            for (let i = 0; i < dummyBoxes.length; i++) {
+              const db = dummyBoxes[i];
+              if (!isRectInViewport(db.x1, db.y1, db.x2, db.y2, vpWorld)) continue;
+              const sx = pan.x + db.x1 * zoom;
+              const sy = pan.y - db.y2 * zoom;
+              const sw = db.w * zoom;
+              const sh = db.h * zoom;
+              if (lodTier >= 2) {
+                const drawW = sw < 1 ? 1 : sw;
+                const drawH = sh < 1 ? 1 : sh;
+                ctx.fillRect(sx, sy, drawW, drawH);
+              } else {
+                ctx.fillRect(sx, sy, sw, sh);
+                if (strokeDummy && sw >= 3 && sh >= 3) {
+                  ctx.rect(sx, sy, sw, sh);
+                }
+              }
+            }
+            if (strokeDummy) {
+              ctx.strokeStyle = lodTier === 0 ? lDef.borderColor : lDef.borderColor + 'aa';
+              ctx.lineWidth = lodTier === 0 ? 1.1 : 0.85;
+              ctx.stroke();
+            }
           }
-          ctx.setLineDash([]);
         }
       }
     }
     ctx.restore();
 
     // ==================== SHANNON SWITCH VIEW (1937): SEAMLESS LOGIC BUSBARS + MECHANICAL RELAY SWITCHES ====================
-    if (shannonMode && simResult) {
+    if (shannonMode && !spiceReplayFrame && simResult) {
       ctx.save();
       ctx.globalAlpha = shannonReveal;
       const vddRef = vddVoltage ?? tech.defaultVdd ?? 1.8;
@@ -4298,9 +5000,99 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
 
         const gateSt = classifyNetLogic(m.gateNet);
         const gateBit = gateSt === 'HIGH' ? '1' : gateSt === 'LOW' ? '0' : '?';
-        const srcPal = logicPalette(classifyNetLogic(m.sourceNet));
-        const drnPal = logicPalette(classifyNetLogic(m.drainNet));
+        const srcSt = classifyNetLogic(m.sourceNet);
+        const drnSt = classifyNetLogic(m.drainNet);
+        const srcPal = logicPalette(srcSt);
+        const drnPal = logicPalette(drnSt);
         const gatePal = logicPalette(gateSt);
+
+        // Actual logic potential conducted across the switch when closed (S <-> D shorted!)
+        const shortedSt: ShannonNetState =
+          srcSt === 'CONTEND' ||
+          drnSt === 'CONTEND' ||
+          (srcSt === 'HIGH' && drnSt === 'LOW') ||
+          (srcSt === 'LOW' && drnSt === 'HIGH')
+            ? 'CONTEND'
+            : srcSt === 'HIGH' || drnSt === 'HIGH'
+            ? 'HIGH'
+            : srcSt === 'LOW' || drnSt === 'LOW'
+            ? 'LOW'
+            : srcSt === 'ANALOG' || drnSt === 'ANALOG'
+            ? 'ANALOG'
+            : 'FLOAT';
+
+        const shortedInner =
+          shortedSt === 'HIGH'
+            ? isLightPaper
+              ? {
+                  tint: 'rgba(245, 158, 11, 0.19)',
+                  band: 'rgba(245, 158, 11, 0.34)',
+                  shadow: 'rgba(245, 158, 11, 0.45)',
+                  bladeGlow: 'rgba(217, 119, 6, 0.46)',
+                  bladeCore: '#d97706',
+                }
+              : {
+                  tint: 'rgba(251, 191, 36, 0.22)',
+                  band: 'rgba(251, 191, 36, 0.38)',
+                  shadow: 'rgba(251, 191, 36, 0.55)',
+                  bladeGlow: 'rgba(251, 191, 36, 0.58)',
+                  bladeCore: '#fef08a',
+                }
+            : shortedSt === 'LOW'
+            ? isLightPaper
+              ? {
+                  tint: 'rgba(2, 132, 199, 0.17)',
+                  band: 'rgba(2, 132, 199, 0.30)',
+                  shadow: 'rgba(2, 132, 199, 0.40)',
+                  bladeGlow: 'rgba(2, 132, 199, 0.42)',
+                  bladeCore: '#0284c7',
+                }
+              : {
+                  tint: 'rgba(56, 189, 248, 0.23)',
+                  band: 'rgba(56, 189, 248, 0.40)',
+                  shadow: 'rgba(56, 189, 248, 0.55)',
+                  bladeGlow: 'rgba(56, 189, 248, 0.60)',
+                  bladeCore: '#bae6fd',
+                }
+            : shortedSt === 'ANALOG'
+            ? isLightPaper
+              ? {
+                  tint: 'rgba(147, 51, 234, 0.16)',
+                  band: 'rgba(147, 51, 234, 0.28)',
+                  shadow: 'rgba(147, 51, 234, 0.38)',
+                  bladeGlow: 'rgba(147, 51, 234, 0.40)',
+                  bladeCore: '#9333ea',
+                }
+              : {
+                  tint: 'rgba(192, 132, 252, 0.22)',
+                  band: 'rgba(192, 132, 252, 0.36)',
+                  shadow: 'rgba(192, 132, 252, 0.50)',
+                  bladeGlow: 'rgba(192, 132, 252, 0.52)',
+                  bladeCore: '#e9d5ff',
+                }
+            : shortedSt === 'CONTEND'
+            ? {
+                tint: 'rgba(244, 63, 94, 0.28)',
+                band: 'rgba(244, 63, 94, 0.46)',
+                shadow: 'rgba(244, 63, 94, 0.60)',
+                bladeGlow: 'rgba(244, 63, 94, 0.64)',
+                bladeCore: '#fda4af',
+              }
+            : isLightPaper
+            ? {
+                tint: 'rgba(148, 163, 184, 0.12)',
+                band: 'rgba(148, 163, 184, 0.22)',
+                shadow: 'rgba(100, 116, 139, 0.25)',
+                bladeGlow: 'rgba(100, 116, 139, 0.32)',
+                bladeCore: '#64748b',
+              }
+            : {
+                tint: 'rgba(148, 163, 184, 0.14)',
+                band: 'rgba(148, 163, 184, 0.24)',
+                shadow: 'rgba(148, 163, 184, 0.35)',
+                bladeGlow: 'rgba(148, 163, 184, 0.38)',
+                bladeCore: '#cbd5e1',
+              };
 
         const rawSpan = Math.max(32, Math.min(64, isHorizSwitch ? Math.max(chW * 1.8, chH * 0.75) : Math.max(chH * 1.8, chW * 0.75)));
         const rawBoxW = isHorizSwitch ? rawSpan + 24 : Math.max(44, rawSpan * 0.76);
@@ -4319,13 +5111,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           ((shannonHoverTarget.kind === 'mosfet' && shannonHoverTarget.id === m.id) ||
             (shannonHoverTarget.kind === 'port' && shannonHoverTarget.netName === m.gateNet));
 
-        // Switch Relay Housing Card (glows warmly when conducting, crisp neutral when open, highlights on hover)
+        // Switch Relay Housing Card (subtle inner tint of conducted voltage when closed, neutral insulated card when open)
         ctx.shadowColor = isSwitchHovered
           ? 'rgba(255, 255, 255, 0.55)'
           : isOn
-          ? isPmos
-            ? 'rgba(251, 191, 36, 0.55)'
-            : 'rgba(52, 211, 153, 0.55)'
+          ? shortedInner.shadow
           : 'rgba(15, 23, 42, 0.35)';
         ctx.shadowBlur = isSwitchHovered ? 18 : isOn ? 16 : 6;
         ctx.fillStyle = isLightPaper
@@ -4333,8 +5123,40 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             ? 'rgba(255, 255, 255, 0.96)'
             : 'rgba(248, 250, 252, 0.90)'
           : isOn
-          ? 'rgba(8, 22, 26, 0.95)'
+          ? 'rgba(10, 18, 30, 0.94)'
           : 'rgba(15, 23, 42, 0.90)';
+        ctx.beginPath();
+        ctx.roundRect(-boxW / 2, -boxH / 2, boxW, boxH, 10);
+        ctx.fill();
+        ctx.shadowBlur = 0;
+
+        // Translucent conducted-value inner glow & S<->D short-circuit bridge band when CLOSED (smoothly animated by animT)
+        if (animT > 0.04) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.roundRect(-boxW / 2, -boxH / 2, boxW, boxH, 10);
+          ctx.clip();
+
+          // Soft interior wash reflecting the shorted logic value (amber=1, sky=0, purple=analog, rose=contend)
+          ctx.globalAlpha = shannonReveal * animT;
+          ctx.fillStyle = shortedInner.tint;
+          ctx.fillRect(-boxW / 2, -boxH / 2, boxW, boxH);
+
+          // Luminous conductive channel band running straight across the S <-> D shorting axis
+          if (!isHorizSwitch) {
+            ctx.rotate(Math.PI / 2);
+          }
+          const bandSpan = (isHorizSwitch ? boxW : boxH) / 2;
+          const bandGrad = ctx.createLinearGradient(0, 4 - 13, 0, 4 + 13);
+          bandGrad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+          bandGrad.addColorStop(0.5, shortedInner.band);
+          bandGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          ctx.fillStyle = bandGrad;
+          ctx.fillRect(-bandSpan, 4 - 13, bandSpan * 2, 26);
+          ctx.restore();
+        }
+
+        // Crisp Housing Border (retains PMOS amber / NMOS emerald polarity identity)
         ctx.strokeStyle = isSwitchHovered
           ? '#ffffff'
           : isOn
@@ -4348,10 +5170,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         if (!isOn && !isSwitchHovered) ctx.setLineDash([4, 3]);
         ctx.beginPath();
         ctx.roundRect(-boxW / 2, -boxH / 2, boxW, boxH, 10);
-        ctx.fill();
         ctx.stroke();
         ctx.setLineDash([]);
-        ctx.shadowBlur = 0;
 
         // Rotate local drawing frame by 90° if switch conducts vertically (Top <-> Bottom)
         ctx.save();
@@ -4409,10 +5229,10 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         const tipX = -half + Math.cos(angle) * bladeLen;
         const tipY = 4 + Math.sin(angle) * bladeLen;
 
-        // Glow under closed blade
+        // Luminous shorted-potential halo under closed blade
         if (animT > 0.7) {
-          ctx.strokeStyle = isPmos ? 'rgba(251, 191, 36, 0.45)' : 'rgba(52, 211, 153, 0.45)';
-          ctx.lineWidth = 9;
+          ctx.strokeStyle = shortedInner.bladeGlow;
+          ctx.lineWidth = 10;
           ctx.lineCap = 'round';
           ctx.beginPath();
           ctx.moveTo(-half, 4);
@@ -4420,12 +5240,10 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           ctx.stroke();
         }
 
-        // Metallic Knife-Switch Arm
+        // Metallic Knife-Switch Arm (glows with the conducted signal potential when closed)
         ctx.strokeStyle =
           animT > 0.7
-            ? isPmos
-              ? '#fde047'
-              : '#4ade80'
+            ? shortedInner.bladeCore
             : isLightPaper
             ? '#475569'
             : '#e2e8f0';
@@ -4636,57 +5454,23 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       ctx.restore();
     }
 
-    // Draw Subcircuit / Group Boundaries (dashed cyan/amber frames encompassing BOTH boxes & grouped cell instances!)
-    const groupBuckets = new Map<
-      string,
-      { name: string; boxes: LayoutBox[]; insts: CellInstance[] }
-    >();
-    for (const b of boxes) {
-      if (!b.groupId || !visibleLayers[b.layer]) continue;
-      let bucket = groupBuckets.get(b.groupId);
-      if (!bucket) {
-        bucket = { name: b.groupName || 'SUBCELL', boxes: [], insts: [] };
-        groupBuckets.set(b.groupId, bucket);
-      }
-      bucket.boxes.push(b);
-    }
-    for (const inst of instances) {
-      if (!inst.groupId) continue;
-      let bucket = groupBuckets.get(inst.groupId);
-      if (!bucket) {
-        bucket = { name: inst.groupName || 'SUBCELL', boxes: [], insts: [] };
-        groupBuckets.set(inst.groupId, bucket);
-      }
-      bucket.insts.push(inst);
-    }
+    // Draw Subcircuit / Group Boundaries using precomputed groupBoundsCache & O(1) selection sets!
+    for (let gi = 0; gi < groupBoundsCache.length; gi++) {
+      const gInfo = groupBoundsCache[gi];
+      const hasVisibleLayer =
+        gInfo.layers.length === 0
+          ? gInfo.instIds.length > 0
+          : gInfo.layers.some((lid) => visibleLayers[lid] !== false);
+      if (!hasVisibleLayer) continue;
+      if (!isRectInViewport(gInfo.x1, gInfo.y1, gInfo.x2, gInfo.y2, vpWorld)) continue;
 
-    for (const [gid, gInfo] of groupBuckets.entries()) {
-      let gx1 = Infinity;
-      let gy1 = Infinity;
-      let gx2 = -Infinity;
-      let gy2 = -Infinity;
-      const bb = computeBoxesBounds(gInfo.boxes);
-      if (bb) {
-        gx1 = Math.min(gx1, bb.x1);
-        gy1 = Math.min(gy1, bb.y1);
-        gx2 = Math.max(gx2, bb.x2);
-        gy2 = Math.max(gy2, bb.y2);
-      }
-      for (const inst of gInfo.insts) {
-        const ib = computeInstanceBounds(inst, cellLibrary);
-        if (ib) {
-          gx1 = Math.min(gx1, ib.x1);
-          gy1 = Math.min(gy1, ib.y1);
-          gx2 = Math.max(gx2, ib.x2);
-          gy2 = Math.max(gy2, ib.y2);
-        }
-      }
-      if (!Number.isFinite(gx1)) continue;
-      const gp1 = lambdaToScreen(gx1, gy2);
-      const gp2 = lambdaToScreen(gx2, gy1);
+      const gp1 = lambdaToScreen(gInfo.x1, gInfo.y2);
+      const gp2 = lambdaToScreen(gInfo.x2, gInfo.y1);
       const isAnySel =
-        gInfo.boxes.some((b) => selectedBoxIds.includes(b.id)) ||
-        gInfo.insts.some((inst) => selectedInstanceIds.includes(inst.id));
+        (selectedBoxIdSet.size > 0 &&
+          gInfo.boxIds.some((id) => selectedBoxIdSet.has(id))) ||
+        (selectedInstIdSet.size > 0 &&
+          gInfo.instIds.some((id) => selectedInstIdSet.has(id)));
       ctx.save();
       ctx.strokeStyle = isAnySel ? '#facc15' : '#38bdf8';
       ctx.lineWidth = isAnySel ? 2.4 : 1.5;
@@ -4717,61 +5501,88 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         ctx.fillText(badgeText, gp1.sx + 2, gp1.sy - 9);
       }
       ctx.restore();
-      void gid;
     }
 
-    // Draw selected boxes highlight & 8 interactive resize handles ON TOP of all layers
+    // Draw selected boxes highlight & 8 interactive resize handles ON TOP of all layers (O(1) lookup + batched large selections!)
     if (selectedBoxIds.length > 0) {
-      for (const selId of selectedBoxIds) {
-        const b = boxes.find((box) => box.id === selId);
-        if (!b || !visibleLayers[b.layer]) continue;
-        const x1 = Math.min(b.x1, b.x2);
-        const y1 = Math.min(b.y1, b.y2);
-        const x2 = Math.max(b.x1, b.x2);
-        const y2 = Math.max(b.y1, b.y2);
-        const p1 = lambdaToScreen(x1, y2);
-        const p2 = lambdaToScreen(x2, y1);
-        const w = p2.sx - p1.sx;
-        const h = p2.sy - p1.sy;
-
+      if (selectedBoxIds.length > 32) {
         ctx.save();
         ctx.fillStyle = 'rgba(250, 204, 21, 0.16)';
-        ctx.fillRect(p1.sx, p1.sy, w, h);
         ctx.strokeStyle = '#facc15';
-        ctx.lineWidth = 2.5;
-        ctx.strokeRect(p1.sx - 1, p1.sy - 1, w + 2, h + 2);
-
-        // If a single rectangle is selected, draw 8 corner/edge resize handles + dimension badge
-        if (selectedBoxIds.length === 1) {
-          const handles = getResizeHandlesForBox(b);
-          for (const hPt of handles) {
-            const isHovered =
-              hoveredResizeHandle === hPt.handle || activeResizeHandle === hPt.handle;
-            const sz = isHovered ? 8 : 6;
-            ctx.fillStyle = isHovered ? '#38bdf8' : '#facc15';
-            ctx.strokeStyle = '#0f172a';
-            ctx.lineWidth = 1.5;
-            ctx.fillRect(hPt.sx - sz / 2, hPt.sy - sz / 2, sz, sz);
-            ctx.strokeRect(hPt.sx - sz / 2, hPt.sy - sz / 2, sz, sz);
+        ctx.lineWidth = lodTier >= 2 ? 1.2 : 2.0;
+        ctx.beginPath();
+        for (let i = 0; i < selectedBoxIds.length; i++) {
+          const b = boxByIdMap.get(selectedBoxIds[i]);
+          if (!b || visibleLayers[b.layer] === false) continue;
+          const x1 = b.x1 < b.x2 ? b.x1 : b.x2;
+          const x2 = b.x1 < b.x2 ? b.x2 : b.x1;
+          const y1 = b.y1 < b.y2 ? b.y1 : b.y2;
+          const y2 = b.y1 < b.y2 ? b.y2 : b.y1;
+          if (!isRectInViewport(x1, y1, x2, y2, vpWorld)) continue;
+          const sx = pan.x + x1 * zoom;
+          const sy = pan.y - y2 * zoom;
+          const w = (x2 - x1) * zoom;
+          const h = (y2 - y1) * zoom;
+          ctx.fillRect(sx, sy, w, h);
+          if (w >= 2 || h >= 2) {
+            ctx.rect(sx - 0.5, sy - 0.5, w + 1, h + 1);
           }
-
-          const dW = x2 - x1;
-          const dH = y2 - y1;
-          const lName = getLayerDisplayName(tech.layers[b.layer], lang);
-          const badge = `${lName}: ${dW}λ × ${dH}λ`;
-          ctx.font = 'bold 11px monospace';
-          const tw = ctx.measureText(badge).width;
-          ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
-          ctx.strokeStyle = '#facc15';
-          ctx.lineWidth = 1.2;
-          ctx.beginPath();
-          ctx.roundRect(p1.sx, p1.sy - 24, tw + 12, 18, 4);
-          ctx.fill();
-          ctx.stroke();
-          ctx.fillStyle = '#fde047';
-          ctx.fillText(badge, p1.sx + 6, p1.sy - 11);
         }
+        ctx.stroke();
         ctx.restore();
+      } else {
+        for (let i = 0; i < selectedBoxIds.length; i++) {
+          const b = boxByIdMap.get(selectedBoxIds[i]);
+          if (!b || visibleLayers[b.layer] === false) continue;
+          const x1 = Math.min(b.x1, b.x2);
+          const y1 = Math.min(b.y1, b.y2);
+          const x2 = Math.max(b.x1, b.x2);
+          const y2 = Math.max(b.y1, b.y2);
+          if (!isRectInViewport(x1, y1, x2, y2, vpWorld)) continue;
+          const p1 = lambdaToScreen(x1, y2);
+          const p2 = lambdaToScreen(x2, y1);
+          const w = p2.sx - p1.sx;
+          const h = p2.sy - p1.sy;
+
+          ctx.save();
+          ctx.fillStyle = 'rgba(250, 204, 21, 0.16)';
+          ctx.fillRect(p1.sx, p1.sy, w, h);
+          ctx.strokeStyle = '#facc15';
+          ctx.lineWidth = 2.5;
+          ctx.strokeRect(p1.sx - 1, p1.sy - 1, w + 2, h + 2);
+
+          // If a single rectangle is selected, draw 8 corner/edge resize handles + dimension badge
+          if (selectedBoxIds.length === 1) {
+            const handles = getResizeHandlesForBox(b);
+            for (const hPt of handles) {
+              const isHovered =
+                hoveredResizeHandle === hPt.handle || activeResizeHandle === hPt.handle;
+              const sz = isHovered ? 8 : 6;
+              ctx.fillStyle = isHovered ? '#38bdf8' : '#facc15';
+              ctx.strokeStyle = '#0f172a';
+              ctx.lineWidth = 1.5;
+              ctx.fillRect(hPt.sx - sz / 2, hPt.sy - sz / 2, sz, sz);
+              ctx.strokeRect(hPt.sx - sz / 2, hPt.sy - sz / 2, sz, sz);
+            }
+
+            const dW = x2 - x1;
+            const dH = y2 - y1;
+            const lName = getLayerDisplayName(tech.layers[b.layer], lang);
+            const badge = `${lName}: ${dW}λ × ${dH}λ`;
+            ctx.font = 'bold 11px monospace';
+            const tw = ctx.measureText(badge).width;
+            ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+            ctx.strokeStyle = '#facc15';
+            ctx.lineWidth = 1.2;
+            ctx.beginPath();
+            ctx.roundRect(p1.sx, p1.sy - 24, tw + 12, 18, 4);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = '#fde047';
+            ctx.fillText(badge, p1.sx + 6, p1.sy - 11);
+          }
+          ctx.restore();
+        }
       }
 
       // Multi-Box Partial-Edge Stretch Frame & 4 Cyan Edge Handles (N/S/E/W)
@@ -4920,7 +5731,433 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       ctx.restore();
     }
 
-    if ((showTransistorOverlay || (showDcOpOverlay && dcOpOverlay)) && !shannonMode) {
+    // ==================== REPLAY SPICE ON SILICON: PURE VOLTAGE COLORMAP + FALSTAD MOVING CURRENT PARTICLES ====================
+    if (spiceReplayFrame) {
+      const showTags = spiceReplayOptions?.showVoltageTags ?? true;
+      const showParticles = spiceReplayOptions?.showCurrentParticles ?? true;
+      const isElectron = spiceReplayOptions?.electronFlow ?? false;
+      const boostAnalog = spiceReplayOptions?.boostAnalogContrast ?? false;
+      const vddRef = Math.max(0.2, spiceReplayFrame.vdd || tech.defaultVdd || 1.8);
+
+      const paintReplayUnion = (
+        union: {
+          fillRects: Array<{ x1: number; y1: number; x2: number; y2: number }>;
+          outlineSegments: Array<{ x1: number; y1: number; x2: number; y2: number }>;
+        },
+        fill: string,
+        stroke: string,
+        glow: string,
+        isOvershootOrUnder: boolean
+      ) => {
+        if (union.fillRects.length === 0) return;
+        ctx.save();
+        if (isOvershootOrUnder) {
+          ctx.shadowColor = glow;
+          ctx.shadowBlur = 12;
+        }
+        ctx.fillStyle = fill;
+        ctx.beginPath();
+        for (const r of union.fillRects) {
+          const p1 = lambdaToScreen(r.x1, r.y2);
+          const p2 = lambdaToScreen(r.x2, r.y1);
+          if (p2.sx < -24 || p1.sx > width + 24 || p2.sy < -24 || p1.sy > height + 24) continue;
+          ctx.rect(
+            Math.floor(p1.sx),
+            Math.floor(p1.sy),
+            Math.ceil(p2.sx) - Math.floor(p1.sx),
+            Math.ceil(p2.sy) - Math.floor(p1.sy)
+          );
+        }
+        ctx.fill();
+
+        if (union.outlineSegments.length > 0) {
+          ctx.strokeStyle = stroke;
+          ctx.lineWidth = isOvershootOrUnder ? 2.5 : 1.75;
+          ctx.beginPath();
+          for (const seg of union.outlineSegments) {
+            const p1 = lambdaToScreen(seg.x1, seg.y1);
+            const p2 = lambdaToScreen(seg.x2, seg.y2);
+            if (
+              Math.max(p1.sx, p2.sx) < -24 ||
+              Math.min(p1.sx, p2.sx) > width + 24 ||
+              Math.max(p1.sy, p2.sy) < -24 ||
+              Math.min(p1.sy, p2.sy) > height + 24
+            ) {
+              continue;
+            }
+            ctx.moveTo(p1.sx, p1.sy);
+            ctx.lineTo(p2.sx, p2.sy);
+          }
+          ctx.stroke();
+        }
+        ctx.restore();
+      };
+
+      // 1. Paint Polysilicon Gates first, then Metal/Diff/Via monolithic busbars with rock-steady V(t) voltage fills!
+      ctx.save();
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      for (const pass of ['poly', 'body'] as const) {
+        for (const net of nets) {
+          const geom = shannonNetGeometries.get(net.id);
+          if (!geom) continue;
+          const union = pass === 'poly' ? geom.poly : geom.body;
+          if (union.fillRects.length === 0) continue;
+
+          const v = lookupReplayVoltage(spiceReplayFrame.nodeVoltages, net.name, vddRef);
+          if (v === undefined) continue;
+          const swingStats =
+            spiceReplaySummary?.netSwings[net.name] ??
+            spiceReplaySummary?.netSwings[net.name.toUpperCase()];
+          const pal = voltageToSiliconColor(v, vddRef, {
+            isPoly: pass === 'poly',
+            isLightPaper,
+            boostAnalogContrast: boostAnalog,
+            swingStats,
+          });
+          paintReplayUnion(
+            union,
+            pal.fill,
+            pal.stroke,
+            pal.glow,
+            pal.isOvershoot || pal.isUndershoot
+          );
+        }
+      }
+      ctx.restore();
+
+      // Track placed pill rectangles so MOSFET current tags & V(t) badges NEVER overlap each other!
+      const placedBadges: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+
+      // 2. SILICON-NATIVE 2D MOSFET CHANNEL PHYSICS (Live Gradual-Channel Inversion Sheet & Saturation Pinch-Off Wedge!)
+      //    Impossible in 1D schematic simulators: shows real depletion barrier when OFF, uniform inversion sheet in LIN,
+      //    and physically oriented Source->Drain tapered pinch-off wedge in SAT directly inside each gate's W x L silicon channel!
+      const chChainByMosId = new Map<string, { drainPt: { x: number; y: number }; sourcePt: { x: number; y: number } }>();
+      if (siliconFlowNetwork) {
+        for (const c of siliconFlowNetwork.chains) {
+          if (c.kind === 'channel' && c.deviceId && c.points.length >= 2) {
+            chChainByMosId.set(c.deviceId, { drainPt: c.points[0], sourcePt: c.points[1] });
+          }
+        }
+      }
+
+      for (const m of mosfets) {
+        const ms = spiceReplayFrame.mosfetStates[m.id];
+        if (!ms) continue;
+        const ch = worldRectToLocal(m.channelBbox);
+        const p1 = lambdaToScreen(ch.x1, ch.y2);
+        const p2 = lambdaToScreen(ch.x2, ch.y1);
+        const rw = Math.max(3, p2.sx - p1.sx);
+        const rh = Math.max(3, p2.sy - p1.sy);
+        if (p2.sx < -40 || p1.sx > width + 40 || p2.sy < -40 || p1.sy > height + 40) continue;
+        const cx = (p1.sx + p2.sx) * 0.5;
+        const cy = (p1.sy + p2.sy) * 0.5;
+        const isVertGate = rh >= rw;
+
+        const isConducting = ms.region === 'SAT' || ms.region === 'LIN';
+        ctx.save();
+        if (isConducting) {
+          // TRUE TOP-DOWN (W x L) PLANAR MOSFET PHYSICS (Translationally uniform across FULL width W!):
+          //   - Sheet inversion charge Q_inv(x) = C_ox * (V_ov - V(x)) is densest at Source and fades along L toward Drain.
+          //   - In SAT (V_DS >= V_ov), inversion pinches off along a straight line PARALLEL to the gate edge across FULL width W,
+          //     leaving a Drain high-field space-charge depletion strip ΔL (channel-length modulation)!
+          const chPts = chChainByMosId.get(m.id);
+          const physSourceIsDrainPt =
+            m.type === 'nmos' ? ms.vd < ms.vs : ms.vd > ms.vs;
+          const physSrc = chPts ? (physSourceIsDrainPt ? chPts.drainPt : chPts.sourcePt) : null;
+          const physDrn = chPts ? (physSourceIsDrainPt ? chPts.sourcePt : chPts.drainPt) : null;
+
+          const vovSafe = Math.max(0.05, ms.vov);
+          const absVds = Math.abs(ms.vds);
+          const isSat = ms.region === 'SAT';
+          const drainChargeRatio = isSat ? 0 : Math.max(0, 1 - absVds / vovSafe);
+          // Channel-length modulation depletion fraction ΔL / L along the Drain edge (full width W!)
+          const deltaLFrac = isSat
+            ? Math.min(0.32, 0.15 + 0.14 * Math.min(1, Math.max(0, absVds - vovSafe) / Math.max(0.25, vddRef * 0.6)))
+            : 0;
+          const pinchStop = 1 - deltaLFrac;
+
+          const invRgb = m.type === 'nmos' ? '34, 211, 238' : '251, 191, 36';
+          const strength = 0.28 + ms.conductionIntensity * 0.34;
+          const srcAlpha = Math.min(0.68, strength + 0.16);
+          const drnAlpha = isSat ? 0.04 : Math.max(0.10, srcAlpha * (0.25 + 0.75 * drainChargeRatio));
+
+          if (isVertGate) {
+            const srcIsLeft = physSrc && physDrn ? physSrc.x <= physDrn.x : true;
+            const xSrc = srcIsLeft ? p1.sx : p2.sx;
+            const xDrn = srcIsLeft ? p2.sx : p1.sx;
+            const grad = ctx.createLinearGradient(xSrc, cy, xDrn, cy);
+            grad.addColorStop(0, `rgba(${invRgb}, ${srcAlpha.toFixed(2)})`);
+            if (isSat) {
+              grad.addColorStop(pinchStop, `rgba(${invRgb}, 0.07)`);
+              grad.addColorStop(Math.min(1, pinchStop + 0.02), 'rgba(15, 23, 42, 0.42)');
+              grad.addColorStop(1, 'rgba(15, 23, 42, 0.48)');
+            } else {
+              grad.addColorStop(1, `rgba(${invRgb}, ${drnAlpha.toFixed(2)})`);
+            }
+            ctx.fillStyle = grad;
+            ctx.fillRect(p1.sx, p1.sy, rw, rh);
+
+            // Crisp parallel Pinch-Off Boundary Line across FULL width W in SAT!
+            if (isSat && rw >= 8) {
+              const xPinch = xSrc + (xDrn - xSrc) * pinchStop;
+              ctx.strokeStyle = `rgba(${invRgb}, 0.72)`;
+              ctx.lineWidth = 1.15;
+              ctx.setLineDash([3, 2.5]);
+              ctx.beginPath();
+              ctx.moveTo(xPinch, p1.sy + 1);
+              ctx.lineTo(xPinch, p2.sy - 1);
+              ctx.stroke();
+              ctx.setLineDash([]);
+            }
+          } else {
+            const srcIsTop = physSrc && physDrn ? physSrc.y >= physDrn.y : true;
+            const ySrc = srcIsTop ? p1.sy : p2.sy;
+            const yDrn = srcIsTop ? p2.sy : p1.sy;
+            const grad = ctx.createLinearGradient(cx, ySrc, cx, yDrn);
+            grad.addColorStop(0, `rgba(${invRgb}, ${srcAlpha.toFixed(2)})`);
+            if (isSat) {
+              grad.addColorStop(pinchStop, `rgba(${invRgb}, 0.07)`);
+              grad.addColorStop(Math.min(1, pinchStop + 0.02), 'rgba(15, 23, 42, 0.42)');
+              grad.addColorStop(1, 'rgba(15, 23, 42, 0.48)');
+            } else {
+              grad.addColorStop(1, `rgba(${invRgb}, ${drnAlpha.toFixed(2)})`);
+            }
+            ctx.fillStyle = grad;
+            ctx.fillRect(p1.sx, p1.sy, rw, rh);
+
+            if (isSat && rh >= 8) {
+              const yPinch = ySrc + (yDrn - ySrc) * pinchStop;
+              ctx.strokeStyle = `rgba(${invRgb}, 0.72)`;
+              ctx.lineWidth = 1.15;
+              ctx.setLineDash([3, 2.5]);
+              ctx.beginPath();
+              ctx.moveTo(p1.sx + 1, yPinch);
+              ctx.lineTo(p2.sx - 1, yPinch);
+              ctx.stroke();
+              ctx.setLineDash([]);
+            }
+          }
+
+          ctx.strokeStyle = isLightPaper
+            ? 'rgba(15, 23, 42, 0.72)'
+            : 'rgba(248, 250, 252, 0.68)';
+          ctx.lineWidth = 1.4;
+          ctx.strokeRect(p1.sx, p1.sy, rw, rh);
+        } else {
+          // Depleted OFF gate barrier (physically blocks resting electrons!)
+          ctx.fillStyle = isLightPaper
+            ? 'rgba(100, 116, 139, 0.22)'
+            : 'rgba(15, 23, 42, 0.48)';
+          ctx.fillRect(p1.sx, p1.sy, rw, rh);
+          ctx.strokeStyle = isLightPaper
+            ? 'rgba(100, 116, 139, 0.48)'
+            : 'rgba(148, 163, 184, 0.30)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.strokeRect(p1.sx, p1.sy, rw, rh);
+          ctx.setLineDash([]);
+        }
+
+        // Clean compact current readout pill on conducting MOSFETs when zoomed in (supports both Total I and AC ΔI!)
+        if (showParticles && zoom >= 6.5 && isConducting) {
+          let shownUa = ms.idUa;
+          let signPrefix = '';
+          if (isAcSmallSignalFlow && spiceReplaySummary) {
+            const signedNow = ms.currentSign !== 0 ? ms.idUa * ms.currentSign : 0;
+            const deltaUa = signedNow - (spiceReplaySummary.meanMosfetSignedUa[m.id] ?? 0);
+            shownUa = Math.abs(deltaUa);
+            signPrefix = deltaUa >= 0.05 ? '+' : deltaUa <= -0.05 ? '−' : '±';
+          }
+          if (shownUa >= (isAcSmallSignalFlow ? 0.05 : 0.2)) {
+            const idTxt =
+              shownUa >= 100
+                ? `${signPrefix}${shownUa.toFixed(0)}µA`
+                : shownUa >= 1
+                ? `${signPrefix}${shownUa.toFixed(1)}µA`
+                : `${signPrefix}${(shownUa * 1000).toFixed(0)}nA`;
+            const pillTxt = `${m.id} ${idTxt}`;
+            ctx.font = 'bold 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+            const tw = ctx.measureText(pillTxt).width;
+            const bw = tw + 16;
+            const bh = 15;
+            const px = cx - bw * 0.5;
+            const py = p2.sy + 3;
+            placedBadges.push({ x1: px, y1: py, x2: px + bw, y2: py + bh });
+
+            const pillAccent = isAcSmallSignalFlow
+              ? '#6ee7b7'
+              : isElectron
+              ? '#67e8f9'
+              : '#fde047';
+            ctx.fillStyle = isLightPaper ? 'rgba(255, 252, 245, 0.92)' : 'rgba(6, 11, 22, 0.88)';
+            ctx.strokeStyle = isAcSmallSignalFlow
+              ? 'rgba(52, 211, 153, 0.7)'
+              : isElectron
+              ? 'rgba(34, 211, 238, 0.65)'
+              : 'rgba(250, 204, 21, 0.65)';
+            ctx.lineWidth = 1.1;
+            ctx.beginPath();
+            ctx.roundRect(px, py, bw, bh, 4);
+            ctx.fill();
+            ctx.stroke();
+
+            ctx.fillStyle = pillAccent;
+            ctx.beginPath();
+            ctx.arc(px + 6.5, py + bh * 0.5, 2.5, 0, Math.PI * 2);
+            ctx.fill();
+
+            ctx.fillStyle = isLightPaper ? '#0f172a' : '#f1f5f9';
+            ctx.fillText(pillTxt, px + 12, py + 10.5);
+          }
+        }
+        ctx.restore();
+      }
+
+      // 3. Live Floating V(t) Voltage Probe Badges anchored cleanly on Physical Nets (with full collision avoidance!)
+      if (showTags && zoom >= 2.6) {
+        const labelAnchorByName = new Map<string, { x: number; y: number; text: string }>();
+        const labelAnchorByUpper = new Map<string, { x: number; y: number; text: string }>();
+        for (const lbl of labels) {
+          const nm = lbl.text.trim();
+          if (!nm) continue;
+          const entry = { x: lbl.x, y: lbl.y, text: nm };
+          if (!labelAnchorByName.has(nm)) labelAnchorByName.set(nm, entry);
+          const up = nm.toUpperCase();
+          if (!labelAnchorByUpper.has(up)) labelAnchorByUpper.set(up, entry);
+        }
+
+        const resolveNetBadgeAnchor = (net: ExtractedNet) => {
+          const direct = labelAnchorByName.get(net.name) ?? labelAnchorByUpper.get(net.name.toUpperCase());
+          if (direct) return direct;
+          if (net.isGround || net.name === '0') {
+            for (const alias of ['GND', 'VSS', 'AGND', 'DGND', 'VSSA', 'VSSD', '0']) {
+              const hit = labelAnchorByUpper.get(alias);
+              if (hit) return hit;
+            }
+          }
+          if (net.isSupply || /^(VDD|VCC|VDDA|VDDD|AVDD|DVDD)$/i.test(net.name)) {
+            for (const alias of ['VDD', 'VCC', 'VDDA', 'VDDD', 'AVDD', 'DVDD']) {
+              const hit = labelAnchorByUpper.get(alias);
+              if (hit) return hit;
+            }
+          }
+          return undefined;
+        };
+
+        // Prioritize active signal nets (IN/OUT/internal) ahead of constant VDD/GND rails
+        const sortedNetsForTags = [...nets].sort((a, b) => {
+          const aRail = a.isSupply || a.isGround || /^(VDD|VSS|GND|VCC|VDDA|VSSA|0)$/i.test(a.name) ? 1 : 0;
+          const bRail = b.isSupply || b.isGround || /^(VDD|VSS|GND|VCC|VDDA|VSSA|0)$/i.test(b.name) ? 1 : 0;
+          if (aRail !== bRail) return aRail - bRail;
+          const aLabeled = resolveNetBadgeAnchor(a) ? 0 : 1;
+          const bLabeled = resolveNetBadgeAnchor(b) ? 0 : 1;
+          return aLabeled - bLabeled;
+        });
+
+        ctx.save();
+        ctx.font = 'bold 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+        for (const net of sortedNetsForTags) {
+          const v = lookupReplayVoltage(spiceReplayFrame.nodeVoltages, net.name, vddRef);
+          if (v === undefined) continue;
+
+          // Determine anchor point & friendly display name (e.g. GND instead of '0')
+          const resolvedLbl = resolveNetBadgeAnchor(net);
+          let anchor: { x: number; y: number } | undefined = resolvedLbl;
+          if (!anchor) {
+            // Fall back to centroid of the largest metal/poly tile on this net
+            let bestArea = -1;
+            for (const t of net.tiles) {
+              const rl = resolvePhysicalLayer(t.layer, tech);
+              if (!rl.isPhysical || rl.stageGroup === 'well' || rl.stageGroup === 'deep_well') continue;
+              const rt = worldRectToLocal(t);
+              const area = Math.abs(rt.x2 - rt.x1) * Math.abs(rt.y2 - rt.y1) * (rl.role === 'metal' ? 2.5 : 1);
+              if (area > bestArea) {
+                bestArea = area;
+                anchor = { x: (rt.x1 + rt.x2) * 0.5, y: (rt.y1 + rt.y2) * 0.5 };
+              }
+            }
+          }
+          if (!anchor) continue;
+
+          const scr = lambdaToScreen(anchor.x, anchor.y);
+          if (scr.sx < 24 || scr.sx > width - 24 || scr.sy < 24 || scr.sy > height - 74) continue;
+
+          const dvDt =
+            spiceReplayFrame.nodeDvDt[net.name] ??
+            spiceReplayFrame.nodeDvDt[net.name.toUpperCase()] ??
+            0;
+          const swingStats =
+            spiceReplaySummary?.netSwings[net.name] ??
+            spiceReplaySummary?.netSwings[net.name.toUpperCase()];
+          const pal = voltageToSiliconColor(v, vddRef, {
+            isPoly: false,
+            isLightPaper,
+            boostAnalogContrast: boostAnalog,
+            swingStats,
+          });
+
+          const arrow = dvDt > 0.65 ? '↑' : dvDt < -0.65 ? '↓' : '';
+          const vStr =
+            Math.abs(v) < 0.095 && Math.abs(v) > 0.0005
+              ? `${(v * 1000).toFixed(0)}mV`
+              : `${v.toFixed(2)}V`;
+          const displayName = resolvedLbl?.text ?? (net.isGround && net.name === '0' ? 'GND' : net.name);
+          const shortNet = displayName.length > 8 ? displayName.slice(0, 8) : displayName;
+          const badgeTxt = `${shortNet} ${vStr}${arrow}`;
+          const tw = ctx.measureText(badgeTxt).width;
+          const bw = tw + 18;
+          const bh = 18;
+
+          // Try clean non-overlapping slot: above anchor -> below anchor -> above shifted
+          const candidates = [
+            { bx: scr.sx - bw * 0.5, by: scr.sy - bh - 12 },
+            { bx: scr.sx - bw * 0.5, by: scr.sy + 12 },
+            { bx: scr.sx + 10, by: scr.sy - bh * 0.5 },
+          ];
+          let chosen: { bx: number; by: number } | null = null;
+          for (const cand of candidates) {
+            if (cand.by < 8 || cand.by + bh > height - 68) continue;
+            const collides = placedBadges.some(
+              (r) =>
+                !(
+                  cand.bx + bw + 3 < r.x1 ||
+                  cand.bx - 3 > r.x2 ||
+                  cand.by + bh + 3 < r.y1 ||
+                  cand.by - 3 > r.y2
+                )
+            );
+            if (!collides) {
+              chosen = cand;
+              break;
+            }
+          }
+          if (!chosen) continue;
+          const { bx, by } = chosen;
+          placedBadges.push({ x1: bx, y1: by, x2: bx + bw, y2: by + bh });
+
+          ctx.fillStyle = pal.badgeBg;
+          ctx.strokeStyle = pal.stroke;
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.roundRect(bx, by, bw, bh, 6);
+          ctx.fill();
+          ctx.stroke();
+
+          // Live colored voltage dot
+          ctx.fillStyle = pal.stroke;
+          ctx.beginPath();
+          ctx.arc(bx + 7, by + bh * 0.5, 3, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.fillStyle = pal.text;
+          ctx.fillText(badgeTxt, bx + 13, by + 12.5);
+        }
+        ctx.restore();
+      }
+    }
+
+    if ((showTransistorOverlay || (showDcOpOverlay && dcOpOverlay)) && !shannonMode && !spiceReplayFrame) {
       // When inside Edit-in-Place, gently dim MOSFET channel overlays that belong to the surrounding
       // dimmed parent context so the active cell's transistors stand out cleanly.
       let activeLocalBounds: Rect | null = null;
@@ -5121,6 +6358,93 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         ctx.strokeRect(p1.sx, p1.sy, w, h);
         ctx.restore();
       }
+    }
+
+    // Live Foundry Latch-Up / Floating N-Well Error Halos (ALWAYS visible when DRC overlay is ON,
+    // even before opening the Sign-Off heatmap — never let an outer-space transistor or floating well hide!)
+    if (
+      showDrcOverlay &&
+      signoffHeatmapMode !== 'latchup' &&
+      signoffReport &&
+      signoffReport.latchupMetrics.some((m) => m.status === 'fail')
+    ) {
+      const failedLu = signoffReport.latchupMetrics.filter((m) => m.status === 'fail');
+      // Group co-located failed transistors (within 40λ) into clean cluster boxes so 5-finger mirrors draw 1 crisp badge
+      const visited = new Array<boolean>(failedLu.length).fill(false);
+      ctx.save();
+      for (let i = 0; i < failedLu.length; i++) {
+        if (visited[i]) continue;
+        visited[i] = true;
+        const cluster = [failedLu[i]];
+        const queue = [failedLu[i]];
+        while (queue.length > 0) {
+          const cur = queue.shift()!;
+          const cx = (cur.bbox.x1 + cur.bbox.x2) / 2;
+          const cy = (cur.bbox.y1 + cur.bbox.y2) / 2;
+          for (let j = 0; j < failedLu.length; j++) {
+            if (visited[j] || failedLu[j].requiredTap !== cur.requiredTap) continue;
+            const ox = (failedLu[j].bbox.x1 + failedLu[j].bbox.x2) / 2;
+            const oy = (failedLu[j].bbox.y1 + failedLu[j].bbox.y2) / 2;
+            if (Math.hypot(cx - ox, cy - oy) <= 45) {
+              visited[j] = true;
+              cluster.push(failedLu[j]);
+              queue.push(failedLu[j]);
+            }
+          }
+        }
+        let x1 = Infinity,
+          y1 = Infinity,
+          x2 = -Infinity,
+          y2 = -Infinity;
+        let maxD = 0;
+        let anyMissing = false;
+        for (const m of cluster) {
+          x1 = Math.min(x1, m.bbox.x1);
+          y1 = Math.min(y1, m.bbox.y1);
+          x2 = Math.max(x2, m.bbox.x2);
+          y2 = Math.max(y2, m.bbox.y2);
+          if (!Number.isFinite(m.distanceUm)) anyMissing = true;
+          else if (m.distanceUm > maxD) maxD = m.distanceUm;
+        }
+        const vb = worldRectToLocal({ x1: x1 - 2, y1: y1 - 2, x2: x2 + 2, y2: y2 + 2 });
+        const p1 = lambdaToScreen(vb.x1, vb.y2);
+        const p2 = lambdaToScreen(vb.x2, vb.y1);
+        const w = Math.max(14, p2.sx - p1.sx);
+        const h = Math.max(14, p2.sy - p1.sy);
+
+        ctx.fillStyle = 'rgba(244, 63, 94, 0.16)';
+        ctx.strokeStyle = '#fb7185';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([6, 3]);
+        ctx.fillRect(p1.sx, p1.sy, w, h);
+        ctx.strokeRect(p1.sx, p1.sy, w, h);
+        ctx.setLineDash([]);
+
+        const reqTap = cluster[0].requiredTap;
+        const badgeText = anyMissing
+          ? reqTap === 'ntap'
+            ? lang === 'en'
+              ? `LU.NTAP: FLOATING N-WELL (${cluster.length} PMOS)`
+              : `LU.NTAP: YÜZEN N-KUYU (${cluster.length} PMOS)`
+            : lang === 'en'
+            ? `LU.PTAP: NO P-TAP (${cluster.length} NMOS)`
+            : `LU.PTAP: P-TAP YOK (${cluster.length} NMOS)`
+          : `LU.${reqTap.toUpperCase()}: ${maxD.toFixed(1)}µm > ${signoffReport.maxTapDistanceLimitUm}µm`;
+        ctx.font = 'bold 10px monospace';
+        const tw = ctx.measureText(badgeText).width;
+        const bx = p1.sx;
+        const by = p1.sy - 20;
+        ctx.fillStyle = 'rgba(136, 19, 55, 0.94)';
+        ctx.strokeStyle = '#fb7185';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, tw + 12, 17, 4);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffe4e6';
+        ctx.fillText(badgeText, bx + 6, by + 12);
+      }
+      ctx.restore();
     }
 
     // Live Schematic-Driven Layout (SDL) Rubber-Band Ratsnest Flylines!
@@ -6814,6 +8138,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     daVinciSubtitle,
     showDcOpOverlay,
     dcOpOverlay,
+    spiceReplayFrame,
+    spiceReplaySummary,
+    spiceReplayOptions,
+    siliconFlowNetwork,
+    isAcSmallSignalFlow,
     cellName,
     isCompactMobile,
     simResult,
@@ -6882,6 +8211,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     lambdaToScreen,
     getResizeHandlesForBox,
     createHatchPattern,
+    layerRenderCache,
+    instanceRenderCache,
+    groupBoundsCache,
+    boxByIdMap,
+    selectedBoxIdSet,
+    selectedInstIdSet,
+    activeLodTier,
   ]);
 
   const findShannonTargetAtClient = (
@@ -7036,7 +8372,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           offerDropStitch(dropAssist);
         }
         showToast(
-          lang === 'en'
+          placingCell.pcellParams
+            ? lang === 'en'
+              ? `Placed live PCell ${placingCell.name} at (${pt.x}λ, ${pt.y}λ) — Double-click or click Edit PCell to tweak fingers, W/L & options!`
+              : `Canlı PCell ${placingCell.name} (${pt.x}λ, ${pt.y}λ) konumuna eklendi — Parmak, W/L ve seçenekleri değiştirmek için çift tıklayın!`
+            : lang === 'en'
             ? `Instantiated live SREF ${placingCell.name} at (${pt.x}λ, ${pt.y}λ) — Double-click to Edit-in-Place!`
             : `Canlı SREF ${placingCell.name} (${pt.x}λ, ${pt.y}λ) konumuna eklendi — Yerinde düzenlemek için çift tıklayın!`
         );
@@ -8747,13 +10087,16 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
 
   const selectedBox =
     selectedBoxIds.length === 1 && selectedInstanceIds.length === 0
-      ? boxes.find((b) => b.id === selectedBoxIds[0]) || null
+      ? boxByIdMap.get(selectedBoxIds[0]) || null
       : null;
 
-  const intersectingSameLayerIds =
-    selectedBoxIds.length > 0
-      ? findIntersectingSameLayerBoxIds(boxes, selectedBoxIds)
-      : [];
+  const intersectingSameLayerIds = useMemo(
+    () =>
+      selectedBoxIds.length > 0 && selectedBoxIds.length <= 120
+        ? findIntersectingSameLayerBoxIds(boxes, selectedBoxIds)
+        : [],
+    [boxes, selectedBoxIds]
+  );
 
   const updateSelectedBoxGeometry = (
     updater: (b: { x1: number; y1: number; x2: number; y2: number; layer: LayerId }) => {
@@ -8788,11 +10131,32 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     onCommitBoxesMove(boxes, updatedBoxes);
   };
 
-  const validOverlappingBoxes = overlappingBoxIds
-    .map((id) => boxes.find((b) => b.id === id))
-    .filter((b): b is LayoutBox => Boolean(b));
+  const validOverlappingBoxes = useMemo(
+    () =>
+      overlappingBoxIds
+        .map((id) => boxByIdMap.get(id))
+        .filter((b): b is LayoutBox => Boolean(b)),
+    [overlappingBoxIds, boxByIdMap]
+  );
 
-  const layoutDieBounds = useMemo(() => computeBoxesBounds(boxes), [boxes]);
+  const layoutDieBounds = useMemo(() => {
+    let b = computeBoxesBounds(boxes);
+    for (const inst of instances) {
+      const ib = computeInstanceBounds(inst, cellLibrary);
+      if (!ib) continue;
+      if (!b) {
+        b = { ...ib };
+      } else {
+        b = {
+          x1: Math.min(b.x1, ib.x1),
+          y1: Math.min(b.y1, ib.y1),
+          x2: Math.max(b.x2, ib.x2),
+          y2: Math.max(b.y2, ib.y2),
+        };
+      }
+    }
+    return b;
+  }, [boxes, instances, cellLibrary]);
   const diePhysicalW = layoutDieBounds
     ? ((layoutDieBounds.x2 - layoutDieBounds.x1) * tech.lambdaUm).toFixed(2)
     : '0.00';
@@ -8819,15 +10183,31 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             setWireAnchor(null);
             return;
           }
-          // Double-click ANY hierarchical instance -> Hierarchical Edit-in-Place!
-          if (onEnterEditInPlace && instances.length > 0) {
+          // Double-click ANY hierarchical instance -> Live PCell Editor (for PCells) or Hierarchical Edit-in-Place (for regular subcells)!
+          if (instances.length > 0) {
             const rawPt = screenToLambda(e.clientX, e.clientY, false);
             const hitInst = getHitInstanceAtPoint(rawPt);
             if (hitInst) {
-              const tile = findClickedArrayTile(hitInst, rawPt, cellLibrary);
-              onEnterEditInPlace(hitInst, tile.col, tile.row);
-              return;
+              const hitMaster = cellLibrary[hitInst.cellId];
+              if (hitMaster?.pcellParams && onUpdatePCellInstance) {
+                setSelectedBoxIds([]);
+                setSelectedLabelIds([]);
+                setOverlappingBoxIds([]);
+                syncSelectedInstances([hitInst.id]);
+                setIsPCellEditorOpen(true);
+                return;
+              }
+              if (onEnterEditInPlace) {
+                const tile = findClickedArrayTile(hitInst, rawPt, cellLibrary);
+                onEnterEditInPlace(hitInst, tile.col, tile.row);
+                return;
+              }
             }
+          }
+          // Double-click a grouped local PCell (e.g. Schematic-to-Layout MOSFET/Res/Cap) -> Live PCell Editor!
+          if (activeSelectedPCellTarget?.targetType === 'group' && onUpdateGroupedPCell) {
+            setIsPCellEditorOpen(true);
+            return;
           }
           if (selectedBoxIds.length > 0) {
             handleSelectIntersectingSameLayer();
@@ -8958,7 +10338,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             tabIndex={zenMode ? -1 : 0}
             aria-hidden={zenMode}
             onClick={() => onOpenTechModal?.()}
-            className={`flex items-center gap-1.5 bg-slate-900/90 hover:bg-slate-800/95 border border-sky-500/35 rounded-lg px-2 py-1 shadow-lg text-[11px] text-slate-200 backdrop-blur-sm transition-all duration-300 ease-out max-w-[195px] 2xl:max-w-[350px] overflow-hidden ${
+            className={`flex items-center gap-1.5 vlsi-instrument-pill hover:border-sky-400/60 rounded-lg px-2.5 py-1.5 text-[11px] text-slate-200 transition-all duration-300 ease-out max-w-[205px] 2xl:max-w-[360px] overflow-hidden cursor-pointer ${
               zenMode
                 ? 'opacity-0 -translate-y-2.5 scale-95 pointer-events-none'
                 : 'opacity-100 translate-y-0 scale-100 pointer-events-auto'
@@ -8969,19 +10349,19 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                 : `${tech.name} • 1λ=${lambdaNm}nm • Lmin=${minGateNm}nm • VDD=${activeVdd}V${layoutDieBounds ? ` • Alan: ${diePhysicalW}×${diePhysicalH}µm` : ''} — Teknoloji/DRC için tıklayın`
             }
           >
-            <span className="inline-block w-2 h-2 rounded-full bg-sky-400 shrink-0" />
-            <span className="font-bold text-sky-300 truncate max-w-[95px] 2xl:max-w-[130px]">{tech.name}</span>
+            <span className="inline-block w-1.5 h-1.5 rounded-full bg-sky-400 shrink-0" />
+            <span className="font-semibold text-slate-100 truncate max-w-[98px] 2xl:max-w-[138px]">{tech.name}</span>
             <span className="text-slate-600 shrink-0">·</span>
-            <span className="font-mono text-slate-300 whitespace-nowrap shrink-0">
+            <span className="font-mono tabular-nums text-sky-300 whitespace-nowrap shrink-0">
               1λ={lambdaNm}nm
             </span>
-            <span className="font-mono text-emerald-300 whitespace-nowrap shrink-0 hidden 2xl:inline">
+            <span className="font-mono tabular-nums text-emerald-400 whitespace-nowrap shrink-0 hidden 2xl:inline">
               {activeVdd}V
             </span>
             {layoutDieBounds && (
               <>
                 <span className="text-slate-600 shrink-0 hidden 2xl:inline">·</span>
-                <span className="font-mono text-slate-300 whitespace-nowrap shrink-0 hidden 2xl:inline">
+                <span className="font-mono tabular-nums text-slate-300 whitespace-nowrap shrink-0 hidden 2xl:inline">
                   {diePhysicalW}×{diePhysicalH}µm
                 </span>
               </>
@@ -9230,7 +10610,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
 
           {/* Live Selected Wire Width Bar (Desktop only — mobile uses compact bottom selection action bar!) */}
           {!isCompactMobile && activeTool === 'select' && selectedBoxIds.length > 0 && (() => {
-            const firstBox = boxes.find((b) => b.id === selectedBoxIds[0]);
+            const firstBox = boxByIdMap.get(selectedBoxIds[0]);
             if (!firstBox) return null;
             const bw = Math.abs(firstBox.x2 - firstBox.x1);
             const bh = Math.abs(firstBox.y2 - firstBox.y1);
@@ -9328,7 +10708,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       {/* Top-Right Zoom, Fit, Paste & Merge Controls (smoothly dissolves in Zen Mode) */}
       <div
         aria-hidden={zenMode}
-        className={`absolute top-3 right-3 flex items-center gap-1 bg-slate-900/90 border border-slate-700/80 rounded-lg px-2 py-1 shadow-lg text-[11px] text-slate-200 backdrop-blur-sm z-10 transition-all duration-300 ease-out ${
+        className={`absolute top-3 right-3 flex items-center gap-1 vlsi-instrument-pill rounded-lg px-1.5 py-1 text-[11px] text-slate-200 z-10 transition-all duration-300 ease-out ${
           zenMode
             ? 'opacity-0 -translate-y-2.5 scale-95 pointer-events-none'
             : 'opacity-100 translate-y-0 scale-100'
@@ -9338,7 +10718,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           <>
             <button
               onClick={() => handlePasteClipboard(false)}
-              className="flex items-center gap-1 px-2 py-1 rounded bg-sky-600/90 hover:bg-sky-500 text-white font-semibold"
+              className="flex items-center gap-1 px-2 py-1 rounded-md bg-sky-600 hover:bg-sky-500 text-white font-semibold transition cursor-pointer"
               title={
                 lang === 'en'
                   ? `Paste ${clipboard.boxes.length} copied box(es) (Ctrl+V)`
@@ -9348,15 +10728,15 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
               <ClipboardPaste className="w-3.5 h-3.5" />
               <span>{lang === 'en' ? 'Paste' : 'Yapıştır'}</span>
             </button>
-            <div className="h-4 w-px bg-slate-700 mx-0.5" />
+            <div className="h-4 w-px bg-slate-700/80 mx-0.5" />
           </>
         )}
         <button
           onClick={() => handleInsertMultiViaArray(true)}
-          className={`px-2 py-1 rounded font-semibold inline-flex items-center gap-1 transition ${
+          className={`px-2 py-1 rounded-md font-semibold inline-flex items-center gap-1 border transition cursor-pointer ${
             viaArrayMode
-              ? 'bg-amber-500 text-slate-950 shadow-lg ring-2 ring-amber-300 animate-pulse'
-              : 'bg-indigo-700/80 hover:bg-indigo-600 text-white'
+              ? 'bg-amber-500 text-slate-950 border-amber-300 shadow-sm'
+              : 'bg-slate-800/85 hover:bg-slate-700 border-slate-700/80 hover:border-amber-400/50 text-slate-100'
           }`}
           title={
             lang === 'en'
@@ -9364,7 +10744,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
               : 'Akıllı Çoklu Via Dizisi (Kısayol: O) — etkileşimli Via Dizisi modunu açar (veya kesişim üzerinde O tuşuna basın)'
           }
         >
-          <Sparkles className={`w-3 h-3 ${viaArrayMode ? 'text-slate-950' : 'text-amber-300'}`} />
+          <Sparkles className={`w-3 h-3 ${viaArrayMode ? 'text-slate-950' : 'text-amber-400'}`} />
           <span>
             {viaArrayMode
               ? lang === 'en'
@@ -9381,7 +10761,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
               setPersistentRulers([]);
               setRulerRect(null);
             }}
-            className="px-2 py-1 rounded bg-amber-600/25 hover:bg-amber-600/40 border border-amber-400/60 text-amber-200 font-semibold"
+            className="px-2 py-1 rounded-md bg-amber-600/20 hover:bg-amber-600/35 border border-amber-400/50 text-amber-200 font-semibold transition cursor-pointer"
             title={
               lang === 'en'
                 ? 'Clear all persistent rulers (Shift+K)'
@@ -9400,7 +10780,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                 hierarchyDisplayMode === 'expanded' ? 'bbox' : 'expanded'
               )
             }
-            className="px-2 py-1 rounded bg-cyan-950/90 hover:bg-cyan-900 border border-cyan-500/50 text-cyan-200 font-semibold"
+            className="px-2 py-1 rounded-md bg-slate-800/85 hover:bg-slate-700 border border-slate-700/80 hover:border-cyan-400/50 text-cyan-300 font-mono font-semibold transition cursor-pointer"
             title={
               lang === 'en'
                 ? 'Toggle Hierarchy Display: Expanded (Shift+F) vs. Bounding Boxes Only (Ctrl+F)'
@@ -9412,7 +10792,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         )}
         <button
           onClick={handleMergeSameLayer}
-          className="px-2 py-1 rounded bg-emerald-600/90 hover:bg-emerald-500 text-white font-semibold whitespace-nowrap"
+          className="px-2 py-1 rounded-md bg-slate-800/85 hover:bg-slate-700 border border-slate-700/80 hover:border-emerald-500/50 text-emerald-300 font-semibold whitespace-nowrap transition cursor-pointer"
           title={
             lang === 'en'
               ? 'Merge intersecting/touching rectangles on the same layer (Shortcut: M)'
@@ -9421,7 +10801,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         >
           {lang === 'en' ? 'Merge' : 'Birleştir'}
         </button>
-        <div className="h-4 w-px bg-slate-700 mx-0.5" />
+        <div className="h-4 w-px bg-slate-700/80 mx-0.5" />
         <button
           onClick={() =>
             setZoom((z) => {
@@ -9429,14 +10809,29 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
               return Math.min(60, next >= 4 ? Math.round(next) : Number(next.toFixed(2)));
             })
           }
-          className="px-1.5 py-1 rounded bg-slate-800 hover:bg-slate-700 font-semibold"
+          className="w-6 h-6 inline-flex items-center justify-center rounded-md bg-slate-800/85 hover:bg-slate-700 border border-slate-700/70 font-semibold text-slate-100 transition cursor-pointer"
           title={lang === 'en' ? 'Zoom In (Scroll Wheel)' : 'Yakınlaştır (Mouse Tekerleği)'}
+          aria-label={lang === 'en' ? 'Zoom In' : 'Yakınlaştır'}
         >
           +
         </button>
-        <span className="px-1 font-mono text-sky-400 whitespace-nowrap">
+        <span className="min-w-[38px] text-center px-1 font-mono tabular-nums text-sky-400 font-semibold whitespace-nowrap">
           {zoom >= 4 ? Math.round(zoom) : zoom >= 1 ? zoom.toFixed(1) : zoom.toFixed(2)}px
         </span>
+        {activeLodTier > 0 &&
+          layerRenderCache.totalBoxCount + instanceRenderCache.totalInstanceBoxes > 120 && (
+            <span
+              data-testid="canvas-lod-badge"
+              title={
+                lang === 'en'
+                  ? `Smart Level-of-Detail (LOD ${activeLodTier}) active for 60 FPS rendering (${layerRenderCache.totalBoxCount + instanceRenderCache.totalInstanceBoxes} shapes)`
+                  : `60 FPS için Akıllı Detay Seviyesi (LOD ${activeLodTier}) aktif (${layerRenderCache.totalBoxCount + instanceRenderCache.totalInstanceBoxes} şekil)`
+              }
+              className="px-1.5 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/45 text-[10px] font-mono tabular-nums font-bold text-emerald-300 whitespace-nowrap"
+            >
+              LOD {activeLodTier}
+            </span>
+          )}
         <button
           onClick={() =>
             setZoom((z) => {
@@ -9447,15 +10842,16 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
               );
             })
           }
-          className="px-1.5 py-1 rounded bg-slate-800 hover:bg-slate-700 font-semibold"
+          className="w-6 h-6 inline-flex items-center justify-center rounded-md bg-slate-800/85 hover:bg-slate-700 border border-slate-700/70 font-semibold text-slate-100 transition cursor-pointer"
           title={lang === 'en' ? 'Zoom Out (Scroll Wheel)' : 'Uzaklaştır (Mouse Tekerleği)'}
+          aria-label={lang === 'en' ? 'Zoom Out' : 'Uzaklaştır'}
         >
-          -
+          −
         </button>
-        <div className="h-4 w-px bg-slate-700 mx-0.5" />
+        <div className="h-4 w-px bg-slate-700/80 mx-0.5" />
         <button
           onClick={fitViewToLayout}
-          className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 whitespace-nowrap"
+          className="px-2 py-1 rounded-md bg-slate-800/85 hover:bg-slate-700 border border-slate-700/70 text-slate-100 font-semibold whitespace-nowrap transition cursor-pointer"
           title={
             lang === 'en'
               ? 'Fit layout to screen (Shortcut: F)'
@@ -9467,9 +10863,11 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       </div>
 
       {/* Bottom Selected Rectangle / Multi-Unit Inspector — Dedicated Guaranteed-Visible Compact Bar on Mobile (ABOVE bottom dock & browser bar!) */}
-      {(selectedBoxIds.length > 0 ||
-        selectedInstanceIds.length > 1 ||
-        (selectedInstanceIds.length === 1 && selectedGroupIds.length > 0)) && isCompactMobile && (
+      {!placingCell &&
+        !spiceReplayFrame &&
+        (selectedBoxIds.length > 0 ||
+          selectedInstanceIds.length > 1 ||
+          (selectedInstanceIds.length === 1 && selectedGroupIds.length > 0)) && isCompactMobile && (
         <div className="absolute vlsi-bottom-above-dock left-2 right-2 z-30 flex flex-col gap-1.5 pointer-events-none">
           {/* Expandable Mini W/H/Layer Editor on Mobile */}
           {showMobileGeoEdit && selectedBox && (() => {
@@ -9555,6 +10953,21 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
 
           {/* Primary Single-Row Mobile Selection Action Pill — DELETE ALWAYS FIRST & UNCLIPPED! */}
           <div className="pointer-events-auto mx-auto max-w-full flex items-center gap-1 overflow-x-auto vlsi-no-scrollbar bg-slate-900/95 border border-amber-400/80 rounded-2xl px-1.5 py-1 shadow-2xl text-[11px] text-slate-100 backdrop-blur-md">
+            {activeSelectedPCellTarget?.targetType === 'group' && onUpdateGroupedPCell && (
+              <button
+                type="button"
+                data-testid="edit-pcell-btn"
+                onClick={() => setIsPCellEditorOpen((v) => !v)}
+                className={`shrink-0 flex items-center gap-1 px-2.5 py-1.5 rounded-xl font-bold shadow-sm transition ${
+                  isPCellEditorOpen
+                    ? 'bg-fuchsia-600 text-white'
+                    : 'bg-fuchsia-700 hover:bg-fuchsia-600 text-white'
+                }`}
+              >
+                <Sliders className="w-3.5 h-3.5" />
+                <span>{lang === 'en' ? 'PCell' : 'PCell'}</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -9761,19 +11174,86 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       )}
 
       {/* Desktop Bottom Selected Rectangle / Multi-Unit Inspector, Alignment, Copy/Paste, Transform & Group Controls */}
-      {(selectedBoxIds.length > 0 ||
-        selectedInstanceIds.length > 1 ||
-        (selectedInstanceIds.length === 1 && selectedGroupIds.length > 0)) && !isCompactMobile && (
+      {!placingCell &&
+        !spiceReplayFrame &&
+        (selectedBoxIds.length > 0 ||
+          selectedInstanceIds.length > 1 ||
+          (selectedInstanceIds.length === 1 && selectedGroupIds.length > 0)) && !isCompactMobile && (
         <div className="absolute bottom-3 left-3 right-3 max-w-5xl mx-auto bg-slate-900/95 border border-amber-400/70 rounded-xl px-3.5 py-2.5 shadow-2xl text-xs text-slate-100 backdrop-blur-md flex flex-col gap-2 z-10">
           {/* Row 0: Copy / Paste / Duplicate / Array • Transform • Align & Distribute • Group / Flatten / Save Cell */}
           <div className="flex items-center justify-between gap-1.5 flex-wrap border-b border-slate-800 pb-2">
-            {/* Clipboard & Array + Continue Wire */}
+            {/* Clipboard & Array + Live PCell + Continue Wire */}
             <div className="flex items-center gap-1 flex-wrap">
+              {activeSelectedPCellTarget?.targetType === 'group' && onUpdateGroupedPCell && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="edit-pcell-btn"
+                    onClick={() => setIsPCellEditorOpen((v) => !v)}
+                    className={`flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-bold shadow-sm transition cursor-pointer ${
+                      isPCellEditorOpen
+                        ? 'bg-fuchsia-600 text-white ring-2 ring-fuchsia-300/60'
+                        : 'bg-fuchsia-700 hover:bg-fuchsia-600 text-white'
+                    }`}
+                    title={
+                      lang === 'en'
+                        ? 'Edit live PCell parameters (fingers, W/L, dummy gates, guard ring, strips...)'
+                        : 'Canlı PCell parametrelerini düzenle (parmak, W/L, dummy kapı, koruma halkası...)'
+                    }
+                  >
+                    <Sliders className="w-3.5 h-3.5 shrink-0" />
+                    <span>{lang === 'en' ? 'Edit PCell' : 'PCell Düzenle'}</span>
+                  </button>
+                  {activeSelectedPCellTarget.params.kind === 'mosfet' && (() => {
+                    const mp = activeSelectedPCellTarget.params;
+                    return (
+                      <div className="flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-950 border border-fuchsia-500/45 text-[10.5px] font-mono">
+                        <span className="text-fuchsia-300 font-bold mr-0.5">NF</span>
+                        <button
+                          type="button"
+                          data-testid="inline-pcell-nf-dec"
+                          disabled={mp.fingers <= 1}
+                          onClick={() =>
+                            handleApplyActivePCellParams({
+                              ...mp,
+                              fingers: Math.max(1, mp.fingers - 1),
+                              routeSdMetal: mp.fingers - 1 > 1 ? true : mp.routeSdMetal,
+                            })
+                          }
+                          className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-35 text-slate-100 font-bold cursor-pointer"
+                        >
+                          −
+                        </button>
+                        <span className="px-1 text-amber-300 font-bold">{mp.fingers}</span>
+                        <button
+                          type="button"
+                          data-testid="inline-pcell-nf-inc"
+                          disabled={mp.fingers >= 16}
+                          onClick={() =>
+                            handleApplyActivePCellParams({
+                              ...mp,
+                              fingers: Math.min(16, mp.fingers + 1),
+                              routeSdMetal: true,
+                            })
+                          }
+                          className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-35 text-slate-100 font-bold cursor-pointer"
+                        >
+                          +
+                        </button>
+                      </div>
+                    );
+                  })()}
+                </>
+              )}
               {(() => {
-                const contBox = [...selectedBoxIds]
-                  .reverse()
-                  .map((id) => boxes.find((b) => b.id === id))
-                  .find((b) => b && CONTINUABLE_LAYERS.includes(b.layer));
+                let contBox: LayoutBox | undefined;
+                for (let i = selectedBoxIds.length - 1; i >= 0; i--) {
+                  const candidate = boxByIdMap.get(selectedBoxIds[i]);
+                  if (candidate && CONTINUABLE_LAYERS.includes(candidate.layer)) {
+                    contBox = candidate;
+                    break;
+                  }
+                }
                 if (!contBox) return null;
                 return (
                   <button
@@ -9794,7 +11274,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                           : `${lName} (W=${info.width}λ) yolundan devam ediliyor`
                       );
                     }}
-                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white text-[11px] font-bold shadow"
+                    className="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-600 text-white text-[11px] font-bold shadow-sm transition cursor-pointer"
                     title={
                       lang === 'en'
                         ? 'Extend / continue routing from this selected shape using its exact layer, width & centerline (Shortcut: W)'
@@ -10472,7 +11952,9 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       )}
 
       {/* Bottom Selected Port / Node Label Inspector (Supports 1 Port OR Multi-Port Selection Box!) */}
-      {selectedLabelIds.length > 0 &&
+      {!placingCell &&
+        !spiceReplayFrame &&
+        selectedLabelIds.length > 0 &&
         selectedBoxIds.length === 0 &&
         selectedInstanceIds.length === 0 && (() => {
         const selLabels = labels.filter((l) => selectedLabelIds.includes(l.id));
@@ -10606,7 +12088,9 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       })()}
 
       {/* Bottom Selected Hierarchical Instance Inspector Bar (Edit-in-Place, AREF Array, Transform, Make Unique, Flatten!) */}
-      {selectedInstanceIds.length === 1 &&
+      {!placingCell &&
+        !spiceReplayFrame &&
+        selectedInstanceIds.length === 1 &&
         selectedBoxIds.length === 0 &&
         selectedLabelIds.length === 0 &&
         selectedGroupIds.length === 0 && (() => {
@@ -10633,10 +12117,89 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                 : 'bottom-3 left-1/2 -translate-x-1/2 max-w-[96%] flex-wrap z-10'
             } bg-slate-900/95 border-2 border-cyan-400/80 rounded-xl px-3 py-2 shadow-2xl text-xs text-slate-100 backdrop-blur-md flex items-center gap-2`}
           >
-            <span className="font-bold text-cyan-300 flex items-center gap-1.5">
+            <span className="font-bold text-cyan-300 flex items-center gap-1.5 shrink-0">
               <Boxes className="w-3.5 h-3.5 text-cyan-400" />
               <span>{master.name}</span>
+              {master.pcellParams && (
+                <span className="px-1.5 py-0.2 rounded bg-fuchsia-500/25 border border-fuchsia-400/60 text-[9.5px] font-mono text-fuchsia-200">
+                  PCell
+                </span>
+              )}
             </span>
+
+            {master.pcellParams && onUpdatePCellInstance && (
+              <>
+                <button
+                  type="button"
+                  data-testid="edit-pcell-btn"
+                  onClick={() => setIsPCellEditorOpen((v) => !v)}
+                  className={`shrink-0 flex items-center gap-1 px-2.5 py-1 rounded-lg font-bold text-[11px] shadow-sm transition cursor-pointer ${
+                    isPCellEditorOpen
+                      ? 'bg-fuchsia-600 text-white ring-2 ring-fuchsia-300/70'
+                      : 'bg-fuchsia-700 hover:bg-fuchsia-600 text-white'
+                  }`}
+                  title={
+                    lang === 'en'
+                      ? 'Edit live PCell parameters (fingers, W/L, dummy gates, guard ring... · Double-click PCell)'
+                      : 'Canlı PCell parametrelerini düzenle (parmak, W/L, dummy kapı, koruma halkası... · Çift tık)'
+                  }
+                >
+                  <Sliders className="w-3.5 h-3.5" />
+                  <span>{lang === 'en' ? 'Edit PCell' : 'PCell Düzenle'}</span>
+                </button>
+
+                {!isCompactMobile && master.pcellParams.kind === 'mosfet' && (() => {
+                  const mp = master.pcellParams;
+                  return (
+                    <div className="shrink-0 flex items-center gap-0.5 px-1.5 py-0.5 rounded-lg bg-slate-950 border border-fuchsia-500/45 text-[10.5px] font-mono">
+                      <span className="text-fuchsia-300 font-bold mr-0.5">NF</span>
+                      <button
+                        type="button"
+                        data-testid="inline-pcell-nf-dec"
+                        disabled={mp.fingers <= 1}
+                        onClick={() =>
+                          onUpdatePCellInstance(
+                            selInst.id,
+                            {
+                              ...mp,
+                              fingers: Math.max(1, mp.fingers - 1),
+                            },
+                            pcellEditScope
+                          )
+                        }
+                        className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-35 text-slate-100 font-bold cursor-pointer"
+                        title={lang === 'en' ? 'Decrease Fingers' : 'Parmak Azalt'}
+                      >
+                        −
+                      </button>
+                      <span data-testid="inline-pcell-nf-val" className="px-1 text-amber-300 font-bold">
+                        {mp.fingers}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="inline-pcell-nf-inc"
+                        disabled={mp.fingers >= 16}
+                        onClick={() =>
+                          onUpdatePCellInstance(
+                            selInst.id,
+                            {
+                              ...mp,
+                              fingers: Math.min(16, mp.fingers + 1),
+                              routeSdMetal: true,
+                            },
+                            pcellEditScope
+                          )
+                        }
+                        className="w-5 h-5 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-35 text-slate-100 font-bold cursor-pointer"
+                        title={lang === 'en' ? 'Increase Fingers' : 'Parmak Artır'}
+                      >
+                        +
+                      </button>
+                    </div>
+                  );
+                })()}
+              </>
+            )}
 
             <input
               type="text"
@@ -10836,6 +12399,27 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           </div>
         );
       })()}
+
+      {/* Live Post-Placement PCell Parameter Editor Popover (All 8 PCell Kinds, Desktop & Mobile!) */}
+      {!placingCell && !spiceReplayFrame && isPCellEditorOpen && activeSelectedPCellTarget && (
+        <LivePCellEditorPopover
+          lang={lang}
+          tech={tech}
+          params={activeSelectedPCellTarget.params}
+          title={activeSelectedPCellTarget.title}
+          sharedInstanceCount={activeSelectedPCellTarget.sharedCount}
+          scope={pcellEditScope}
+          onChangeScope={setPCellEditScope}
+          onChangeParams={handleApplyActivePCellParams}
+          onEnterEditInPlace={
+            activeSelectedPCellTarget.targetType === 'instance' && onEnterEditInPlace
+              ? () => onEnterEditInPlace(activeSelectedPCellTarget.inst, 0, 0)
+              : undefined
+          }
+          onClose={() => setIsPCellEditorOpen(false)}
+          isCompactMobile={isCompactMobile}
+        />
+      )}
 
       {highlightedNetId &&
         selectedBoxIds.length === 0 &&

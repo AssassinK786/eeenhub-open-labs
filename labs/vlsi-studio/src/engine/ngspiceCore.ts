@@ -19,9 +19,11 @@ import {
   MonteCarloReport,
   MosfetOpPoint,
   MosfetRegion,
+  parsePwlSpec,
   PinStimulusConfig,
   PvtCornerId,
   PvtCornerResult,
+  resolvePulseParams,
   TranMetrics,
   TranSimConfig,
   TranSimResult,
@@ -591,6 +593,13 @@ interface CircuitBodyResult {
   vddSpiceNode: string;
   vddNetName: string;
   mosMap: MappedMosDevice[];
+  /** Physical drawn layout passives mapped to their exact emitted SPICE element names (for @r[i] / @c[i] branch currents) */
+  passiveMap: Array<{
+    passive: ExtractedPassive;
+    spiceName: string;
+    /** +1 if SPICE element node order matches passive netA->netB, -1 if reversed */
+    polaritySign: 1 | -1;
+  }>;
   netToSpice: Record<string, string>;
   spiceToNet: Record<string, string>;
   nodeCapsFf: Record<string, number>;
@@ -763,7 +772,8 @@ function buildNgspiceCircuitBody(params: {
   }
 
   // Track which passive pairs are overridden by interactive AnalogMnaOptions sliders (e.g. Miller RZ/CC)
-  const overridePairSet = new Set<string>();
+  const overridePairMap = new Map<string, { spiceName: string; nodeA: string; nodeB: string }>();
+  const passiveMap: CircuitBodyResult['passiveMap'] = [];
   const pairKey = (kind: string, a: string, b: string) => {
     const na = mapNode(a).toLowerCase();
     const nb = mapNode(b).toLowerCase();
@@ -776,7 +786,8 @@ function buildNgspiceCircuitBody(params: {
       const a = mapNode(p.nodeA);
       const b = mapNode(p.nodeB);
       if (a === b) return;
-      overridePairSet.add(pairKey(p.kind, p.nodeA, p.nodeB));
+      const spiceName = p.kind === 'res' ? `r_mna_${idx + 1}` : `c_mna_${idx + 1}`;
+      overridePairMap.set(pairKey(p.kind, p.nodeA, p.nodeB), { spiceName, nodeA: a.toLowerCase(), nodeB: b.toLowerCase() });
       markActive(a, p.kind === 'res');
       markActive(b, p.kind === 'res');
       if (p.kind === 'res') {
@@ -789,9 +800,20 @@ function buildNgspiceCircuitBody(params: {
 
   // Physical drawn layout passives (Poly Resistors, MIM & MOM Capacitors)
   if (passives.length > 0) {
-    const activePassives = passives.filter((p) => {
-      return !overridePairSet.has(pairKey(p.kind, p.netA, p.netB));
-    });
+    const activePassives: ExtractedPassive[] = [];
+    for (const p of passives) {
+      const ov = overridePairMap.get(pairKey(p.kind, p.netA, p.netB));
+      if (ov) {
+        const a = mapNode(p.netA).toLowerCase();
+        passiveMap.push({
+          passive: p,
+          spiceName: ov.spiceName,
+          polaritySign: ov.nodeA === a ? 1 : -1,
+        });
+      } else {
+        activePassives.push(p);
+      }
+    }
     if (activePassives.length > 0) {
       lines.push('* --- Physical Extracted Layout Passives ---');
       activePassives.forEach((p, idx) => {
@@ -803,9 +825,11 @@ function buildNgspiceCircuitBody(params: {
         if (p.kind === 'res') {
           const val = Math.max(1, p.valueSi || 1000);
           lines.push(`R_LAY_${idx + 1} ${a} ${b} ${val.toPrecision(5)}`);
+          passiveMap.push({ passive: p, spiceName: `r_lay_${idx + 1}`, polaritySign: 1 });
         } else {
           const valF = Math.max(1e-17, p.valueSi || 10e-15);
           lines.push(`C_LAY_${idx + 1} ${a} ${b} ${valF.toExponential(4)}`);
+          passiveMap.push({ passive: p, spiceName: `c_lay_${idx + 1}`, polaritySign: 1 });
         }
       });
     }
@@ -822,13 +846,17 @@ function buildNgspiceCircuitBody(params: {
     });
   }
 
-  // DC Current injection sources (e.g. Current Mirror IREF)
+  // DC Current sources (from_vdd: VDD -> node e.g. NMOS mirror IREF; to_gnd: node -> 0 e.g. tail/PMOS bias sink)
   if (mnaOpts?.currentSources && mnaOpts.currentSources.length > 0) {
     mnaOpts.currentSources.forEach((cs, idx) => {
       const n = mapNode(cs.node);
       if (n !== '0') {
         markActive(n, true);
-        lines.push(`I_BIAS_${idx + 1} ${vddSpiceNode} ${n} DC ${cs.currentAmps.toExponential(4)}`);
+        if (cs.direction === 'to_gnd') {
+          lines.push(`I_BIAS_${idx + 1} ${n} 0 DC ${cs.currentAmps.toExponential(4)}`);
+        } else {
+          lines.push(`I_BIAS_${idx + 1} ${vddSpiceNode} ${n} DC ${cs.currentAmps.toExponential(4)}`);
+        }
       }
     });
   }
@@ -887,6 +915,7 @@ function buildNgspiceCircuitBody(params: {
     vddSpiceNode,
     vddNetName,
     mosMap,
+    passiveMap,
     netToSpice,
     spiceToNet,
     nodeCapsFf,
@@ -1311,6 +1340,9 @@ export async function runNgspiceDcSweep(
     fixedInputs: Record<string, number>;
     vddVoltage: number;
     steps?: number;
+    vStartV?: number;
+    vStopV?: number;
+    vStepV?: number;
     mnaOpts?: AnalogMnaOptions;
     corner?: Bsim4Corner;
     tempC?: number;
@@ -1326,6 +1358,9 @@ export async function runNgspiceDcSweep(
     fixedInputs,
     vddVoltage,
     steps = 80,
+    vStartV,
+    vStopV,
+    vStepV,
     mnaOpts,
     corner = 'TT',
     tempC = 27,
@@ -1337,7 +1372,16 @@ export async function runNgspiceDcSweep(
   const idcSet = new Set(
     (mnaOpts?.currentSources || []).map((c) => sanitizeSpiceNode(c.node).toLowerCase())
   );
-  const stepV = Math.max(0.005, vddVoltage / Math.max(20, steps));
+  const safeVStart = Number.isFinite(vStartV) ? vStartV! : 0;
+  const rawVStop = Number.isFinite(vStopV) ? vStopV! : vddVoltage;
+  const safeVStop = Math.abs(rawVStop - safeVStart) < 1e-4 ? safeVStart + Math.max(0.1, vddVoltage) : rawVStop;
+  const spanV = Math.abs(safeVStop - safeVStart);
+  const dirSign = safeVStop >= safeVStart ? 1 : -1;
+  const stepMag =
+    vStepV && vStepV > 1e-5
+      ? Math.max(spanV / 2000, Math.min(spanV / 2, vStepV))
+      : Math.max(0.002, spanV / Math.max(20, steps));
+  const stepV = dirSign * stepMag;
   let trackedNets: ExtractedNet[] = [];
   let wrExprCount = 1;
 
@@ -1393,7 +1437,7 @@ export async function runNgspiceDcSweep(
         ...body.bodyLines,
         ...srcLines,
         '.control',
-        `dc v_dc_sweep 0 ${vddVoltage.toFixed(4)} ${stepV.toFixed(5)}`,
+        `dc v_dc_sweep ${safeVStart.toFixed(4)} ${safeVStop.toFixed(4)} ${stepV.toFixed(5)}`,
         `wrdata /dc.dat ${wrExprs.join(' ')}`,
         'quit',
         '.endc',
@@ -1510,6 +1554,9 @@ export async function runNgspiceAcBode(
     loadCapFf: number;
     isDifferential?: boolean;
     invInputNet?: string;
+    fStartHz?: number;
+    fStopHz?: number;
+    ptsPerDec?: number;
     mnaOpts?: AnalogMnaOptions;
     corner?: Bsim4Corner;
     tempC?: number;
@@ -1527,6 +1574,9 @@ export async function runNgspiceAcBode(
     loadCapFf,
     isDifferential = false,
     invInputNet,
+    fStartHz = 10,
+    fStopHz = 1e10,
+    ptsPerDec = 14,
     mnaOpts,
     corner = 'TT',
     tempC = 27,
@@ -1636,14 +1686,16 @@ export async function runNgspiceAcBode(
           : [];
 
         const outExpr = outSn.toLowerCase();
-        const fStart = '10';
+        const safeFStart = Math.max(0.1, fStartHz);
+        const safeFStop = Math.max(safeFStart * 10, fStopHz);
+        const safePts = Math.max(4, Math.min(80, Math.round(ptsPerDec)));
         const netlist = [
           `* VLSI Studio Pro SPICE — .AC Bode (${includeParasitics ? 'Post-Layout PEX' : 'Pre-Layout Schematic'}, ${body.deckPlan.deckLabel})`,
           ...body.bodyLines,
           ...srcLines,
           '.control',
           ...opPrintCmds,
-          `ac dec 14 ${fStart} 10g`,
+          `ac dec ${safePts} ${safeFStart.toExponential(4)} ${safeFStop.toExponential(4)}`,
           `wrdata /ac.dat vdb(${outExpr}) cph(v(${outExpr}))`,
           'quit',
           '.endc',
@@ -1846,13 +1898,20 @@ export async function runNgspiceTransient(
 
   const vdd = config.supplyVdd;
   const trNs = Math.max(0.005, config.riseTimePs / 1000);
-  // Keep output waveform crisp (~220–600 points) and fast
+  const tStartNs = Math.max(0, Math.min(config.durationNs * 0.9, config.tStartNs ?? 0));
+  const windowNs = Math.max(1e-4, config.durationNs - tStartNs);
+  // Honor user's Step Δt faithfully (both fine sub-ps TMAX & coarse multi-100ps discretization),
+  // capping only above 2500 samples for smooth 60 FPS interactive rendering!
   const targetStepNs = Math.max(
-    config.stepPs / 1000,
-    config.durationNs / 600
+    windowNs / 2500,
+    Math.min(windowNs / 2, Math.max(0.0002, config.stepPs / 1000))
   );
+  const targetStepPs = Number((targetStepNs * 1000).toFixed(2));
   let trackedNets: ExtractedNet[] = [];
   let wrExprCount = 1;
+  let trackedBranchMos: MappedMosDevice[] = [];
+  let trackedBranchPassives: CircuitBodyResult['passiveMap'] = [];
+  let branchExprCount = 0;
 
   const ran = await executeWithDeckSafetyNet(
     factory,
@@ -1866,6 +1925,28 @@ export async function runNgspiceTransient(
           config.pinStimuli?.[nm]?.kind !== 'none'
       );
 
+      const mergedCurrentSources = [...(config.mnaOpts?.currentSources ?? [])];
+      for (const [nm, stimCfg] of Object.entries(config.pinStimuli || {})) {
+        if (stimCfg?.kind !== 'idc') continue;
+        const already = mergedCurrentSources.some(
+          (c) => c.node.toUpperCase() === nm.toUpperCase()
+        );
+        if (!already && nets.some((n) => n.name === nm)) {
+          mergedCurrentSources.push({
+            node: nm,
+            currentAmps: Math.max(0, stimCfg.currentUa ?? 40) * 1e-6,
+            direction: stimCfg.idcDirection ?? 'from_vdd',
+          });
+        }
+      }
+      const mergedMnaOpts: AnalogMnaOptions | undefined =
+        config.mnaOpts || mergedCurrentSources.length > 0
+          ? {
+              ...(config.mnaOpts || {}),
+              currentSources: mergedCurrentSources,
+            }
+          : undefined;
+
       const body = buildNgspiceCircuitBody({
         mosfets,
         nets,
@@ -1876,7 +1957,7 @@ export async function runNgspiceTransient(
         primaryOutNet: primaryOut,
         extraActiveNets: stimulusPinList,
         includeParasitics: true,
-        mnaOpts: config.mnaOpts,
+        mnaOpts: mergedMnaOpts,
         corner,
         tempC,
         useKlu: true,
@@ -1899,41 +1980,55 @@ export async function runNgspiceTransient(
 
         const name = `V_STIM_${sIdx++}`;
         if (stim.kind === 'high') {
-          srcLines.push(`${name} ${sn} 0 DC ${vdd.toFixed(5)}`);
+          srcLines.push(`${name} ${sn} 0 DC ${(stim.vHighV ?? vdd).toFixed(5)}`);
         } else if (stim.kind === 'low') {
-          srcLines.push(`${name} ${sn} 0 DC 0`);
+          srcLines.push(`${name} ${sn} 0 DC ${(stim.vLowV ?? 0).toFixed(5)}`);
         } else if (stim.kind === 'dc') {
           srcLines.push(`${name} ${sn} 0 DC ${(stim.dcV ?? vdd * 0.5).toFixed(5)}`);
+        } else if (stim.kind === 'pwl') {
+          const pts = parsePwlSpec(stim.pwlSpec, vdd);
+          const pairStr = pts
+            .map((p) => `${p.tNs.toFixed(4)}n ${p.v.toFixed(5)}`)
+            .join(' ');
+          srcLines.push(`${name} ${sn} 0 PWL(${pairStr})`);
         } else if (stim.kind === 'sine') {
           const dcV = stim.dcV ?? vdd * 0.5;
           const ampV = (stim.ampMv ?? 10) * 1e-3;
-          const freqHz = Math.max(1e3, (stim.freqMHz ?? 10) * 1e6);
+          const freqHz = Math.max(1e2, (stim.freqMHz ?? 10) * 1e6);
+          const tdNs = Math.max(0, stim.delayNs ?? 0);
+          const thetaPerSec = Math.max(0, (stim.dampingPerUs ?? 0) * 1e6);
           const phDeg = stim.phaseDeg ?? 0;
           srcLines.push(
-            `${name} ${sn} 0 SIN(${dcV.toFixed(5)} ${ampV.toExponential(4)} ${freqHz.toExponential(4)} 0 0 ${phDeg.toFixed(1)})`
+            `${name} ${sn} 0 SIN(${dcV.toFixed(5)} ${ampV.toExponential(4)} ${freqHz.toExponential(4)} ${tdNs.toFixed(4)}n ${thetaPerSec.toExponential(4)} ${phDeg.toFixed(1)})`
           );
         } else if (stim.kind === 'unit_step') {
-          const tdNs = Math.max(0.02, stim.stepDelayNs ?? 0.2);
+          const vLow = stim.vLowV ?? 0;
+          const vHigh = stim.vHighV ?? vdd;
+          const tdNs = Math.max(0.005, stim.stepDelayNs ?? stim.delayNs ?? 0.2);
+          const edgeNs = Math.max(1e-4, stim.risePs !== undefined ? stim.risePs * 1e-3 : trNs);
           srcLines.push(
-            `${name} ${sn} 0 PWL(0 0 ${tdNs.toFixed(4)}n 0 ${(tdNs + trNs).toFixed(4)}n ${vdd.toFixed(5)} ${(config.durationNs * 1.2).toFixed(4)}n ${vdd.toFixed(5)})`
+            `${name} ${sn} 0 PWL(0 ${vLow.toFixed(5)} ${tdNs.toFixed(4)}n ${vLow.toFixed(5)} ${(tdNs + edgeNs).toFixed(4)}n ${vHigh.toFixed(5)} ${(config.durationNs * 1.2).toFixed(4)}n ${vHigh.toFixed(5)})`
           );
         } else if (stim.kind === 'fall_step') {
-          const tdNs = Math.max(0.02, stim.stepDelayNs ?? 0.2);
-          srcLines.push(
-            `${name} ${sn} 0 PWL(0 ${vdd.toFixed(5)} ${tdNs.toFixed(4)}n ${vdd.toFixed(5)} ${(tdNs + trNs).toFixed(4)}n 0 ${(config.durationNs * 1.2).toFixed(4)}n 0)`
+          const vLow = stim.vLowV ?? 0;
+          const vHigh = stim.vHighV ?? vdd;
+          const tdNs = Math.max(0.005, stim.stepDelayNs ?? stim.delayNs ?? 0.2);
+          const edgeNs = Math.max(
+            1e-4,
+            stim.fallPs !== undefined
+              ? stim.fallPs * 1e-3
+              : stim.risePs !== undefined
+              ? stim.risePs * 1e-3
+              : trNs
           );
-        } else if (stim.kind === 'invert_clock') {
-          const perNs = config.basePeriodNs * Math.pow(2, idx);
-          const pwNs = Math.max(0.02, perNs * 0.5 - trNs);
           srcLines.push(
-            `${name} ${sn} 0 PULSE(${vdd.toFixed(5)} 0 ${(perNs * 0.25).toFixed(4)}n ${trNs.toFixed(4)}n ${trNs.toFixed(4)}n ${pwNs.toFixed(4)}n ${perNs.toFixed(4)}n)`
+            `${name} ${sn} 0 PWL(0 ${vHigh.toFixed(5)} ${tdNs.toFixed(4)}n ${vHigh.toFixed(5)} ${(tdNs + edgeNs).toFixed(4)}n ${vLow.toFixed(5)} ${(config.durationNs * 1.2).toFixed(4)}n ${vLow.toFixed(5)})`
           );
         } else {
-          // standard clock pulse
-          const perNs = config.basePeriodNs * Math.pow(2, idx);
-          const pwNs = Math.max(0.02, perNs * 0.5 - trNs);
+          // Full SPICE PULSE(V1 V2 TD TR TF PW PER) for both clock & invert_clock!
+          const p = resolvePulseParams(stim, idx, vdd, config.basePeriodNs, trNs);
           srcLines.push(
-            `${name} ${sn} 0 PULSE(0 ${vdd.toFixed(5)} ${(perNs * 0.25).toFixed(4)}n ${trNs.toFixed(4)}n ${trNs.toFixed(4)}n ${pwNs.toFixed(4)}n ${perNs.toFixed(4)}n)`
+            `${name} ${sn} 0 PULSE(${p.v1.toFixed(5)} ${p.v2.toFixed(5)} ${p.tdNs.toFixed(4)}n ${p.trNs.toFixed(4)}n ${p.tfNs.toFixed(4)}n ${p.pwNs.toFixed(4)}n ${p.perNs.toFixed(4)}n)`
           );
         }
       });
@@ -1943,7 +2038,7 @@ export async function runNgspiceTransient(
       const isAutonomousOsc =
         mosfets.length >= 6 &&
         srcLines.length === 0 &&
-        (!config.mnaOpts?.currentSources || config.mnaOpts.currentSources.length === 0);
+        mergedCurrentSources.length === 0;
       const kickLines: string[] = [];
       let useUic = false;
       if (isAutonomousOsc) {
@@ -1966,45 +2061,151 @@ export async function runNgspiceTransient(
       ];
       wrExprCount = wrExprs.length;
 
+      // Exact BSIM4.8.2 per-MOSFET drain currents (@m[id]) & passive branch currents (@r[i]/@c[i])
+      // Saved via isolated `/tran_br.dat` so `/tran.dat` voltages are 100% immune even on exotic user subcircuit decks!
+      trackedBranchMos = body.mosMap.filter((item) => Boolean(item.probeTarget)).slice(0, 64);
+      trackedBranchPassives = body.passiveMap.slice(0, 32);
+      const branchExprs = [
+        ...trackedBranchMos.map((item) => `@${item.probeTarget}[id]`),
+        ...trackedBranchPassives.map((pm) => `@${pm.spiceName}[i]`),
+      ];
+      branchExprCount = branchExprs.length;
+
+      // Pass 4-argument `tran TSTEP TSTOP TSTART TMAX` so ngspice honors fine Step Δt as internal TMAX!
+      const tranCmd = `tran ${targetStepNs.toFixed(6)}n ${config.durationNs.toFixed(5)}n ${tStartNs.toFixed(4)}n ${targetStepNs.toFixed(6)}n${useUic ? ' uic' : ''}`;
+      const controlLines: string[] = ['.control'];
+      if (branchExprs.length > 0) {
+        controlLines.push(`save all ${branchExprs.join(' ')}`);
+      }
+      controlLines.push(tranCmd);
+      controlLines.push(`wrdata /tran.dat ${wrExprs.join(' ')}`);
+      if (branchExprs.length > 0) {
+        controlLines.push(`wrdata /tran_br.dat ${branchExprs.join(' ')}`);
+      }
+      controlLines.push('quit', '.endc');
+
       const netlist = [
         `* VLSI Studio Pro SPICE — .TRAN (${body.deckPlan.deckLabel})`,
         ...body.bodyLines,
         ...srcLines,
         ...kickLines,
-        '.control',
-        `tran ${targetStepNs.toFixed(5)}n ${config.durationNs.toFixed(4)}n${useUic ? ' uic' : ''}`,
-        `wrdata /tran.dat ${wrExprs.join(' ')}`,
-        'quit',
-        '.endc',
+        ...controlLines,
         '.end',
       ].join('\n');
       return { body, netlist };
     },
-    ['/tran.dat'],
+    ['/tran.dat', '/tran_br.dat'],
     { isTransient: true }
   );
 
   const parsed = parseWrdataPairs(ran.exec.files['/tran.dat'] || '', wrExprCount);
+  const parsedBr =
+    branchExprCount > 0 && ran.exec.files['/tran_br.dat']
+      ? parseWrdataPairs(ran.exec.files['/tran_br.dat'], branchExprCount)
+      : null;
+  const hasExactBranchCurrents = Boolean(
+    parsedBr &&
+      parsedBr.x.length === parsed.x.length &&
+      parsed.x.length > 0 &&
+      parsedBr.cols.length === branchExprCount
+  );
 
-  // Downsample politely if adaptive ngspice emitted >900 time steps so SVG scope renders at 60fps
-  const stride = parsed.x.length > 900 ? Math.ceil(parsed.x.length / 700) : 1;
+  // Sample ngspice's solved adaptive breakpoints onto the exact SPICE `.PRINT TRAN` uniform grid
+  // `t_k = tStartNs + k * targetStepNs` so changing Step Δt faithfully updates both fine integration
+  // accuracy (TMAX) AND coarse output sampling/resolution (`pts`, `actualStepPs`, visible discretization)!
   const points: TranTimePoint[] = [];
   let sumPowerUw = 0;
   let peakCurrentUa = 0;
 
-  for (let i = 0; i < parsed.x.length; i += stride) {
-    const timeNs = parsed.x[i] * 1e9;
+  if (parsed.x.length >= 2) {
+    const rawTNs = parsed.x.map((s) => s * 1e9);
+    const nRaw = rawTNs.length;
+    const tFirst = Math.max(tStartNs, rawTNs[0]);
+    const tLast = Math.min(config.durationNs, rawTNs[nRaw - 1]);
+    const sampleTimesNs: number[] = [];
+    const maxSamples = 2501;
+    for (let k = 0; k < maxSamples; k++) {
+      const t = tFirst + k * targetStepNs;
+      if (t >= tLast - targetStepNs * 1e-3) {
+        sampleTimesNs.push(tLast);
+        break;
+      }
+      sampleTimesNs.push(t);
+    }
+    if (sampleTimesNs.length === 0) sampleTimesNs.push(tFirst);
+
+    let cursor = 0;
+    const interpCol = (col: number[] | undefined, idx0: number, idx1: number, alpha: number) => {
+      if (!col) return 0;
+      const v0 = col[idx0] ?? 0;
+      const v1 = col[idx1] ?? v0;
+      return v0 + (v1 - v0) * alpha;
+    };
+
+    for (const tSample of sampleTimesNs) {
+      while (cursor + 1 < nRaw - 1 && rawTNs[cursor + 1] < tSample) {
+        cursor++;
+      }
+      const idx0 = cursor;
+      const idx1 = Math.min(nRaw - 1, cursor + 1);
+      const dtSeg = rawTNs[idx1] - rawTNs[idx0];
+      const alpha =
+        dtSeg > 1e-12 ? Math.max(0, Math.min(1, (tSample - rawTNs[idx0]) / dtSeg)) : 0;
+
+      const nodeVoltages: Record<string, number> = {};
+      for (const n of nets) {
+        if (n.isGround) nodeVoltages[n.name] = 0;
+      }
+      trackedNets.forEach((n, cIdx) => {
+        const val = interpCol(parsed.cols[cIdx], idx0, idx1, alpha);
+        nodeVoltages[n.name] = Number(val.toFixed(5));
+      });
+      const iddRaw = interpCol(parsed.cols[trackedNets.length], idx0, idx1, alpha);
+      const iddUa = Number((Math.abs(iddRaw) * 1e6).toFixed(3));
+      const powerUw = Number((iddUa * vdd).toFixed(3));
+      sumPowerUw += powerUw;
+      if (iddUa > peakCurrentUa) peakCurrentUa = iddUa;
+
+      let mosfetCurrentsUa: Record<string, number> | undefined;
+      let passiveCurrentsUa: Record<string, number> | undefined;
+      if (hasExactBranchCurrents && parsedBr) {
+        mosfetCurrentsUa = {};
+        trackedBranchMos.forEach((item, mIdx) => {
+          const rawA = interpCol(parsedBr.cols[mIdx], idx0, idx1, alpha);
+          mosfetCurrentsUa![item.mos.id] = Number((Math.abs(rawA) * 1e6).toFixed(4));
+        });
+        if (trackedBranchPassives.length > 0) {
+          passiveCurrentsUa = {};
+          const pBase = trackedBranchMos.length;
+          trackedBranchPassives.forEach((pm, pIdx) => {
+            const rawA = interpCol(parsedBr.cols[pBase + pIdx], idx0, idx1, alpha);
+            passiveCurrentsUa![pm.passive.id] = Number((rawA * pm.polaritySign * 1e6).toFixed(4));
+          });
+        }
+      }
+
+      points.push({
+        timeNs: Number(tSample.toFixed(5)),
+        nodeVoltages,
+        iddUa,
+        powerUw,
+        ...(mosfetCurrentsUa ? { mosfetCurrentsUa } : {}),
+        ...(passiveCurrentsUa ? { passiveCurrentsUa } : {}),
+      });
+    }
+  } else if (parsed.x.length === 1) {
+    const timeNs = parsed.x[0] * 1e9;
     const nodeVoltages: Record<string, number> = {};
     for (const n of nets) {
       if (n.isGround) nodeVoltages[n.name] = 0;
     }
     trackedNets.forEach((n, cIdx) => {
-      nodeVoltages[n.name] = Number((parsed.cols[cIdx][i] ?? 0).toFixed(5));
+      nodeVoltages[n.name] = Number((parsed.cols[cIdx][0] ?? 0).toFixed(5));
     });
-    const iddUa = Number((Math.abs(parsed.cols[trackedNets.length][i] ?? 0) * 1e6).toFixed(3));
+    const iddUa = Number((Math.abs(parsed.cols[trackedNets.length][0] ?? 0) * 1e6).toFixed(3));
     const powerUw = Number((iddUa * vdd).toFixed(3));
     sumPowerUw += powerUw;
-    if (iddUa > peakCurrentUa) peakCurrentUa = iddUa;
+    peakCurrentUa = iddUa;
     points.push({ timeNs: Number(timeNs.toFixed(5)), nodeVoltages, iddUa, powerUw });
   }
 
@@ -2085,6 +2286,9 @@ export async function runNgspiceTransient(
     avgPowerUw,
     peakCurrentUa: Number(peakCurrentUa.toFixed(2)),
     energyPerCycleFj,
+    integrationMethod: config.integrationMethod ?? 'trapezoidal',
+    actualStepPs: targetStepPs,
+    totalSteps: Math.max(0, points.length - 1),
   };
 
   return {
@@ -2094,6 +2298,7 @@ export async function runNgspiceTransient(
     internalNets: classified.internalNets,
     nodeCapsFf: ran.body.nodeCapsFf,
     metrics,
+    hasExactBranchCurrents,
     engineLabel: ran.engineLabel,
     deckLabel: ran.deckLabel,
     warningEn: ran.warningEn,
@@ -2121,6 +2326,9 @@ export async function runNgspiceNoise(
     sourceResOhm: number;
     tempC: number;
     loadCapFf: number;
+    fStartHz?: number;
+    fStopHz?: number;
+    ptsPerDec?: number;
     mnaOpts?: AnalogMnaOptions;
     corner?: Bsim4Corner;
   }
@@ -2137,6 +2345,9 @@ export async function runNgspiceNoise(
     sourceResOhm,
     tempC,
     loadCapFf,
+    fStartHz = 10,
+    fStopHz = 1e9,
+    ptsPerDec = 10,
     mnaOpts,
     corner = 'TT',
   } = params;
@@ -2215,12 +2426,15 @@ export async function runNgspiceNoise(
           srcLines.push(`V_NBIAS_${sIdx++} ${sn} 0 DC ${vVal.toFixed(6)}`);
         }
 
+        const safeNFStart = Math.max(0.1, fStartHz);
+        const safeNFStop = Math.max(safeNFStart * 10, fStopHz);
+        const safeNPts = Math.max(4, Math.min(50, Math.round(ptsPerDec)));
         const netlist = [
           `* VLSI Studio Pro SPICE — .NOISE (${includeParasitics ? 'Post-Layout' : 'Pre-Layout'}, ${body.deckPlan.deckLabel})`,
           ...body.bodyLines,
           ...srcLines,
           '.control',
-          `noise v(${outSn.toLowerCase()}) v_noise_src dec 10 10 1g`,
+          `noise v(${outSn.toLowerCase()}) v_noise_src dec ${safeNPts} ${safeNFStart.toExponential(4)} ${safeNFStop.toExponential(4)}`,
           'setplot noise1',
           'wrdata /noise.dat inoise_spectrum onoise_spectrum',
           'setplot noise2',
@@ -3332,6 +3546,9 @@ export async function runNgspiceRfNetwork(
     z0Ohm: number;
     loadCapFf: number;
     includeLoadCap: boolean;
+    fStartHz?: number;
+    fStopHz?: number;
+    ptsPerDec?: number;
     mnaOpts?: AnalogMnaOptions;
     corner?: Bsim4Corner;
     tempC?: number;
@@ -3349,6 +3566,9 @@ export async function runNgspiceRfNetwork(
     z0Ohm,
     loadCapFf,
     includeLoadCap,
+    fStartHz = 1e6,
+    fStopHz = 1e11,
+    ptsPerDec = 14,
     mnaOpts,
     corner = 'TT',
     tempC = 27,
@@ -3455,15 +3675,19 @@ export async function runNgspiceRfNetwork(
         const wrP2 = samePort
           ? 'real(v(rf_p1)) imag(v(rf_p1))'
           : 'real(v(rf_p2)) imag(v(rf_p2))';
+        const safeRfFStart = Math.max(10, fStartHz);
+        const safeRfFStop = Math.max(safeRfFStart * 10, fStopHz);
+        const safeRfPts = Math.max(4, Math.min(60, Math.round(ptsPerDec)));
+        const rfAcCmd = `ac dec ${safeRfPts} ${safeRfFStart.toExponential(4)} ${safeRfFStop.toExponential(4)}`;
         const ctrlLines = [
-          'ac dec 14 1meg 100g',
+          rfAcCmd,
           `wrdata /rf1.dat real(v(rf_p1)) imag(v(rf_p1)) ${wrP2}`,
         ];
         if (!samePort) {
           ctrlLines.push(
             'alter @v_rf1[acmag] = 0',
             'alter @v_rf2[acmag] = 2',
-            'ac dec 14 1meg 100g',
+            rfAcCmd,
             `wrdata /rf2.dat real(v(rf_p1)) imag(v(rf_p1)) ${wrP2}`
           );
         }

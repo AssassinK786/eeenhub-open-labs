@@ -26,7 +26,7 @@ export const WhatsNewToast: React.FC<WhatsNewToastProps> = ({
     >
       <div className="flex items-start justify-between gap-2 mb-2">
         <div className="flex items-center gap-2 min-w-0">
-          <span className="w-6 h-6 rounded-lg bg-gradient-to-br from-fuchsia-500 to-sky-500 flex items-center justify-center shrink-0 shadow">
+          <span className="w-6 h-6 rounded-lg bg-sky-700 border border-sky-500/40 flex items-center justify-center shrink-0 shadow-sm">
             <Sparkles className="w-3.5 h-3.5 text-white" />
           </span>
           <div className="min-w-0">
@@ -91,6 +91,9 @@ export const WhatsNewModal: React.FC<WhatsNewModalProps> = ({
 }) => {
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="What is New in VLSI Studio"
       className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm flex items-center justify-center p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
@@ -98,9 +101,9 @@ export const WhatsNewModal: React.FC<WhatsNewModalProps> = ({
     >
       <div className="bg-slate-900 border border-slate-700/90 rounded-2xl shadow-2xl max-w-2xl w-full max-h-[86dvh] sm:max-h-[82dvh] flex flex-col overflow-hidden text-slate-100 vlsi-safe-bottom">
         {/* Header */}
-        <div className="px-5 py-3.5 bg-slate-950/80 border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
+        <div className="px-5 py-3.5 vlsi-chrome-header border-b border-slate-800 flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-fuchsia-500 to-sky-500 flex items-center justify-center shadow">
+            <div className="w-8 h-8 rounded-xl bg-sky-700 border border-sky-500/40 flex items-center justify-center shadow-sm">
               <Sparkles className="w-4 h-4 text-white" />
             </div>
             <div>

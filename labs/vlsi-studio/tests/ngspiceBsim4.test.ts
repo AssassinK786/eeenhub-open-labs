@@ -26,10 +26,17 @@ import {
 import {
   classifyCircuitNets,
   detectAnalogTestbenchPreset,
+  evalPinStimulusVoltage,
+  parsePwlSpec,
   runSpiceAcBodeAnalysis,
   runSpiceDcSweep,
+  runSpiceTransient,
   solveAnalogDcOp,
 } from '../src/engine/spiceSimulator';
+import {
+  runSpiceNoiseAnalysis,
+  runSpiceRfNetworkAnalysis,
+} from '../src/engine/rfNoiseEngine';
 import { ExtractedNet, ExtractedPassive } from '../src/types/vlsi';
 
 const factory = createNgspiceModule as unknown as NgspiceFactory;
@@ -855,6 +862,155 @@ m_inner_p d g s b custom_pfet_mod w={w} l={l} ad={ad} as={as} pd={pd} ps={ps}
     opInMid.mosfetOps[nmosId]?.region === 'SATURATION' && opInMid.mosfetOps[pmosId]?.region === 'SATURATION',
     'Inverter .OP @ IN=VM: BOTH NMOS & PMOS=SATURATION',
     `NMOS=${opInMid.mosfetOps[nmosId]?.region}, PMOS=${opInMid.mosfetOps[pmosId]?.region}`
+  );
+
+  // 9. Pro SPICE Full Signal (PULSE 7-param, SIN 6-param, PWL, T_start) & Custom Sweep Bounds
+  console.log('\n=== 9. PRO SPICE SIGNAL & SWEEP PARAMETER SUITE ===');
+
+  // 9A. Asymmetric 7-param PULSE(V1=0.2 V2=1.6 TD=0.5n TR=50p TF=100p PW=0.75n PER=3.0n)
+  const customPulse = {
+    kind: 'clock' as const,
+    vLowV: 0.2,
+    vHighV: 1.6,
+    delayNs: 0.5,
+    risePs: 50,
+    fallPs: 100,
+    pulseWidthNs: 0.75,
+    periodNs: 3.0,
+  };
+  check(
+    Math.abs(evalPinStimulusVoltage(0.2, 0, 1.8, 2.0, 0.02, customPulse) - 0.2) < 1e-4 &&
+      Math.abs(evalPinStimulusVoltage(0.525, 0, 1.8, 2.0, 0.02, customPulse) - 0.9) < 1e-3 &&
+      Math.abs(evalPinStimulusVoltage(0.9, 0, 1.8, 2.0, 0.02, customPulse) - 1.6) < 1e-4 &&
+      Math.abs(evalPinStimulusVoltage(1.35, 0, 1.8, 2.0, 0.02, customPulse) - 0.9) < 1e-3 &&
+      Math.abs(evalPinStimulusVoltage(2.0, 0, 1.8, 2.0, 0.02, customPulse) - 0.2) < 1e-4 &&
+      Math.abs(evalPinStimulusVoltage(3.9, 0, 1.8, 2.0, 0.02, customPulse) - 1.6) < 1e-4,
+    '7-param PULSE(V1 V2 TD TR TF PW PER) evaluates exact rise, asymmetric PW, fall & repeat period'
+  );
+
+  // 9B. Full 6-param SIN(VO=0.9 VA=200mV FREQ=500MHz TD=0.5n THETA=0.5/us PHI=90deg)
+  const customSin = {
+    kind: 'sine' as const,
+    dcV: 0.9,
+    ampMv: 200,
+    freqMHz: 500,
+    delayNs: 0.5,
+    dampingPerUs: 0.5,
+    phaseDeg: 90,
+  };
+  const vSinPreTd = evalPinStimulusVoltage(0.2, 0, 1.8, 2.0, 0.02, customSin);
+  const vSinPostDamp = evalPinStimulusVoltage(2.5, 0, 1.8, 2.0, 0.02, customSin); // dt=2ns -> 1 full cycle, damp=exp(-0.001)
+  check(
+    Math.abs(vSinPreTd - 1.1) < 1e-3 && Math.abs(vSinPostDamp - (0.9 + 0.2 * Math.exp(-0.001))) < 1e-3,
+    '6-param SIN(VO VA FREQ TD THETA PHI) honors delay TD, phase PHI & damping THETA',
+    `preTD=${vSinPreTd.toFixed(4)}V post=${vSinPostDamp.toFixed(4)}V`
+  );
+
+  // 9C. PWL parser & evaluator + native ngspice-46 PWL & T_start execution
+  const pwlSpec = '0n 0, 0.4n 0, 0.5n 1.8, 1.5n 1.8, 1.6n 0.9, 2.4n 0';
+  const parsedPwl = parsePwlSpec(pwlSpec, 1.8);
+  check(
+    parsedPwl.length === 6 &&
+      Math.abs(evalPinStimulusVoltage(0.45, 0, 1.8, 2.0, 0.02, { kind: 'pwl', pwlSpec }) - 0.9) < 1e-3 &&
+      Math.abs(evalPinStimulusVoltage(1.6, 0, 1.8, 2.0, 0.02, { kind: 'pwl', pwlSpec }) - 0.9) < 1e-3,
+    'PWL parser & linear interpolator evaluate exact custom waveforms'
+  );
+  const ngPwlTran = await runNgspiceTransient(factory, {
+    mosfets: invEx.mosfets,
+    nets: invEx.nets,
+    tech: sky130,
+    config: {
+      durationNs: 2.5,
+      tStartNs: 0.3,
+      stepPs: 10,
+      basePeriodNs: 2.0,
+      riseTimePs: 20,
+      loadCapFf: 10,
+      supplyVdd: 1.8,
+      pinStimuli: { IN: { kind: 'pwl', pwlSpec } },
+    },
+  });
+  check(
+    ngPwlTran.netlist.includes('PWL(') &&
+      ngPwlTran.netlist.includes('0.3000n') &&
+      ngPwlTran.points.length > 20 &&
+      ngPwlTran.points[0].timeNs >= 0.29,
+    'ngspice-46 emits & solves PWL + T_start (.tran tstep tstop tstart)',
+    `pts=${ngPwlTran.points.length} t0=${ngPwlTran.points[0]?.timeNs}ns`
+  );
+  const fastTStartTran = runSpiceTransient(invEx.mosfets, invEx.nets, sky130, {
+    durationNs: 3.0,
+    tStartNs: 0.5,
+    stepPs: 10,
+    basePeriodNs: 2.0,
+    riseTimePs: 20,
+    loadCapFf: 10,
+    supplyVdd: 1.8,
+    pinStimuli: { IN: customPulse },
+  });
+  check(
+    fastTStartTran.points.length > 20 && fastTStartTran.points[0].timeNs >= 0.499,
+    'Fast TS .TRAN honors T_start window recording & 7-param PULSE',
+    `pts=${fastTStartTran.points.length} t0=${fastTStartTran.points[0]?.timeNs}ns`
+  );
+
+  // 9D. Custom .DC sweep range (V_start=0.5V, V_stop=1.3V, V_step=20mV) in BOTH engines
+  const fastDcZoom = runSpiceDcSweep(invEx.mosfets, invEx.nets, sky130, 'IN', {}, 1.8, 80, undefined, 'OUT', undefined, {
+    vStartV: 0.5,
+    vStopV: 1.3,
+    vStepV: 0.02,
+  });
+  const ngDcZoom = await runNgspiceDcSweep(factory, {
+    mosfets: invEx.mosfets,
+    nets: invEx.nets,
+    tech: sky130,
+    sweepInput: 'IN',
+    primaryOutput: 'OUT',
+    fixedInputs: {},
+    vddVoltage: 1.8,
+    vStartV: 0.5,
+    vStopV: 1.3,
+    vStepV: 0.02,
+  });
+  check(
+    Math.abs(fastDcZoom.points[0].vIn - 0.5) < 0.01 &&
+      Math.abs(fastDcZoom.points[fastDcZoom.points.length - 1].vIn - 1.3) < 0.01 &&
+      Math.abs(ngDcZoom.points[0].vIn - 0.5) < 0.01 &&
+      Math.abs(ngDcZoom.points[ngDcZoom.points.length - 1].vIn - 1.3) < 0.01,
+    '.DC custom sweep range (0.5V -> 1.3V @ 20mV) works identically in Fast TS & ngspice-46',
+    `TS=[${fastDcZoom.points[0].vIn}..${fastDcZoom.points[fastDcZoom.points.length - 1].vIn}] NG=[${ngDcZoom.points[0].vIn}..${ngDcZoom.points[ngDcZoom.points.length - 1].vIn}]`
+  );
+
+  // 9E. Custom .AC, S-Param & .NOISE frequency range (fStartHz, fStopHz, ptsPerDec)
+  const fastAcBand = runSpiceAcBodeAnalysis(
+    invEx.mosfets, invEx.nets, sky130, 'IN', {}, 1.8, 15, 60, undefined, 'OUT', undefined, undefined,
+    { fStartHz: 1e3, fStopHz: 1e8, ptsPerDec: 12 }
+  );
+  const ngAcBand = await runNgspiceAcBode(factory, {
+    mosfets: invEx.mosfets, nets: invEx.nets, tech: sky130, acInput: 'IN', acOutput: 'OUT',
+    fixedInputs: {}, vddVoltage: 1.8, loadCapFf: 15, fStartHz: 1e3, fStopHz: 1e8, ptsPerDec: 12,
+  });
+  const fastRfBand = runSpiceRfNetworkAnalysis(
+    invEx.mosfets, invEx.nets, sky130, 'IN', 'OUT', {}, 1.8, 75, 10, false, 60, undefined, undefined,
+    { fStartHz: 1e7, fStopHz: 1e10, ptsPerDec: 10 }
+  );
+  const ngNoiseBand = await runNgspiceNoise(factory, {
+    mosfets: invEx.mosfets, nets: invEx.nets, tech: sky130, port1: 'IN', port2: 'OUT',
+    fixedInputs: {}, vddVoltage: 1.8, sourceResOhm: 200, tempC: 27, loadCapFf: 10,
+    fStartHz: 1e2, fStopHz: 1e7, ptsPerDec: 8,
+  });
+  const fastNoiseBand = runSpiceNoiseAnalysis(
+    invEx.mosfets, invEx.nets, sky130, 'IN', 'OUT', {}, 1.8, 200, 27, 10, 60, undefined, undefined,
+    { fStartHz: 1e2, fStopHz: 1e7, ptsPerDec: 8 }
+  );
+  check(
+    Math.abs(fastAcBand.points[0].freqHz - 1e3) < 5 &&
+      Math.abs(ngAcBand.points[0].freqHz - 1e3) < 5 &&
+      Math.abs(fastRfBand.points[0].freqHz - 1e7) < 5e4 &&
+      fastRfBand.z0Ohm === 75 &&
+      Math.abs(ngNoiseBand.points[0].freqHz - 1e2) < 2 &&
+      Math.abs(fastNoiseBand.points[0].freqHz - 1e2) < 2,
+    'Custom .AC / S-Param (Z0=75Ω) / .NOISE frequency bounds & pts/dec work in BOTH Fast TS & ngspice-46'
   );
 
   console.log(`\nNGSPICE BSIM4 PHYSICS SUITE: ${passed} PASSED, ${failed} FAILED`);

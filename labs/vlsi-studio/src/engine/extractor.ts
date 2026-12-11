@@ -1083,6 +1083,13 @@ function subtractRectFromRect(base: Rect, cut: Rect): Rect[] {
  * with 200..10,000+ polygons). Avoids allocating dense nx*ny 2D grids and string-keyed DisjointSets,
  * keeping RAM usage minimal and extraction time under ~30ms.
  */
+function isFloatingDummyFillBox(b: Pick<LayoutBox, 'groupId' | 'id'>): boolean {
+  return Boolean(
+    (b.groupId && b.groupId.startsWith('dummy-fill-')) ||
+      (b.id && b.id.startsWith('dummy-fill-'))
+  );
+}
+
 function extractLayoutFastSpatial(
   boxes: LayoutBox[],
   labels: LayoutLabel[],
@@ -1116,6 +1123,7 @@ function extractLayoutFastSpatial(
     y1: number;
     x2: number;
     y2: number;
+    isDummy?: boolean;
   }
 
   const addToSpatial = (
@@ -1313,6 +1321,7 @@ function extractLayoutFastSpatial(
         y1: b.y1,
         x2: b.x2,
         y2: b.y2,
+        isDummy: isFloatingDummyFillBox(b),
       });
     }
   }
@@ -1394,6 +1403,7 @@ function extractLayoutFastSpatial(
   // 3. Resolve Labels to piece roots
   const rootLabels = new Map<number, string[]>();
   const rootLabelPoints = new Map<number, Array<{ label: string; x: number; y: number }>>();
+  const rootHasTopPrimary = new Set<number>();
   for (const lbl of labels) {
     const cleanText = lbl.text.trim();
     if (!cleanText) continue;
@@ -1443,10 +1453,15 @@ function extractLayoutFastSpatial(
       const pts = rootLabelPoints.get(matchedRoot) || [];
       pts.push({ label: cleanText, x: lbl.x, y: lbl.y });
       rootLabelPoints.set(matchedRoot, pts);
+      if (!cleanText.includes(':') && !lbl.groupId?.startsWith('hier:')) {
+        rootHasTopPrimary.add(matchedRoot);
+      }
     }
   }
 
   // 4. Build Net Names & ExtractedNets
+  // Omit cleanly isolated, unlabeled floating CMP dummy-fill islands from electrical nets
+  // (if any dummy tile touches real metal/via or carries a label, it stays connected so shorts are caught!)
   const rootPieces = new Map<number, SpatialPiece[]>();
   for (const p of pieces) {
     const r = findRoot(p.idx);
@@ -1456,6 +1471,11 @@ function extractLayoutFastSpatial(
       rootPieces.set(r, arr);
     }
     arr.push(p);
+  }
+  for (const [r, rPieces] of Array.from(rootPieces.entries())) {
+    if ((rootLabels.get(r)?.length ?? 0) === 0 && rPieces.every((p) => p.isDummy)) {
+      rootPieces.delete(r);
+    }
   }
 
   // Compute bounding box per physical root & sort deterministically (bottom-left -> top-right)
@@ -1471,6 +1491,9 @@ function extractLayoutFastSpatial(
     rootBbox.set(r, { x1, y1, x2, y2 });
   }
   const sortedRoots = Array.from(rootPieces.keys()).sort((a, b) => {
+    const topA = rootHasTopPrimary.has(a);
+    const topB = rootHasTopPrimary.has(b);
+    if (topA !== topB) return topA ? -1 : 1;
     const ba = rootBbox.get(a)!;
     const bb = rootBbox.get(b)!;
     if (ba.y1 !== bb.y1) return ba.y1 - bb.y1;
@@ -1556,11 +1579,20 @@ function extractLayoutFastSpatial(
         isPowerRail: grp.isPowerRail,
         islands: grp.roots.map((r) => {
           const bb = rootBbox.get(r)!;
+          const pts = rootLabelPoints.get(r) || [];
+          const targetUpper = grp.displayLabel.toUpperCase();
+          const matchedPt =
+            pts.find(
+              (p) =>
+                p.label.toUpperCase() === targetUpper ||
+                (targetUpper === 'GND' && isGroundName(p.label)) ||
+                (targetUpper === 'VDD' && isSupplyName(p.label))
+            ) ?? pts[0];
           return {
             netId: `net-${r}`,
             netName: rootToNetName.get(r)!,
-            cx: (bb.x1 + bb.x2) / 2,
-            cy: (bb.y1 + bb.y2) / 2,
+            cx: matchedPt ? matchedPt.x : (bb.x1 + bb.x2) / 2,
+            cy: matchedPt ? matchedPt.y : (bb.y1 + bb.y2) / 2,
             bbox: bb,
           };
         }),
@@ -1869,13 +1901,24 @@ export function extractLayout(
     }
   }
   const hasCondPoly: boolean[][] = Array.from({ length: nx }, () => Array(ny).fill(false));
+  const anyDummyFill = boxes.some(isFloatingDummyFillBox);
+  const hasRealLayer: Record<string, boolean[][]> | null = anyDummyFill ? {} : null;
+  if (hasRealLayer) {
+    for (const l of Object.keys(hasLayer)) {
+      hasRealLayer[l] = Array.from({ length: nx }, () => Array(ny).fill(false));
+    }
+  }
 
   for (const b of boxes) {
+    const isDummy = anyDummyFill && isFloatingDummyFillBox(b);
     for (let i = 0; i < nx; i++) {
       if (xs[i] >= b.x1 && xs[i + 1] <= b.x2) {
         for (let j = 0; j < ny; j++) {
           if (ys[j] >= b.y1 && ys[j + 1] <= b.y2) {
             hasLayer[b.layer][i][j] = true;
+            if (hasRealLayer && !isDummy) {
+              hasRealLayer[b.layer][i][j] = true;
+            }
             if (b.layer === 'poly' && !b.isResistorBody) {
               hasCondPoly[i][j] = true;
             }
@@ -2052,6 +2095,7 @@ export function extractLayout(
   // 4. Resolve Labels to Electrical Nets
   const rootLabels = new Map<string, string[]>();
   const rootLabelPoints = new Map<string, Array<{ label: string; x: number; y: number }>>();
+  const rootHasTopPrimaryTile = new Set<string>();
 
   const condPriorityForLayer: Partial<Record<LayerId, CondLayer[]>> = {
     metal6: ['metal6', 'via5', 'metal5'],
@@ -2129,13 +2173,26 @@ export function extractLayout(
       const pts = rootLabelPoints.get(matchedRoot) || [];
       pts.push({ label: cleanText, x: lbl.x, y: lbl.y });
       rootLabelPoints.set(matchedRoot, pts);
+      if (!cleanText.includes(':') && !lbl.groupId?.startsWith('hier:')) {
+        rootHasTopPrimaryTile.add(matchedRoot);
+      }
     }
   }
 
   // 5. Collect all unique electrical nets + physical bounding boxes for deterministic ordering
   const allRoots = new Set<string>();
   const rootBbox = new Map<string, Rect>();
+  const rootsWithRealGeom = hasRealLayer ? new Set<string>() : null;
+  const condToRealLayerKey: Partial<Record<CondLayer, LayerId>> = {
+    metal1: 'metal1',
+    metal2: 'metal2',
+    metal3: 'metal3',
+    metal4: 'metal4',
+    metal5: 'metal5',
+    metal6: 'metal6',
+  };
   for (const cl of CONDUCTING_LAYERS) {
+    const realMetalKey = condToRealLayerKey[cl];
     for (let i = 0; i < nx; i++) {
       const rx1 = xs[i];
       const rx2 = xs[i + 1];
@@ -2143,6 +2200,11 @@ export function extractLayout(
         if (!hasCond[cl][i][j]) continue;
         const r = netDS.find(netNodeKey(cl, i, j));
         allRoots.add(r);
+        if (rootsWithRealGeom) {
+          if (!realMetalKey || hasRealLayer![realMetalKey]?.[i]?.[j]) {
+            rootsWithRealGeom.add(r);
+          }
+        }
         const ry1 = ys[j];
         const ry2 = ys[j + 1];
         const bb = rootBbox.get(r);
@@ -2157,9 +2219,19 @@ export function extractLayout(
       }
     }
   }
+  if (rootsWithRealGeom) {
+    for (const r of Array.from(allRoots)) {
+      if (!rootsWithRealGeom.has(r) && (rootLabels.get(r)?.length ?? 0) === 0) {
+        allRoots.delete(r);
+      }
+    }
+  }
 
-  // Sort roots deterministically (bottom-left -> top-right) so split-island numbering (IN, IN#2..IN#N) is stable!
+  // Sort roots deterministically (top-level user labels ALWAYS first, then bottom-left -> top-right)
   const sortedRoots = Array.from(allRoots).sort((a, b) => {
+    const topA = rootHasTopPrimaryTile.has(a);
+    const topB = rootHasTopPrimaryTile.has(b);
+    if (topA !== topB) return topA ? -1 : 1;
     const ba = rootBbox.get(a)!;
     const bb = rootBbox.get(b)!;
     if (ba.y1 !== bb.y1) return ba.y1 - bb.y1;
@@ -2251,11 +2323,20 @@ export function extractLayout(
         isPowerRail: grp.isPowerRail,
         islands: grp.roots.map((r) => {
           const bb = rootBbox.get(r)!;
+          const pts = rootLabelPoints.get(r) || [];
+          const targetUpper = grp.displayLabel.toUpperCase();
+          const matchedPt =
+            pts.find(
+              (p) =>
+                p.label.toUpperCase() === targetUpper ||
+                (targetUpper === 'GND' && isGroundName(p.label)) ||
+                (targetUpper === 'VDD' && isSupplyName(p.label))
+            ) ?? pts[0];
           return {
             netId: r,
             netName: rootToNetName.get(r)!,
-            cx: (bb.x1 + bb.x2) / 2,
-            cy: (bb.y1 + bb.y2) / 2,
+            cx: matchedPt ? matchedPt.x : (bb.x1 + bb.x2) / 2,
+            cy: matchedPt ? matchedPt.y : (bb.y1 + bb.y2) / 2,
             bbox: bb,
           };
         }),
@@ -2791,59 +2872,152 @@ function runDrcChecks(
     const layerBoxes = boxes.filter((b) => b.layer === layerId);
     const minS = def.minSpacingLambda;
     if (minS <= 0 || def.role === 'boundary') continue;
-    for (let a = 0; a < layerBoxes.length; a++) {
-      for (let b = a + 1; b < layerBoxes.length; b++) {
-        const b1 = layerBoxes[a];
-        const b2 = layerBoxes[b];
 
-        const sepX = Math.max(0, Math.max(b1.x1 - b2.x2, b2.x1 - b1.x2));
-        const sepY = Math.max(0, Math.max(b1.y1 - b2.y2, b2.y1 - b1.y2));
+    // Use O(N) spatial bucketing whenever a layer has many shapes (e.g., CMP dummy fill arrays!)
+    const useSpatial = layerBoxes.length > 32;
+    const cellSz = Math.max(12, minS * 4);
+    const spMap = useSpatial ? new Map<string, number[]>() : null;
+    if (spMap) {
+      for (let idx = 0; idx < layerBoxes.length; idx++) {
+        const bx = layerBoxes[idx];
+        const gx1 = Math.floor(bx.x1 / cellSz);
+        const gx2 = Math.floor(bx.x2 / cellSz);
+        const gy1 = Math.floor(bx.y1 / cellSz);
+        const gy2 = Math.floor(bx.y2 / cellSz);
+        if ((gx2 - gx1 + 1) * (gy2 - gy1 + 1) > 250) {
+          let g = spMap.get('G');
+          if (!g) {
+            g = [];
+            spMap.set('G', g);
+          }
+          g.push(idx);
+          continue;
+        }
+        for (let gx = gx1; gx <= gx2; gx++) {
+          for (let gy = gy1; gy <= gy2; gy++) {
+            const k = `${gx},${gy}`;
+            let arr = spMap.get(k);
+            if (!arr) {
+              arr = [];
+              spMap.set(k, arr);
+            }
+            arr.push(idx);
+          }
+        }
+      }
+    }
 
-        if (sepX === 0 && sepY === 0) continue;
+    const checkPairSpacing = (a: number, b: number) => {
+      const b1 = layerBoxes[a];
+      const b2 = layerBoxes[b];
 
-        const dist =
-          sepX > 0 && sepY > 0
-            ? Math.hypot(sepX, sepY)
-            : Math.max(sepX, sepY);
+      const sepX = Math.max(0, Math.max(b1.x1 - b2.x2, b2.x1 - b1.x2));
+      const sepY = Math.max(0, Math.max(b1.y1 - b2.y2, b2.y1 - b1.y2));
 
-        if (dist > 0 && dist < minS) {
-          const gapRect: Rect = {
-            x1: Math.min(b1.x2, b2.x2),
-            y1: Math.min(b1.y2, b2.y2),
-            x2: Math.max(b1.x1, b2.x1),
-            y2: Math.max(b1.y1, b2.y1),
-          };
-          const midX = (gapRect.x1 + gapRect.x2) / 2;
-          const midY = (gapRect.y1 + gapRect.y2) / 2;
-          const bridged = layerBoxes.some(
+      if (sepX === 0 && sepY === 0) return;
+
+      const dist =
+        sepX > 0 && sepY > 0
+          ? Math.hypot(sepX, sepY)
+          : Math.max(sepX, sepY);
+
+      if (dist > 0 && dist < minS) {
+        const gapRect: Rect = {
+          x1: Math.min(b1.x2, b2.x2),
+          y1: Math.min(b1.y2, b2.y2),
+          x2: Math.max(b1.x1, b2.x1),
+          y2: Math.max(b1.y1, b2.y1),
+        };
+        const midX = (gapRect.x1 + gapRect.x2) / 2;
+        const midY = (gapRect.y1 + gapRect.y2) / 2;
+        let bridged = false;
+        if (spMap) {
+          const mx = Math.floor(midX / cellSz);
+          const my = Math.floor(midY / cellSz);
+          const checkList = [
+            ...(spMap.get(`${mx},${my}`) || []),
+            ...(spMap.get('G') || []),
+          ];
+          for (let k = 0; k < checkList.length; k++) {
+            const other = layerBoxes[checkList[k]];
+            if (
+              other.x1 <= midX &&
+              other.x2 >= midX &&
+              other.y1 <= midY &&
+              other.y2 >= midY
+            ) {
+              bridged = true;
+              break;
+            }
+          }
+        } else {
+          bridged = layerBoxes.some(
             (other) =>
               other.x1 <= midX &&
               other.x2 >= midX &&
               other.y1 <= midY &&
               other.y2 >= midY
           );
-          if (!bridged) {
-            const dStr = Number(dist.toFixed(1));
-            violations.push({
-              id: `DRC-${vCount++}`,
-              ruleCode: `SPACE.${layerId}`,
-              title:
-                lang === 'en'
-                  ? `${lName} Min Spacing Violation`
-                  : `${lName} Minimum Boşluk (Spacing) İhlali`,
-              message:
-                lang === 'en'
-                  ? `Spacing between two ${lName} shapes (${dStr}λ) is less than minimum ${minS}λ.`
-                  : `İki ${lName} bölgesi arasındaki mesafe (${dStr}λ), minimum ${minS}λ kuralından az.`,
-              severity: 'error',
-              bbox: {
-                x1: Math.min(b1.x2, b2.x2),
-                y1: Math.max(b1.y1, b2.y1),
-                x2: Math.max(b1.x1, b2.x1),
-                y2: Math.min(b1.y2, b2.y2),
-              },
-            });
+        }
+        if (!bridged) {
+          const dStr = Number(dist.toFixed(1));
+          violations.push({
+            id: `DRC-${vCount++}`,
+            ruleCode: `SPACE.${layerId}`,
+            title:
+              lang === 'en'
+                ? `${lName} Min Spacing Violation`
+                : `${lName} Minimum Boşluk (Spacing) İhlali`,
+            message:
+              lang === 'en'
+                ? `Spacing between two ${lName} shapes (${dStr}λ) is less than minimum ${minS}λ.`
+                : `İki ${lName} bölgesi arasındaki mesafe (${dStr}λ), minimum ${minS}λ kuralından az.`,
+            severity: 'error',
+            bbox: {
+              x1: Math.min(b1.x2, b2.x2),
+              y1: Math.max(b1.y1, b2.y1),
+              x2: Math.max(b1.x1, b2.x1),
+              y2: Math.min(b1.y2, b2.y2),
+            },
+          });
+        }
+      }
+    };
+
+    if (spMap) {
+      const globalList = spMap.get('G') || [];
+      for (let a = 0; a < layerBoxes.length; a++) {
+        const b1 = layerBoxes[a];
+        const gx1 = Math.floor((b1.x1 - minS) / cellSz);
+        const gx2 = Math.floor((b1.x2 + minS) / cellSz);
+        const gy1 = Math.floor((b1.y1 - minS) / cellSz);
+        const gy2 = Math.floor((b1.y2 + minS) / cellSz);
+        const seen = new Set<number>();
+        for (let k = 0; k < globalList.length; k++) {
+          const b = globalList[k];
+          if (b > a && !seen.has(b)) {
+            seen.add(b);
+            checkPairSpacing(a, b);
           }
+        }
+        for (let gx = gx1; gx <= gx2; gx++) {
+          for (let gy = gy1; gy <= gy2; gy++) {
+            const arr = spMap.get(`${gx},${gy}`);
+            if (!arr) continue;
+            for (let k = 0; k < arr.length; k++) {
+              const b = arr[k];
+              if (b > a && !seen.has(b)) {
+                seen.add(b);
+                checkPairSpacing(a, b);
+              }
+            }
+          }
+        }
+      }
+    } else {
+      for (let a = 0; a < layerBoxes.length; a++) {
+        for (let b = a + 1; b < layerBoxes.length; b++) {
+          checkPairSpacing(a, b);
         }
       }
     }

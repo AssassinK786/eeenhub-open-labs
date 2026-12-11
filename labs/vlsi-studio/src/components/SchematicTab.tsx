@@ -279,6 +279,12 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
 
     const pasCols = Math.min(4, Math.max(1, passives.length));
     const pasRows = passives.length > 0 ? Math.ceil(passives.length / pasCols) : 0;
+    const maxPasNetLen = passives.reduce(
+      (mx, p) => Math.max(mx, (p.netA || '').length, (p.netB || '').length),
+      8
+    );
+    const pasColSpacing = Math.max(155, Math.ceil(maxPasNetLen * 6.2) + 40);
+    const pasStartX = Math.max(92, Math.ceil((maxPasNetLen * 6.2) / 2) + 32);
     const pasStartY = mosfets.length > 0 ? gndY + 76 : 64;
     const pasRowH = 112;
     const pasSectionH = pasRows > 0 ? pasRows * pasRowH + 28 : 0;
@@ -286,7 +292,7 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
     const width = Math.max(
       440,
       leftMargin + maxCols * colSpacing + rightMargin,
-      passives.length > 0 ? 100 + pasCols * 145 : 440
+      passives.length > 0 ? pasStartX * 2 + (pasCols - 1) * pasColSpacing + 40 : 440
     );
     const height = mosfets.length > 0 ? gndY + 62 + pasSectionH : Math.max(240, pasStartY + pasSectionH + 20);
     const centerX = leftMargin + ((maxCols - 1) * colSpacing) / 2 + 30;
@@ -380,6 +386,8 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
       primaryOutNet,
       pasStartY,
       pasCols,
+      pasColSpacing,
+      pasStartX,
       pasRowH,
     };
   }, [mosfets, passives, nets]);
@@ -428,6 +436,8 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
       primaryOutNet,
       pasStartY,
       pasCols,
+      pasColSpacing,
+      pasStartX,
       pasRowH,
     } = schematic;
 
@@ -1087,7 +1097,7 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
             {passives.map((p, idx) => {
               const col = idx % pasCols;
               const row = Math.floor(idx / pasCols);
-              const px = 92 + col * 145;
+              const px = pasStartX + col * pasColSpacing;
               const py = pasStartY + 46 + row * pasRowH;
               const colA = getNetColor(p.netA);
               const colB = getNetColor(p.netB);
@@ -1185,28 +1195,28 @@ export const SchematicTab: React.FC<SchematicTabProps> = ({
       {onOpenSchematicEditor && (
         <button
           onClick={onOpenSchematicEditor}
-          className="w-full p-3 rounded-xl bg-gradient-to-r from-emerald-950/80 via-slate-900 to-teal-950/80 hover:from-emerald-900/80 hover:to-teal-900/80 border border-emerald-500/45 text-left flex items-center justify-between gap-2.5 transition shadow-lg group shrink-0"
+          className="w-full p-3 rounded-xl bg-slate-950/90 hover:bg-slate-800/85 border border-slate-700/90 hover:border-emerald-500/60 text-left flex items-center justify-between gap-2.5 transition shadow-sm group shrink-0 cursor-pointer"
         >
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-8 h-8 rounded-lg bg-emerald-500/20 border border-emerald-400/40 flex items-center justify-center shrink-0 group-hover:bg-emerald-500/30 transition">
-              <Waypoints className="w-4 h-4 text-emerald-300" />
+            <div className="w-8 h-8 rounded-lg bg-emerald-700 border border-emerald-500/40 flex items-center justify-center shrink-0 transition">
+              <Waypoints className="w-4 h-4 text-white" />
             </div>
             <div className="min-w-0">
-              <div className="font-bold text-emerald-200 text-xs flex items-center gap-1.5">
+              <div className="font-bold text-slate-100 text-xs flex items-center gap-1.5">
                 <span>
                   {lang === 'en'
                     ? 'Open Full-Screen Schematic Composer'
                     : 'Tam Ekran Şema Editörünü Aç'}
                 </span>
               </div>
-              <div className="text-[10.5px] text-slate-300 truncate">
+              <div className="text-[10.5px] text-slate-400 truncate">
                 {lang === 'en'
                   ? 'Draw CMOS schematics (FET, R, C, Sources, ERC) → Push to Layout'
                   : 'CMOS şema çiz (MOSFET, R, C, Kaynak, ERC) → Layout’a aktar'}
               </div>
             </div>
           </div>
-          <Maximize2 className="w-4 h-4 text-emerald-300 shrink-0 group-hover:scale-110 transition" />
+          <Maximize2 className="w-4 h-4 text-emerald-400 shrink-0 group-hover:scale-110 transition" />
         </button>
       )}
 
