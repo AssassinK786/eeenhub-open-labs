@@ -1,4 +1,4 @@
-# VLSI Studio (`v1.8.2`)
+# VLSI Studio (`v1.9.0`)
 
 Part of **[EEENHUB Open Web Labs](https://github.com/baykalsarioglu/eeenhub-open-labs)** — developed at the **Department of Electrical & Electronics Engineering, Istanbul Bilgi University** ([eeenhub.com/vlsi](https://eeenhub.com/vlsi/)).
 
@@ -9,11 +9,21 @@ Part of **[EEENHUB Open Web Labs](https://github.com/baykalsarioglu/eeenhub-open
 ```bash
 npm install
 npm run dev         # Start local dev server
-npm run verify:all  # Run 10,041 workflow, chaos, tapeout, hierarchy, PCell, replay, PDK, UX-Pro, BSIM4 & adversarial SPICE checks
+npm run verify:all  # Run 10,200+ workflow, chaos, tapeout, hierarchy, PCell, replay, PDK, UX-Pro, Yosys, BSIM4 & adversarial SPICE checks
 npm run build       # Typecheck & build static bundle into dist/
 ```
 
-## Key Highlights (`v1.8.2`)
+## Key Highlights (`v1.9.0`)
+
+- **Advanced Place & Route (`OTC M2–M5` Manhattan + Annealing + Flipped Rail), 1,088-MOSFET CPU Assembly on BSIM4.8, RTL Design Reports, Substrate Soft-Connect DRC & Graphite Desktop EDA UI (`v1.9.0`):**
+  - **Live `<10 ms` Place & Route Engine:** Switch live between **Topological / Barycenter / Simulated Annealing** placement, **Standard vs. ASIC Flipped Shared-Rail** alternating rows, configurable rows, and **Left-Edge (`M2/M3`)**, **Dedicated**, or PDK-aware **Over-the-Cell Manhattan (`OTC M2–5`: `M2 H · M3 V · M4 H · M5 V`)** routing — shrinking the 1,088-MOSFET CPU die area up to **-82%** and wirelength **-57%** (`0 DRC`, `0` false MIM passives, `1088/1088` LVS Clean) with a bilingual (EN/TR) **Manhattan Orthogonality & Inter-Layer Coupling** educational notice, on-demand `(?)` P&R glossary, and printable/PDF + `.md` **RTL Design Reports**.
+  - **Assembly & Bus Vectors on Real BSIM4.8 Silicon:** Synthesize the built-in 294-cell / 1,088-MOSFET 4-Bit Harvard RISC CPU (`bilgi_cpu4`) or any custom Verilog-2005 module, compile Assembly (`RST, LDI, MOVB, ADD, SUB, AND, XOR, NOP, JZ`) or bus vectors to setup/hold-safe SPICE `PWL` stimuli, inspect **Transistor-Verified Execution** traces, probe real Sky130A setup-time `f_max` limits, and animate live register voltages via **Replay on Silicon**.
+  - **Substrate & Guard-Ring Soft-Connect DRC/ERC:** Catches catastrophic real-silicon tape-out failures that classic RC post-layout extractors miss — `SUBSTRATE.VDD_GND_SHORT` (`P-Tap` tied to `VDD` shorting across the conductive P-Substrate wafer), `SUBSTRATE.SOFT_SHORT` (active signal shorted to `GND` via `P-Tap`), `WELL.NTAP_TIED_TO_GND` (`N-Tap` / `N-Well` guard ring tied to `GND` causing forward-biased latch-up), plus `TAP.NTAP_OUTSIDE_NWELL` and `TAP.PTAP_INSIDE_NWELL` polarity checks (fully Triple-Well `dnwell` aware).
+  - **Graphite Desktop EDA UI & Step-by-Step Guides:** Calm matte **Graphite/Carbon** default workstation theme, 5-tab right inspector (`SPICE | LVS | Circuit | DRC | Sim`), lazy-loaded Schematic Composer (`-193 KB` initial JS), deep `0.02×` zoom-out + `O(1)` spatial-hashed 3D Silicon Explorer, interactive bilingual **Workflow Guides** (`Guide` button, desktop & `390×844` mobile), and 1-click `Modes` access.
+
+- **Real Yosys 0.57 WASM Verilog→GDSII, Mixed-Signal Hard Macros & Incremental Macro Re-Spin (`v1.8.4`):** Lazy-loaded ISC-licensed `@yowasp/yosys` (`0.57`) + ABC Web Worker synthesizing combinational & sequential Verilog-2005/SV (multi-bit buses, `case`, `if/else`, adders, counters, RISC-V cores) with an explicit one-time ~10.8 MB download notice, 0 MB offline Boolean fallback, multi-row P&R (Left-Edge M2 packing + M3 vertical spines), non-destructive **Insert as Hard Macro** (clean module-only pins in Schematic & `.subckt`), 1-click **Edit RTL → Update Macro In-Place** ECO, and persistent SPICE Period/T_stop across DC bias edits & tab switches.
+
+- **True Hierarchical SPICE `.subckt` / `X`-Instance Export, Hierarchical SDL & Multi-Level LVS (`v1.8.3`):** Multi-level layout SREF cells and enterable schematic blocks emit clean post-order `.subckt` / `X` SPICE decks with strict internal net scoping, hierarchical Schematic-Driven Layout (SDL) generation, and full LVS + `ngspice-46` BSIM4 simulation parity.
 
 - **Precision EDA Instrument UI, IBM Plex Sans + JetBrains Mono, Instant Theme Switching & 43% Lighter Load (`v1.8.2`):** Cohesive precision-instrument redesign across the main canvas workspace, SPICE/RF/Noise workbench, Pro Full-Screen Oscilloscope, Schematic Composer (updated component palette & zero-clipping `1280px`/`1440px` headers), and all 15 studio modals — featuring IBM Plex Sans + JetBrains Mono with universal `tabular-nums`, calm neutral toolbar chrome with focused single primary CTAs, flush hairline inspector tabs, single-frame synchronous Dark ↔ Light Paper theme switching with full WCAG AA contrast across all 12 themes, on-demand lazy code-splitting (`-43%` initial JS bundle, `-19 KB` CSS), and full dialog ARIA & keyboard focus-visible accessibility.
 - **60 FPS 3-Tier LOD Engine, Precomputed `O(N)` Geometry Cache & Clean CMP Dummy-Fill Isolation (`v1.8.1`):** Automatic 3-tier Level-of-Detail (`LOD 0 / 1 / 2`) with live canvas badge, coordinate-hashed `O(N)` seam-free edge precomputation, `WeakMap` hatch pattern GPU cache, viewport frustum culling, Macro Cell LOD proxies, adaptive major grid, `O(1)` batched selection, clean electrical netlist isolation for floating CMP dummy tiles (with preserved short detection), and `O(N)` spatial DRC/Sign-Off (`1,800+` dummy tiles at locked 60 FPS; `10,041` automated checks across 10 suites).

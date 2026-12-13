@@ -394,6 +394,15 @@ export function flattenHierarchy(
             if (outBoxes.length >= maxBoxes) break;
             const mb = master.boxes[bi];
             const tr = transformRect(mb, tileT);
+            // Preserve leaf device token inside hierarchical groupName (e.g. "U1:MY_INV|MP1")
+            // so LVS & Ratsnest match identical sibling subcell instances deterministically!
+            const leafTok =
+              mb.groupName && !mb.groupName.includes(':')
+                ? mb.groupName.trim().split(/[\s([]+/)[0]
+                : '';
+            const hierGroupName = leafTok
+              ? `${fullPath}:${master.name}|${leafTok}`
+              : `${fullPath}:${master.name}`;
             outBoxes.push({
               id: `inst:${inst.id}:${c}:${r}:${bi}:${mb.id}`,
               layer: mb.layer,
@@ -402,7 +411,7 @@ export function flattenHierarchy(
               x2: tr.x2,
               y2: tr.y2,
               groupId: `hier:${inst.id}`,
-              groupName: `${fullPath}:${master.name}`,
+              groupName: hierGroupName,
               ...(mb.isResistorBody ? { isResistorBody: true } : {}),
               ...(mb.passiveMeta ? { passiveMeta: mb.passiveMeta } : {}),
             });
@@ -410,15 +419,16 @@ export function flattenHierarchy(
 
           if (labelMode !== 'none') {
             const isPcellMaster = Boolean(master.pcellParams);
+            const prefixPower = isPcellMaster || Boolean(inst.prefixPowerLabels);
             for (let li = 0; li < master.labels.length; li++) {
               const ml = master.labels[li];
               const tp = transformPoint(ml.x, ml.y, tileT);
               const upper = ml.text.trim().toUpperCase();
               let text = ml.text.trim();
-              // Standalone PDK PCell instances ALWAYS keep local instance-scoped pins so dropping
-              // an unwired PCell next to an existing circuit never creates phantom Split-Net VDD/GND
-              // collisions; non-PCell standard-cell/hierarchical subcells keep global rail semantics.
-              if (labelMode === 'prefix' && (isPcellMaster || !POWER_LABEL_NAMES.has(upper))) {
+              // Standalone PDK PCells and hierarchical SDL subcell instances prefix VDD/GND too so
+              // unrouted blocks never trigger phantom Split-Nets and remapped supply pins (e.g. VTAIL)
+              // never trigger SHORTED-LABELS against global VDD/GND; abutted std cells keep global rails.
+              if (labelMode === 'prefix' && (prefixPower || !POWER_LABEL_NAMES.has(upper))) {
                 const pinBase = text.includes(':') ? text.split(':').slice(-1)[0] : text;
                 text = `${fullPath.replace(/\//g, '_')}:${pinBase}`;
               }
@@ -885,6 +895,16 @@ export function makeInstanceUnique(
     labels: master.labels.map((l) => ({ ...l, id: makeUid('cl') })),
     instances: (master.instances || []).map((ci) => ({ ...ci, id: makeUid('ci') })),
     ...(master.pcellParams ? { pcellParams: { ...master.pcellParams } } : {}),
+    ...(master.rtlMeta
+      ? {
+          rtlMeta: {
+            ...master.rtlMeta,
+            primaryInputs: [...master.rtlMeta.primaryInputs],
+            primaryOutputs: [...master.rtlMeta.primaryOutputs],
+            ...(master.rtlMeta.prOptions ? { prOptions: { ...master.rtlMeta.prOptions } } : {}),
+          },
+        }
+      : {}),
   };
 
   return {

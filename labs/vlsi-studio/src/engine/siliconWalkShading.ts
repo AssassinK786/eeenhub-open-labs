@@ -302,6 +302,122 @@ export function computeSafePlazaSpawn(
   return { x, y: eyeHeight, z };
 }
 
+interface IndexedNetTile {
+  layer: LayerId;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  netName: string;
+}
+
+export interface NetTileSpatialIndex {
+  cellSize: number;
+  byLayer: Map<LayerId, Map<string, IndexedNetTile[]>>;
+  allBuckets: Map<string, IndexedNetTile[]>;
+}
+
+/**
+ * Builds an O(T) spatial hash over all extracted net tiles so resolving 3D box net ownership
+ * runs in O(1) amortized time even on 1,000+ MOSFET / 10,000+ box RISC-V layouts.
+ */
+export function createNetTileSpatialIndex(
+  nets: ExtractedNet[],
+  cellSize = 16
+): NetTileSpatialIndex {
+  const byLayer = new Map<LayerId, Map<string, IndexedNetTile[]>>();
+  const allBuckets = new Map<string, IndexedNetTile[]>();
+
+  for (let ni = 0; ni < nets.length; ni++) {
+    const net = nets[ni];
+    const netName = net.name;
+    for (let ti = 0; ti < net.tiles.length; ti++) {
+      const t = net.tiles[ti];
+      if (t.layer === 'nwell' || t.layer === 'dnwell') continue;
+      const entry: IndexedNetTile = {
+        layer: t.layer,
+        x1: t.x1,
+        y1: t.y1,
+        x2: t.x2,
+        y2: t.y2,
+        netName,
+      };
+      let layerMap = byLayer.get(t.layer);
+      if (!layerMap) {
+        layerMap = new Map<string, IndexedNetTile[]>();
+        byLayer.set(t.layer, layerMap);
+      }
+      const gx1 = Math.floor((t.x1 - 0.2) / cellSize);
+      const gx2 = Math.floor((t.x2 + 0.2) / cellSize);
+      const gy1 = Math.floor((t.y1 - 0.2) / cellSize);
+      const gy2 = Math.floor((t.y2 + 0.2) / cellSize);
+      for (let gx = gx1; gx <= gx2; gx++) {
+        for (let gy = gy1; gy <= gy2; gy++) {
+          const key = `${gx},${gy}`;
+          let lb = layerMap.get(key);
+          if (!lb) {
+            lb = [];
+            layerMap.set(key, lb);
+          }
+          lb.push(entry);
+          let ab = allBuckets.get(key);
+          if (!ab) {
+            ab = [];
+            allBuckets.set(key, ab);
+          }
+          ab.push(entry);
+        }
+      }
+    }
+  }
+
+  return { cellSize, byLayer, allBuckets };
+}
+
+/**
+ * O(1) amortized net lookup using a prebuilt NetTileSpatialIndex.
+ */
+export function resolveBoxNetNameIndexed(
+  box: LayoutBox,
+  resolved: ResolvedPhysicalLayer,
+  index: NetTileSpatialIndex
+): string | undefined {
+  const bx = (box.x1 + box.x2) * 0.5;
+  const by = (box.y1 + box.y2) * 0.5;
+  const key = `${Math.floor(bx / index.cellSize)},${Math.floor(by / index.cellSize)}`;
+
+  if (
+    resolved.role === 'metal' ||
+    resolved.role === 'poly' ||
+    resolved.role === 'diff' ||
+    resolved.role === 'tap'
+  ) {
+    const bucket = index.byLayer.get(box.layer)?.get(key);
+    if (bucket) {
+      for (let i = 0; i < bucket.length; i++) {
+        const t = bucket[i];
+        if (bx >= t.x1 - 0.05 && bx <= t.x2 + 0.05 && by >= t.y1 - 0.05 && by <= t.y2 + 0.05) {
+          return t.netName;
+        }
+      }
+    }
+  }
+
+  if (resolved.isViaOrContact) {
+    const bucket = index.allBuckets.get(key);
+    if (bucket) {
+      for (let i = 0; i < bucket.length; i++) {
+        const t = bucket[i];
+        if (bx >= t.x1 - 0.15 && bx <= t.x2 + 0.15 && by >= t.y1 - 0.15 && by <= t.y2 + 0.15) {
+          return t.netName;
+        }
+      }
+    }
+  }
+
+  return undefined;
+}
+
 /**
  * Resolves which electrical net a 3D layout box belongs to — covering Metals, Poly,
  * Diffusions, Taps, AND vertical Contacts/Vias (by checking overlapping conductor tiles!).

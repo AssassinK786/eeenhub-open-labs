@@ -494,7 +494,8 @@ export function classifyCircuitNets(
       outputNets.push(n.name);
     } else if (
       knownInternalAnalogNames.has(upper) ||
-      knownInternalAnalogNames.has(base)
+      knownInternalAnalogNames.has(base) ||
+      /^N_(?:Y|INT|W)\d+$/i.test(base)
     ) {
       internalNets.push(n.name);
     } else if (

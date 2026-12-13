@@ -243,10 +243,34 @@ export interface CellInstance {
   pitchY?: number;
   /** How internal signal labels expand into the flattened netlist */
   labelMode?: SubcircuitLabelMode;
+  /** When true (e.g. hierarchical SDL blocks), prefix VDD/GND labels too so unrouted or remapped rails never collide */
+  prefixPowerLabels?: boolean;
   /** Optional logical group identifier so multiple cells + wires move together as one unit */
   groupId?: string;
   /** Optional human-readable group label (e.g. "U1:GROUP") */
   groupName?: string;
+}
+
+export interface RtlPlaceAndRouteOptions {
+  placement?: 'topological' | 'barycenter' | 'annealing';
+  rowCount?: 'auto' | 1 | 2 | 4 | 6 | 8;
+  rowStyle?: 'standard' | 'flipped_shared';
+  routing?: 'left_edge' | 'dedicated' | 'over_the_cell';
+}
+
+export interface RtlMacroMeta {
+  /** Original Verilog / Boolean RTL source used to synthesize this Hard Macro */
+  sourceVerilog: string;
+  /** Synthesis engine used ('yosys' WASM or 'builtin' offline Boolean) */
+  engine: 'yosys' | 'builtin';
+  /** Yosys version tag when synthesized via Yosys WASM */
+  yosysVersion?: string;
+  /** Synthesized external input port names */
+  primaryInputs: string[];
+  /** Synthesized external output port names */
+  primaryOutputs: string[];
+  /** Saved Place & Route strategy so Macro Re-Spin preserves physical design choices */
+  prOptions?: RtlPlaceAndRouteOptions;
 }
 
 export interface CellDefinition {
@@ -257,6 +281,8 @@ export interface CellDefinition {
   instances: CellInstance[];
   /** Optional live Parametric Cell (PCell) parameters — enables live editing of placed PCell instances! */
   pcellParams?: AnyPCellParams;
+  /** Optional RTL synthesis metadata — enables In-Place Macro Re-Spin (ECO) while keeping the rest of the chip fixed! */
+  rtlMeta?: RtlMacroMeta;
 }
 
 export interface EditContextFrame {
@@ -556,6 +582,8 @@ export interface ExtractionResult {
 export interface SpiceExportOptions {
   cellName: string;
   asSubckt: boolean;
+  /** Emit Layout SREF/AREF hierarchy as genuine `.subckt ... .ends` definitions + `X...` instances (default true) */
+  preserveHierarchy?: boolean;
   includeAreaPerim: boolean;
   includeParasiticCaps: boolean;
   minParasiticCapFf: number;

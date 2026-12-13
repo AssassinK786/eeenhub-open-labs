@@ -102,12 +102,19 @@ export const LvsTab: React.FC<LvsTabProps> = ({
       </div>
 
       {/* Golden SPICE Reference Netlist Editor (Pure Verification) */}
-      <div className="bg-slate-800/50 border border-slate-700/80 rounded-xl p-3 space-y-2">
+      <div className="bg-slate-950/60 border border-slate-800 rounded-lg p-3 space-y-2">
         <div className="flex items-center justify-between gap-2">
-          <span className="font-bold uppercase tracking-wider text-[10px] text-sky-400">
+          <span
+            className="font-bold uppercase tracking-wider text-[10px] text-slate-300"
+            title={
+              lang === 'en'
+                ? 'Compares current layout topology, pins, shorts/opens, and W/L against this Golden SPICE reference.'
+                : 'Mevcut çizimin topoloji, pin, kısa/açık devre ve W/L değerlerini bu Altın SPICE referansıyla karşılaştırır.'
+            }
+          >
             {lang === 'en'
-              ? 'Golden Reference Schematic (SPICE)'
-              : 'Altın Referans Şema (SPICE)'}
+              ? 'Golden Reference (SPICE)'
+              : 'Altın Referans (SPICE)'}
           </span>
           <button
             onClick={() =>
@@ -115,23 +122,17 @@ export const LvsTab: React.FC<LvsTabProps> = ({
                 buildReferenceNetlistFromExtraction(extraction, cellName)
               )
             }
-            className="flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-semibold text-sky-300"
+            className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10.5px] font-semibold text-slate-200 hover:text-white transition cursor-pointer"
             title={
               lang === 'en'
                 ? 'Capture the current extracted layout netlist as your Golden LVS Reference'
                 : 'Mevcut çizimin netlistini Altın Referans olarak yakala'
             }
           >
-            <Camera className="w-3 h-3" />
+            <Camera className="w-3 h-3 text-slate-400" />
             <span>{lang === 'en' ? 'Capture Current' : 'Mevcudu Yakala'}</span>
           </button>
         </div>
-
-        <p className="text-[10.5px] text-slate-400 leading-snug">
-          {lang === 'en'
-            ? 'Compares your current canvas layout against this reference SPICE netlist (checks topology, pins, shorts/opens & W/L).'
-            : 'Tuvaldeki mevcut çiziminizi bu referans SPICE netlist ile karşılaştırır (topoloji, pinler, kısa/açık devre ve W/L kontrolü).'}
-        </p>
 
         <select
           defaultValue=""
