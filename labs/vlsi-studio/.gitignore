@@ -5,3 +5,4 @@ demo-media/
 *.log
 *.tsbuildinfo
 .DS_Store
+.impeccable/

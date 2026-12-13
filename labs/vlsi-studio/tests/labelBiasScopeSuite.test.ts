@@ -62,6 +62,13 @@ import {
   analyzeHierarchicalSchematic,
   buildHierarchicalSchematicFromLayoutSrefs,
 } from '../src/engine/schematicHierarchy';
+import {
+  buildBatchedSchematicWires,
+  computeSchematicLodTier,
+  computeSchematicWireBounds,
+  computeSchematicWorldViewport,
+  schematicRectsOverlap,
+} from '../src/engine/schematicLod';
 import { generateDummyMetalFill, runSignoffSuite } from '../src/engine/signoffEngine';
 import {
   getGuideText,
@@ -1453,6 +1460,129 @@ function runSuite8_PCellDropLatchUpErcSplitNetTorture(): void {
     );
   }
 
+  // 8.4 Substrate & Guard-Ring Soft-Connect DRC / ERC Torture (Real Silicon Tape-Out Killers!)
+  {
+    // 8.4A Exact Student Tape-Out Bug: P-Tap Guard Ring accidentally tied to VDD alongside GND P-Tap -> SUBSTRATE.VDD_GND_SHORT!
+    const badSubBoxes: LayoutBox[] = [
+      ...invCell.boxes,
+      { id: 'bad-gr-ptap', layer: 'ptap', x1: 42, y1: 6, x2: 50, y2: 12 },
+      { id: 'bad-gr-cont', layer: 'contact', x1: 45, y1: 8, x2: 47, y2: 10 },
+      { id: 'bad-gr-m1', layer: 'metal1', x1: 44, y1: 7, x2: 48, y2: 11 },
+    ];
+    const badSubLabels: LayoutLabel[] = [
+      ...invCell.labels,
+      { id: 'bad-gr-lbl', text: 'VDD', x: 46, y: 9, layer: 'metal1' },
+    ];
+    const extBadSubEn = extractLayout(badSubBoxes, badSubLabels, sky130, 'en');
+    const extBadSubTr = extractLayout(badSubBoxes, badSubLabels, sky130, 'tr');
+    const soBadSub = runSignoffSuite(badSubBoxes, extBadSubEn, sky130, 'en');
+    check(
+      'S8.4A:PtapTiedToVddTriggersHardSubstrateShortDrcAndErc',
+      extBadSubEn.drcViolations.some((v) => v.ruleCode === 'SUBSTRATE.VDD_GND_SHORT' && v.severity === 'error') &&
+        extBadSubTr.drcViolations.some((v) => v.ruleCode === 'SUBSTRATE.VDD_GND_SHORT' && v.message.includes('P-Substrat')) &&
+        soBadSub.status === 'fail' &&
+        soBadSub.issues.some((i) => i.ruleCode === 'ERC.SUBSTRATE_VDD_SHORT' && i.severity === 'error'),
+      `drc=${extBadSubEn.drcViolations.map((v) => v.ruleCode).join(',')} so=${soBadSub.issues.map((i) => i.ruleCode).join(',')}`
+    );
+
+    // 8.4B N-Tap placed OUTSIDE N-Well -> TAP.NTAP_OUTSIDE_NWELL
+    const badNtapOutBoxes: LayoutBox[] = [
+      ...invCell.boxes,
+      { id: 'bad-ntap-out', layer: 'ntap', x1: 44, y1: 6, x2: 50, y2: 12 },
+      { id: 'bad-ntap-c', layer: 'contact', x1: 46, y1: 8, x2: 48, y2: 10 },
+      { id: 'bad-ntap-m1', layer: 'metal1', x1: 45, y1: 7, x2: 49, y2: 11 },
+    ];
+    const extNtapOut = extractLayout(badNtapOutBoxes, invCell.labels, sky130, 'en');
+    check(
+      'S8.4B:NtapOutsideNwellTriggersDrcError',
+      extNtapOut.drcViolations.some((v) => v.ruleCode === 'TAP.NTAP_OUTSIDE_NWELL' && v.severity === 'error'),
+      `drc=${extNtapOut.drcViolations.map((v) => v.ruleCode).join(',')}`
+    );
+
+    // 8.4C P-Tap placed INSIDE N-Well -> TAP.PTAP_INSIDE_NWELL
+    const badPtapInBoxes: LayoutBox[] = [
+      ...invCell.boxes,
+      { id: 'bad-nw-box', layer: 'nwell', x1: 40, y1: 20, x2: 60, y2: 40 },
+      { id: 'bad-ptap-in', layer: 'ptap', x1: 46, y1: 26, x2: 54, y2: 34 },
+      { id: 'bad-ptap-in-c', layer: 'contact', x1: 49, y1: 29, x2: 51, y2: 31 },
+      { id: 'bad-ptap-in-m1', layer: 'metal1', x1: 48, y1: 28, x2: 52, y2: 32 },
+    ];
+    const extPtapIn = extractLayout(badPtapInBoxes, invCell.labels, sky130, 'en');
+    check(
+      'S8.4C:PtapInsideNwellTriggersDrcError',
+      extPtapIn.drcViolations.some((v) => v.ruleCode === 'TAP.PTAP_INSIDE_NWELL' && v.severity === 'error'),
+      `drc=${extPtapIn.drcViolations.map((v) => v.ruleCode).join(',')}`
+    );
+
+    // 8.4D N-Well Guard Ring / N-Tap wired to GND -> WELL.NTAP_TIED_TO_GND + ERC.WELL_GND_SHORT
+    const badWellGndBoxes: LayoutBox[] = [
+      ...invCell.boxes,
+      { id: 'bad-nw-gnd', layer: 'nwell', x1: 42, y1: 20, x2: 62, y2: 40 },
+      { id: 'bad-ntap-gnd', layer: 'ntap', x1: 48, y1: 26, x2: 56, y2: 34 },
+      { id: 'bad-ntap-gnd-c', layer: 'contact', x1: 51, y1: 29, x2: 53, y2: 31 },
+      { id: 'bad-ntap-gnd-m1', layer: 'metal1', x1: 50, y1: 28, x2: 54, y2: 32 },
+    ];
+    const badWellGndLabels: LayoutLabel[] = [
+      ...invCell.labels,
+      { id: 'bad-nw-gnd-lbl', text: 'GND', x: 52, y: 30, layer: 'metal1' },
+    ];
+    const extWellGnd = extractLayout(badWellGndBoxes, badWellGndLabels, sky130, 'en');
+    const soWellGnd = runSignoffSuite(badWellGndBoxes, extWellGnd, sky130, 'en');
+    check(
+      'S8.4D:NtapTiedToGndTriggersWellShortDrcAndErc',
+      extWellGnd.drcViolations.some((v) => v.ruleCode === 'WELL.NTAP_TIED_TO_GND' && v.severity === 'error') &&
+        soWellGnd.status === 'fail' &&
+        soWellGnd.issues.some((i) => i.ruleCode === 'ERC.WELL_GND_SHORT' && i.severity === 'error'),
+      `drc=${extWellGnd.drcViolations.map((v) => v.ruleCode).join(',')} so=${soWellGnd.issues.map((i) => i.ruleCode).join(',')}`
+    );
+
+    // 8.4E Global P-Sub P-Tap wired to active signal net OUT while GND P-Tap exists -> SUBSTRATE.SOFT_SHORT
+    const badSigSubBoxes: LayoutBox[] = [
+      ...invCell.boxes,
+      { id: 'bad-sig-ptap', layer: 'ptap', x1: 44, y1: 6, x2: 50, y2: 12 },
+      { id: 'bad-sig-c', layer: 'contact', x1: 46, y1: 8, x2: 48, y2: 10 },
+      { id: 'bad-sig-m1', layer: 'metal1', x1: 45, y1: 7, x2: 49, y2: 11 },
+    ];
+    const badSigSubLabels: LayoutLabel[] = [
+      ...invCell.labels,
+      { id: 'bad-sig-lbl', text: 'OUT', x: 47, y: 9, layer: 'metal1' },
+    ];
+    const extSigSub = extractLayout(badSigSubBoxes, badSigSubLabels, sky130, 'en');
+    check(
+      'S8.4E:PtapWiredToSignalNetTriggersSubstrateSoftShort',
+      extSigSub.drcViolations.some((v) => v.ruleCode === 'SUBSTRATE.SOFT_SHORT' && v.severity === 'error'),
+      `drc=${extSigSub.drcViolations.map((v) => v.ruleCode).join(',')}`
+    );
+
+    // 8.4F Triple-Well Isolated P-Well inside Deep N-Well tied to quiet bias VBIAS_ISO -> ZERO Substrate Short false positive!
+    const tripleWellBoxes: LayoutBox[] = [
+      ...invCell.boxes,
+      { id: 'tw-dnw', layer: 'dnwell', x1: 48, y1: 4, x2: 88, y2: 44 },
+      // N-Well bias perimeter ring around DNW (leaving hollow isolated P-Well center x=58..78, y=14..34!)
+      { id: 'tw-nw-b', layer: 'nwell', x1: 44, y1: 0, x2: 92, y2: 12 },
+      { id: 'tw-nw-t', layer: 'nwell', x1: 44, y1: 36, x2: 92, y2: 48 },
+      { id: 'tw-nw-l', layer: 'nwell', x1: 44, y1: 12, x2: 56, y2: 36 },
+      { id: 'tw-nw-r', layer: 'nwell', x1: 80, y1: 12, x2: 92, y2: 36 },
+      // Isolated P-Tap inside hollow DNW center wired to isolated quiet ground VBIAS_ISO
+      { id: 'tw-iso-ptap', layer: 'ptap', x1: 64, y1: 20, x2: 70, y2: 26 },
+      { id: 'tw-iso-c', layer: 'contact', x1: 66, y1: 22, x2: 68, y2: 24 },
+      { id: 'tw-iso-m1', layer: 'metal1', x1: 65, y1: 21, x2: 69, y2: 25 },
+    ];
+    const tripleWellLabels: LayoutLabel[] = [
+      ...invCell.labels,
+      { id: 'tw-iso-lbl', text: 'VBIAS_ISO', x: 67, y: 23, layer: 'metal1' },
+    ];
+    const extTriple = extractLayout(tripleWellBoxes, tripleWellLabels, sky130, 'en');
+    const tapErrorsTriple = extTriple.drcViolations.filter(
+      (v) => v.ruleCode.startsWith('TAP.') || v.ruleCode.startsWith('SUBSTRATE.') || v.ruleCode.startsWith('WELL.NTAP')
+    );
+    check(
+      'S8.4F:TripleWellIsolatedPwellInDnwHasZeroFalsePositiveSubstrateShort',
+      tapErrorsTriple.length === 0,
+      `tapErrors=${tapErrorsTriple.map((v) => v.ruleCode).join(',')}`
+    );
+  }
+
   // 8.4 Genuine Split-Net Priority (Top-Level ALWAYS owns GND over Child SREF below y=0) & Exact Label Anchors!
   {
     const childCell: CellDefinition = {
@@ -2121,6 +2251,47 @@ function runSuite10_LodRenderCacheAndDummyFillOptimization(): void {
     (denseShortExt.shortedLabels?.length ?? 0) > 0 &&
       (spatialShortExt.shortedLabels?.length ?? 0) > 0,
     `denseShorts=${denseShortExt.shortedLabels?.length ?? 0} spatialShorts=${spatialShortExt.shortedLabels?.length ?? 0}`
+  );
+
+  // 10.6 Schematic Composer 3-Tier LOD, Viewport Frustum Culling & 3-Path Wire Batching (1,088-MOS CPU!)
+  check(
+    'S10.6:SchematicLodTierThresholdsAndExportOverride',
+    computeSchematicLodTier(0.1, 20, 40) === 0 &&
+      computeSchematicLodTier(0.12, 294, 2720) === 2 &&
+      computeSchematicLodTier(0.45, 294, 2720) === 1 &&
+      computeSchematicLodTier(0.85, 294, 2720) === 0 &&
+      computeSchematicLodTier(0.12, 294, 2720, true) === 0
+  );
+  const bigWires = Array.from({ length: 2720 }, (_, i) => ({
+    id: `w-${i}`,
+    points: [
+      { x: (i % 40) * 120, y: Math.floor(i / 40) * 80 },
+      { x: (i % 40) * 120 + 60, y: Math.floor(i / 40) * 80 },
+    ],
+  }));
+  const wireNetMap = new Map<string, string>();
+  bigWires.forEach((w, i) => wireNetMap.set(w.id, i % 10 === 0 ? 'VDD' : i % 10 === 1 ? 'GND' : `N${i}`));
+  const tSch0 = performance.now();
+  const schVp = computeSchematicWorldViewport({ x: 40, y: 25 }, 0.85, 1100, 760);
+  const culledWires = bigWires.filter((w) => schematicRectsOverlap(computeSchematicWireBounds(w), schVp));
+  const batchedAll = buildBatchedSchematicWires(
+    bigWires,
+    wireNetMap,
+    new Set(['w-5']),
+    'N12',
+    true
+  );
+  const schLodMs = performance.now() - tSch0;
+  check(
+    'S10.6:SchematicFrustumCullingAnd3PathWireBatchingFast',
+    culledWires.length < 400 &&
+      batchedAll.batchedCount === 2718 &&
+      batchedAll.interactiveWires.length === 2 &&
+      batchedAll.signalD.length > 0 &&
+      batchedAll.vddD.length > 0 &&
+      batchedAll.gndD.length > 0 &&
+      schLodMs < 40,
+    `culled=${culledWires.length}/2720 batched=${batchedAll.batchedCount} interactive=${batchedAll.interactiveWires.length} time=${schLodMs.toFixed(2)}ms`
   );
 }
 

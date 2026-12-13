@@ -67,6 +67,7 @@ import {
   Copy,
   CopyPlus,
   CornerLeftUp,
+  Cpu,
   FlipHorizontal2,
   FlipVertical2,
   Grid2x2,
@@ -674,7 +675,6 @@ interface LayoutCanvasProps {
   showTransistorOverlay: boolean;
   showDrcOverlay: boolean;
   showGridNumbers: boolean;
-  uiMode?: 'clean' | 'studio';
   fitRequestKey?: number;
   vddVoltage?: number;
   flylines?: RatsnestFlyline[];
@@ -712,6 +712,8 @@ interface LayoutCanvasProps {
   ) => void;
   onFlattenInstance?: (instanceId: string) => void;
   onMakeInstanceUnique?: (instanceId: string) => void;
+  /** Opens RTL Synthesizer in Incremental Macro Re-Spin mode for an RTL Hard Macro master */
+  onEditRtlMacro?: (cellId: string) => void;
   /** Live post-placement PCell parameter editing hooks (hierarchical SREF/AREF & grouped SDL PCells!) */
   onUpdatePCellInstance?: (
     instanceId: string,
@@ -808,7 +810,6 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   showTransistorOverlay,
   showDrcOverlay,
   showGridNumbers,
-  uiMode = 'clean',
   fitRequestKey = 0,
   vddVoltage,
   flylines = [],
@@ -831,6 +832,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   onMakeSubcellFromSelection,
   onFlattenInstance,
   onMakeInstanceUnique,
+  onEditRtlMacro,
   onUpdatePCellInstance,
   onUpdateGroupedPCell,
   signoffReport,
@@ -1853,7 +1855,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     const usableHeight = Math.max(200, viewH - 76);
     const rawFitZoom = Math.min(viewW / spanX, usableHeight / spanY);
     const newZoom = Math.max(
-      0.2,
+      0.02,
       Math.min(
         32,
         rawFitZoom >= 4
@@ -2591,7 +2593,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     // ---- SILICON-NATIVE DRUDE CHARGE CARRIERS (STANDING AT REST, CALM DRIFT + TAILS, MULTI-LANE CHANNELS & MAXWELL CAP E-FIELD!) ----
     const ff = falstadFlowRef.current;
     if (ff.active && ff.network && ff.currents) {
-      const z = Math.max(0.25, cam.zoom);
+      const z = Math.max(0.02, cam.zoom);
       const baseSpacingLambda = Math.max(1.8, 21 / z); // Calm ~21px lattice spacing at any zoom!
       const isElectron = ff.electronFlow;
       const isAcOnly = ff.acSmallSignalFlow;
@@ -4274,7 +4276,22 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         ctx.stroke();
       }
 
-      const majorStep = zoom < 1.2 ? 50 : zoom < 2.6 ? 25 : zoom < 5.5 ? 10 : 5;
+      const majorStep =
+        zoom < 0.06
+          ? 1000
+          : zoom < 0.15
+          ? 500
+          : zoom < 0.35
+          ? 200
+          : zoom < 0.7
+          ? 100
+          : zoom < 1.2
+          ? 50
+          : zoom < 2.6
+          ? 25
+          : zoom < 5.5
+          ? 10
+          : 5;
       const startMajorX = Math.ceil(minLambdaX / majorStep) * majorStep;
       const startMajorY = Math.ceil(minLambdaY / majorStep) * majorStep;
       ctx.strokeStyle = cMajor;
@@ -9653,7 +9670,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       const factor = e.deltaY < 0 ? 1.15 : 0.87;
       const rawNext = zoom * factor;
       const nextZoom = Math.max(
-        0.2,
+        0.02,
         Math.min(60, rawNext >= 1 ? Number(rawNext.toFixed(2)) : Number(rawNext.toFixed(3)))
       );
 
@@ -10002,7 +10019,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         const my1 = (t0.clientY + t1.clientY) * 0.5 - rect.top;
         const rawNext = ts.zoom0 * (dist1 / ts.dist0);
         const nextZoom = Math.max(
-          0.2,
+          0.02,
           Math.min(60, rawNext >= 1 ? Number(rawNext.toFixed(2)) : Number(rawNext.toFixed(3)))
         );
         setZoom(nextZoom);
@@ -10332,13 +10349,13 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             </div>
           )}
 
-          {/* Live Physical PDK & Die Footprint HUD Pill (smoothly dissolves in Zen Mode) */}
+          {/* Compact Physical Die Footprint & Grid Readout (full PDK specs live in Left ACTIVE PDK panel & tooltip) */}
           <button
             type="button"
             tabIndex={zenMode ? -1 : 0}
             aria-hidden={zenMode}
             onClick={() => onOpenTechModal?.()}
-            className={`flex items-center gap-1.5 vlsi-instrument-pill hover:border-sky-400/60 rounded-lg px-2.5 py-1.5 text-[11px] text-slate-200 transition-all duration-300 ease-out max-w-[205px] 2xl:max-w-[360px] overflow-hidden cursor-pointer ${
+            className={`flex items-center gap-1.5 vlsi-instrument-pill hover:border-slate-500 rounded-md px-2 py-1 text-[11px] font-mono tabular-nums text-slate-300 transition-all duration-300 ease-out overflow-hidden cursor-pointer ${
               zenMode
                 ? 'opacity-0 -translate-y-2.5 scale-95 pointer-events-none'
                 : 'opacity-100 translate-y-0 scale-100 pointer-events-auto'
@@ -10349,22 +10366,18 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
                 : `${tech.name} • 1λ=${lambdaNm}nm • Lmin=${minGateNm}nm • VDD=${activeVdd}V${layoutDieBounds ? ` • Alan: ${diePhysicalW}×${diePhysicalH}µm` : ''} — Teknoloji/DRC için tıklayın`
             }
           >
-            <span className="inline-block w-1.5 h-1.5 rounded-full bg-sky-400 shrink-0" />
-            <span className="font-semibold text-slate-100 truncate max-w-[98px] 2xl:max-w-[138px]">{tech.name}</span>
-            <span className="text-slate-600 shrink-0">·</span>
-            <span className="font-mono tabular-nums text-sky-300 whitespace-nowrap shrink-0">
-              1λ={lambdaNm}nm
-            </span>
-            <span className="font-mono tabular-nums text-emerald-400 whitespace-nowrap shrink-0 hidden 2xl:inline">
-              {activeVdd}V
-            </span>
-            {layoutDieBounds && (
+            {layoutDieBounds ? (
               <>
-                <span className="text-slate-600 shrink-0 hidden 2xl:inline">·</span>
-                <span className="font-mono tabular-nums text-slate-300 whitespace-nowrap shrink-0 hidden 2xl:inline">
-                  {diePhysicalW}×{diePhysicalH}µm
+                <span className="text-slate-100 font-semibold whitespace-nowrap">
+                  {diePhysicalW}×{diePhysicalH} µm
                 </span>
+                <span className="text-slate-600">·</span>
+                <span className="text-slate-400 whitespace-nowrap">1λ={lambdaNm}nm</span>
               </>
+            ) : (
+              <span className="text-slate-300 whitespace-nowrap">
+                1λ={lambdaNm}nm · {activeVdd}V
+              </span>
             )}
           </button>
 
@@ -10667,34 +10680,6 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             );
           })()}
 
-          {/* Verbose Drawing Instruction Hint — shown only in Studio UI mode to keep Clean UI uncluttered */}
-          {uiMode === 'studio' && activeTool !== 'wire' && (
-            <div className="flex items-center gap-2 bg-slate-900/85 border border-slate-700/70 rounded-lg px-3 py-1 shadow text-[11px] text-slate-300 backdrop-blur-sm pointer-events-none">
-              {activeTool === 'select' ? (
-                lang === 'en' ? (
-                  <span>
-                    <b>Click / Drag</b>: Select (<b>Shift</b>: multi) • <b>Ctrl+C/V/D</b>: Copy/Paste/Dup •{' '}
-                    <b>H / R</b>: Flip / Rotate • <b>M</b>: Merge
-                  </span>
-                ) : (
-                  <span>
-                    <b>Tıkla / Sürükle</b>: Seç (<b>Shift</b>: çoklu) • <b>Ctrl+C/V/D</b>: Kopyala/Yapıştır •{' '}
-                    <b>H / R</b>: Aynala / Döndür • <b>M</b>: Birleştir
-                  </span>
-                )
-              ) : lang === 'en' ? (
-                <span>
-                  <b>Left-Click</b>: Start Box • <b>Left-Click</b>: Stop &amp; Draw •{' '}
-                  <b>Right-Click</b>: Cancel
-                </span>
-              ) : (
-                <span>
-                  <b>Sol-Tık</b>: Kutuyu Başlat • <b>Sol-Tık</b>: Bitir ve Çiz •{' '}
-                  <b>Sağ-Tık</b>: İptal
-                </span>
-              )}
-            </div>
-          )}
         </div>
       )}
 
@@ -10806,7 +10791,10 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           onClick={() =>
             setZoom((z) => {
               const next = z * 1.25;
-              return Math.min(60, next >= 4 ? Math.round(next) : Number(next.toFixed(2)));
+              return Math.min(
+                60,
+                next >= 4 ? Math.round(next) : next >= 1 ? Number(next.toFixed(2)) : Number(next.toFixed(3))
+              );
             })
           }
           className="w-6 h-6 inline-flex items-center justify-center rounded-md bg-slate-800/85 hover:bg-slate-700 border border-slate-700/70 font-semibold text-slate-100 transition cursor-pointer"
@@ -10816,7 +10804,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
           +
         </button>
         <span className="min-w-[38px] text-center px-1 font-mono tabular-nums text-sky-400 font-semibold whitespace-nowrap">
-          {zoom >= 4 ? Math.round(zoom) : zoom >= 1 ? zoom.toFixed(1) : zoom.toFixed(2)}px
+          {zoom >= 4 ? Math.round(zoom) : zoom >= 1 ? zoom.toFixed(1) : zoom >= 0.1 ? zoom.toFixed(2) : zoom.toFixed(3)}px
         </span>
         {activeLodTier > 0 &&
           layerRenderCache.totalBoxCount + instanceRenderCache.totalInstanceBoxes > 120 && (
@@ -10837,7 +10825,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             setZoom((z) => {
               const next = z * 0.8;
               return Math.max(
-                0.2,
+                0.02,
                 next >= 4 ? Math.round(next) : next >= 1 ? Number(next.toFixed(2)) : Number(next.toFixed(3))
               );
             })
@@ -12212,6 +12200,22 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             <span className="font-mono text-[10.5px] text-slate-400">
               ({selInst.x}λ, {selInst.y}λ)
             </span>
+
+            {onEditRtlMacro && master?.rtlMeta && (
+              <button
+                type="button"
+                onClick={() => onEditRtlMacro(master.id)}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 border border-emerald-500/40 text-white font-semibold text-[11px] shadow-sm cursor-pointer"
+                title={
+                  lang === 'en'
+                    ? 'Edit Verilog & Re-Synthesize this Hard Macro in place (keeps rest of chip fixed)'
+                    : 'Verilog Düzenle & Bu Hard Macro’yu Yerinde Yeniden Sentezle (çipin kalanı sabit kalır)'
+                }
+              >
+                <Cpu className="w-3.5 h-3.5" />
+                <span>{lang === 'en' ? 'Edit RTL' : 'RTL Düzenle'}</span>
+              </button>
+            )}
 
             {onEnterEditInPlace && (
               <button

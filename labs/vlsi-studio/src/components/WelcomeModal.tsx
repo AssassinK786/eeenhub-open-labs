@@ -4,6 +4,7 @@ import {
   ArrowRight,
   Box,
   Boxes,
+  Compass,
   ExternalLink,
   Feather,
   Github,
@@ -20,6 +21,7 @@ import { Language } from '../types/vlsi';
 interface WelcomeModalProps {
   lang: Language;
   onStartLayout: (dontShowAgain: boolean) => void;
+  onStartGuidedFlow?: (dontShowAgain: boolean) => void;
   onEnterZenMode?: (dontShowAgain: boolean) => void;
   onOpenSchematic: (dontShowAgain: boolean) => void;
   onOpenSettings: (dontShowAgain: boolean) => void;
@@ -30,6 +32,7 @@ const GITHUB_REPO_URL = 'https://github.com/baykalsarioglu/eeenhub-open-labs';
 export const WelcomeModal: React.FC<WelcomeModalProps> = ({
   lang,
   onStartLayout,
+  onStartGuidedFlow,
   onEnterZenMode,
   onOpenSchematic,
   onOpenSettings,
@@ -65,8 +68,8 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
       <div className="w-full max-w-[700px] max-h-[92dvh] overflow-y-auto bg-slate-900 border border-slate-700/90 rounded-2xl shadow-2xl text-slate-200 vlsi-safe-bottom">
         {/* Clean Geometric EEENHUB CMOS Studio Header (no kicker eyebrow, no neon glow) */}
         <div className="px-6 py-5 bg-slate-950 border-b border-slate-800">
-          <div className="flex items-center justify-between gap-4 flex-wrap">
-            <div className="flex items-center gap-3.5">
+          <div className="flex items-center justify-between gap-3 flex-wrap sm:flex-nowrap">
+            <div className="flex items-center gap-3.5 min-w-0">
               <div className="w-12 h-12 rounded-xl bg-slate-900 border border-slate-700 flex items-center justify-center shrink-0">
                 <svg viewBox="0 0 40 40" className="w-8 h-8" aria-hidden="true">
                   <rect x="6" y="13" width="28" height="14" rx="2.5" fill="rgba(52,211,153,0.22)" stroke="#34d399" strokeWidth="2" />
@@ -77,7 +80,7 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
                   <line x1="28" y1="22.5" x2="28" y2="32" stroke="#38bdf8" strokeWidth="1.8" />
                 </svg>
               </div>
-              <div>
+              <div className="min-w-0">
                 <div className="flex items-baseline gap-2.5">
                   <h1
                     id="vlsi-welcome-title"
@@ -85,14 +88,14 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
                   >
                     VLSI STUDIO
                   </h1>
-                  <span className="px-2 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-sky-300 font-mono text-xs font-bold">
+                  <span className="px-2 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-sky-300 font-mono text-xs font-bold shrink-0">
                     v{APP_VERSION}
                   </span>
                 </div>
-                <p className="text-xs text-slate-400 mt-0.5 font-medium">
+                <p className="text-xs text-slate-400 mt-0.5 font-medium truncate">
                   {lang === 'en'
-                    ? 'Istanbul Bilgi University · EEENHUB Open Web Labs · CMOS IC Layout & BSIM4 SPICE'
-                    : 'İstanbul Bilgi Üniversitesi · EEENHUB Açık Web Laboratuvarları · CMOS Serim & SPICE'}
+                    ? 'Istanbul Bilgi University · EEENHUB Open Web Labs · CMOS Layout & BSIM4'
+                    : 'İstanbul Bilgi Üniversitesi · EEENHUB Açık Web Laboratuvarları · CMOS & SPICE'}
                 </p>
               </div>
             </div>
@@ -101,7 +104,7 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
               href={GITHUB_REPO_URL}
               target="_blank"
               rel="noopener noreferrer"
-              className="px-3 py-1.5 rounded-lg border bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200 text-xs font-mono font-bold flex items-center gap-1.5 transition"
+              className="px-3 py-1.5 rounded-lg border bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-200 text-xs font-mono font-bold flex items-center gap-1.5 transition shrink-0 whitespace-nowrap"
             >
               <Github className="w-3.5 h-3.5" />
               GitHub (Apache-2.0)
@@ -112,19 +115,21 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
 
         {/* Flat Hairline-Separated Body (Zero Nested Cards!) */}
         <div className="divide-y divide-slate-800/90">
-          {/* Mandatory Clear Educational & Independent Verification Disclaimer (68ch readable measure) */}
-          <div className="px-6 py-4 bg-amber-950/25 flex items-start gap-3">
-            <ShieldAlert className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
-            <div className="space-y-1 max-w-[52ch]">
-              <div className="font-bold text-xs text-amber-300">
-                {lang === 'en'
-                  ? 'Educational Open Simulator — Independently Verify Before Tape-Out'
-                  : 'Eğitim Amaçlı Açık Simülatör — Üretim Öncesi Bağımsız Doğrulayın'}
+          {/* Mandatory Clear Educational & Independent Verification Disclaimer */}
+          <div className="px-6 py-3.5">
+            <div className="px-5 py-3 rounded-lg bg-amber-950/30 border border-amber-500/30 text-center space-y-1.5">
+              <div className="inline-flex items-center justify-center gap-2 font-bold text-xs text-amber-300">
+                <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" aria-hidden="true" />
+                <span>
+                  {lang === 'en'
+                    ? 'Educational Open Simulator — Independently Verify Before Tape-Out'
+                    : 'Eğitim Amaçlı Açık Simülatör — Üretim Öncesi Bağımsız Doğrulayın'}
+                </span>
               </div>
-              <p className="text-xs leading-relaxed text-slate-200 max-w-[66ch]">
+              <p className="text-xs leading-relaxed text-slate-200 max-w-[64ch] mx-auto">
                 {lang === 'en'
-                  ? 'We strive for physics-accurate results, yet this is an AI-assisted open-source (Apache-2.0) educational simulator using simplified open PDK models (Sky130A, GF180MCU, IHP SG13G2, SCMOS). Independently verify with certified foundry decks and domain experts before hardware fabrication.'
-                  : 'Gerçekçi fiziksel sonuçlar hedefliyoruz; ancak bu araç sadeleştirilmiş açık PDK modelleriyle (Sky130A, GF180MCU, IHP SG13G2, SCMOS) çalışan yapay zekâ destekli açık kaynaklı (Apache-2.0) bir eğitim simülatörüdür. Üretim öncesi dökümhane kuralları ve alan uzmanlarıyla doğrulayın.'}
+                  ? 'We aim for physics-accurate results, yet this is an AI-assisted Apache-2.0 educational simulator using simplified open PDK models (Sky130A, GF180MCU, IHP SG13G2, SCMOS). Independently verify with foundry decks and experts before fabrication.'
+                  : 'Fiziksel doğruluk hedefliyoruz; ancak bu araç sadeleştirilmiş açık PDK modelleriyle (Sky130A, GF180MCU, IHP SG13G2, SCMOS) çalışan yapay zekâ destekli Apache-2.0 eğitim simülatörüdür. Üretim öncesi dökümhane kuralları ve uzmanlarla doğrulayın.'}
               </p>
             </div>
           </div>
@@ -147,8 +152,39 @@ export const WelcomeModal: React.FC<WelcomeModalProps> = ({
             })}
           </div>
 
-          {/* Zen Mode + Themes + Suite Utilities Row (Flat Interactive Rows) */}
-          <div className="px-6 py-3.5 space-y-2.5">
+          {/* Guided CPU->Assembly Flow + Zen Mode + Themes Row */}
+          <div className="px-6 py-3.5 space-y-2">
+            {onStartGuidedFlow && (
+              <button
+                type="button"
+                data-testid="welcome-start-guide-btn"
+                onClick={() => onStartGuidedFlow(dontShowAgain)}
+                className="w-full px-3.5 py-2.5 rounded-lg bg-slate-950/75 hover:bg-slate-800/90 border border-slate-800 hover:border-emerald-500/50 flex items-center justify-between gap-3 text-left transition group cursor-pointer"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Compass className="w-4 h-4 text-emerald-400 shrink-0" aria-hidden="true" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-100 flex items-center gap-1.5 flex-wrap">
+                      <span>
+                        {lang === 'en'
+                          ? '5-Step Guided Flow: Verilog CPU → GDSII → Assembly on Silicon'
+                          : '5 Adımlı Rehber: Verilog CPU → GDSII → Silikonda Assembly'}
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-400 leading-snug mt-0.5">
+                      {lang === 'en'
+                        ? 'Synthesize 1,088 Sky130A MOSFETs with Yosys WASM, compare P&R & run Assembly on real BSIM4.8.'
+                        : 'Yosys WASM ile 1.088 Sky130A MOSFET sentezle, P&R kıyasla ve gerçek BSIM4.8 üzerinde Assembly koş.'}
+                    </p>
+                  </div>
+                </div>
+                <span className="text-[11px] font-bold text-emerald-400 group-hover:text-emerald-300 whitespace-nowrap shrink-0 flex items-center gap-1">
+                  <span>{lang === 'en' ? 'Start Guide' : 'Rehberi Aç'}</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() =>

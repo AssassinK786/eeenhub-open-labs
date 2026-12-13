@@ -728,21 +728,32 @@ export function runSignoffSuite(
       const key = `ntap:${netName}`;
       if (!reportedUntiedTapNets.has(key)) {
         reportedUntiedTapNets.add(key);
+        const baseTapNet = netName.split(':').pop()!.split('#')[0];
+        const isReverseShort = isGroundNetName(netName) || isGroundNetName(baseTapNet);
         issues.push({
           id: `SO-${issueIdx++}`,
           category: 'erc',
-          severity: 'warning',
-          ruleCode: 'ERC.NTAP_NOT_TIED',
-          title:
-            lang === 'en'
+          severity: isReverseShort ? 'error' : 'warning',
+          ruleCode: isReverseShort ? 'ERC.WELL_GND_SHORT' : 'ERC.NTAP_NOT_TIED',
+          title: isReverseShort
+            ? lang === 'en'
+              ? `N-Well Tap Shorted to GND (${netName}) — Latch-Up Risk!`
+              : `N-Kuyu Tap GND’ye Kısa Devre (${netName}) — Latch-Up Riski!`
+            : lang === 'en'
               ? `N-Well Tap Not Tied to VDD (${netName})`
               : `N-Kuyu Tap VDD’ye Bağlı Değil (${netName})`,
-          message:
-            lang === 'en'
+          message: isReverseShort
+            ? lang === 'en'
+              ? `Contacted N-Tap / N-Well guard ring on "${netName}" is tied to Ground instead of VDD, forward-biasing p+/N-Well diodes and causing a VDD–GND latch-up short in silicon.`
+              : `"${netName}" hattındaki kontaklı N-Tap / N-Kuyu koruma halkası VDD yerine GND’ye bağlı; silisyumda ileri yönlü p+/N-Well diyodu ve VDD–GND kısa devresi oluşturur.`
+            : lang === 'en'
               ? `Contacted N-Tap / Guard Ring on net "${netName}" is not electrically connected to VDD.`
               : `"${netName}" düğümündeki kontaklı N-Tap / Koruma Halkası elektriksel olarak VDD’ye bağlı değil.`,
-          fixHint:
-            lang === 'en'
+          fixHint: isReverseShort
+            ? lang === 'en'
+              ? `Use P-Tap (outside N-Well) for GND guard rings, or re-route this N-Tap to VDD.`
+              : `GND koruma halkası için N-Well dışında P-Tap kullanın veya bu N-Tap’i VDD’ye bağlayın.`
+            : lang === 'en'
               ? `Route Metal1 from this N-Tap / Guard Ring to the VDD supply rail.`
               : `Bu N-Tap / Koruma Halkasından Metal1 ile VDD besleme hattına yol çekin.`,
           bbox: tb,
@@ -757,21 +768,32 @@ export function runSignoffSuite(
       const key = `ptap:${netName}`;
       if (!reportedUntiedTapNets.has(key)) {
         reportedUntiedTapNets.add(key);
+        const baseTapNet = netName.split(':').pop()!.split('#')[0];
+        const isVddSubShort = isVddNetName(netName) || isVddNetName(baseTapNet);
         issues.push({
           id: `SO-${issueIdx++}`,
           category: 'erc',
-          severity: 'warning',
-          ruleCode: 'ERC.PTAP_NOT_TIED',
-          title:
-            lang === 'en'
+          severity: isVddSubShort ? 'error' : 'warning',
+          ruleCode: isVddSubShort ? 'ERC.SUBSTRATE_VDD_SHORT' : 'ERC.PTAP_NOT_TIED',
+          title: isVddSubShort
+            ? lang === 'en'
+              ? `P-Substrate Short: P-Tap Tied to VDD (${netName})!`
+              : `P-Substrat Kısa Devresi: P-Tap VDD’ye Bağlı (${netName})!`
+            : lang === 'en'
               ? `Substrate P-Tap Not Tied to GND (${netName})`
               : `Alttaş P-Tap GND’ye Bağlı Değil (${netName})`,
-          message:
-            lang === 'en'
+          message: isVddSubShort
+            ? lang === 'en'
+              ? `Contacted P-Tap / Guard Ring on "${netName}" ties VDD straight into the conductive P-Substrate, shorting VDD to GND across the wafer even if classic RC post-layout SPICE misses it!`
+              : `"${netName}" hattındaki kontaklı P-Tap / Koruma Halkası VDD’yi doğrudan iletken P-Substrat’a bağlıyor — klasik RC post-layout SPICE kaçırsa bile çip fabrikadan VDD–GND kısa devre gelir!`
+            : lang === 'en'
               ? `Contacted P-Tap / Guard Ring on net "${netName}" is not electrically connected to GND (0).`
               : `"${netName}" düğümündeki kontaklı P-Tap / Koruma Halkası elektriksel olarak GND (0) hattına bağlı değil.`,
-          fixHint:
-            lang === 'en'
+          fixHint: isVddSubShort
+            ? lang === 'en'
+              ? `Replace this P-Tap with an N-Tap inside an N-Well for a VDD guard ring, or wire P-Tap to GND.`
+              : `VDD koruma halkası için P-Tap yerine N-Well içinde N-Tap kullanın veya bu P-Tap’i GND’ye bağlayın.`
+            : lang === 'en'
               ? `Route Metal1 from this P-Tap / Guard Ring to the GND (0) supply rail.`
               : `Bu P-Tap / Koruma Halkasından Metal1 ile GND (0) hattına yol çekin.`,
           bbox: tb,

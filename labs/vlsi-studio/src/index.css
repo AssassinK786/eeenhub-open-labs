@@ -14,9 +14,20 @@
 
 :root,
 [data-theme="midnight"] {
-  --vlsi-root-bg: #020617;
-  --vlsi-scroll-thumb: #334155;
-  --vlsi-scroll-hover: #475569;
+  --vlsi-root-bg: #111214;
+  --vlsi-scroll-thumb: #33363e;
+  --vlsi-scroll-hover: #494d57;
+  /* Neutral Graphite / Carbon Desktop EDA Workstation Palette (zero Tailwind navy-blue cast) */
+  --color-slate-950: #111214;
+  --color-slate-900: #18191c;
+  --color-slate-800: #23252a;
+  --color-slate-700: #33363e;
+  --color-slate-600: #494d57;
+  --color-slate-500: #6d727e;
+  --color-slate-400: #959ba8;
+  --color-slate-300: #c7cbd4;
+  --color-slate-200: #e3e6ec;
+  --color-slate-100: #f3f5f8;
 }
 
 /* 2. Cosmic Nebula — Deep Space Indigo + Luminous Cyan-Violet */

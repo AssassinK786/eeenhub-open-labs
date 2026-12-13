@@ -308,12 +308,13 @@ export function flattenSpiceSubcktsForImport(spiceText: string): string[] {
     portMap: Map<string, string> | null,
     depth: number
   ) => {
-    if (depth > 8) return;
+    if (depth > 16) return;
     const mapNet = (raw: string): string => {
       const key = raw.trim().toUpperCase();
       if (!portMap) return raw;
       if (portMap.has(key)) return portMap.get(key)!;
       const norm = normalizeLvsNetName(raw);
+      if (portMap.has(norm)) return portMap.get(norm)!;
       if (norm === 'VDD' || norm === 'GND' || key === '0') return raw;
       return `${prefix}:${raw}`;
     };
@@ -331,7 +332,11 @@ export function flattenSpiceSubcktsForImport(spiceText: string): string[] {
           const actualNodes = toks.slice(1, subIdx);
           const childMap = new Map<string, string>();
           def.pins.forEach((p, idx) => {
-            if (actualNodes[idx]) childMap.set(p.toUpperCase(), mapNet(actualNodes[idx]));
+            if (actualNodes[idx]) {
+              const mapped = mapNet(actualNodes[idx]);
+              childMap.set(p.toUpperCase(), mapped);
+              childMap.set(normalizeLvsNetName(p), mapped);
+            }
           });
           const nextPfx = prefix ? `${prefix}_${instName}` : instName;
           expandLines(def.body, nextPfx, childMap, depth + 1);
@@ -353,6 +358,11 @@ export function flattenSpiceSubcktsForImport(spiceText: string): string[] {
         toks[4] = mapNet(toks[4]);
         expanded.push(toks.join(' '));
       } else if ((first === 'R' || first === 'C') && toks.length >= 4) {
+        toks[0] = `${first}_${prefix}_${toks[0].slice(1)}`;
+        toks[1] = mapNet(toks[1]);
+        toks[2] = mapNet(toks[2]);
+        expanded.push(toks.join(' '));
+      } else if ((first === 'V' || first === 'I') && toks.length >= 4) {
         toks[0] = `${first}_${prefix}_${toks[0].slice(1)}`;
         toks[1] = mapNet(toks[1]);
         toks[2] = mapNet(toks[2]);
@@ -988,7 +998,8 @@ export function foldParallelLayoutMosfets(
 
 /**
  * Extracts normalized device designator token from a layout groupName
- * (e.g. "MN2 (NMOS 6/2λ)" -> "MN2", "R1 [sky130...] 2.0kΩ" -> "R1", "M1" -> "M1").
+ * (e.g. "MN2 (NMOS 6/2λ)" -> "MN2", "R1 [sky130...] 2.0kΩ" -> "R1",
+ * "U1:CMOS_INVERTER|MP1" -> "U1:CMOS_INVERTER|MP1").
  */
 function extractGroupDeviceToken(groupName?: string): string | null {
   if (!groupName) return null;
@@ -996,6 +1007,38 @@ function extractGroupDeviceToken(groupName?: string): string | null {
   if (!trimmed) return null;
   const tok = trimmed.split(/[\s([]+/)[0].toUpperCase();
   return tok || null;
+}
+
+/**
+ * Matches either a flat device token ("MP1" === "MP1") OR a hierarchical instance+leaf token
+ * ("U1:CMOS_INVERTER|MP1" <-> "M_XU1_P1" / "M_U1_MP1", "U_S1/U_A:INV|MP1" <-> "M_XU_S1_XU_A_P1")
+ * so multiple identical unrouted sibling subcell instances NEVER cross-match in LVS or Ratsnest!
+ */
+function doesGroupTokenMatchRefId(groupTok: string | null, refId: string): boolean {
+  if (!groupTok) return false;
+  const r = refId.trim().toUpperCase();
+  if (groupTok === r) return true;
+  const pipeIdx = groupTok.lastIndexOf('|');
+  if (pipeIdx > 0) {
+    const pathPart = groupTok.slice(0, groupTok.indexOf(':'));
+    const leafDev = groupTok.slice(pipeIdx + 1);
+    if (!pathPart || !leafDev) return false;
+    const segs = pathPart.split('/').filter(Boolean);
+    const kindPrefix = leafDev[0]; // 'M', 'R', 'C'
+    const leafTail = leafDev.slice(1);
+    const xSegs = segs.map((s) => (s.startsWith('X') ? s : `X${s}`));
+    const bareSegs = segs.map((s) => (s.startsWith('X') && s.length > 1 ? s.slice(1) : s));
+    const candidates = [
+      `${kindPrefix}_${xSegs.join('_')}_${leafTail}`,
+      `${kindPrefix}_${xSegs.join('_')}_${leafDev}`,
+      `${kindPrefix}_${bareSegs.join('_')}_${leafDev}`,
+      `${kindPrefix}_${bareSegs.join('_')}_${leafTail}`,
+      `${kindPrefix}_${segs.join('_')}_${leafDev}`,
+      `${kindPrefix}_${segs.join('_')}_${leafTail}`,
+    ];
+    return candidates.includes(r);
+  }
+  return false;
 }
 
 /**
@@ -1152,6 +1195,22 @@ function matchCircuitGraph(
       !isAutoNetName(rn)
     ) {
       refToLayNet.set(rn, rn);
+    }
+  }
+  // When a user wraps a whole Layout circuit with Make Subcell (`I_MY_SUBCELL_0:A`, `...:B`, `...:Y`),
+  // uniquely match top-level clean port names (`A`, `B`, `Y`) to their single `:A` / `:B` / `:Y` layout net!
+  const seededLaySet = new Set(refToLayNet.values());
+  for (const rn of refNetNames) {
+    if (refToLayNet.has(rn) || rn === 'VDD' || rn === 'GND' || isAutoNetName(rn) || rn.includes(':')) {
+      continue;
+    }
+    const suffix = `:${rn}`;
+    const matches = Array.from(layoutNetNames).filter(
+      (ln) => !seededLaySet.has(ln) && ln.endsWith(suffix)
+    );
+    if (matches.length === 1) {
+      refToLayNet.set(rn, matches[0]);
+      seededLaySet.add(matches[0]);
     }
   }
 
@@ -1389,7 +1448,9 @@ function matchCircuitGraph(
       if (lm.type !== rd.type) return;
       if (lm.gateNet !== rg) return;
       if (!sdMatch(rs, rdNet, lm.sourceNet, lm.drainNet)) return;
-      const groupBonus = mosGroupTokens.get(lm.id) === rdTok ? -1000 : 0;
+      const groupBonus = doesGroupTokenMatchRefId(mosGroupTokens.get(lm.id) ?? null, rdTok)
+        ? -1000
+        : 0;
       const err = Math.abs(lm.wUm - rd.wUm) + Math.abs(lm.lUm - rd.lUm) * 10 + groupBonus;
       if (err < bestCost) {
         bestCost = err;
@@ -1419,7 +1480,7 @@ function matchCircuitGraph(
       (lm, lIdx) =>
         !matchedLayIndices.has(lIdx) &&
         lm.type === rd.type &&
-        mosGroupTokens.get(lm.id) === rdTok
+        doesGroupTokenMatchRefId(mosGroupTokens.get(lm.id) ?? null, rdTok)
     );
     if (hitIdx >= 0) {
       matchedRefIndices.add(rIdx);
@@ -1535,8 +1596,9 @@ function matchCircuitGraph(
       if (lp.kind !== rp.kind) return;
       const ev = evalPassiveOrientation(rp, lp);
       if (!ev.exact) return;
-      const lpTok = (extractGroupDeviceToken(lp.groupName) ?? lp.id).toUpperCase();
-      const nameBonus = lpTok === rpTok || lp.id.toUpperCase() === rpTok ? -1000 : 0;
+      const lpTok = extractGroupDeviceToken(lp.groupName);
+      const nameBonus =
+        doesGroupTokenMatchRefId(lpTok, rpTok) || lp.id.toUpperCase() === rpTok ? -1000 : 0;
       const relErr =
         refSi > 0 && lp.valueSi > 0 ? Math.abs(refSi - lp.valueSi) / Math.max(refSi, lp.valueSi) : 0;
       const cost = nameBonus + relErr;
@@ -1568,7 +1630,7 @@ function matchCircuitGraph(
     const hitIdx = layoutPassives.findIndex((lp, lIdx) => {
       if (matchedLayPasIndices.has(lIdx) || lp.kind !== rp.kind) return false;
       const grpTok = extractGroupDeviceToken(lp.groupName);
-      return lp.id.toUpperCase() === rpTok || grpTok === rpTok;
+      return lp.id.toUpperCase() === rpTok || doesGroupTokenMatchRefId(grpTok, rpTok);
     });
     if (hitIdx >= 0) {
       matchedRefPasIndices.add(rIdx);

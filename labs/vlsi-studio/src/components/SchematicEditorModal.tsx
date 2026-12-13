@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   AlertTriangle,
   ArrowUpLeft,
@@ -34,17 +35,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import {
-  CellDefinition,
-  CellInstance,
-  ExtractedMosfet,
-  ExtractedPassive,
-  ExtractionResult,
-  Language,
-  LayoutBox,
-  LayoutLabel,
-  TechFile,
-} from '../types/vlsi';
+import { Language } from '../types/vlsi';
 import {
   getPdkPassiveCatalog,
   parseSpiceEngValue,
@@ -56,17 +47,14 @@ import {
 import {
   AutoLayoutSummary,
   CompKind,
-  CompPinDef,
   SchematicComp,
   SchematicSnapshot,
-  SchematicSubcellDef,
   SchematicSubcellLibrary,
   SchematicWire,
   SubcellPinDef,
   SymbolStyle,
   appendLayoutMosfetsToSchematic,
   autoTidySchematic,
-  buildCleanSchematicFromMosfets,
   computeLayoutMosfetSignature,
   computeSchematicLabelWidth,
   computeSubcellSymbolGeometry,
@@ -77,18 +65,19 @@ import {
   transformLocal,
 } from '../engine/schematicAutoLayout';
 import {
-  HierarchicalAnalysisResult,
-  analyzeHierarchicalSchematic,
   buildHierarchicalSchematicFromLayoutSrefs,
   countSubcellFlatDevices,
   countSubcellUsage,
   createSubcellFromSheet,
+  detectLayoutSchematicHierarchyMismatch,
   detectSubcellCycle,
   extractSelectionIntoSubcell,
   flattenSubcellInstanceInPlace,
   forkSubcellInstanceMaster,
   inferSubcellPinsFromSchematic,
   makeSubcellInstanceComp,
+  previewSelectionSubcellPins,
+  reattachParentSheetAfterMasterSync,
   sanitizeSpiceSubcktName,
   syncSubcellInstancesInComps,
   updateMasterSubcellAndSync,
@@ -98,1364 +87,44 @@ import {
   parseSpiceReferencePassives,
   runLvsVerification,
 } from '../engine/lvsEngine';
-import { TECH_PRESETS } from '../data/defaultTech';
 import { getGuideText, VERIFICATION_GUIDES } from '../data/verificationGuides';
 import {
   buildComposerPublicationSvg,
   downloadSvgAsPng,
   downloadSvgFile,
 } from '../engine/svgPublicationExport';
-
-export type {
-  CompKind,
-  CompPinDef,
-  SchematicComp,
-  SchematicSubcellDef,
-  SchematicSubcellLibrary,
-  SchematicWire,
-  SubcellPinDef,
-  SymbolStyle,
-};
-
-const GRID = 20;
-const snap = (v: number) => Math.round(v / GRID) * GRID;
-
-/** Check if point (px, py) lies on an orthogonal wire segment (ax, ay)-(bx, by). */
-function pointOnOrthoSeg(
-  px: number,
-  py: number,
-  ax: number,
-  ay: number,
-  bx: number,
-  by: number,
-  tol = 2
-): boolean {
-  if (Math.abs(ax - bx) <= tol) {
-    return Math.abs(px - ax) <= tol && py >= Math.min(ay, by) - tol && py <= Math.max(ay, by) + tol;
-  }
-  if (Math.abs(ay - by) <= tol) {
-    return Math.abs(py - ay) <= tol && px >= Math.min(ax, bx) - tol && px <= Math.max(ax, bx) + tol;
-  }
-  return false;
-}
-
-function makeManhattanPoints(
-  a: { x: number; y: number },
-  b: { x: number; y: number },
-  bend: 'hv' | 'vh'
-): Array<{ x: number; y: number }> {
-  if (a.x === b.x || a.y === b.y) return [a, b];
-  if (bend === 'hv') return [a, { x: b.x, y: a.y }, b];
-  return [a, { x: a.x, y: b.y }, b];
-}
-
-function simplifyOrthoPoints(
-  pts: Array<{ x: number; y: number }>,
-  pinnedKeys?: Set<string>
-): Array<{ x: number; y: number }> {
-  const dedup: Array<{ x: number; y: number }> = [];
-  for (const p of pts) {
-    const last = dedup[dedup.length - 1];
-    if (!last || last.x !== p.x || last.y !== p.y) {
-      dedup.push({ x: p.x, y: p.y });
-    }
-  }
-  if (dedup.length <= 2) return dedup;
-  const out: Array<{ x: number; y: number }> = [dedup[0]];
-  for (let i = 1; i < dedup.length - 1; i++) {
-    const prev = out[out.length - 1];
-    const cur = dedup[i];
-    const next = dedup[i + 1];
-    if (pinnedKeys?.has(ptKey(cur.x, cur.y))) {
-      out.push(cur);
-      continue;
-    }
-    const colX =
-      prev.x === cur.x &&
-      cur.x === next.x &&
-      ((prev.y <= cur.y && cur.y <= next.y) || (prev.y >= cur.y && cur.y >= next.y));
-    const colY =
-      prev.y === cur.y &&
-      cur.y === next.y &&
-      ((prev.x <= cur.x && cur.x <= next.x) || (prev.x >= cur.x && cur.x >= next.x));
-    if (!colX && !colY) {
-      out.push(cur);
-    }
-  }
-  out.push(dedup[dedup.length - 1]);
-  return out;
-}
-
-interface AtomicSeg {
-  a: { x: number; y: number };
-  b: { x: number; y: number };
-}
-
-type CardinalDir = 'N' | 'S' | 'E' | 'W';
-
-function segCardinalDir(
-  from: { x: number; y: number },
-  to: { x: number; y: number }
-): CardinalDir | null {
-  if (from.x === to.x) {
-    if (to.y < from.y) return 'N';
-    if (to.y > from.y) return 'S';
-    return null;
-  }
-  if (from.y === to.y) {
-    if (to.x > from.x) return 'E';
-    if (to.x < from.x) return 'W';
-    return null;
-  }
-  return null;
-}
-
-function collectPinKeys(
-  comps: SchematicComp[],
-  subcells?: SchematicSubcellLibrary
-): Set<string> {
-  const keys = new Set<string>();
-  for (const c of comps) {
-    for (const wp of getWorldPins(c, subcells)) {
-      keys.add(ptKey(wp.x, wp.y));
-    }
-  }
-  return keys;
-}
-
-/**
- * Decomposes schematic wires into deduplicated atomic orthogonal segments, splitting ONLY at
- * component pins and wire vertices lying on a segment (never at bare non-connecting X-crossings!).
- */
-function extractAtomicWireSegments(
-  comps: SchematicComp[],
-  wires: SchematicWire[],
-  subcells?: SchematicSubcellLibrary
-): AtomicSeg[] {
-  const splitPts: Array<{ x: number; y: number }> = [];
-  const seenSplit = new Set<string>();
-  const addSplitPt = (x: number, y: number) => {
-    const k = ptKey(x, y);
-    if (!seenSplit.has(k)) {
-      seenSplit.add(k);
-      splitPts.push({ x, y });
-    }
-  };
-  for (const c of comps) {
-    for (const wp of getWorldPins(c, subcells)) addSplitPt(wp.x, wp.y);
-  }
-  for (const w of wires) {
-    for (const p of w.points) addSplitPt(p.x, p.y);
-  }
-
-  const edgeMap = new Map<string, AtomicSeg>();
-  const pushEdge = (p1: { x: number; y: number }, p2: { x: number; y: number }) => {
-    if (p1.x === p2.x && p1.y === p2.y) return;
-    const k1 = ptKey(p1.x, p1.y);
-    const k2 = ptKey(p2.x, p2.y);
-    const edgeKey = k1 < k2 ? `${k1}|${k2}` : `${k2}|${k1}`;
-    if (!edgeMap.has(edgeKey)) {
-      edgeMap.set(edgeKey, {
-        a: k1 < k2 ? { x: p1.x, y: p1.y } : { x: p2.x, y: p2.y },
-        b: k1 < k2 ? { x: p2.x, y: p2.y } : { x: p1.x, y: p1.y },
-      });
-    }
-  };
-
-  for (const w of wires) {
-    for (let i = 0; i < w.points.length - 1; i++) {
-      const a = w.points[i];
-      const b = w.points[i + 1];
-      if (a.x === b.x && a.y === b.y) continue;
-      if (a.x === b.x) {
-        const yMin = Math.min(a.y, b.y);
-        const yMax = Math.max(a.y, b.y);
-        const ys = new Set<number>([yMin, yMax]);
-        for (const sp of splitPts) {
-          if (sp.x === a.x && sp.y > yMin && sp.y < yMax) ys.add(sp.y);
-        }
-        const sortedY = Array.from(ys).sort((u, v) => u - v);
-        for (let j = 0; j < sortedY.length - 1; j++) {
-          pushEdge({ x: a.x, y: sortedY[j] }, { x: a.x, y: sortedY[j + 1] });
-        }
-      } else if (a.y === b.y) {
-        const xMin = Math.min(a.x, b.x);
-        const xMax = Math.max(a.x, b.x);
-        const xs = new Set<number>([xMin, xMax]);
-        for (const sp of splitPts) {
-          if (sp.y === a.y && sp.x > xMin && sp.x < xMax) xs.add(sp.x);
-        }
-        const sortedX = Array.from(xs).sort((u, v) => u - v);
-        for (let j = 0; j < sortedX.length - 1; j++) {
-          pushEdge({ x: sortedX[j], y: a.y }, { x: sortedX[j + 1], y: a.y });
-        }
-      } else {
-        // Non-orthogonal fallback: keep as-is
-        pushEdge(a, b);
-      }
-    }
-  }
-
-  return Array.from(edgeMap.values());
-}
-
-/** Finds non-pin wire endpoints that currently have only 1 incident wire branch (intentional open stubs). */
-function findDanglingWireEndpoints(
-  comps: SchematicComp[],
-  wires: SchematicWire[],
-  subcells?: SchematicSubcellLibrary
-): Set<string> {
-  const pinKeys = collectPinKeys(comps, subcells);
-  const segs = extractAtomicWireSegments(comps, wires, subcells);
-  const deg = new Map<string, number>();
-  for (const s of segs) {
-    const ka = ptKey(s.a.x, s.a.y);
-    const kb = ptKey(s.b.x, s.b.y);
-    deg.set(ka, (deg.get(ka) ?? 0) + 1);
-    deg.set(kb, (deg.get(kb) ?? 0) + 1);
-  }
-  const dangling = new Set<string>();
-  for (const [k, d] of deg.entries()) {
-    if (d === 1 && !pinKeys.has(k)) dangling.add(k);
-  }
-  return dangling;
-}
-
-/**
- * Canonical Topology-Preserving Schematic Wire Normalizer:
- * 1. Splits at pins & wire vertices (never shorts bare X-crossings).
- * 2. Deduplicates overlapping & 180°-folded hairpin segments.
- * 3. Prunes newly-created dead-end spurs ("çapak") while preserving intentional pre-existing stubs.
- * 4. Merges collinear straight chains back into minimal clean orthogonal polylines.
- */
-export function normalizeSchematicWires(
-  comps: SchematicComp[],
-  wires: SchematicWire[],
-  options?: { preserveDanglingKeys?: Set<string>; subcells?: SchematicSubcellLibrary }
-): SchematicWire[] {
-  const pinKeys = collectPinKeys(comps, options?.subcells);
-  let segs = extractAtomicWireSegments(comps, wires, options?.subcells);
-  if (segs.length === 0) return [];
-
-  // Optional dead-spur pruning: removes any degree-1 non-pin stub that was NOT already dangling pre-drag!
-  if (options?.preserveDanglingKeys) {
-    const keepDangling = options.preserveDanglingKeys;
-    let changed = true;
-    while (changed) {
-      changed = false;
-      const deg = new Map<string, number>();
-      for (const s of segs) {
-        const ka = ptKey(s.a.x, s.a.y);
-        const kb = ptKey(s.b.x, s.b.y);
-        deg.set(ka, (deg.get(ka) ?? 0) + 1);
-        deg.set(kb, (deg.get(kb) ?? 0) + 1);
-      }
-      const nextSegs = segs.filter((s) => {
-        const ka = ptKey(s.a.x, s.a.y);
-        const kb = ptKey(s.b.x, s.b.y);
-        const deadA = (deg.get(ka) ?? 0) === 1 && !pinKeys.has(ka) && !keepDangling.has(ka);
-        const deadB = (deg.get(kb) ?? 0) === 1 && !pinKeys.has(kb) && !keepDangling.has(kb);
-        if (deadA || deadB) {
-          changed = true;
-          return false;
-        }
-        return true;
-      });
-      segs = nextSegs;
-    }
-  }
-
-  if (segs.length === 0) return [];
-
-  // Build adjacency graph for clean polyline reconstruction
-  const ptByKey = new Map<string, { x: number; y: number }>();
-  const adj = new Map<string, Array<{ toKey: string; edgeIdx: number }>>();
-  const pushAdj = (from: string, to: string, edgeIdx: number) => {
-    let arr = adj.get(from);
-    if (!arr) {
-      arr = [];
-      adj.set(from, arr);
-    }
-    arr.push({ toKey: to, edgeIdx });
-  };
-
-  segs.forEach((s, idx) => {
-    const ka = ptKey(s.a.x, s.a.y);
-    const kb = ptKey(s.b.x, s.b.y);
-    ptByKey.set(ka, s.a);
-    ptByKey.set(kb, s.b);
-    pushAdj(ka, kb, idx);
-    pushAdj(kb, ka, idx);
-  });
-
-  // A node breaks a polyline chain if it's a junction (deg !== 2) or a component pin
-  const isBreakNode = (k: string): boolean => {
-    const deg = adj.get(k)?.length ?? 0;
-    return deg !== 2 || pinKeys.has(k);
-  };
-
-  const usedEdge = new Uint8Array(segs.length);
-  const outWires: SchematicWire[] = [];
-  let wCounter = 1;
-
-  const traceChain = (startKey: string, firstEdge: { toKey: string; edgeIdx: number }) => {
-    usedEdge[firstEdge.edgeIdx] = 1;
-    const pts: Array<{ x: number; y: number }> = [ptByKey.get(startKey)!];
-    let curKey = firstEdge.toKey;
-    pts.push(ptByKey.get(curKey)!);
-
-    while (!isBreakNode(curKey)) {
-      const neighbors = adj.get(curKey) ?? [];
-      const next = neighbors.find((n) => !usedEdge[n.edgeIdx]);
-      if (!next) break;
-      usedEdge[next.edgeIdx] = 1;
-      curKey = next.toKey;
-      pts.push(ptByKey.get(curKey)!);
-      if (curKey === startKey) break;
-    }
-
-    const simplified = simplifyOrthoPoints(pts, pinKeys);
-    if (simplified.length >= 2) {
-      outWires.push({ id: `w_n${wCounter++}`, points: simplified });
-    }
-  };
-
-  // Pass 1: Trace all chains starting from endpoints, T-junctions, and pins
-  for (const k of adj.keys()) {
-    if (!isBreakNode(k)) continue;
-    for (const edge of adj.get(k) ?? []) {
-      if (!usedEdge[edge.edgeIdx]) {
-        traceChain(k, edge);
-      }
-    }
-  }
-
-  // Pass 2: Trace any pure closed loops (all degree-2 cycles with no pins)
-  for (const k of adj.keys()) {
-    for (const edge of adj.get(k) ?? []) {
-      if (!usedEdge[edge.edgeIdx]) {
-        traceChain(k, edge);
-      }
-    }
-  }
-
-  return outWires;
-}
-
-/**
- * Industrial EDA-style Orthogonal Rubber-Band Wire Stretching!
- * When the user drags one or more schematic components (ports, MOSFETs, passives, supplies),
- * any wire connected to their pins stretches smoothly & orthogonally while preserving T-junctions.
- */
-export function stretchSchematicWiresForDrag(
-  initialComps: SchematicComp[],
-  initialWires: SchematicWire[],
-  movingIds: Set<string>,
-  dx: number,
-  dy: number,
-  subcells?: SchematicSubcellLibrary
-): SchematicWire[] {
-  if (dx === 0 && dy === 0) return initialWires;
-  const preExistingDangling = findDanglingWireEndpoints(initialComps, initialWires, subcells);
-
-  const movedPinCoords: Array<{ x: number; y: number; key: string; comp: SchematicComp }> = [];
-  const movedPinKeys = new Set<string>();
-  const fixedPinKeys = new Set<string>();
-
-  for (const c of initialComps) {
-    const isMoving = movingIds.has(c.id);
-    for (const wp of getWorldPins(c, subcells)) {
-      const k = ptKey(wp.x, wp.y);
-      if (isMoving) {
-        movedPinKeys.add(k);
-        movedPinCoords.push({ x: wp.x, y: wp.y, key: k, comp: c });
-      } else {
-        fixedPinKeys.add(k);
-      }
-    }
-  }
-
-  // Detect vertices shared by >=2 wires or hit by a T-junction from another wire
-  const vertexWireCount = new Map<string, number>();
-  for (const w of initialWires) {
-    const seenInWire = new Set<string>();
-    for (const p of w.points) {
-      const k = ptKey(p.x, p.y);
-      if (!seenInWire.has(k)) {
-        seenInWire.add(k);
-        vertexWireCount.set(k, (vertexWireCount.get(k) ?? 0) + 1);
-      }
-    }
-  }
-  const sharedJunctionKeys = new Set<string>();
-  for (const [k, cnt] of vertexWireCount.entries()) {
-    if (cnt >= 2) sharedJunctionKeys.add(k);
-  }
-  for (const wA of initialWires) {
-    for (let i = 0; i < wA.points.length - 1; i++) {
-      const a = wA.points[i];
-      const b = wA.points[i + 1];
-      for (const wB of initialWires) {
-        if (wB.id === wA.id) continue;
-        for (const q of wB.points) {
-          if (pointOnOrthoSeg(q.x, q.y, a.x, a.y, b.x, b.y)) {
-            sharedJunctionKeys.add(ptKey(q.x, q.y));
-          }
-        }
-      }
-    }
-  }
-
-  // Pre-split wire segments at interior T-junctions & fixed pins so dragging a device
-  // NEVER tears a wire off a mid-segment tap (e.g. Current Mirror diode tie or OTA VOUT tap)!
-  const splitAnchorPts: Array<{ x: number; y: number }> = [];
-  const addedSplitKeys = new Set<string>();
-  const registerSplitAnchor = (k: string) => {
-    if (!addedSplitKeys.has(k)) {
-      addedSplitKeys.add(k);
-      const [ax, ay] = k.split(',').map(Number);
-      splitAnchorPts.push({ x: ax, y: ay });
-    }
-  };
-  for (const k of sharedJunctionKeys) registerSplitAnchor(k);
-  for (const k of fixedPinKeys) registerSplitAnchor(k);
-
-  const splitAtAnchors = (pts: Array<{ x: number; y: number }>): Array<{ x: number; y: number }> => {
-    const out: Array<{ x: number; y: number }> = [pts[0]];
-    for (let i = 0; i < pts.length - 1; i++) {
-      const a = pts[i];
-      const b = pts[i + 1];
-      const ak = ptKey(a.x, a.y);
-      const bk = ptKey(b.x, b.y);
-      const mids = splitAnchorPts.filter((q) => {
-        const qk = ptKey(q.x, q.y);
-        return qk !== ak && qk !== bk && pointOnOrthoSeg(q.x, q.y, a.x, a.y, b.x, b.y);
-      });
-      mids.sort((p1, p2) => Math.hypot(p1.x - a.x, p1.y - a.y) - Math.hypot(p2.x - a.x, p2.y - a.y));
-      for (const m of mids) out.push({ x: m.x, y: m.y });
-      out.push(b);
-    }
-    return out;
-  };
-
-  const endpointTouchedPins = new Set<string>();
-  const stretchedWires: SchematicWire[] = [];
-
-  const stretchOneEnd = (
-    wireId: string,
-    pts: Array<{ x: number; y: number }>,
-    isStart: boolean
-  ): Array<{ x: number; y: number }> => {
-    const splitPts = splitAtAnchors(pts);
-    const work = isStart ? splitPts.map((p) => ({ ...p })) : [...splitPts].reverse().map((p) => ({ ...p }));
-    const origEnd = work[0];
-    const origAdj = work[1];
-    const newEnd = { x: origEnd.x + dx, y: origEnd.y + dy };
-    const origEndKey = ptKey(origEnd.x, origEnd.y);
-    const adjKey = ptKey(origAdj.x, origAdj.y);
-
-    // If origEnd sits on the INTERIOR of another wire (a T-junction!), e.g. dragging a net_label
-    // sitting on a bus junction, keep origEnd pinned on that wire so the T-junction NEVER disconnects!
-    let origEndOnOtherWireInterior = false;
-    for (const wOther of initialWires) {
-      if (wOther.id === wireId) continue;
-      for (let i = 0; i < wOther.points.length - 1; i++) {
-        const a = wOther.points[i];
-        const b = wOther.points[i + 1];
-        if (
-          pointOnOrthoSeg(origEnd.x, origEnd.y, a.x, a.y, b.x, b.y) &&
-          origEndKey !== ptKey(a.x, a.y) &&
-          origEndKey !== ptKey(b.x, b.y)
-        ) {
-          origEndOnOtherWireInterior = true;
-          break;
-        }
-      }
-      if (origEndOnOtherWireInterior) break;
-    }
-
-    const origEndPinned = origEndOnOtherWireInterior || fixedPinKeys.has(origEndKey);
-    const wasHoriz = origEnd.y === origAdj.y && origEnd.x !== origAdj.x;
-    const wasVert = origEnd.x === origAdj.x && origEnd.y !== origAdj.y;
-    const adjIsFreeCorner =
-      work.length >= 3 && !fixedPinKeys.has(adjKey) && !sharedJunctionKeys.has(adjKey);
-
-    let updated: Array<{ x: number; y: number }>;
-    if (origEndPinned) {
-      updated =
-        newEnd.x === origEnd.x || newEnd.y === origEnd.y
-          ? [newEnd, origEnd, ...work.slice(1)]
-          : [newEnd, { x: origEnd.x, y: newEnd.y }, origEnd, ...work.slice(1)];
-    } else if ((wasHoriz && dy === 0) || (wasVert && dx === 0)) {
-      // Pure axial stretch/shrink along existing wire direction
-      updated = [newEnd, ...work.slice(1)];
-    } else if (adjIsFreeCorner && wasHoriz) {
-      // Slide adjacent free corner vertically to keep first segment purely horizontal
-      updated = [newEnd, { x: origAdj.x, y: newEnd.y }, ...work.slice(2)];
-    } else if (adjIsFreeCorner && wasVert) {
-      // Slide adjacent free corner horizontally to keep first segment purely vertical
-      updated = [newEnd, { x: newEnd.x, y: origAdj.y }, ...work.slice(2)];
-    } else if (wasHoriz) {
-      // Keep origAdj anchored (pinned terminal or T-junction); exit horizontally then bend 90°
-      updated =
-        newEnd.x === origAdj.x || newEnd.y === origAdj.y
-          ? [newEnd, ...work.slice(1)]
-          : [newEnd, { x: origAdj.x, y: newEnd.y }, ...work.slice(1)];
-    } else if (wasVert) {
-      // Keep origAdj anchored; exit vertically then bend 90°
-      updated =
-        newEnd.x === origAdj.x || newEnd.y === origAdj.y
-          ? [newEnd, ...work.slice(1)]
-          : [newEnd, { x: newEnd.x, y: origAdj.y }, ...work.slice(1)];
-    } else {
-      updated = [newEnd, { x: origAdj.x, y: newEnd.y }, ...work.slice(1)];
-    }
-
-    const restored = isStart ? updated : updated.reverse();
-    return simplifyOrthoPoints(restored, sharedJunctionKeys);
-  };
-
-  for (const w of initialWires) {
-    if (w.points.length < 2) {
-      stretchedWires.push({ id: w.id, points: w.points.map((p) => ({ ...p })) });
-      continue;
-    }
-    const startKey = ptKey(w.points[0].x, w.points[0].y);
-    const endKey = ptKey(w.points[w.points.length - 1].x, w.points[w.points.length - 1].y);
-    const startMoved = movedPinKeys.has(startKey);
-    const endMoved = movedPinKeys.has(endKey);
-
-    if (startMoved) endpointTouchedPins.add(startKey);
-    if (endMoved) endpointTouchedPins.add(endKey);
-
-    if (startMoved && endMoved) {
-      stretchedWires.push({
-        id: w.id,
-        points: w.points.map((p) => ({ x: p.x + dx, y: p.y + dy })),
-      });
-    } else if (startMoved) {
-      const nextPts = stretchOneEnd(w.id, w.points, true);
-      if (nextPts.length >= 2) {
-        stretchedWires.push({ id: w.id, points: nextPts });
-      }
-    } else if (endMoved) {
-      const nextPts = stretchOneEnd(w.id, w.points, false);
-      if (nextPts.length >= 2) {
-        stretchedWires.push({ id: w.id, points: nextPts });
-      }
-    } else {
-      stretchedWires.push({ id: w.id, points: w.points.map((p) => ({ ...p })) });
-    }
-  }
-
-  // Mid-segment T-junction attachment: if a dragged pin (e.g. a port/supply sitting directly on a bus)
-  // was touching the interior of a wire segment, pull a clean orthogonal stub wire from that junction!
-  let stubIdx = 0;
-  for (const mp of movedPinCoords) {
-    if (endpointTouchedPins.has(mp.key) || mp.comp.kind === 'net_label') continue;
-    let sitsOnWire = false;
-    for (const w of initialWires) {
-      for (let i = 0; i < w.points.length - 1; i++) {
-        if (
-          pointOnOrthoSeg(
-            mp.x,
-            mp.y,
-            w.points[i].x,
-            w.points[i].y,
-            w.points[i + 1].x,
-            w.points[i + 1].y
-          )
-        ) {
-          sitsOnWire = true;
-          break;
-        }
-      }
-      if (sitsOnWire) break;
-    }
-    const touchesFixedPin = fixedPinKeys.has(mp.key);
-    if (sitsOnWire || touchesFixedPin) {
-      const target = { x: mp.x + dx, y: mp.y + dy };
-      const stubPts = makeManhattanPoints({ x: mp.x, y: mp.y }, target, 'hv');
-      stretchedWires.push({
-        id: `w_rb_${mp.comp.id}_${stubIdx++}`,
-        points: stubPts,
-      });
-    }
-  }
-
-  const movedComps = initialComps.map((c) =>
-    movingIds.has(c.id) ? { ...c, x: c.x + dx, y: c.y + dy } : c
-  );
-  return normalizeSchematicWires(movedComps, stretchedWires, {
-    preserveDanglingKeys: preExistingDangling,
-    subcells,
-  });
-}
-
-interface ErcWarning {
-  severity: 'error' | 'warn';
-  message: string;
-}
-
-/**
- * Direct Orthogonal Wire Segment Sliding (interactive orthogonal schematic routing):
- * Slides the ENTIRE connected collinear wire trunk left/right (vertical) or up/down (horizontal)
- * while stretching/shrinking every touching perpendicular T-junction cleanly and pruning any
- * hairpin overlaps or dead-end stubs ("çapaklar") automatically!
- */
-export function slideSchematicWireSegment(
-  comps: SchematicComp[],
-  initialWires: SchematicWire[],
-  wireId: string,
-  segIdx: number,
-  dx: number,
-  dy: number,
-  subcells?: SchematicSubcellLibrary
-): SchematicWire[] {
-  const target = initialWires.find((w) => w.id === wireId);
-  if (!target || segIdx < 0 || segIdx >= target.points.length - 1) return initialWires;
-
-  const A = target.points[segIdx];
-  const B = target.points[segIdx + 1];
-  const isVertical = A.x === B.x && A.y !== B.y;
-  const isHorizontal = A.y === B.y && A.x !== B.x;
-  if (!isVertical && !isHorizontal) return initialWires;
-  if (isVertical && dx === 0) return initialWires;
-  if (isHorizontal && dy === 0) return initialWires;
-
-  const pinKeys = collectPinKeys(comps, subcells);
-  const preExistingDangling = findDanglingWireEndpoints(comps, initialWires, subcells);
-  const atomicSegs = extractAtomicWireSegments(comps, initialWires, subcells);
-
-  if (isVertical) {
-    const x0 = A.x;
-    const newX = x0 + dx;
-    let trunkMinY = Math.min(A.y, B.y);
-    let trunkMaxY = Math.max(A.y, B.y);
-
-    // Expand across ALL connected collinear vertical segments on x === x0 (without crossing component pins!)
-    // so dragging either half of a T-junction trunk slides the entire vertical bus cleanly together!
-    let expanded = true;
-    while (expanded) {
-      expanded = false;
-      for (const s of atomicSegs) {
-        if (s.a.x !== x0 || s.b.x !== x0) continue;
-        const sMin = Math.min(s.a.y, s.b.y);
-        const sMax = Math.max(s.a.y, s.b.y);
-        if (sMax === trunkMinY && !pinKeys.has(ptKey(x0, trunkMinY))) {
-          trunkMinY = sMin;
-          expanded = true;
-        } else if (sMin === trunkMaxY && !pinKeys.has(ptKey(x0, trunkMaxY))) {
-          trunkMaxY = sMax;
-          expanded = true;
-        } else if (sMin < trunkMaxY && sMax > trunkMinY) {
-          if (sMin < trunkMinY) {
-            trunkMinY = sMin;
-            expanded = true;
-          }
-          if (sMax > trunkMaxY) {
-            trunkMaxY = sMax;
-            expanded = true;
-          }
-        }
-      }
-    }
-
-    const nextWires: SchematicWire[] = [];
-    let idx = 0;
-    const pushSeg = (p1: { x: number; y: number }, p2: { x: number; y: number }) => {
-      if (p1.x === p2.x && p1.y === p2.y) return;
-      nextWires.push({ id: `w_s${idx++}`, points: [p1, p2] });
-    };
-
-    // Detect if vertical collinear segments continue outside the trunk at trunkMinY / trunkMaxY
-    const hasOuterCollinear = (y: number) =>
-      atomicSegs.some((s) => {
-        if (s.a.x !== x0 || s.b.x !== x0) return false;
-        const sMin = Math.min(s.a.y, s.b.y);
-        const sMax = Math.max(s.a.y, s.b.y);
-        return (sMax === y && sMin < trunkMinY) || (sMin === y && sMax > trunkMaxY);
-      });
-
-    for (const s of atomicSegs) {
-      // Case 1: Segment belongs to the sliding vertical trunk
-      if (s.a.x === x0 && s.b.x === x0) {
-        const sMin = Math.min(s.a.y, s.b.y);
-        const sMax = Math.max(s.a.y, s.b.y);
-        if (sMin >= trunkMinY && sMax <= trunkMaxY) {
-          pushSeg({ x: newX, y: s.a.y }, { x: newX, y: s.b.y });
-          // Bridge back to any pin sitting directly on this trunk!
-          if (pinKeys.has(ptKey(x0, s.a.y))) pushSeg({ x: x0, y: s.a.y }, { x: newX, y: s.a.y });
-          if (pinKeys.has(ptKey(x0, s.b.y))) pushSeg({ x: x0, y: s.b.y }, { x: newX, y: s.b.y });
-          continue;
-        }
-      }
-
-      // Case 2: Horizontal segment touching the sliding trunk at a non-pin point -> stretch/shrink cleanly!
-      if (s.a.y === s.b.y && s.a.y >= trunkMinY && s.a.y <= trunkMaxY) {
-        const y = s.a.y;
-        const aOnTrunk = s.a.x === x0 && !pinKeys.has(ptKey(x0, y));
-        const bOnTrunk = s.b.x === x0 && !pinKeys.has(ptKey(x0, y));
-        if (aOnTrunk && !bOnTrunk) {
-          pushSeg({ x: newX, y }, s.b);
-          continue;
-        }
-        if (bOnTrunk && !aOnTrunk) {
-          pushSeg(s.a, { x: newX, y });
-          continue;
-        }
-      }
-
-      // Case 3: Unrelated segment stays untouched
-      pushSeg(s.a, s.b);
-    }
-
-    // Bridge back if collinear vertical segments continue beyond a pin-stopped trunk boundary
-    if (hasOuterCollinear(trunkMinY)) {
-      pushSeg({ x: x0, y: trunkMinY }, { x: newX, y: trunkMinY });
-    }
-    if (hasOuterCollinear(trunkMaxY)) {
-      pushSeg({ x: x0, y: trunkMaxY }, { x: newX, y: trunkMaxY });
-    }
-
-    // Preserve intentional pre-existing open wire tips that rode along the sliding vertical trunk
-    const shiftedDangling = new Set<string>(preExistingDangling);
-    for (const k of preExistingDangling) {
-      const [kx, ky] = k.split(',').map(Number);
-      if (kx === x0 && ky >= trunkMinY && ky <= trunkMaxY) {
-        shiftedDangling.add(ptKey(newX, ky));
-      }
-    }
-
-    return normalizeSchematicWires(comps, nextWires, {
-      preserveDanglingKeys: shiftedDangling,
-      subcells,
-    });
-  } else {
-    const y0 = A.y;
-    const newY = y0 + dy;
-    let trunkMinX = Math.min(A.x, B.x);
-    let trunkMaxX = Math.max(A.x, B.x);
-
-    // Expand across ALL connected collinear horizontal segments on y === y0 (without crossing component pins!)
-    let expanded = true;
-    while (expanded) {
-      expanded = false;
-      for (const s of atomicSegs) {
-        if (s.a.y !== y0 || s.b.y !== y0) continue;
-        const sMin = Math.min(s.a.x, s.b.x);
-        const sMax = Math.max(s.a.x, s.b.x);
-        if (sMax === trunkMinX && !pinKeys.has(ptKey(trunkMinX, y0))) {
-          trunkMinX = sMin;
-          expanded = true;
-        } else if (sMin === trunkMaxX && !pinKeys.has(ptKey(trunkMaxX, y0))) {
-          trunkMaxX = sMax;
-          expanded = true;
-        } else if (sMin < trunkMaxX && sMax > trunkMinX) {
-          if (sMin < trunkMinX) {
-            trunkMinX = sMin;
-            expanded = true;
-          }
-          if (sMax > trunkMaxX) {
-            trunkMaxX = sMax;
-            expanded = true;
-          }
-        }
-      }
-    }
-
-    const nextWires: SchematicWire[] = [];
-    let idx = 0;
-    const pushSeg = (p1: { x: number; y: number }, p2: { x: number; y: number }) => {
-      if (p1.x === p2.x && p1.y === p2.y) return;
-      nextWires.push({ id: `w_s${idx++}`, points: [p1, p2] });
-    };
-
-    const hasOuterCollinear = (x: number) =>
-      atomicSegs.some((s) => {
-        if (s.a.y !== y0 || s.b.y !== y0) return false;
-        const sMin = Math.min(s.a.x, s.b.x);
-        const sMax = Math.max(s.a.x, s.b.x);
-        return (sMax === x && sMin < trunkMinX) || (sMin === x && sMax > trunkMaxX);
-      });
-
-    for (const s of atomicSegs) {
-      // Case 1: Segment belongs to the sliding horizontal trunk
-      if (s.a.y === y0 && s.b.y === y0) {
-        const sMin = Math.min(s.a.x, s.b.x);
-        const sMax = Math.max(s.a.x, s.b.x);
-        if (sMin >= trunkMinX && sMax <= trunkMaxX) {
-          pushSeg({ x: s.a.x, y: newY }, { x: s.b.x, y: newY });
-          if (pinKeys.has(ptKey(s.a.x, y0))) pushSeg({ x: s.a.x, y: y0 }, { x: s.a.x, y: newY });
-          if (pinKeys.has(ptKey(s.b.x, y0))) pushSeg({ x: s.b.x, y: y0 }, { x: s.b.x, y: newY });
-          continue;
-        }
-      }
-
-      // Case 2: Vertical segment touching the sliding trunk at a non-pin point -> stretch/shrink cleanly!
-      if (s.a.x === s.b.x && s.a.x >= trunkMinX && s.a.x <= trunkMaxX) {
-        const x = s.a.x;
-        const aOnTrunk = s.a.y === y0 && !pinKeys.has(ptKey(x, y0));
-        const bOnTrunk = s.b.y === y0 && !pinKeys.has(ptKey(x, y0));
-        if (aOnTrunk && !bOnTrunk) {
-          pushSeg({ x, y: newY }, s.b);
-          continue;
-        }
-        if (bOnTrunk && !aOnTrunk) {
-          pushSeg(s.a, { x, y: newY });
-          continue;
-        }
-      }
-
-      // Case 3: Unrelated segment stays untouched
-      pushSeg(s.a, s.b);
-    }
-
-    if (hasOuterCollinear(trunkMinX)) {
-      pushSeg({ x: trunkMinX, y: y0 }, { x: trunkMinX, y: newY });
-    }
-    if (hasOuterCollinear(trunkMaxX)) {
-      pushSeg({ x: trunkMaxX, y: y0 }, { x: trunkMaxX, y: newY });
-    }
-
-    // Preserve intentional pre-existing open wire tips that rode along the sliding horizontal trunk
-    const shiftedDangling = new Set<string>(preExistingDangling);
-    for (const k of preExistingDangling) {
-      const [kx, ky] = k.split(',').map(Number);
-      if (ky === y0 && kx >= trunkMinX && kx <= trunkMaxX) {
-        shiftedDangling.add(ptKey(kx, newY));
-      }
-    }
-
-    return normalizeSchematicWires(comps, nextWires, {
-      preserveDanglingKeys: shiftedDangling,
-      subcells,
-    });
-  }
-}
-
-/**
- * Full Hierarchical Connectivity Extractor + Dual SPICE Emitter (.subckt/X + Flat) + ERC!
- * Backward-compatible wrapper around `analyzeHierarchicalSchematic`.
- */
-export function analyzeSchematic(
-  comps: SchematicComp[],
-  wires: SchematicWire[],
-  cellName: string,
-  tech: TechFile,
-  subcells: SchematicSubcellLibrary = {}
-): HierarchicalAnalysisResult {
-  return analyzeHierarchicalSchematic(comps, wires, cellName, tech, subcells);
-}
-
-interface SchematicTemplate {
-  id: string;
-  label: string;
-  cellName: string;
-  comps: SchematicComp[];
-  wires: SchematicWire[];
-}
-
-export const SCHEMATIC_TEMPLATES: SchematicTemplate[] = [
-  {
-    id: 'inv',
-    label: 'CMOS Inverter',
-    cellName: 'SCH_INVERTER',
-    comps: [
-      { id: 'c_vdd', kind: 'vdd', name: 'VDD', x: 360, y: 80, rot90: 0, flipX: false },
-      { id: 'c_gnd', kind: 'gnd', name: 'GND', x: 360, y: 420, rot90: 0, flipX: false },
-      { id: 'c_in', kind: 'port_in', name: 'IN', x: 160, y: 240, rot90: 0, flipX: false },
-      { id: 'c_out', kind: 'port_out', name: 'OUT', x: 540, y: 240, rot90: 0, flipX: false },
-      { id: 'c_p1', kind: 'pmos', name: 'MP1', x: 360, y: 160, rot90: 0, flipX: false, wLambda: 8, lLambda: 2, bulkNet: 'VDD' },
-      { id: 'c_n1', kind: 'nmos', name: 'MN1', x: 360, y: 320, rot90: 0, flipX: false, wLambda: 6, lLambda: 2, bulkNet: 'GND' },
-    ],
-    wires: [
-      { id: 'w1', points: [{ x: 360, y: 100 }, { x: 360, y: 120 }] },
-      { id: 'w2', points: [{ x: 360, y: 200 }, { x: 360, y: 280 }] },
-      { id: 'w3', points: [{ x: 360, y: 360 }, { x: 360, y: 400 }] },
-      { id: 'w4', points: [{ x: 200, y: 240 }, { x: 280, y: 240 }, { x: 280, y: 160 }, { x: 320, y: 160 }] },
-      { id: 'w5', points: [{ x: 280, y: 240 }, { x: 280, y: 320 }, { x: 320, y: 320 }] },
-      { id: 'w6', points: [{ x: 360, y: 240 }, { x: 500, y: 240 }] },
-    ],
-  },
-  {
-    id: 'nand2',
-    label: '2-Input NAND',
-    cellName: 'SCH_NAND2',
-    comps: [
-      { id: 'c_vdd', kind: 'vdd', name: 'VDD', x: 380, y: 60, rot90: 0, flipX: false },
-      { id: 'c_gnd', kind: 'gnd', name: 'GND', x: 380, y: 480, rot90: 0, flipX: false },
-      { id: 'c_a', kind: 'port_in', name: 'A', x: 120, y: 160, rot90: 0, flipX: false },
-      { id: 'c_b', kind: 'port_in', name: 'B', x: 120, y: 380, rot90: 0, flipX: false },
-      { id: 'c_out', kind: 'port_out', name: 'OUT', x: 600, y: 240, rot90: 0, flipX: false },
-      { id: 'c_p1', kind: 'pmos', name: 'MP1', x: 300, y: 160, rot90: 0, flipX: false, wLambda: 8, lLambda: 2, bulkNet: 'VDD' },
-      { id: 'c_p2', kind: 'pmos', name: 'MP2', x: 460, y: 160, rot90: 0, flipX: false, wLambda: 8, lLambda: 2, bulkNet: 'VDD' },
-      { id: 'c_n1', kind: 'nmos', name: 'MN1', x: 380, y: 300, rot90: 0, flipX: false, wLambda: 8, lLambda: 2, bulkNet: 'GND' },
-      { id: 'c_n2', kind: 'nmos', name: 'MN2', x: 380, y: 400, rot90: 0, flipX: false, wLambda: 8, lLambda: 2, bulkNet: 'GND' },
-    ],
-    wires: [
-      { id: 'w1', points: [{ x: 300, y: 120 }, { x: 300, y: 80 }, { x: 460, y: 80 }, { x: 460, y: 120 }] },
-      { id: 'w2', points: [{ x: 300, y: 200 }, { x: 300, y: 240 }, { x: 460, y: 240 }, { x: 460, y: 200 }] },
-      { id: 'w3', points: [{ x: 380, y: 240 }, { x: 380, y: 260 }] },
-      { id: 'w4', points: [{ x: 460, y: 240 }, { x: 560, y: 240 }] },
-      { id: 'w5', points: [{ x: 380, y: 340 }, { x: 380, y: 360 }] },
-      { id: 'w6', points: [{ x: 380, y: 440 }, { x: 380, y: 460 }] },
-      { id: 'w7', points: [{ x: 160, y: 160 }, { x: 260, y: 160 }] },
-      { id: 'w8', points: [{ x: 220, y: 160 }, { x: 220, y: 300 }, { x: 340, y: 300 }] },
-      { id: 'w9', points: [{ x: 160, y: 380 }, { x: 300, y: 380 }, { x: 300, y: 400 }, { x: 340, y: 400 }] },
-      { id: 'w10', points: [{ x: 420, y: 160 }, { x: 400, y: 160 }, { x: 400, y: 220 }, { x: 260, y: 220 }, { x: 260, y: 380 }] },
-    ],
-  },
-  {
-    id: 'nor2',
-    label: '2-Input NOR',
-    cellName: 'SCH_NOR2',
-    comps: [
-      { id: 'c_vdd', kind: 'vdd', name: 'VDD', x: 380, y: 40, rot90: 0, flipX: false },
-      { id: 'c_gnd', kind: 'gnd', name: 'GND', x: 380, y: 480, rot90: 0, flipX: false },
-      { id: 'c_a', kind: 'port_in', name: 'A', x: 120, y: 120, rot90: 0, flipX: false },
-      { id: 'c_b', kind: 'port_in', name: 'B', x: 120, y: 220, rot90: 0, flipX: false },
-      { id: 'c_out', kind: 'port_out', name: 'OUT', x: 600, y: 300, rot90: 0, flipX: false },
-      { id: 'c_p1', kind: 'pmos', name: 'MP1', x: 380, y: 120, rot90: 0, flipX: false, wLambda: 10, lLambda: 2, bulkNet: 'VDD' },
-      { id: 'c_p2', kind: 'pmos', name: 'MP2', x: 380, y: 220, rot90: 0, flipX: false, wLambda: 10, lLambda: 2, bulkNet: 'VDD' },
-      { id: 'c_n1', kind: 'nmos', name: 'MN1', x: 300, y: 380, rot90: 0, flipX: false, wLambda: 6, lLambda: 2, bulkNet: 'GND' },
-      { id: 'c_n2', kind: 'nmos', name: 'MN2', x: 460, y: 380, rot90: 0, flipX: false, wLambda: 6, lLambda: 2, bulkNet: 'GND' },
-    ],
-    wires: [
-      { id: 'w1', points: [{ x: 380, y: 60 }, { x: 380, y: 80 }] },
-      { id: 'w2', points: [{ x: 380, y: 160 }, { x: 380, y: 180 }] },
-      { id: 'w3', points: [{ x: 380, y: 260 }, { x: 380, y: 300 }, { x: 560, y: 300 }] },
-      { id: 'w4', points: [{ x: 300, y: 340 }, { x: 300, y: 300 }, { x: 460, y: 300 }, { x: 460, y: 340 }] },
-      { id: 'w5', points: [{ x: 300, y: 420 }, { x: 300, y: 460 }, { x: 460, y: 460 }, { x: 460, y: 420 }] },
-      { id: 'w6', points: [{ x: 160, y: 120 }, { x: 340, y: 120 }] },
-      { id: 'w7', points: [{ x: 220, y: 120 }, { x: 220, y: 380 }, { x: 260, y: 380 }] },
-      { id: 'w8', points: [{ x: 160, y: 220 }, { x: 340, y: 220 }] },
-      { id: 'w9', points: [{ x: 260, y: 220 }, { x: 260, y: 280 }, { x: 420, y: 280 }, { x: 420, y: 380 }] },
-    ],
-  },
-  {
-    id: 'mirror',
-    label: 'Current Mirror (1:2)',
-    cellName: 'SCH_CURR_MIRROR',
-    comps: [
-      { id: 'c_gnd', kind: 'gnd', name: 'GND', x: 360, y: 420, rot90: 0, flipX: false },
-      { id: 'c_iref', kind: 'port_in', name: 'IREF', x: 160, y: 160, rot90: 0, flipX: false },
-      { id: 'c_iout', kind: 'port_out', name: 'IOUT', x: 560, y: 160, rot90: 0, flipX: false },
-      { id: 'c_n1', kind: 'nmos', name: 'MN1', x: 280, y: 280, rot90: 0, flipX: true, wLambda: 8, lLambda: 4, bulkNet: 'GND' },
-      { id: 'c_n2', kind: 'nmos', name: 'MN2', x: 440, y: 280, rot90: 0, flipX: false, wLambda: 16, lLambda: 4, bulkNet: 'GND' },
-    ],
-    wires: [
-      { id: 'w1', points: [{ x: 200, y: 160 }, { x: 280, y: 160 }, { x: 280, y: 240 }] },
-      { id: 'w2', points: [{ x: 320, y: 280 }, { x: 400, y: 280 }] },
-      { id: 'w3', points: [{ x: 280, y: 200 }, { x: 360, y: 200 }, { x: 360, y: 280 }] },
-      { id: 'w4', points: [{ x: 440, y: 240 }, { x: 440, y: 160 }, { x: 520, y: 160 }] },
-      { id: 'w5', points: [{ x: 280, y: 320 }, { x: 280, y: 400 }, { x: 440, y: 400 }, { x: 440, y: 320 }] },
-    ],
-  },
-  {
-    id: 'ota5t',
-    label: '5T Diff Pair OTA',
-    cellName: 'SCH_5T_OTA',
-    comps: [
-      { id: 'c_vdd', kind: 'vdd', name: 'VDD', x: 400, y: 40, rot90: 0, flipX: false },
-      { id: 'c_gnd', kind: 'gnd', name: 'GND', x: 400, y: 480, rot90: 0, flipX: false },
-      { id: 'c_vip', kind: 'port_in', name: 'VIP', x: 100, y: 260, rot90: 0, flipX: false },
-      { id: 'c_vin', kind: 'port_in', name: 'VIN', x: 700, y: 260, rot90: 0, flipX: true },
-      { id: 'c_vb', kind: 'port_in', name: 'VBIAS', x: 180, y: 400, rot90: 0, flipX: false },
-      { id: 'c_vo', kind: 'port_out', name: 'VOUT', x: 700, y: 180, rot90: 0, flipX: false },
-      { id: 'c_p1', kind: 'pmos', name: 'MP1', x: 260, y: 120, rot90: 0, flipX: true, wLambda: 10, lLambda: 2, bulkNet: 'VDD' },
-      { id: 'c_p2', kind: 'pmos', name: 'MP2', x: 540, y: 120, rot90: 0, flipX: false, wLambda: 10, lLambda: 2, bulkNet: 'VDD' },
-      { id: 'c_n1', kind: 'nmos', name: 'MN1', x: 260, y: 260, rot90: 0, flipX: false, wLambda: 10, lLambda: 2, bulkNet: 'GND' },
-      { id: 'c_n2', kind: 'nmos', name: 'MN2', x: 540, y: 260, rot90: 0, flipX: true, wLambda: 10, lLambda: 2, bulkNet: 'GND' },
-      { id: 'c_nt', kind: 'nmos', name: 'MTAIL', x: 400, y: 400, rot90: 0, flipX: false, wLambda: 12, lLambda: 2, bulkNet: 'GND' },
-    ],
-    wires: [
-      { id: 'w1', points: [{ x: 260, y: 80 }, { x: 260, y: 60 }, { x: 540, y: 60 }, { x: 540, y: 80 }] },
-      { id: 'w2', points: [{ x: 300, y: 120 }, { x: 500, y: 120 }] },
-      { id: 'w3', points: [{ x: 260, y: 160 }, { x: 260, y: 220 }] },
-      { id: 'w4', points: [{ x: 260, y: 180 }, { x: 360, y: 180 }, { x: 360, y: 120 }] },
-      { id: 'w5', points: [{ x: 540, y: 160 }, { x: 540, y: 220 }] },
-      { id: 'w6', points: [{ x: 540, y: 180 }, { x: 660, y: 180 }] },
-      { id: 'w7', points: [{ x: 140, y: 260 }, { x: 220, y: 260 }] },
-      { id: 'w8', points: [{ x: 660, y: 260 }, { x: 580, y: 260 }] },
-      { id: 'w9', points: [{ x: 260, y: 300 }, { x: 260, y: 340 }, { x: 540, y: 340 }, { x: 540, y: 300 }] },
-      { id: 'w10', points: [{ x: 400, y: 340 }, { x: 400, y: 360 }] },
-      { id: 'w11', points: [{ x: 220, y: 400 }, { x: 360, y: 400 }] },
-      { id: 'w12', points: [{ x: 400, y: 440 }, { x: 400, y: 460 }] },
-    ],
-  },
-  {
-    id: 'sram6t',
-    label: '6T SRAM Bitcell',
-    cellName: 'SCH_6T_SRAM',
-    comps: [
-      { id: 'c_vdd', kind: 'vdd', name: 'VDD', x: 440, y: 40, rot90: 0, flipX: false },
-      { id: 'c_gnd', kind: 'gnd', name: 'GND', x: 440, y: 440, rot90: 0, flipX: false },
-      { id: 'c_bl', kind: 'port_in', name: 'BL', x: 40, y: 240, rot90: 0, flipX: false },
-      { id: 'c_blb', kind: 'port_out', name: 'BLB', x: 840, y: 240, rot90: 0, flipX: false },
-      { id: 'c_wl', kind: 'port_in', name: 'WL', x: 40, y: 140, rot90: 0, flipX: false },
-      { id: 'c_pl', kind: 'pmos', name: 'MPL', x: 320, y: 140, rot90: 0, flipX: true, wLambda: 6, lLambda: 2, bulkNet: 'VDD' },
-      { id: 'c_nl', kind: 'nmos', name: 'MNL', x: 320, y: 340, rot90: 0, flipX: true, wLambda: 8, lLambda: 2, bulkNet: 'GND' },
-      { id: 'c_pr', kind: 'pmos', name: 'MPR', x: 560, y: 140, rot90: 0, flipX: false, wLambda: 6, lLambda: 2, bulkNet: 'VDD' },
-      { id: 'c_nr', kind: 'nmos', name: 'MNR', x: 560, y: 340, rot90: 0, flipX: false, wLambda: 8, lLambda: 2, bulkNet: 'GND' },
-      { id: 'c_al', kind: 'nmos', name: 'MAL', x: 180, y: 240, rot90: 1, flipX: false, wLambda: 6, lLambda: 2, bulkNet: 'GND' },
-      { id: 'c_ar', kind: 'nmos', name: 'MAR', x: 700, y: 240, rot90: 1, flipX: false, wLambda: 6, lLambda: 2, bulkNet: 'GND' },
-      { id: 'c_q', kind: 'net_label', name: 'Q', x: 320, y: 240, rot90: 0, flipX: false },
-      { id: 'c_qb', kind: 'net_label', name: 'QB', x: 560, y: 240, rot90: 0, flipX: false },
-    ],
-    wires: [
-      { id: 'w1', points: [{ x: 320, y: 100 }, { x: 320, y: 60 }, { x: 560, y: 60 }, { x: 560, y: 100 }] },
-      { id: 'w2', points: [{ x: 320, y: 380 }, { x: 320, y: 420 }, { x: 560, y: 420 }, { x: 560, y: 380 }] },
-      { id: 'w3', points: [{ x: 320, y: 180 }, { x: 320, y: 300 }] },
-      { id: 'w4', points: [{ x: 560, y: 180 }, { x: 560, y: 300 }] },
-      // Cross-coupled inverter feedback Q -> right gates, QB -> left gates
-      { id: 'w5', points: [{ x: 320, y: 220 }, { x: 480, y: 220 }, { x: 480, y: 140 }, { x: 520, y: 140 }] },
-      { id: 'w6', points: [{ x: 480, y: 220 }, { x: 480, y: 340 }, { x: 520, y: 340 }] },
-      { id: 'w7', points: [{ x: 560, y: 260 }, { x: 400, y: 260 }, { x: 400, y: 140 }, { x: 360, y: 140 }] },
-      { id: 'w8', points: [{ x: 400, y: 260 }, { x: 400, y: 340 }, { x: 360, y: 340 }] },
-      // Access transistors BL -> Q, QB -> BLB, WL -> both access gates
-      { id: 'w9', points: [{ x: 80, y: 240 }, { x: 140, y: 240 }] },
-      { id: 'w10', points: [{ x: 220, y: 240 }, { x: 320, y: 240 }] },
-      { id: 'w11', points: [{ x: 560, y: 240 }, { x: 660, y: 240 }] },
-      { id: 'w12', points: [{ x: 740, y: 240 }, { x: 800, y: 240 }] },
-      { id: 'w13', points: [{ x: 80, y: 140 }, { x: 180, y: 140 }, { x: 180, y: 200 }] },
-      { id: 'w14', points: [{ x: 180, y: 140 }, { x: 180, y: 20 }, { x: 700, y: 20 }, { x: 700, y: 200 }] },
-    ],
-  },
-  {
-    id: 'miller_opamp',
-    label: '2-Stage Miller Op-Amp',
-    cellName: 'SCH_MILLER_OPAMP',
-    comps: [
-      { id: 'c_vdd', kind: 'vdd', name: 'VDD', x: 440, y: 40, rot90: 0, flipX: false },
-      { id: 'c_gnd', kind: 'gnd', name: 'GND', x: 440, y: 500, rot90: 0, flipX: false },
-      { id: 'c_vip', kind: 'port_in', name: 'VIP', x: 80, y: 280, rot90: 0, flipX: false },
-      { id: 'c_vin', kind: 'port_in', name: 'VIN', x: 560, y: 280, rot90: 0, flipX: true },
-      { id: 'c_vb', kind: 'port_in', name: 'VBIAS', x: 140, y: 400, rot90: 0, flipX: false },
-      { id: 'c_vb2', kind: 'net_label', name: 'VBIAS', x: 700, y: 400, rot90: 0, flipX: false },
-      { id: 'c_vo', kind: 'port_out', name: 'VOUT', x: 880, y: 260, rot90: 0, flipX: false },
-      // Stage 1: 5T Differential Pair OTA
-      { id: 'c_p1', kind: 'pmos', name: 'MP1', x: 200, y: 120, rot90: 0, flipX: true, wLambda: 10, lLambda: 2, bulkNet: 'VDD' },
-      { id: 'c_p2', kind: 'pmos', name: 'MP2', x: 440, y: 120, rot90: 0, flipX: false, wLambda: 10, lLambda: 2, bulkNet: 'VDD' },
-      { id: 'c_n1', kind: 'nmos', name: 'MN1', x: 200, y: 280, rot90: 0, flipX: false, wLambda: 10, lLambda: 2, bulkNet: 'GND' },
-      { id: 'c_n2', kind: 'nmos', name: 'MN2', x: 440, y: 280, rot90: 0, flipX: true, wLambda: 10, lLambda: 2, bulkNet: 'GND' },
-      { id: 'c_nt', kind: 'nmos', name: 'MTAIL', x: 320, y: 400, rot90: 0, flipX: false, wLambda: 12, lLambda: 2, bulkNet: 'GND' },
-      // Stage 2: Common-Source Output Gain Stage
-      { id: 'c_p3', kind: 'pmos', name: 'MP3', x: 780, y: 140, rot90: 0, flipX: false, wLambda: 12, lLambda: 2, bulkNet: 'VDD' },
-      { id: 'c_n3', kind: 'nmos', name: 'MN3', x: 780, y: 400, rot90: 0, flipX: false, wLambda: 12, lLambda: 2, bulkNet: 'GND' },
-      // Miller Compensation Network (Nulling Resistor Rz + MIM Capacitor Cc)
-      { id: 'c_rz', kind: 'res', name: 'RZ', x: 560, y: 200, rot90: 1, flipX: false, value: '2k' },
-      { id: 'c_cc', kind: 'cap', name: 'CC', x: 660, y: 200, rot90: 1, flipX: false, value: '200f' },
-      { id: 'c_v1', kind: 'net_label', name: 'V1', x: 380, y: 200, rot90: 0, flipX: false },
-    ],
-    wires: [
-      // VDD & GND distribution buses
-      { id: 'w1', points: [{ x: 200, y: 80 }, { x: 200, y: 60 }, { x: 780, y: 60 }, { x: 780, y: 100 }] },
-      { id: 'w2', points: [{ x: 440, y: 60 }, { x: 440, y: 80 }] },
-      { id: 'w3', points: [{ x: 320, y: 440 }, { x: 320, y: 480 }, { x: 780, y: 480 }, { x: 780, y: 440 }] },
-      // Active PMOS load mirror + diode tie
-      { id: 'w4', points: [{ x: 240, y: 120 }, { x: 400, y: 120 }] },
-      { id: 'w5', points: [{ x: 200, y: 160 }, { x: 200, y: 240 }] },
-      { id: 'w6', points: [{ x: 200, y: 180 }, { x: 300, y: 180 }, { x: 300, y: 120 }] },
-      // Stage 1 output V1 -> MP3 gate & Miller Rz-Cc branch
-      { id: 'w7', points: [{ x: 440, y: 160 }, { x: 440, y: 240 }] },
-      { id: 'w8', points: [{ x: 440, y: 200 }, { x: 520, y: 200 }] },
-      { id: 'w20', points: [{ x: 380, y: 200 }, { x: 440, y: 200 }] },
-      { id: 'w9', points: [{ x: 480, y: 200 }, { x: 480, y: 140 }, { x: 740, y: 140 }] },
-      { id: 'w10', points: [{ x: 600, y: 200 }, { x: 620, y: 200 }] },
-      { id: 'w11', points: [{ x: 700, y: 200 }, { x: 780, y: 200 }] },
-      // Diff pair inputs + tail node
-      { id: 'w12', points: [{ x: 120, y: 280 }, { x: 160, y: 280 }] },
-      { id: 'w13', points: [{ x: 520, y: 280 }, { x: 480, y: 280 }] },
-      { id: 'w14', points: [{ x: 200, y: 320 }, { x: 200, y: 340 }, { x: 440, y: 340 }, { x: 440, y: 320 }] },
-      { id: 'w15', points: [{ x: 320, y: 340 }, { x: 320, y: 360 }] },
-      { id: 'w16', points: [{ x: 180, y: 400 }, { x: 280, y: 400 }] },
-      // Stage 2 bias + output VOUT
-      { id: 'w17', points: [{ x: 700, y: 400 }, { x: 740, y: 400 }] },
-      { id: 'w18', points: [{ x: 780, y: 180 }, { x: 780, y: 360 }] },
-      { id: 'w19', points: [{ x: 780, y: 260 }, { x: 840, y: 260 }] },
-    ],
-  },
-];
-
-/**
- * Builds the default ready-to-use Hierarchical Subcell Library (6 standard CMOS & Analog building blocks)
- * directly from `SCHEMATIC_TEMPLATES`, complete with auto-inferred 20px-grid block symbols!
- */
-export function buildDefaultSubcellLibrary(): SchematicSubcellLibrary {
-  const lib: SchematicSubcellLibrary = {};
-  const specs: Array<{ tplId: string; id: string; style: SymbolStyle; accent: string; desc: string }> = [
-    { tplId: 'inv', id: 'sub_cmos_inverter', style: 'inv', accent: '#38bdf8', desc: '2T CMOS Inverter (NOT)' },
-    { tplId: 'nand2', id: 'sub_cmos_nand2', style: 'nand', accent: '#34d399', desc: '4T 2-Input CMOS NAND' },
-    { tplId: 'nor2', id: 'sub_cmos_nor2', style: 'nor', accent: '#fb923c', desc: '4T 2-Input CMOS NOR' },
-    { tplId: 'mirror', id: 'sub_current_mirror', style: 'ic_block', accent: '#f472b6', desc: '1:2 NMOS Current Mirror' },
-    { tplId: 'ota5t', id: 'sub_ota_5t', style: 'opamp', accent: '#a78bfa', desc: '5T Differential Pair OTA' },
-    { tplId: 'miller_opamp', id: 'sub_miller_opamp', style: 'opamp', accent: '#facc15', desc: '2-Stage Miller Op-Amp (Rz+Cc)' },
-  ];
-  for (const sp of specs) {
-    const tpl = SCHEMATIC_TEMPLATES.find((t) => t.id === sp.tplId);
-    if (!tpl) continue;
-    const def = createSubcellFromSheet(tpl.cellName, tpl.comps, tpl.wires, lib, {
-      id: sp.id,
-      symbolStyle: sp.style,
-      accentColor: sp.accent,
-      description: sp.desc,
-    });
-    lib[def.id] = def;
-  }
-  return lib;
-}
-
-export interface HierarchicalSchematicTemplate {
-  id: string;
-  label: string;
-  cellName: string;
-  build: (baseLib: SchematicSubcellLibrary) => {
-    comps: SchematicComp[];
-    wires: SchematicWire[];
-    subcells: SchematicSubcellLibrary;
-  };
-}
-
-export const HIERARCHICAL_SCHEMATIC_TEMPLATES: HierarchicalSchematicTemplate[] = [
-  {
-    id: 'ring_osc_blocks',
-    label: '3-Stage Ring Osc (3× INV Blocks)',
-    cellName: 'RING_OSC_3STG',
-    build: (baseLib) => {
-      const lib = { ...buildDefaultSubcellLibrary(), ...baseLib };
-      const inv = lib['sub_cmos_inverter'];
-      const u1 = { ...makeSubcellInstanceComp(inv, 'U1', 240, 220), id: 'h_u1' };
-      const u2 = { ...makeSubcellInstanceComp(inv, 'U2', 440, 220), id: 'h_u2' };
-      const u3 = { ...makeSubcellInstanceComp(inv, 'U3', 640, 220), id: 'h_u3' };
-      const comps: SchematicComp[] = [
-        u1,
-        u2,
-        u3,
-        { id: 'h_vdd', kind: 'vdd', name: 'VDD', x: 440, y: 100, rot90: 0, flipX: false },
-        { id: 'h_gnd', kind: 'gnd', name: 'GND', x: 440, y: 320, rot90: 0, flipX: false },
-        { id: 'h_out', kind: 'port_out', name: 'OSC_OUT', x: 800, y: 220, rot90: 0, flipX: false },
-        { id: 'h_s1', kind: 'net_label', name: 'S1', x: 340, y: 220, rot90: 0, flipX: false },
-        { id: 'h_s2', kind: 'net_label', name: 'S2', x: 540, y: 220, rot90: 0, flipX: false },
-      ];
-      const wires: SchematicWire[] = [
-        { id: 'hw1', points: [{ x: 300, y: 220 }, { x: 380, y: 220 }] },
-        { id: 'hw2', points: [{ x: 500, y: 220 }, { x: 580, y: 220 }] },
-        { id: 'hw3', points: [{ x: 700, y: 220 }, { x: 760, y: 220 }] },
-        {
-          id: 'hw_fb',
-          points: [
-            { x: 720, y: 220 },
-            { x: 720, y: 380 },
-            { x: 140, y: 380 },
-            { x: 140, y: 220 },
-            { x: 180, y: 220 },
-          ],
-        },
-        { id: 'hw_vdd', points: [{ x: 240, y: 160 }, { x: 240, y: 120 }, { x: 640, y: 120 }, { x: 640, y: 160 }] },
-        { id: 'hw_vdd2', points: [{ x: 440, y: 120 }, { x: 440, y: 160 }] },
-        { id: 'hw_gnd', points: [{ x: 240, y: 280 }, { x: 240, y: 300 }, { x: 640, y: 300 }, { x: 640, y: 280 }] },
-        { id: 'hw_gnd2', points: [{ x: 440, y: 280 }, { x: 440, y: 300 }] },
-      ];
-      return { comps, wires, subcells: lib };
-    },
-  },
-  {
-    id: 'buffered_ota_blocks',
-    label: 'Buffered OTA (OTA + INV + CL)',
-    cellName: 'BUFFERED_OTA_AMP',
-    build: (baseLib) => {
-      const lib = { ...buildDefaultSubcellLibrary(), ...baseLib };
-      const ota = lib['sub_ota_5t'];
-      const inv = lib['sub_cmos_inverter'];
-      const uOta = { ...makeSubcellInstanceComp(ota, 'U_OTA', 280, 240), id: 'h_ota' };
-      const uBuf = { ...makeSubcellInstanceComp(inv, 'U_BUF', 520, 240), id: 'h_buf' };
-      const comps: SchematicComp[] = [
-        uOta,
-        uBuf,
-        { id: 'h_cl', kind: 'cap', name: 'CL', x: 660, y: 300, rot90: 0, flipX: false, value: '100f' },
-        { id: 'h_vip', kind: 'port_in', name: 'VIP', x: 120, y: 200, rot90: 0, flipX: false },
-        { id: 'h_vin', kind: 'port_in', name: 'VIN', x: 120, y: 240, rot90: 0, flipX: false },
-        { id: 'h_vb', kind: 'port_in', name: 'VBIAS', x: 120, y: 280, rot90: 0, flipX: false },
-        { id: 'h_vout', kind: 'port_out', name: 'VOUT', x: 760, y: 240, rot90: 0, flipX: false },
-        { id: 'h_vdd', kind: 'vdd', name: 'VDD', x: 400, y: 100, rot90: 0, flipX: false },
-        { id: 'h_gnd', kind: 'gnd', name: 'GND', x: 460, y: 380, rot90: 0, flipX: false },
-      ];
-      const wires: SchematicWire[] = [
-        { id: 'bw1', points: [{ x: 160, y: 200 }, { x: 200, y: 200 }] },
-        { id: 'bw2', points: [{ x: 160, y: 240 }, { x: 200, y: 240 }] },
-        { id: 'bw3', points: [{ x: 160, y: 280 }, { x: 200, y: 280 }] },
-        { id: 'bw4', points: [{ x: 360, y: 240 }, { x: 460, y: 240 }] },
-        { id: 'bw5', points: [{ x: 580, y: 240 }, { x: 720, y: 240 }] },
-        { id: 'bw6', points: [{ x: 660, y: 240 }, { x: 660, y: 260 }] },
-        { id: 'bw_vdd', points: [{ x: 280, y: 160 }, { x: 280, y: 120 }, { x: 520, y: 120 }, { x: 520, y: 180 }] },
-        { id: 'bw_gnd', points: [{ x: 280, y: 320 }, { x: 280, y: 360 }, { x: 660, y: 360 }, { x: 660, y: 340 }] },
-        { id: 'bw_gnd2', points: [{ x: 520, y: 300 }, { x: 520, y: 360 }] },
-      ];
-      return { comps, wires, subcells: lib };
-    },
-  },
-];
-
-function buildFromLayoutMosfets(
-  mosfets: ExtractedMosfet[],
-  passives: ExtractedPassive[] = []
-): SchematicSnapshot {
-  return buildCleanSchematicFromMosfets(mosfets, passives);
-}
-
-interface HierarchyNavFrame {
-  parentCellName: string;
-  parentComps: SchematicComp[];
-  parentWires: SchematicWire[];
-  parentPast: SchematicSnapshot[];
-  parentFuture: SchematicSnapshot[];
-  instanceId: string;
-  instanceName: string;
-  subcellId: string;
-}
-
-interface SchematicEditorModalProps {
-  lang: Language;
-  tech: TechFile;
-  extractedMosfets: ExtractedMosfet[];
-  extractedPassives?: ExtractedPassive[];
-  extraction?: ExtractionResult;
-  layoutBoxes?: LayoutBox[];
-  layoutLabels?: LayoutLabel[];
-  layoutTopBoxes?: LayoutBox[];
-  layoutTopLabels?: LayoutLabel[];
-  layoutInstances?: CellInstance[];
-  layoutCellLibrary?: Record<string, CellDefinition>;
-  currentCellName: string;
-  hasExistingLayout: boolean;
-  onPushSchematicToLayout: (
-    spiceNetlist: string,
-    autoRoute: boolean,
-    suggestedCellName: string
-  ) => void;
-  onAppendSchematicDevices: (
-    spiceNetlist: string,
-    suggestedCellName: string
-  ) => void;
-  onSetGoldenLvsNetlist: (spiceNetlist: string) => void;
-  onSyncGoldenLvsNetlistSilently?: (spiceNetlist: string) => void;
-  onClose: () => void;
-}
-
-// Persist active schematic sheet & hierarchical subcell library across Schematic <-> Layout view switches!
-let persistedSchematicDraft: {
-  cellName: string;
-  comps: SchematicComp[];
-  wires: SchematicWire[];
-  subcells?: SchematicSubcellLibrary;
-  /** Signature of layout MOSFETs & R/C Passives when this schematic was last synced/acknowledged. */
-  lastSyncedLayoutSignature?: string;
-} | null = null;
-
-/**
- * Returns all explicit port / rail / named net_label names currently present in the
- * Schematic Composer draft (so the Layout Label tool can immediately list any schematic
- * pins not yet placed on Layout!).
- */
-export function getPersistedSchematicPinNames(): string[] {
-  if (!persistedSchematicDraft) return [];
-  const names = new Set<string>();
-  for (const c of persistedSchematicDraft.comps) {
-    if (c.kind === 'vdd') names.add('VDD');
-    else if (c.kind === 'gnd') names.add('GND');
-    else if (c.kind === 'port_in' || c.kind === 'port_out' || c.kind === 'net_label') {
-      const clean = c.name.trim().toUpperCase();
-      if (clean && !/^N\d+$/i.test(clean)) names.add(clean);
-    }
-  }
-  return Array.from(names);
-}
-
-/**
- * Records that the persisted schematic draft is already in sync with the given layout
- * (called after pushing Schematic -> Layout so re-opening Schematic won't spuriously re-prompt).
- */
-export function markPersistedSchematicSyncedWithLayout(
-  extractedMosfets: ExtractedMosfet[],
-  extractedPassives: ExtractedPassive[] = []
-): void {
-  const sig = computeLayoutMosfetSignature(extractedMosfets, extractedPassives);
-  if (persistedSchematicDraft) {
-    persistedSchematicDraft = {
-      ...persistedSchematicDraft,
-      lastSyncedLayoutSignature: sig,
-    };
-  }
-}
-
-/**
- * Synchronizes the Schematic Composer's persisted sheet whenever the user switches
- * Examples or synthesizes a fresh design, so Layout, Schematic & LVS never drift apart!
- */
-export function syncPersistedSchematicDraft(
-  exampleIdOrEmpty: string | null,
-  cellName: string,
-  extractedMosfets: ExtractedMosfet[],
-  extractedPassives: ExtractedPassive[] = []
-): void {
-  const layoutSig = computeLayoutMosfetSignature(extractedMosfets, extractedPassives);
-  // Only use hand-drawn schematic templates whose port names, device topology, and W/L/R/C values
-  // match the active layout 100% (zero diff!). Otherwise synthesize directly from the extracted layout
-  // so `Yes — Sync ECO` NEVER spuriously deletes/breaks existing devices (e.g. NAND2 `Y` vs `OUT`)!
-  const exampleToTemplateId: Record<string, string> = {
-    cmos_inverter: 'inv',
-    sram_6t: 'sram6t',
-    ota_5t_diff: 'ota5t',
-  };
-  const mappedTplId = exampleIdOrEmpty ? exampleToTemplateId[exampleIdOrEmpty] : undefined;
-  if (mappedTplId) {
-    const tpl = SCHEMATIC_TEMPLATES.find((t) => t.id === mappedTplId);
-    if (tpl) {
-      const tplAn = analyzeHierarchicalSchematic(
-        tpl.comps,
-        tpl.wires,
-        cellName || tpl.cellName,
-        TECH_PRESETS[0],
-        {}
-      );
-      const tplDiff = diffLayoutAgainstSchematic(
-        extractedMosfets,
-        tpl.comps,
-        extractedPassives,
-        tplAn.mosPinNets
-      );
-      if (!tplDiff.hasDeviceDiff) {
-        persistedSchematicDraft = {
-          cellName: cellName || tpl.cellName,
-          comps: JSON.parse(JSON.stringify(tpl.comps)),
-          wires: JSON.parse(JSON.stringify(tpl.wires)),
-          lastSyncedLayoutSignature: layoutSig,
-        };
-        return;
-      }
-    }
-  }
-  if (
-    exampleIdOrEmpty === 'empty_cell' ||
-    (extractedMosfets.length === 0 && extractedPassives.length === 0)
-  ) {
-    persistedSchematicDraft = {
-      cellName: cellName || 'CUSTOM_CELL',
-      comps: [],
-      wires: [],
-      lastSyncedLayoutSignature: layoutSig,
-    };
-    return;
-  }
-  const built = buildFromLayoutMosfets(extractedMosfets, extractedPassives);
-  persistedSchematicDraft = {
-    cellName: cellName || 'SYNCED_SCH',
-    comps: built.comps,
-    wires: built.wires,
-    lastSyncedLayoutSignature: layoutSig,
-  };
-}
+import {
+  buildBatchedSchematicWires,
+  buildSubcellRenderMetaCache,
+  computeSchematicCompBounds,
+  computeSchematicLodTier,
+  computeSchematicWireBounds,
+  computeSchematicWorldViewport,
+  getProxyFillStrokeForComp,
+  schematicRectsOverlap,
+} from '../engine/schematicLod';
+import {
+  GRID,
+  HIERARCHICAL_SCHEMATIC_TEMPLATES,
+  HierarchicalSchematicTemplate,
+  HierarchyNavFrame,
+  SCHEMATIC_TEMPLATES,
+  SchematicEditorModalProps,
+  SchematicTemplate,
+  analyzeSchematic,
+  buildDefaultSubcellLibrary,
+  buildFromLayoutMosfets,
+  getPersistedSchematicDraft,
+  makeManhattanPoints,
+  normalizeSchematicWires,
+  pointOnOrthoSeg,
+  setPersistedSchematicDraft,
+  slideSchematicWireSegment,
+  snap,
+  stretchSchematicWiresForDrag,
+} from '../engine/schematicDraftStore';
+
+export * from '../engine/schematicDraftStore';
 
 export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   lang,
@@ -1482,7 +151,19 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     () =>
       layoutInstances.some((inst) => {
         const def = layoutCellLibrary[inst.cellId];
-        return Boolean(def && def.boxes.length >= 4);
+        if (!def) return false;
+        if (
+          def.pcellParams &&
+          (def.pcellParams.kind === 'mosfet' ||
+            def.pcellParams.kind === 'poly_res' ||
+            def.pcellParams.kind === 'mim_cap' ||
+            def.pcellParams.kind === 'mom_cap' ||
+            def.pcellParams.kind === 'guard_ring' ||
+            def.pcellParams.kind === 'substrate_tap')
+        ) {
+          return false;
+        }
+        return def.boxes.length >= 4 || (def.instances?.length ?? 0) > 0;
       }),
     [layoutInstances, layoutCellLibrary]
   );
@@ -1490,20 +171,33 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     () => computeLayoutMosfetSignature(extractedMosfets, extractedPassives),
     [extractedMosfets, extractedPassives]
   );
-  const [initialFallbackSnap] = useState<SchematicSnapshot | null>(() =>
-    !persistedSchematicDraft && hasAnyLayoutDevices
-      ? buildFromLayoutMosfets(extractedMosfets, extractedPassives)
-      : null
-  );
+  const [initialFallbackSnap] = useState<SchematicSnapshot | null>(() => {
+    if (getPersistedSchematicDraft() || !hasAnyLayoutDevices) return null;
+    if (hasHierarchicalLayoutSrefs && extraction) {
+      const builtHier = buildHierarchicalSchematicFromLayoutSrefs(
+        layoutTopBoxes,
+        layoutTopLabels,
+        layoutInstances,
+        layoutCellLibrary,
+        extraction,
+        tech,
+        buildDefaultSubcellLibrary()
+      );
+      if (builtHier.blockCount > 0) {
+        return { comps: builtHier.comps, wires: builtHier.wires, subcells: builtHier.subcells };
+      }
+    }
+    return buildFromLayoutMosfets(extractedMosfets, extractedPassives);
+  });
   const [cellName, setCellName] = useState<string>(
     () =>
-      persistedSchematicDraft?.cellName ??
+      getPersistedSchematicDraft()?.cellName ??
       (initialFallbackSnap ? currentCellName || 'SCH_FROM_LAYOUT' : SCHEMATIC_TEMPLATES[0].cellName)
   );
   const [comps, setComps] = useState<SchematicComp[]>(() =>
     JSON.parse(
       JSON.stringify(
-        persistedSchematicDraft?.comps ??
+        getPersistedSchematicDraft()?.comps ??
           initialFallbackSnap?.comps ??
           SCHEMATIC_TEMPLATES[0].comps
       )
@@ -1512,7 +206,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   const [wires, setWires] = useState<SchematicWire[]>(() =>
     JSON.parse(
       JSON.stringify(
-        persistedSchematicDraft?.wires ??
+        getPersistedSchematicDraft()?.wires ??
           initialFallbackSnap?.wires ??
           SCHEMATIC_TEMPLATES[0].wires
       )
@@ -1520,8 +214,11 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   );
   const [subcells, setSubcells] = useState<SchematicSubcellLibrary>(() => ({
     ...buildDefaultSubcellLibrary(),
-    ...(persistedSchematicDraft?.subcells
-      ? JSON.parse(JSON.stringify(persistedSchematicDraft.subcells))
+    ...(initialFallbackSnap?.subcells
+      ? JSON.parse(JSON.stringify(initialFallbackSnap.subcells))
+      : {}),
+    ...(getPersistedSchematicDraft()?.subcells
+      ? JSON.parse(JSON.stringify(getPersistedSchematicDraft()?.subcells))
       : {}),
   }));
   const [hierarchyStack, setHierarchyStack] = useState<HierarchyNavFrame[]>([]);
@@ -1533,10 +230,11 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     name: string;
     symbolStyle: SymbolStyle;
     wrapSheet: boolean;
+    pins: Array<SubcellPinDef & { included: boolean }>;
     error?: string;
   } | null>(null);
   const [lastSyncedLayoutSig, setLastSyncedLayoutSig] = useState<string | undefined>(
-    () => persistedSchematicDraft?.lastSyncedLayoutSignature
+    () => getPersistedSchematicDraft()?.lastSyncedLayoutSignature
   );
 
   const activeSubcellId =
@@ -1574,13 +272,13 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   }, [hierarchyStack, cellName, comps, wires, liveSubcells]);
 
   useEffect(() => {
-    persistedSchematicDraft = {
+    setPersistedSchematicDraft({
       cellName: rootSheet.cellName,
       comps: JSON.parse(JSON.stringify(rootSheet.comps)),
       wires: JSON.parse(JSON.stringify(rootSheet.wires)),
       subcells: JSON.parse(JSON.stringify(liveSubcells)),
       lastSyncedLayoutSignature: lastSyncedLayoutSig,
-    };
+    });
   }, [rootSheet, liveSubcells, lastSyncedLayoutSig]);
   const [past, setPast] = useState<SchematicSnapshot[]>([]);
   const [future, setFuture] = useState<SchematicSnapshot[]>([]);
@@ -1655,14 +353,23 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     if (extractedMosfets.length === 0 && extractedPassives.length === 0) return false;
     if (initialFallbackSnap) return false;
     const initComps: SchematicComp[] =
-      persistedSchematicDraft?.comps ?? SCHEMATIC_TEMPLATES[0].comps;
+      getPersistedSchematicDraft()?.comps ?? SCHEMATIC_TEMPLATES[0].comps;
     const initWires: SchematicWire[] =
-      persistedSchematicDraft?.wires ?? SCHEMATIC_TEMPLATES[0].wires;
-    const initCell = persistedSchematicDraft?.cellName ?? SCHEMATIC_TEMPLATES[0].cellName;
+      getPersistedSchematicDraft()?.wires ?? SCHEMATIC_TEMPLATES[0].wires;
+    const initCell = getPersistedSchematicDraft()?.cellName ?? SCHEMATIC_TEMPLATES[0].cellName;
     const initSubcells: SchematicSubcellLibrary = {
       ...buildDefaultSubcellLibrary(),
-      ...(persistedSchematicDraft?.subcells ?? {}),
+      ...(getPersistedSchematicDraft()?.subcells ?? {}),
     };
+    // Hierarchy mismatch check MUST run BEFORE flat LVS: wrapping a flat layout with `Make Subcell`
+    // or flattening a subcell leaves flattened MOSFETs identical, so flat LVS would otherwise mask it!
+    const initHierCheck = detectLayoutSchematicHierarchyMismatch(
+      layoutInstances,
+      layoutCellLibrary,
+      initComps,
+      initSubcells
+    );
+    if (initHierCheck.mismatch) return true;
     // If Layout is ALREADY 100% LVS-equivalent to this schematic (e.g. user simply finished
     // wiring a newly ECO-appended resistor on Layout!), never pop up a spurious sync prompt!
     let initialLvsFailed = false;
@@ -1685,8 +392,14 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
       }
     }
     const curSig = computeLayoutMosfetSignature(extractedMosfets, extractedPassives);
-    const savedSig = persistedSchematicDraft?.lastSyncedLayoutSignature;
-    const diff = diffLayoutAgainstSchematic(extractedMosfets, initComps, extractedPassives);
+    const savedSig = getPersistedSchematicDraft()?.lastSyncedLayoutSignature;
+    const diff = diffLayoutAgainstSchematic(
+      extractedMosfets,
+      initComps,
+      extractedPassives,
+      undefined,
+      initSubcells
+    );
     if (savedSig !== undefined) {
       // Prompt whenever Layout devices OR physical connections changed (and LVS is no longer clean!)
       return savedSig !== curSig && (diff.hasDeviceDiff || initialLvsFailed);
@@ -1694,14 +407,161 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     return diff.hasDeviceDiff || initialLvsFailed;
   });
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const coordReadoutRef = useRef<HTMLSpanElement | null>(null);
+  const lastCursorWorldRef = useRef<{ x: number; y: number }>({ x: 300, y: 200 });
+  const [svgViewportSize, setSvgViewportSize] = useState<{ w: number; h: number }>({
+    w: 1200,
+    h: 800,
+  });
+  const [forceFullDetailExport, setForceFullDetailExport] = useState<boolean>(false);
+  const [showAllNetPills, setShowAllNetPills] = useState<boolean>(false);
   const lastSyncedSpiceRef = useRef<string | null>(null);
   const propUndoArmedRef = useRef<boolean>(false);
+
+  // Track SVG canvas pixel size for exact viewport frustum culling (zero DOM reads during pan/zoom!)
+  useEffect(() => {
+    const el = svgRef.current;
+    if (!el) return;
+    const syncSize = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        setSvgViewportSize((prev) =>
+          Math.abs(prev.w - r.width) < 4 && Math.abs(prev.h - r.height) < 4
+            ? prev
+            : { w: Math.round(r.width), h: Math.round(r.height) }
+        );
+      }
+    };
+    syncSize();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(syncSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   // Active sheet analysis (what's on screen right now — either Top-Level or descended Subcell)
   const analysis = useMemo(
     () => analyzeSchematic(comps, wires, cellName, tech, liveSubcells),
     [comps, wires, cellName, tech, liveSubcells]
   );
+
+  // 3-Tier Schematic LOD + Precomputed Bounds + Viewport Frustum Culling (60 FPS on 1,088+ MOS CPUs!)
+  const subcellMetaCache = useMemo(
+    () => buildSubcellRenderMetaCache(liveSubcells),
+    [liveSubcells]
+  );
+  const compBoundsEntries = useMemo(
+    () => comps.map((comp) => ({ comp, bounds: computeSchematicCompBounds(comp, subcellMetaCache) })),
+    [comps, subcellMetaCache]
+  );
+  const wireBoundsEntries = useMemo(
+    () => wires.map((wire) => ({ wire, bounds: computeSchematicWireBounds(wire) })),
+    [wires]
+  );
+  const selectedCompSet = useMemo(() => new Set(selectedCompIds), [selectedCompIds]);
+  const selectedWireSet = useMemo(() => new Set(selectedWireIds), [selectedWireIds]);
+  const isLargeSheet = comps.length + wires.length > 160;
+  const schematicLodTier = computeSchematicLodTier(
+    zoom,
+    comps.length,
+    wires.length,
+    forceFullDetailExport
+  );
+  const useFrustumCulling = isLargeSheet && !forceFullDetailExport;
+  const worldViewport = useMemo(
+    () => computeSchematicWorldViewport(pan, zoom, svgViewportSize.w, svgViewportSize.h),
+    [pan.x, pan.y, zoom, svgViewportSize.w, svgViewportSize.h]
+  );
+  const visibleComps = useMemo(() => {
+    if (!useFrustumCulling) return comps;
+    const out: SchematicComp[] = [];
+    for (let i = 0; i < compBoundsEntries.length; i++) {
+      const e = compBoundsEntries[i];
+      if (selectedCompSet.has(e.comp.id) || schematicRectsOverlap(e.bounds, worldViewport)) {
+        out.push(e.comp);
+      }
+    }
+    return out;
+  }, [useFrustumCulling, comps, compBoundsEntries, selectedCompSet, worldViewport]);
+  const visibleWires = useMemo(() => {
+    if (!useFrustumCulling) return wires;
+    const out: SchematicWire[] = [];
+    for (let i = 0; i < wireBoundsEntries.length; i++) {
+      const e = wireBoundsEntries[i];
+      if (selectedWireSet.has(e.wire.id) || schematicRectsOverlap(e.bounds, worldViewport)) {
+        out.push(e.wire);
+      }
+    }
+    return out;
+  }, [useFrustumCulling, wires, wireBoundsEntries, selectedWireSet, worldViewport]);
+  const batchUnselectedWires =
+    !forceFullDetailExport &&
+    (schematicLodTier >= 1 || (isPanning && visibleWires.length > 80));
+  const batchedWires = useMemo(
+    () =>
+      buildBatchedSchematicWires(
+        visibleWires,
+        analysis.wireNetMap,
+        selectedWireSet,
+        highlightedNet,
+        batchUnselectedWires
+      ),
+    [visibleWires, analysis.wireNetMap, selectedWireSet, highlightedNet, batchUnselectedWires]
+  );
+  const visibleJunctionDots = useMemo(() => {
+    if (!forceFullDetailExport && (schematicLodTier === 2 || (isLargeSheet && zoom < 0.35))) {
+      return [] as typeof analysis.junctionDots;
+    }
+    if (!useFrustumCulling) return analysis.junctionDots;
+    return analysis.junctionDots.filter(
+      (dot) =>
+        dot.x >= worldViewport.minX &&
+        dot.x <= worldViewport.maxX &&
+        dot.y >= worldViewport.minY &&
+        dot.y <= worldViewport.maxY
+    );
+  }, [forceFullDetailExport, schematicLodTier, isLargeSheet, zoom, useFrustumCulling, analysis.junctionDots, worldViewport]);
+
+  // Prioritize primary port / rail nets in sidebar and cap pill DOM count on 500+ net CPUs
+  const sidebarNetsDisplay = useMemo(() => {
+    const all = analysis.distinctNets;
+    if (showAllNetPills || all.length <= 60) {
+      return { shown: all, hiddenCount: 0 };
+    }
+    const priority: string[] = [];
+    const internal: string[] = [];
+    for (const nm of all) {
+      if (
+        nm === highlightedNet ||
+        nm === 'VDD' ||
+        nm === 'GND' ||
+        !/^N(_Y)?\d+$/i.test(nm)
+      ) {
+        priority.push(nm);
+      } else {
+        internal.push(nm);
+      }
+    }
+    const merged = [...priority, ...internal];
+    const limit = Math.max(48, Math.min(80, priority.length + 12));
+    return {
+      shown: merged.slice(0, limit),
+      hiddenCount: Math.max(0, all.length - limit),
+    };
+  }, [analysis.distinctNets, showAllNetPills, highlightedNet]);
+
+  const activeSpiceFullText =
+    analysis.hasHierarchy && spiceViewMode === 'flat'
+      ? analysis.flatSpiceText
+      : analysis.spiceText;
+  const activeSpicePreviewText = useMemo(() => {
+    const lines = activeSpiceFullText.split('\n');
+    if (lines.length <= 220) return activeSpiceFullText;
+    return (
+      lines.slice(0, 180).join('\n') +
+      `\n* ... (+${lines.length - 180} more lines — click Copy or .cir to export full netlist)`
+    );
+  }, [activeSpiceFullText]);
 
   // Detect top-level disconnected/unpowered MOSFET islands (e.g. freshly imported unwired PCells)
   const unpoweredIslandNames = useMemo(() => {
@@ -1778,15 +638,27 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
         extractedMosfets,
         rootSheet.comps,
         extractedPassives,
-        topAnalysis.mosPinNets
+        topAnalysis.mosPinNets,
+        liveSubcells
       ),
-    [extractedMosfets, rootSheet.comps, extractedPassives, topAnalysis.mosPinNets]
+    [extractedMosfets, rootSheet.comps, extractedPassives, topAnalysis.mosPinNets, liveSubcells]
+  );
+  const layoutHierarchyMismatch = useMemo(
+    () =>
+      detectLayoutSchematicHierarchyMismatch(
+        layoutInstances,
+        layoutCellLibrary,
+        rootSheet.comps,
+        liveSubcells
+      ),
+    [layoutInstances, layoutCellLibrary, rootSheet.comps, liveSubcells]
   );
   const hasUnsyncedLayoutChanges =
     hasAnyLayoutDevices &&
-    liveLvs?.status !== 'pass' &&
-    (layoutDiff.hasDeviceDiff ||
-      (lastSyncedLayoutSig !== undefined && lastSyncedLayoutSig !== initialLayoutSignature));
+    (layoutHierarchyMismatch.mismatch ||
+      (liveLvs?.status !== 'pass' &&
+        (layoutDiff.hasDeviceDiff ||
+          (lastSyncedLayoutSig !== undefined && lastSyncedLayoutSig !== initialLayoutSignature))));
 
   const commitChange = useCallback(
     (nextComps: SchematicComp[], nextWires: SchematicWire[]) => {
@@ -1841,17 +713,17 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     setWires(nxt.wires);
   }, [future, comps, wires]);
 
-  // Capture initial top-level flattened SPICE snapshot on modal open so we know if user edited devices!
+  // Capture initial top-level SPICE snapshot (preserving hierarchy!) on modal open so we know if user edited devices or blocks!
   useEffect(() => {
     if (lastSyncedSpiceRef.current === null) {
-      lastSyncedSpiceRef.current = topAnalysis.flatSpiceText;
+      lastSyncedSpiceRef.current = topAnalysis.spiceText;
     }
-  }, [topAnalysis.flatSpiceText]);
+  }, [topAnalysis.spiceText]);
 
   const hasUnsyncedChanges =
     topAnalysis.deviceCount > 0 &&
     lastSyncedSpiceRef.current !== null &&
-    topAnalysis.flatSpiceText !== lastSyncedSpiceRef.current;
+    topAnalysis.spiceText !== lastSyncedSpiceRef.current;
 
   const handleRequestSwitchToLayout = () => {
     if (hasUnsyncedChanges) {
@@ -1999,10 +871,10 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
       const spanX = Math.max(200, maxX - minX);
       const spanY = Math.max(200, maxY - minY);
       const nextZ = Math.max(
-        0.14,
+        0.03,
         Math.min(1.4, Math.min((vw * 0.86) / spanX, (usableH * 0.86) / spanY))
       );
-      setZoom(Number(nextZ.toFixed(2)));
+      setZoom(Number(nextZ.toFixed(3)));
       setPan({
         x: vw / 2 - ((minX + maxX) / 2) * nextZ,
         y: usableH / 2 - ((minY + maxY) / 2) * nextZ,
@@ -2291,9 +1163,10 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
       tech,
       built.subcells
     );
+    const nextHierSpice = nextAnalysis.spiceText;
     const nextFlatSpice = nextAnalysis.flatSpiceText;
-    lastSyncedSpiceRef.current = nextFlatSpice;
-    onSyncGoldenLvsNetlistSilently?.(nextFlatSpice);
+    lastSyncedSpiceRef.current = nextHierSpice;
+    onSyncGoldenLvsNetlistSilently?.(nextHierSpice);
     let lvsSuffix = lang === 'en' ? 'LVS PASS ✓' : 'LVS TEMİZ ✓';
     if (nextAnalysis.deviceCount > 0) {
       const checkLvs = runLvsVerification(
@@ -2396,6 +1269,8 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
 
       for (let idx = hierarchyStack.length - 1; idx >= targetDepth; idx--) {
         const frame = hierarchyStack[idx];
+        const prevLibSnap = workingLib;
+        let nextParentComps: SchematicComp[];
         if (curSubId && workingLib[curSubId]) {
           const synced = updateMasterSubcellAndSync(
             curSubId,
@@ -2406,11 +1281,20 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             { name: curName }
           );
           workingLib = synced.nextSubcells;
-          curComps = synced.nextTopComps;
+          nextParentComps = synced.nextTopComps;
         } else {
-          curComps = syncSubcellInstancesInComps(frame.parentComps, workingLib);
+          nextParentComps = syncSubcellInstancesInComps(frame.parentComps, workingLib);
         }
-        curWires = frame.parentWires;
+        // Automatically re-attach any parent wires/labels whose connected subcell pin shifted during master editing!
+        const reattached = reattachParentSheetAfterMasterSync(
+          frame.parentComps,
+          nextParentComps,
+          frame.parentWires,
+          prevLibSnap,
+          workingLib
+        );
+        curComps = reattached.comps;
+        curWires = reattached.wires;
         curName = frame.parentCellName;
         curPast = frame.parentPast;
         curFuture = frame.parentFuture;
@@ -2489,15 +1373,20 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
       while (existingNames.has(suggested.toUpperCase())) {
         suggested = `${baseClean}_${idx++}`;
       }
+      const detectedPins =
+        mode === 'selection'
+          ? previewSelectionSubcellPins(selectedCompIds, comps, wires, liveSubcells)
+          : inferSubcellPinsFromSchematic(comps, wires, liveSubcells);
       setMobileDrawer('none');
       setCreateSubcellModal({
         mode,
         name: suggested,
         symbolStyle: 'ic_block',
         wrapSheet: false,
+        pins: detectedPins.map((p) => ({ ...p, included: true })),
       });
     },
-    [cellName, liveSubcells]
+    [cellName, liveSubcells, selectedCompIds, comps, wires]
   );
 
   const handleConfirmCreateSubcell = useCallback(() => {
@@ -2515,6 +1404,10 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
       return;
     }
 
+    const chosenPins: SubcellPinDef[] = createSubcellModal.pins
+      .filter((p) => p.included)
+      .map(({ name, side, role }) => ({ name, side, role }));
+
     if (createSubcellModal.mode === 'selection') {
       const res = extractSelectionIntoSubcell(
         cleanName,
@@ -2522,7 +1415,10 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
         comps,
         wires,
         liveSubcells,
-        { symbolStyle: createSubcellModal.symbolStyle }
+        {
+          symbolStyle: createSubcellModal.symbolStyle,
+          ...(chosenPins.length > 0 ? { customPins: chosenPins } : {}),
+        }
       );
       if (!res) {
         setCreateSubcellModal((prev) =>
@@ -2555,6 +1451,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     // Mode === 'sheet': Save current sheet as a reusable subcell master!
     const newDef = createSubcellFromSheet(cleanName, comps, wires, liveSubcells, {
       symbolStyle: createSubcellModal.symbolStyle,
+      ...(chosenPins.length > 0 ? { customPins: chosenPins } : {}),
     });
     const nextLib: SchematicSubcellLibrary = {
       ...liveSubcells,
@@ -3117,7 +2014,18 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
       return;
     }
     const pt = screenToWorld(e.clientX, e.clientY);
-    setCursorWorld(pt);
+    const prevPt = lastCursorWorldRef.current;
+    const ptChanged = pt.x !== prevPt.x || pt.y !== prevPt.y;
+    if (ptChanged) {
+      lastCursorWorldRef.current = pt;
+      if (coordReadoutRef.current) {
+        coordReadoutRef.current.textContent = `(${pt.x}, ${pt.y})`;
+      }
+      // Only trigger React state updates for cursorWorld when live crosshair/ghost actually renders!
+      if (tool === 'wire' || tool === 'place') {
+        setCursorWorld(pt);
+      }
+    }
 
     if ((e.buttons & 1) === 0 && (dragState || wireDragState || marqueeBox)) {
       handleCanvasMouseUp();
@@ -3309,7 +2217,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
     const factor = e.deltaY < 0 ? 1.12 : 0.89;
-    const nextZ = Math.max(0.12, Math.min(2.6, Number((zoom * factor).toFixed(3))));
+    const nextZ = Math.max(0.03, Math.min(2.6, Number((zoom * factor).toFixed(3))));
     setPan({
       x: mx - ((mx - pan.x) / zoom) * nextZ,
       y: my - ((my - pan.y) / zoom) * nextZ,
@@ -3483,7 +2391,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
         return;
       }
       const nextZ = Math.max(
-        0.14,
+        0.03,
         Math.min(2.6, Number((g.pinchZoom * (dist / g.pinchDist)).toFixed(3)))
       );
       const wx = (g.pinchMidX - g.pinchPanX) / g.pinchZoom;
@@ -3682,7 +2590,8 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   };
 
   const handleRequestFullLayoutPush = (autoRoute: boolean) => {
-    const pushSpice = topAnalysis.flatSpiceText;
+    // Emit hierarchical `.subckt` + `XU...` SPICE whenever subcells exist so Layout preserves true SREF subcircuits!
+    const pushSpice = topAnalysis.spiceText;
     const pushCell = rootSheet.cellName;
     const runReplace = () => {
       lastSyncedSpiceRef.current = pushSpice;
@@ -3721,20 +2630,34 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   };
 
   const handleExportSvg = () => {
-    const svg = svgRef.current;
-    if (!svg) return;
-    const svgString = buildComposerPublicationSvg(svg, comps, wires, cellName);
-    downloadSvgFile(svgString, `${cellName.toLowerCase()}_schematic.svg`);
+    if (schematicLodTier > 0 || useFrustumCulling) {
+      flushSync(() => setForceFullDetailExport(true));
+    }
+    try {
+      const svg = svgRef.current;
+      if (!svg) return;
+      const svgString = buildComposerPublicationSvg(svg, comps, wires, cellName);
+      downloadSvgFile(svgString, `${cellName.toLowerCase()}_schematic.svg`);
+    } finally {
+      setForceFullDetailExport(false);
+    }
   };
 
   const handleExportPng = () => {
-    const svg = svgRef.current;
-    if (!svg) return;
-    const svgString = buildComposerPublicationSvg(svg, comps, wires, cellName);
-    void downloadSvgAsPng(svgString, `${cellName.toLowerCase()}_schematic.png`, {
-      scale: 3,
-      background: '#ffffff',
-    });
+    if (schematicLodTier > 0 || useFrustumCulling) {
+      flushSync(() => setForceFullDetailExport(true));
+    }
+    try {
+      const svg = svgRef.current;
+      if (!svg) return;
+      const svgString = buildComposerPublicationSvg(svg, comps, wires, cellName);
+      void downloadSvgAsPng(svgString, `${cellName.toLowerCase()}_schematic.png`, {
+        scale: 3,
+        background: '#ffffff',
+      });
+    } finally {
+      setForceFullDetailExport(false);
+    }
   };
 
   const handleExportCir = () => {
@@ -3752,20 +2675,58 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   };
 
   const renderComponentSymbol = (c: SchematicComp, isGhost = false) => {
-    const isSel = !isGhost && selectedCompIds.includes(c.id);
-    const transformStr = `translate(${c.x}, ${c.y}) rotate(${c.rot90 * 90}) scale(${c.flipX ? -1 : 1}, 1)`;
-    const worldPins = getWorldPins(c, liveSubcells);
+    const isSel = !isGhost && selectedCompSet.has(c.id);
+    const subCached = c.kind === 'subcell' && c.subcellId ? subcellMetaCache.get(c.subcellId) : undefined;
     const subMaster = c.kind === 'subcell' && c.subcellId ? liveSubcells[c.subcellId] : undefined;
     const subPins = subMaster?.pins ?? c.symbolPins ?? [];
-    const subStyle: SymbolStyle = subMaster?.symbolStyle ?? c.symbolStyle ?? 'ic_block';
-    const subTitle = subMaster?.name ?? c.subcellName ?? 'SUBCELL';
-    const subAccent = subMaster?.accentColor ?? c.accentColor ?? '#38bdf8';
+    const subStyle: SymbolStyle = subCached?.style ?? subMaster?.symbolStyle ?? c.symbolStyle ?? 'ic_block';
+    const subTitle = subCached?.title ?? subMaster?.name ?? c.subcellName ?? 'SUBCELL';
+    const subAccent = subCached?.accent ?? subMaster?.accentColor ?? c.accentColor ?? '#38bdf8';
     const subGeom =
-      c.kind === 'subcell' ? computeSubcellSymbolGeometry(subPins, subTitle, subStyle) : null;
+      c.kind === 'subcell'
+        ? subCached?.geom ?? computeSubcellSymbolGeometry(subPins, subTitle, subStyle)
+        : null;
     const subFlatCounts =
       c.kind === 'subcell' && c.subcellId
-        ? countSubcellFlatDevices(c.subcellId, liveSubcells)
+        ? subCached?.flatCounts ?? countSubcellFlatDevices(c.subcellId, liveSubcells)
         : null;
+
+    // LOD 2 Ultra-Fast Overview Proxy (1 crisp color-coded SVG rect per component -> 60 FPS on 1,088-MOS CPUs!)
+    if (!isGhost && schematicLodTier === 2) {
+      const proxy = getProxyFillStrokeForComp(c, subcellMetaCache, isSel);
+      const sw = isSel ? Math.max(2.5, 2 / Math.max(0.05, zoom)) : Math.max(1.5, 1.2 / Math.max(0.05, zoom));
+      return (
+        <rect
+          key={c.id}
+          x={c.x - proxy.hw}
+          y={c.y - proxy.hh}
+          width={proxy.hw * 2}
+          height={proxy.hh * 2}
+          rx={4}
+          fill={proxy.fill}
+          stroke={proxy.stroke}
+          strokeWidth={sw}
+          className={tool === 'select' ? 'cursor-pointer' : ''}
+          onDoubleClick={(e) => {
+            if (c.kind !== 'subcell' || !c.subcellId) return;
+            e.stopPropagation();
+            setDragState(null);
+            handleDescendIntoSubcell(c.subcellId, c.id, c.name);
+          }}
+          onMouseDown={(e) => {
+            if (Date.now() - lastTouchTsRef.current < 450) return;
+            if (tool === 'wire') return;
+            e.stopPropagation();
+            setSelectedCompIds([c.id]);
+            setSelectedWireIds([]);
+            setHighlightedNet(null);
+          }}
+        />
+      );
+    }
+
+    const transformStr = `translate(${c.x}, ${c.y}) rotate(${c.rot90 * 90}) scale(${c.flipX ? -1 : 1}, 1)`;
+    const worldPins = getWorldPins(c, liveSubcells);
 
     const onCompDoubleClick = (e: React.MouseEvent) => {
       if (isGhost || c.kind !== 'subcell' || !c.subcellId) return;
@@ -4304,9 +3265,14 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
           const isIconSymbol =
             (subStyle === 'inv' || subStyle === 'buf' || subStyle === 'nand' || subStyle === 'nor' || subStyle === 'opamp') &&
             subGeom.halfW <= 60;
+          const maxInstLabelChars = Math.max(5, Math.floor((effW - 10) / 6.2));
+          const displayInstName =
+            c.name.length > maxInstLabelChars
+              ? `${c.name.slice(0, maxInstLabelChars - 1)}…`
+              : c.name;
           return (
             <g className="pointer-events-none font-mono">
-              {/* Top-left instance badge (clear of top VDD pin at x=0!) */}
+              {/* Top-left instance badge (strictly clear of center top VDD pin & top-right count badge!) */}
               <text
                 x={c.x - effW + 4}
                 y={c.y - effH - 7}
@@ -4315,7 +3281,8 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                 fontSize="10.5"
                 fontWeight="bold"
               >
-                {c.name}
+                <title>{c.name}</title>
+                {displayInstName}
               </text>
               {/* Top-right enter-hierarchy glyph & device count */}
               <text
@@ -4975,7 +3942,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
           <div className="w-px h-4 bg-slate-800 mx-0.5" />
 
           <button
-            onClick={() => setZoom((z) => Math.max(0.12, Number((z - 0.15).toFixed(2))))}
+            onClick={() => setZoom((z) => Math.max(0.03, Number((z * 0.8).toFixed(3))))}
             className="p-1.5 rounded hover:bg-slate-800 text-slate-300"
             title="Zoom Out"
           >
@@ -5616,18 +4583,53 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
               </pattern>
             </defs>
 
-            <rect width="100%" height="100%" fill="url(#schMinorGrid)" />
-            <rect width="100%" height="100%" fill="url(#schMajorGrid)" />
+            {GRID * zoom >= 6 && <rect width="100%" height="100%" fill="url(#schMinorGrid)" />}
+            {GRID * 5 * zoom >= 10 && <rect width="100%" height="100%" fill="url(#schMajorGrid)" />}
 
             <g data-schematic-world="true" transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
-              {/* Drawn Orthogonal Wires */}
-              {wires.map((w) => {
+              {/* Batched Unselected Wires (3 merged SVG paths at LOD 1/2 or while panning -> 5,000x fewer DOM nodes!) */}
+              {batchedWires.signalD && (
+                <path
+                  d={batchedWires.signalD}
+                  fill="none"
+                  stroke="#38bdf8"
+                  strokeWidth={schematicLodTier === 2 ? Math.max(2.3, 1.1 / Math.max(0.05, zoom)) : 2.3}
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                  className="pointer-events-none"
+                />
+              )}
+              {batchedWires.vddD && (
+                <path
+                  d={batchedWires.vddD}
+                  fill="none"
+                  stroke="#f87171"
+                  strokeWidth={schematicLodTier === 2 ? Math.max(2.3, 1.1 / Math.max(0.05, zoom)) : 2.3}
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                  className="pointer-events-none"
+                />
+              )}
+              {batchedWires.gndD && (
+                <path
+                  d={batchedWires.gndD}
+                  fill="none"
+                  stroke="#60a5fa"
+                  strokeWidth={schematicLodTier === 2 ? Math.max(2.3, 1.1 / Math.max(0.05, zoom)) : 2.3}
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                  className="pointer-events-none"
+                />
+              )}
+
+              {/* Interactive Drawn Orthogonal Wires (visible frustum-culled at LOD 0, or selected/highlighted at LOD 1/2) */}
+              {batchedWires.interactiveWires.map((w) => {
                 if (w.points.length < 2) return null;
                 const d = w.points
                   .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x} ${p.y}`)
                   .join(' ');
                 const netNm = analysis.wireNetMap.get(w.id) || '';
-                const isSel = selectedWireIds.includes(w.id);
+                const isSel = selectedWireSet.has(w.id);
                 const isHi = highlightedNet === netNm;
                 const stroke = isSel
                   ? '#facc15'
@@ -5645,14 +4647,18 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                       d={d}
                       fill="none"
                       stroke={stroke}
-                      strokeWidth={isSel || isHi ? 3.5 : 2.3}
+                      strokeWidth={
+                        isSel || isHi
+                          ? Math.max(3.5, schematicLodTier === 2 ? 2.6 / Math.max(0.05, zoom) : 3.5)
+                          : 2.3
+                      }
                       data-export-stroke-width="2.3"
                       strokeLinejoin="round"
                       strokeLinecap="round"
                       className="pointer-events-none"
                     />
-                    {/* Per-Segment Interactive Drag Handles (slide vertical wires left/right, horizontal up/down!) */}
-                    {w.points.slice(0, -1).map((pa, sIdx) => {
+                    {/* Per-Segment Interactive Drag Handles (skipped at LOD 2 or while panning for 60 FPS!) */}
+                    {schematicLodTier < 2 && !isPanning && w.points.slice(0, -1).map((pa, sIdx) => {
                       const pb = w.points[sIdx + 1];
                       const isVert = pa.x === pb.x && pa.y !== pb.y;
                       const isHoriz = pa.y === pb.y && pa.x !== pb.x;
@@ -5785,8 +4791,8 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                 );
               })}
 
-              {/* Solder Junction Dots (3-way / T-junctions) */}
-              {analysis.junctionDots.map((dot, idx) => (
+              {/* Solder Junction Dots (3-way / T-junctions — frustum culled & hidden at LOD 2 overview) */}
+              {visibleJunctionDots.map((dot, idx) => (
                 <circle
                   key={idx}
                   cx={dot.x}
@@ -5810,7 +4816,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                 const alignedY: Array<{ x: number; y: number; tag: string }> = [];
                 let exactPinHit: { x: number; y: number; tag: string } | null = null;
 
-                for (const c of comps) {
+                for (const c of visibleComps) {
                   for (const wp of getWorldPins(c, liveSubcells)) {
                     const tag = wp.label ? `${c.name}.${wp.label}` : c.name;
                     if (wp.x === cursorWorld.x && wp.y === cursorWorld.y) {
@@ -5951,8 +4957,8 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                 );
               })()}
 
-              {/* Placed Symbols */}
-              {comps.map((c) => renderComponentSymbol(c, false))}
+              {/* Placed Symbols (Frustum-Culled & 3-Tier LOD accelerated) */}
+              {visibleComps.map((c) => renderComponentSymbol(c, false))}
 
               {/* Live Placement Ghost Symbol */}
               {tool === 'place' &&
@@ -6001,9 +5007,26 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
           {/* Floating Mode & Shortcut HUD (Desktop) / Compact Touch Dock & Selection Bar (Mobile) */}
           {!isCompactSchematic ? (
             <div className="absolute bottom-3 left-3 bg-slate-900/90 border border-slate-700/80 rounded-lg px-3 py-1.5 text-[10.5px] text-slate-300 backdrop-blur-sm flex items-center gap-3 pointer-events-none">
-              <span className="font-mono text-sky-400 font-bold">
+              <span ref={coordReadoutRef} className="font-mono text-sky-400 font-bold tabular-nums">
                 ({cursorWorld.x}, {cursorWorld.y})
               </span>
+              {isLargeSheet && (
+                <>
+                  <span className="text-slate-600">|</span>
+                  <span
+                    data-testid="schematic-lod-badge"
+                    className={`font-mono font-bold tabular-nums px-1.5 py-0.5 rounded border text-[10px] ${
+                      schematicLodTier === 2
+                        ? 'bg-emerald-950/80 border-emerald-500/45 text-emerald-300'
+                        : schematicLodTier === 1
+                        ? 'bg-sky-950/80 border-sky-500/45 text-sky-300'
+                        : 'bg-slate-800 border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    LOD {schematicLodTier} · {visibleComps.length}/{comps.length}
+                  </span>
+                </>
+              )}
               <span>|</span>
               <span>
                 {tool === 'wire'
@@ -6301,7 +5324,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => setZoom((z) => Math.max(0.12, Number((z - 0.15).toFixed(2))))}
+                  onClick={() => setZoom((z) => Math.max(0.03, Number((z * 0.8).toFixed(3))))}
                   className="hidden sm:inline-flex p-1.5 rounded-full hover:bg-slate-800 text-slate-300"
                   title="Zoom Out"
                 >
@@ -6906,12 +5929,13 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
               {lang === 'en' ? 'Nets (Click to Highlight):' : 'Düğümler (Aydınlatmak İçin Tıklayın):'}
             </div>
-            <div className="flex flex-wrap gap-1">
-              {analysis.distinctNets.map((nm) => (
+            <div className="flex flex-wrap gap-1 max-h-36 overflow-y-auto pr-0.5">
+              {sidebarNetsDisplay.shown.map((nm) => (
                 <button
                   key={nm}
+                  type="button"
                   onClick={() => setHighlightedNet((cur) => (cur === nm ? null : nm))}
-                  className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold border transition ${
+                  className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold border transition cursor-pointer ${
                     highlightedNet === nm
                       ? 'bg-amber-400 text-slate-950 border-amber-200'
                       : 'bg-slate-950 text-sky-300 border-slate-800 hover:border-sky-500'
@@ -6920,6 +5944,24 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                   {nm}
                 </button>
               ))}
+              {sidebarNetsDisplay.hiddenCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllNetPills(true)}
+                  className="px-2 py-0.5 rounded font-mono text-[10px] font-semibold border border-slate-700 bg-slate-900 text-slate-300 hover:text-white cursor-pointer"
+                >
+                  +{sidebarNetsDisplay.hiddenCount} {lang === 'en' ? 'more' : 'daha'}
+                </button>
+              )}
+              {showAllNetPills && analysis.distinctNets.length > 60 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllNetPills(false)}
+                  className="px-2 py-0.5 rounded font-mono text-[10px] font-semibold border border-slate-700 bg-slate-900 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  {lang === 'en' ? 'Collapse' : 'Daralt'}
+                </button>
+              )}
             </div>
           </div>
 
@@ -6979,20 +6021,18 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
               data-testid="live-spice-pre"
               className="flex-1 p-2.5 font-mono text-[10px] text-emerald-200 overflow-auto leading-relaxed select-text"
             >
-              {analysis.hasHierarchy && spiceViewMode === 'flat'
-                ? analysis.flatSpiceText
-                : analysis.spiceText}
+              {activeSpicePreviewText}
             </pre>
           </div>
 
-          {/* 5. Push-to-Layout Actions (Always emits Top-Level Flattened Chip SPICE!) */}
+          {/* 5. Push-to-Layout Actions (Preserves true `.subckt` -> Layout SREF hierarchy!) */}
           <div className="space-y-2 pt-1 border-t border-slate-800 shrink-0">
             {hasExistingLayout && (
               <button
                 disabled={topAnalysis.deviceCount === 0}
                 onClick={() => {
-                  lastSyncedSpiceRef.current = topAnalysis.flatSpiceText;
-                  onAppendSchematicDevices(topAnalysis.flatSpiceText, rootSheet.cellName);
+                  lastSyncedSpiceRef.current = topAnalysis.spiceText;
+                  onAppendSchematicDevices(topAnalysis.spiceText, rootSheet.cellName);
                   onClose();
                 }}
                 className="w-full py-2.5 px-3 rounded-xl bg-emerald-700 hover:bg-emerald-600 border border-emerald-500/40 disabled:opacity-40 text-white font-bold text-xs flex items-center justify-center gap-1.5 shadow-sm transition cursor-pointer"
@@ -7047,8 +6087,8 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
               <button
                 disabled={topAnalysis.deviceCount === 0}
                 onClick={() => {
-                  lastSyncedSpiceRef.current = topAnalysis.flatSpiceText;
-                  onSetGoldenLvsNetlist(topAnalysis.flatSpiceText);
+                  lastSyncedSpiceRef.current = topAnalysis.spiceText;
+                  onSetGoldenLvsNetlist(topAnalysis.spiceText);
                   onClose();
                 }}
                 className="py-1.5 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 border border-slate-700 text-amber-200 font-semibold text-[10.5px] flex items-center justify-center gap-1"
@@ -7070,6 +6110,13 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
       {/* Non-Destructive ECO Layout -> Schematic Sync Confirmation Prompt */}
       {showLayoutSyncPrompt && hasAnyLayoutDevices && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={
+            lang === 'en'
+              ? 'Sync Layout Devices to Schematic'
+              : 'Layout Elemanlarını Şematiğe Senkronla'
+          }
           data-testid="layout-to-schematic-sync-modal"
           className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
           onMouseDown={(e) => {
@@ -7083,12 +6130,20 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
               </div>
               <div className="min-w-0">
                 <h3 className="text-sm font-bold text-white">
-                  {lang === 'en'
+                  {layoutHierarchyMismatch.mismatch
+                    ? lang === 'en'
+                      ? 'Sync Layout Subcircuit Hierarchy to Schematic?'
+                      : 'Layout Alt Devre Hiyerarşisi Şematiğe Aktarılsın mı?'
+                    : lang === 'en'
                     ? 'Sync Layout Devices to Schematic?'
                     : 'Layout’taki Elemanlar Şematiğe Aktarılsın mı?'}
                 </h3>
-                <p className="text-[11px] text-slate-400 leading-snug mt-0.5">
-                  {layoutDiff.totalAddedSymbolCount > 0 || layoutDiff.removedCompIds.length > 0
+                <p className="text-xs text-slate-400 leading-snug mt-0.5">
+                  {layoutHierarchyMismatch.mismatch
+                    ? lang === 'en'
+                      ? `Layout has ${layoutHierarchyMismatch.layoutBlockCount} hierarchical subcell block(s) vs Schematic’s ${layoutHierarchyMismatch.schBlockCount} block(s) — rebuild to keep subcircuits aligned.`
+                      : `Layout’ta ${layoutHierarchyMismatch.layoutBlockCount} hiyerarşik alt devre bloğu, şematikte ${layoutHierarchyMismatch.schBlockCount} blok var — alt devreleri hizalamak için senkronlayın.`
+                    : layoutDiff.totalAddedSymbolCount > 0 || layoutDiff.removedCompIds.length > 0
                     ? lang === 'en'
                       ? `Layout has ${layoutDiff.layoutFoldedCount} MOSFET(s) & ${layoutDiff.layoutPassiveCount} R/C (${[
                           layoutDiff.totalAddedSymbolCount > 0
@@ -7118,6 +6173,21 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             </div>
 
             <div className="p-4 space-y-2">
+              {hasHierarchicalLayoutSrefs && layoutHierarchyMismatch.mismatch && (
+                <button
+                  onClick={handleRebuildHierarchicalFromLayout}
+                  data-testid="layout-sync-hierarchical-btn"
+                  className="w-full py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center justify-center gap-2 shadow-sm transition cursor-pointer"
+                >
+                  <Box className="w-4 h-4 shrink-0 text-emerald-50" />
+                  <span>
+                    {lang === 'en'
+                      ? 'Build Hierarchical Block Schematic (Keep Subcircuits ✓)'
+                      : 'Hiyerarşik Blok Şeması Oluştur (Alt Devreleri Koru ✓)'}
+                  </span>
+                </button>
+              )}
+
               {(layoutDiff.totalAddedSymbolCount > 0 ||
                 layoutDiff.multUpdates.length > 0 ||
                 layoutDiff.passiveUpdates.length > 0 ||
@@ -7126,7 +6196,11 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                   <button
                     onClick={handleAppendFromLayout}
                     data-testid="layout-sync-append-btn"
-                    className="w-full py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center justify-center gap-2 shadow transition"
+                    className={`w-full py-2.5 px-3 rounded-xl font-bold flex items-center justify-center gap-2 shadow transition ${
+                      hasHierarchicalLayoutSrefs && layoutHierarchyMismatch.mismatch
+                        ? 'bg-slate-800/85 hover:bg-slate-700 border border-slate-700/85 text-slate-100'
+                        : 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                    }`}
                   >
                     <Plus className="w-4 h-4 shrink-0" />
                     <span>
@@ -7160,17 +6234,17 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                   </button>
                 )}
 
-              {hasHierarchicalLayoutSrefs && (
+              {hasHierarchicalLayoutSrefs && !layoutHierarchyMismatch.mismatch && (
                 <button
                   onClick={handleRebuildHierarchicalFromLayout}
                   data-testid="layout-sync-hierarchical-btn"
-                  className="w-full py-2.5 px-3 rounded-xl bg-violet-600/25 hover:bg-violet-600/40 border border-violet-400/60 text-violet-100 font-bold flex items-center justify-center gap-2 transition"
+                  className="w-full py-2.5 px-3 rounded-xl bg-slate-800/85 hover:bg-slate-700 border border-slate-700/85 text-slate-100 font-semibold flex items-center justify-center gap-2 transition cursor-pointer"
                 >
                   <Box className="w-4 h-4 shrink-0 text-violet-300" />
                   <span>
                     {lang === 'en'
-                      ? 'Build Hierarchical Block Schematic (SREF → Enterable Blocks)'
-                      : 'Hiyerarşik Blok Şeması Oluştur (SREF → Girilebilir Bloklar)'}
+                      ? 'Build Hierarchical Block Schematic (Keep Subcircuits ✓)'
+                      : 'Hiyerarşik Blok Şeması Oluştur (Alt Devreleri Koru ✓)'}
                   </span>
                 </button>
               )}
@@ -7179,13 +6253,14 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                 onClick={handleRebuildFromLayout}
                 data-testid="layout-sync-rebuild-btn"
                 className={`w-full py-2.5 px-3 rounded-xl font-bold flex items-center justify-center gap-2 transition ${
-                  comps.length === 0 ||
-                  (layoutDiff.totalAddedSymbolCount === 0 &&
-                    layoutDiff.multUpdates.length === 0 &&
-                    layoutDiff.passiveUpdates.length === 0 &&
-                    layoutDiff.removedCompIds.length === 0)
+                  !(hasHierarchicalLayoutSrefs && layoutHierarchyMismatch.mismatch) &&
+                  (comps.length === 0 ||
+                    (layoutDiff.totalAddedSymbolCount === 0 &&
+                      layoutDiff.multUpdates.length === 0 &&
+                      layoutDiff.passiveUpdates.length === 0 &&
+                      layoutDiff.removedCompIds.length === 0))
                     ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow'
-                    : 'bg-sky-600/20 hover:bg-sky-600/35 border border-sky-500/45 text-sky-200 font-semibold'
+                    : 'bg-slate-800/85 hover:bg-slate-700 border border-slate-700/85 text-slate-200 font-semibold'
                 }`}
               >
                 <Wand2 className="w-3.5 h-3.5 shrink-0" />
@@ -7314,9 +6389,9 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             <div className="p-4 space-y-2">
               <button
                 onClick={() => {
-                  lastSyncedSpiceRef.current = topAnalysis.flatSpiceText;
+                  lastSyncedSpiceRef.current = topAnalysis.spiceText;
                   setShowSyncPrompt(false);
-                  onAppendSchematicDevices(topAnalysis.flatSpiceText, rootSheet.cellName);
+                  onAppendSchematicDevices(topAnalysis.spiceText, rootSheet.cellName);
                   onClose();
                 }}
                 className="w-full py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center justify-center gap-2 shadow transition"
@@ -7352,9 +6427,9 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
               {hasExistingLayout && (
                 <button
                   onClick={() => {
-                    lastSyncedSpiceRef.current = topAnalysis.flatSpiceText;
+                    lastSyncedSpiceRef.current = topAnalysis.spiceText;
                     setShowSyncPrompt(false);
-                    onSetGoldenLvsNetlist(topAnalysis.flatSpiceText);
+                    onSetGoldenLvsNetlist(topAnalysis.spiceText);
                     onClose();
                   }}
                   className="w-full py-2 px-3 rounded-xl bg-amber-600/20 hover:bg-amber-600/35 border border-amber-500/45 text-amber-200 font-semibold flex items-center justify-center gap-2 transition"
@@ -7392,22 +6467,30 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
 
       {/* Create Subcell / Extract Selection into Hierarchical Block Modal */}
       {createSubcellModal && (() => {
-        const previewPins =
-          createSubcellModal.mode === 'sheet'
-            ? inferSubcellPinsFromSchematic(comps, wires, liveSubcells)
-            : [];
+        const activePinCount = createSubcellModal.pins.filter((p) => p.included).length;
+        const cyclePinSide = (side: SubcellPinDef['side']): SubcellPinDef['side'] => {
+          const order: SubcellPinDef['side'][] = ['left', 'right', 'top', 'bottom'];
+          return order[(order.indexOf(side) + 1) % order.length];
+        };
         return (
           <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={
+              createSubcellModal.mode === 'sheet'
+                ? 'Save Sheet as Hierarchical Subcell'
+                : 'Extract Selection into Hierarchical Subcell'
+            }
             data-testid="create-subcell-modal"
             className="fixed inset-0 z-[75] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4"
             onMouseDown={(e) => {
               if (e.target === e.currentTarget) setCreateSubcellModal(null);
             }}
           >
-            <div className="w-full max-w-md bg-slate-900 border border-violet-500/60 rounded-2xl shadow-2xl overflow-hidden text-xs text-slate-200">
-              <div className="px-5 py-3.5 bg-slate-950 border-b border-slate-800 flex items-center justify-between gap-2.5">
+            <div className="w-full max-w-md bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl overflow-hidden text-xs text-slate-200">
+              <div className="vlsi-chrome-header px-5 py-3.5 border-b border-slate-800 flex items-center justify-between gap-2.5">
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-8 h-8 rounded-lg bg-violet-500/20 border border-violet-400/40 flex items-center justify-center shrink-0">
+                  <div className="w-8 h-8 rounded-lg bg-violet-600/20 border border-violet-500/40 flex items-center justify-center shrink-0">
                     <PackagePlus className="w-4 h-4 text-violet-300" />
                   </div>
                   <div className="min-w-0">
@@ -7420,17 +6503,18 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                         ? `Extract ${selectedCompIds.length} Selected Item(s) → Block`
                         : `${selectedCompIds.length} Seçili Elemanı Bloğa Dönüştür`}
                     </h3>
-                    <p className="text-[10.5px] text-slate-400">
+                    <p className="text-[11px] text-slate-400">
                       {lang === 'en'
-                        ? 'Auto-generates a 20px-grid block symbol & .subckt definition.'
-                        : '20px ızgaraya hizalı blok sembolü ve .subckt tanımı otomatik üretilir.'}
+                        ? 'Auto-generates a 20px-grid block symbol, .subckt & Layout SREF.'
+                        : '20px ızgaraya hizalı blok sembolü, .subckt ve Layout SREF üretilir.'}
                     </p>
                   </div>
                 </div>
                 <button
                   type="button"
+                  aria-label="Close"
                   onClick={() => setCreateSubcellModal(null)}
-                  className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
+                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -7438,7 +6522,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
 
               <div className="p-4 space-y-3">
                 <label className="block space-y-1">
-                  <span className="text-[10.5px] font-bold text-slate-300">
+                  <span className="text-[11px] font-bold text-slate-300">
                     {lang === 'en' ? 'Subcell / Block Name (.subckt)' : 'Alt Hücre / Blok Adı (.subckt)'}
                   </span>
                   <input
@@ -7459,7 +6543,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                 </label>
 
                 <div className="space-y-1">
-                  <span className="text-[10.5px] font-bold text-slate-300">
+                  <span className="text-[11px] font-bold text-slate-300">
                     {lang === 'en' ? 'Block Symbol Style' : 'Blok Sembol Stili'}
                   </span>
                   <div className="grid grid-cols-3 gap-1.5">
@@ -7481,10 +6565,10 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                             prev ? { ...prev, symbolStyle: st.id } : null
                           )
                         }
-                        className={`py-1.5 px-2 rounded-lg border font-bold text-[10.5px] transition ${
+                        className={`py-1.5 px-2 rounded-lg border font-bold text-[11px] transition cursor-pointer ${
                           createSubcellModal.symbolStyle === st.id
-                            ? 'bg-violet-600 border-violet-300 text-white shadow'
-                            : 'bg-slate-950 border-slate-800 text-slate-300 hover:bg-slate-800'
+                            ? 'bg-violet-600 border-violet-400 text-white'
+                            : 'bg-slate-800/85 border-slate-700/85 text-slate-300 hover:bg-slate-800'
                         }`}
                       >
                         {st.label}
@@ -7493,41 +6577,87 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                   </div>
                 </div>
 
-                {createSubcellModal.mode === 'sheet' && (
-                  <div className="space-y-1">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                {/* Interactive External Pin Verification & Side Selector (BOTH Sheet & Selection modes!) */}
+                <div className="space-y-1.5" data-testid="create-subcell-pins-preview">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold text-slate-300">
                       {lang === 'en'
-                        ? `Auto-Detected External Pins (${previewPins.length})`
-                        : `Otomatik Algılanan Dış Pinler (${previewPins.length})`}
+                        ? `External Pins (${activePinCount}/${createSubcellModal.pins.length})`
+                        : `Dış Pinler (${activePinCount}/${createSubcellModal.pins.length})`}
                     </span>
-                    <div className="p-2 rounded-lg bg-slate-950 border border-slate-800 flex flex-wrap gap-1 min-h-[34px]">
-                      {previewPins.length > 0 ? (
-                        previewPins.map((p) => (
-                          <span
-                            key={p.name}
-                            className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-bold border ${
-                              p.side === 'top'
-                                ? 'bg-rose-950/60 border-rose-500/40 text-rose-200'
-                                : p.side === 'bottom'
-                                ? 'bg-blue-950/60 border-blue-500/40 text-blue-200'
-                                : p.side === 'right'
-                                ? 'bg-purple-950/60 border-purple-500/40 text-purple-200'
-                                : 'bg-sky-950/60 border-sky-500/40 text-sky-200'
-                            }`}
-                          >
-                            {p.name} ({p.side[0].toUpperCase()})
-                          </span>
-                        ))
-                      ) : (
-                        <span className="text-[10.5px] text-slate-500">
-                          {lang === 'en'
-                            ? 'Add Input/Output Ports or VDD/GND rails to expose pins.'
-                            : 'Pin çıkarmak için Giriş/Çıkış Portu veya VDD/GND barası ekleyin.'}
-                        </span>
-                      )}
-                    </div>
+                    <span className="text-[11px] text-slate-400">
+                      {lang === 'en' ? 'Click L/R/T/B to change side' : 'Kenar için L/R/T/B tıklayın'}
+                    </span>
                   </div>
-                )}
+                  <div className="p-2 rounded-lg bg-slate-950 border border-slate-800 flex flex-wrap gap-1.5 min-h-[38px] max-h-32 overflow-y-auto">
+                    {createSubcellModal.pins.length > 0 ? (
+                      createSubcellModal.pins.map((p, pIdx) => (
+                        <div
+                          key={p.name}
+                          className={`inline-flex items-center gap-1 pl-1.5 pr-1 py-0.5 rounded font-mono text-[11px] font-bold border transition ${
+                            !p.included
+                              ? 'bg-slate-900/60 border-slate-800 text-slate-500 opacity-60'
+                              : p.side === 'top'
+                              ? 'bg-rose-950/60 border-rose-500/40 text-rose-200'
+                              : p.side === 'bottom'
+                              ? 'bg-blue-950/60 border-blue-500/40 text-blue-200'
+                              : p.side === 'right'
+                              ? 'bg-purple-950/60 border-purple-500/40 text-purple-200'
+                              : 'bg-sky-950/60 border-sky-500/40 text-sky-200'
+                          }`}
+                        >
+                          <label className="inline-flex items-center gap-1 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={p.included}
+                              onChange={() =>
+                                setCreateSubcellModal((prev) =>
+                                  prev
+                                    ? {
+                                        ...prev,
+                                        pins: prev.pins.map((item, idx) =>
+                                          idx === pIdx ? { ...item, included: !item.included } : item
+                                        ),
+                                      }
+                                    : null
+                                )
+                              }
+                              className="w-3 h-3 rounded border-slate-600 bg-slate-900 accent-violet-500"
+                            />
+                            <span>{p.name}</span>
+                          </label>
+                          <button
+                            type="button"
+                            title={lang === 'en' ? 'Cycle pin edge (Left / Right / Top / Bottom)' : 'Pin kenarını değiştir (Sol / Sağ / Üst / Alt)'}
+                            onClick={() =>
+                              setCreateSubcellModal((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      pins: prev.pins.map((item, idx) =>
+                                        idx === pIdx
+                                          ? { ...item, side: cyclePinSide(item.side) }
+                                          : item
+                                      ),
+                                    }
+                                  : null
+                              )
+                            }
+                            className="px-1 py-0 rounded bg-slate-900/80 hover:bg-slate-800 border border-slate-700/80 text-[11px] text-slate-200 cursor-pointer"
+                          >
+                            {p.side[0].toUpperCase()}
+                          </button>
+                        </div>
+                      ))
+                    ) : (
+                      <span className="text-[11px] text-slate-400">
+                        {lang === 'en'
+                          ? 'Add Input/Output Ports, Net Labels, or VDD/GND rails to expose pins.'
+                          : 'Pin çıkarmak için Giriş/Çıkış Portu, Net Etiketi veya VDD/GND barası ekleyin.'}
+                      </span>
+                    )}
+                  </div>
+                </div>
 
                 {createSubcellModal.mode === 'sheet' && hierarchyStack.length === 0 && (
                   <label className="flex items-center gap-2 p-2 rounded-lg bg-slate-950/80 border border-slate-800 cursor-pointer">
@@ -7560,7 +6690,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                   <button
                     type="button"
                     onClick={() => setCreateSubcellModal(null)}
-                    className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold transition"
+                    className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold transition cursor-pointer"
                   >
                     {lang === 'en' ? 'Cancel' : 'İptal'}
                   </button>
@@ -7568,7 +6698,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                     type="button"
                     data-testid="create-subcell-confirm-btn"
                     onClick={handleConfirmCreateSubcell}
-                    className="px-4 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-bold shadow transition"
+                    className="px-4 py-2 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-bold shadow-sm transition cursor-pointer"
                   >
                     {lang === 'en' ? 'Create Subcell Block' : 'Alt Hücre Oluştur'}
                   </button>

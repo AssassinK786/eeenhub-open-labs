@@ -3,14 +3,35 @@ import {
   CellInstance,
   LayoutBox,
   LayoutLabel,
+  RtlPlaceAndRouteOptions,
   TechFile,
 } from '../types/vlsi';
+import { computeInstanceBounds } from './hierarchyEngine';
+
+export type PlacementStrategy = NonNullable<RtlPlaceAndRouteOptions['placement']>;
+export type RowCountChoice = NonNullable<RtlPlaceAndRouteOptions['rowCount']>;
+export type RowStyle = NonNullable<RtlPlaceAndRouteOptions['rowStyle']>;
+export type RoutingStrategy = NonNullable<RtlPlaceAndRouteOptions['routing']>;
+
+export const DEFAULT_PR_OPTIONS: Required<RtlPlaceAndRouteOptions> = {
+  placement: 'topological',
+  rowCount: 'auto',
+  rowStyle: 'standard',
+  routing: 'left_edge',
+};
 
 export interface SynthGate {
   id: string; // e.g. "U1"
   kind: 'INV' | 'NAND2' | 'NOR2';
   inputs: string[]; // 1 input for INV, 2 for NAND2/NOR2
   output: string;
+}
+
+export interface SynthNetlist {
+  topCellName: string;
+  primaryInputs: string[];
+  primaryOutputs: string[];
+  gates: SynthGate[];
 }
 
 export interface RtlSynthResult {
@@ -23,17 +44,37 @@ export interface RtlSynthResult {
   instances: CellInstance[];
   cellLibrary: Record<string, CellDefinition>;
   goldenSpiceNetlist: string;
+  engine: 'builtin' | 'yosys';
+  yosysVersion?: string;
+  gateLevelVerilog?: string;
+  yosysLog?: string;
+  sequentialCellCount?: number;
+  maxGatesExceeded?: boolean;
+  prOptions: Required<RtlPlaceAndRouteOptions>;
   stats: {
     gateCount: number;
     mosfetCount: number;
     netCount: number;
+    rowCount: number;
     rowWidthLambda: number;
     totalHeightLambda: number;
+    hpwlLambda: number;
+    totalTrackCount: number;
+    interRowNetCount: number;
+    dieAreaUm2: number;
+    /** Horizontal M4 tracks used (over-the-cell + stacked M4 channel tracks) */
+    m4TrackCount?: number;
+    /** Distinct vertical M5 spine columns used directly over the silicon die */
+    m5ColumnCount?: number;
+    /** Highest metal layer actually utilized by the router (capped by PDK stack) */
+    effectiveMaxMetal?: 3 | 4 | 5;
   };
 }
 
 export interface RtlPreset {
   id: string;
+  category: 'verilog' | 'boolean';
+  requiresYosys?: boolean;
   enTitle: string;
   trTitle: string;
   cellName: string;
@@ -42,33 +83,171 @@ export interface RtlPreset {
 
 export const RTL_PRESETS: RtlPreset[] = [
   {
+    id: 'adder2_behav',
+    category: 'verilog',
+    requiresYosys: true,
+    enTitle: '2-Bit Behavioral Adder (a + b)',
+    trTitle: '2-Bit Davranışsal Toplayıcı (a + b)',
+    cellName: 'ADD2_BEHAV',
+    code: `// Real Behavioral Verilog — synthesized via Yosys WASM + ABC
+module add2_behav (
+  input  wire [1:0] a,
+  input  wire [1:0] b,
+  output wire [2:0] sum
+);
+  assign sum = a + b;
+endmodule`,
+  },
+  {
+    id: 'mux4_case',
+    category: 'verilog',
+    requiresYosys: true,
+    enTitle: '4:1 MUX (always @(*) case)',
+    trTitle: '4:1 Çoklayıcı (always @(*) case)',
+    cellName: 'MUX4_CASE',
+    code: `// Behavioral 4-to-1 Multiplexer with case statement
+module mux4_case (
+  input  wire [3:0] d,
+  input  wire [1:0] sel,
+  output reg        y
+);
+  always @(*) begin
+    case (sel)
+      2'd0: y = d[0];
+      2'd1: y = d[1];
+      2'd2: y = d[2];
+      default: y = d[3];
+    endcase
+  end
+endmodule`,
+  },
+  {
+    id: 'decoder2to4',
+    category: 'verilog',
+    requiresYosys: true,
+    enTitle: '2-to-4 Decoder (enable + if/else)',
+    trTitle: '2→4 Kod Çözücü (enable + if/else)',
+    cellName: 'DEC2TO4',
+    code: `// Behavioral 2-to-4 Active-High Decoder with Enable
+module dec2to4 (
+  input  wire       en,
+  input  wire [1:0] a,
+  output reg  [3:0] y
+);
+  always @(*) begin
+    if (!en)
+      y = 4'b0000;
+    else
+      y = 4'b0001 << a;
+  end
+endmodule`,
+  },
+  {
+    id: 'counter2_sync',
+    category: 'verilog',
+    requiresYosys: true,
+    enTitle: '2-Bit Counter (always @(posedge clk))',
+    trTitle: '2-Bit Sayaç (always @(posedge clk))',
+    cellName: 'CNT2_SYNC',
+    code: `// Sequential 2-Bit Up-Counter with Synchronous Reset
+module cnt2_sync (
+  input  wire       clk,
+  input  wire       rst,
+  output reg  [1:0] q
+);
+  always @(posedge clk) begin
+    if (rst)
+      q <= 2'b00;
+    else
+      q <= q + 2'b01;
+  end
+endmodule`,
+  },
+  {
+    id: 'bilgi_cpu4',
+    category: 'verilog',
+    requiresYosys: true,
+    enTitle: '4-Bit Harvard RISC CPU (1,088 MOS)',
+    trTitle: '4-Bit Harvard RISC CPU (1.088 MOS)',
+    cellName: 'BILGI_CPU4',
+    code: `// BILGI-CPU4: Full 4-Bit Single-Cycle Harvard RISC CPU (294 Cells · 1,088 MOS)
+// 7-Bit ISA: instr[6:4] = opcode, instr[3:0] = imm / branch target
+//   000 LDI  : ACC <= imm        | 001 MOVB : REG_B <= ACC
+//   010 ADD  : ACC <= ACC+REG_B  | 011 SUB  : ACC <= ACC-REG_B
+//   100 AND  : ACC <= ACC&REG_B  | 101 XOR  : ACC <= ACC^REG_B
+//   110 NOP  : Hold ACC          | 111 JZ   : if (ZF) PC <= imm[2:0]
+module bilgi_cpu4 (
+  input  wire       clk,
+  input  wire       rst,
+  input  wire [6:0] instr,
+  output reg  [2:0] pc,
+  output reg  [3:0] acc,
+  output reg  [3:0] reg_b,
+  output wire       zf,
+  output wire       cf
+);
+  wire [2:0] op  = instr[6:4];
+  wire [3:0] imm = instr[3:0];
+  assign zf = (acc == 4'b0000);
+  wire       is_sub  = (op == 3'b011);
+  wire [4:0] add_res = {1'b0, acc} + {1'b0, is_sub ? ~reg_b : reg_b} + {4'b0, is_sub};
+  assign cf = add_res[4];
+  reg [3:0] next_acc;
+  always @(*) begin
+    case (op)
+      3'b000: next_acc = imm;
+      3'b010,
+      3'b011: next_acc = add_res[3:0];
+      3'b100: next_acc = acc & reg_b;
+      3'b101: next_acc = acc ^ reg_b;
+      default: next_acc = acc;
+    endcase
+  end
+  always @(posedge clk) begin
+    if (rst) begin
+      pc    <= 3'd0;
+      acc   <= 4'd0;
+      reg_b <= 4'd0;
+    end else begin
+      pc <= (op == 3'b111 && zf) ? imm[2:0] : (pc + 3'd1);
+      if (op == 3'b001) reg_b <= acc;
+      acc <= next_acc;
+    end
+  end
+endmodule`,
+  },
+  {
     id: 'aoi21',
-    enTitle: 'AOI21 Complex Logic: Y = ~((A & B) | C)',
-    trTitle: 'AOI21 Bileşik Mantık: Y = ~((A & B) | C)',
+    category: 'boolean',
+    enTitle: 'AOI21: Y = ~((A & B) | C)',
+    trTitle: 'AOI21: Y = ~((A & B) | C)',
     cellName: 'SYNTH_AOI21',
     code: `// 3-Input AND-OR-INVERT Gate
 assign Y = ~((A & B) | C);`,
   },
   {
     id: 'xor2',
-    enTitle: '2-Input XOR Gate: Y = A ^ B',
-    trTitle: '2-Girişli XOR Kapısı: Y = A ^ B',
+    category: 'boolean',
+    enTitle: '2-Input XOR: Y = A ^ B',
+    trTitle: '2-Girişli XOR: Y = A ^ B',
     cellName: 'SYNTH_XOR2',
     code: `// Minimal 4-NAND2 CMOS XOR Gate
 assign Y = A ^ B;`,
   },
   {
     id: 'mux2',
-    enTitle: '2-to-1 Multiplexer: Y = (S & B) | (~S & A)',
-    trTitle: '2-1 Çoklayıcı (MUX): Y = (S & B) | (~S & A)',
+    category: 'boolean',
+    enTitle: '2:1 MUX: (S & B) | (~S & A)',
+    trTitle: '2:1 MUX: (S & B) | (~S & A)',
     cellName: 'SYNTH_MUX2',
     code: `// 2-to-1 Digital Multiplexer
 assign Y = (S & B) | (~S & A);`,
   },
   {
     id: 'half_adder',
-    enTitle: '1-Bit Half Adder (SUM & CARRY)',
-    trTitle: '1-Bit Yarım Toplayıcı (SUM & CARRY)',
+    category: 'boolean',
+    enTitle: '1-Bit Half Adder',
+    trTitle: '1-Bit Yarım Toplayıcı',
     cellName: 'SYNTH_HALF_ADDER',
     code: `// 1-Bit CMOS Half Adder
 assign SUM = A ^ B;
@@ -76,11 +255,13 @@ assign COUT = A & B;`,
   },
   {
     id: 'full_adder',
-    enTitle: '1-Bit Full Adder (SUM & COUT)',
-    trTitle: '1-Bit Tam Toplayıcı (SUM & COUT)',
+    category: 'boolean',
+    enTitle: '1-Bit Full Adder',
+    trTitle: '1-Bit Tam Toplayıcı',
     cellName: 'SYNTH_FULL_ADDER',
     code: `// 1-Bit CMOS Full Adder (Structural / Dataflow Verilog)
 module full_adder(input A, input B, input CIN, output SUM, output COUT);
+  wire P;
   assign P = A ^ B;
   assign SUM = P ^ CIN;
   assign COUT = (A & B) | (CIN & P);
@@ -88,24 +269,18 @@ endmodule`,
   },
   {
     id: 'alu1_slice',
-    enTitle: '1-Bit RISC ALU Slice (ADD / AND / OR / XOR)',
-    trTitle: '1-Bit RISC ALU Dilimi (ADD / AND / OR / XOR)',
+    category: 'boolean',
+    enTitle: '1-Bit RISC ALU Slice',
+    trTitle: '1-Bit RISC ALU Dilimi',
     cellName: 'SYNTH_ALU1_SLICE',
     code: `// 1-Bit 2-Op RISC ALU (OP=0: ADD, OP=1: XOR)
 module alu1_slice(input A, input B, input CIN, input OP, output Y, output COUT);
+  wire P, SUM;
   assign P = A ^ B;
   assign SUM = P ^ CIN;
   assign COUT = (A & B) | (CIN & P);
   assign Y = (OP & P) | (~OP & SUM);
 endmodule`,
-  },
-  {
-    id: 'and2',
-    enTitle: '2-Input AND Gate: Y = A & B',
-    trTitle: '2-Girişli AND Kapısı: Y = A & B',
-    cellName: 'SYNTH_AND2',
-    code: `// CMOS AND2 (NAND2 + INV)
-assign Y = A & B;`,
   },
 ];
 
@@ -574,213 +749,434 @@ export function synthesizeBooleanToGates(code: string): {
 }
 
 // ============================================================================
-// 3. STANDARD-CELL ROW PLACEMENT + COLLISION-FREE M2/M3 CHANNEL AUTO-ROUTER
+// 3. MULTI-ROW STANDARD-CELL PLACEMENT + LEFT-EDGE M2/M3 CHANNEL AUTO-ROUTER
 //    Produces True Hierarchical SREF Layout + 0 DRC Errors + 100% LVS CLEAN!
 // ============================================================================
 
-export function synthesizeRtlToHierarchicalLayout(
-  code: string,
-  tech: TechFile,
-  customCellName?: string
-): RtlSynthResult {
-  const synth = synthesizeBooleanToGates(code);
-  const topCellName =
-    customCellName?.trim().replace(/[^A-Za-z0-9_]/g, '_').toUpperCase() ||
-    synth.topCellName;
+export interface PlaceAndRouteMeta {
+  engine?: 'builtin' | 'yosys';
+  yosysVersion?: string;
+  gateLevelVerilog?: string;
+  yosysLog?: string;
+  sequentialCellCount?: number;
+  maxPhysicalGates?: number;
+  prOptions?: RtlPlaceAndRouteOptions;
+}
 
-  const stdSpecs = buildUnifiedStdCellSpecs();
-  const cellLibrary: Record<string, CellDefinition> = {};
-  const instances: CellInstance[] = [];
-  const topBoxes: LayoutBox[] = [];
-  const topLabels: LayoutLabel[] = [];
+// ============================================================================
+// 3A. ADVANCED PLACEMENT ALGORITHMS (Topological · Barycenter · Simulated Annealing)
+// ============================================================================
 
-  interface PinCoord {
-    net: string;
-    x: number;
-    y: number;
-  }
-  const allPins: PinCoord[] = [];
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
 
-  // Place all synthesized gates as true abutted SREF instances in a standard-cell row!
-  let curX = 0;
-  for (let i = 0; i < synth.gates.length; i++) {
-    const g = synth.gates[i];
-    const spec = stdSpecs[g.kind];
-    cellLibrary[spec.id] = spec.def;
-
-    instances.push({
-      id: `synth-inst-${i}-${Date.now().toString(36)}`,
-      cellId: spec.id,
-      name: `${g.id}_${g.kind}`,
-      x: curX,
-      y: 0,
-      flipX: false,
-      flipY: false,
-      rot90: 0,
-      labelMode: 'none', // Top-level router places clean top-level net labels!
-    });
-
-    if (g.kind === 'INV') {
-      allPins.push({ net: g.inputs[0], x: curX + spec.pins.A.x, y: spec.pins.A.y });
-      allPins.push({ net: g.output, x: curX + spec.pins.Y.x, y: spec.pins.Y.y });
-    } else {
-      allPins.push({ net: g.inputs[0], x: curX + spec.pins.A.x, y: spec.pins.A.y });
-      allPins.push({ net: g.inputs[1], x: curX + spec.pins.B.x, y: spec.pins.B.y });
-      allPins.push({ net: g.output, x: curX + spec.pins.Y.x, y: spec.pins.Y.y });
+function partitionGatesIntoRows(
+  gates: SynthGate[],
+  rowCountChoice: RowCountChoice
+): SynthGate[][] {
+  if (gates.length === 0) return [];
+  const targetRows =
+    rowCountChoice === 'auto'
+      ? gates.length <= 12
+        ? 1
+        : Math.min(8, Math.max(2, Math.ceil(Math.sqrt(gates.length / 4))))
+      : Math.min(gates.length, Math.max(1, rowCountChoice));
+  const base = Math.floor(gates.length / targetRows);
+  const rem = gates.length % targetRows;
+  const rows: SynthGate[][] = [];
+  let cursor = 0;
+  for (let r = 0; r < targetRows; r++) {
+    const sz = base + (r < rem ? 1 : 0);
+    if (sz > 0) {
+      rows.push(gates.slice(cursor, cursor + sz));
+      cursor += sz;
     }
+  }
+  return rows;
+}
 
-    curX += spec.widthLambda;
+/**
+ * Arranges synthesized standard cells into rows using the selected VLSI placement strategy:
+ * - 'topological': preserves clean input-to-output level order
+ * - 'barycenter': force-directed barycenter relaxation + greedy swap refinement
+ * - 'annealing': deterministic TimberWolf-style Simulated Annealing minimizing HPWL + inter-row cuts
+ */
+function placeGatesIntoRows(
+  synth: SynthNetlist,
+  strategy: PlacementStrategy,
+  rowCountChoice: RowCountChoice,
+  useOnDieSpines = false
+): SynthGate[][] {
+  const n = synth.gates.length;
+  if (n <= 2 || strategy === 'topological') {
+    return partitionGatesIntoRows(synth.gates, rowCountChoice);
   }
 
-  const rowWidth = Math.max(26, curX);
+  // Build compact net incidence index over signal nets (excluding VDD/GND)
+  const netToGates = new Map<string, number[]>();
+  const gateNets: number[][] = Array.from({ length: n }, () => []);
+  const netList: number[][] = [];
+  const netNameToIdx = new Map<string, number>();
 
-  // Supply Port Labels on the continuous abutted VDD & GND rails!
-  topLabels.push(
-    { id: 'synth-lbl-vdd', text: 'VDD', x: 4, y: 36, layer: 'metal1' },
-    { id: 'synth-lbl-gnd', text: 'GND', x: 4, y: 2, layer: 'metal1' }
+  const primaryInSet = new Set(synth.primaryInputs);
+  const primaryOutSet = new Set(synth.primaryOutputs);
+
+  for (let gi = 0; gi < n; gi++) {
+    const g = synth.gates[gi];
+    const netsOfGate = new Set<string>([...g.inputs, g.output]);
+    for (const nm of netsOfGate) {
+      if (nm === 'VDD' || nm === 'GND') continue;
+      let idx = netNameToIdx.get(nm);
+      if (idx === undefined) {
+        idx = netList.length;
+        netNameToIdx.set(nm, idx);
+        netList.push([]);
+        netToGates.set(nm, netList[idx]);
+      }
+      netList[idx].push(gi);
+      gateNets[gi].push(idx);
+    }
+  }
+
+  // Keep only multi-gate nets for placement cost (single-gate nets have 0 wirelength between gates)
+  const activeNetIds: number[] = [];
+  for (let ni = 0; ni < netList.length; ni++) {
+    if (netList[ni].length >= 2) activeNetIds.push(ni);
+  }
+  const activeGateNets: number[][] = gateNets.map((arr) =>
+    arr.filter((ni) => netList[ni].length >= 2)
+  );
+  // High-fanout global nets (e.g. CLK, RST) get mild barycenter pull so they never scramble local logic cones
+  const highFanoutCut = Math.max(8, Math.floor(n * 0.12));
+
+  // Step 1: Force-Directed / Barycenter 1D ordering (weighted by 1/(deg-1) so local 2-pin nets dominate!)
+  const pos = new Float64Array(n);
+  for (let i = 0; i < n; i++) pos[i] = i / Math.max(1, n - 1);
+
+  for (let iter = 0; iter < 8; iter++) {
+    const netCenters = new Float64Array(netList.length);
+    for (const ni of activeNetIds) {
+      const members = netList[ni];
+      let sum = 0;
+      for (let k = 0; k < members.length; k++) sum += pos[members[k]];
+      netCenters[ni] = sum / members.length;
+    }
+    const nextPos = new Float64Array(n);
+    for (let gi = 0; gi < n; gi++) {
+      let sum = pos[gi] * 0.5;
+      let weight = 0.5;
+      const g = synth.gates[gi];
+      // Gentle I/O anchor pull so primary inputs lean left and primary outputs lean right
+      if (g.inputs.some((inp) => primaryInSet.has(inp))) {
+        sum += 0.0 * 0.35;
+        weight += 0.35;
+      }
+      if (primaryOutSet.has(g.output)) {
+        sum += 1.0 * 0.35;
+        weight += 0.35;
+      }
+      const inc = activeGateNets[gi];
+      for (let k = 0; k < inc.length; k++) {
+        const ni = inc[k];
+        const deg = netList[ni].length;
+        if (deg > highFanoutCut) continue; // Ignore global CLK/RST nets during local barycenter clustering
+        const w = 1 / Math.max(1, deg - 1);
+        sum += netCenters[ni] * w;
+        weight += w;
+      }
+      nextPos[gi] = sum / weight;
+    }
+    // Re-normalize ranks to [0, 1] to prevent collapse to center
+    const order = Array.from({ length: n }, (_, i) => i).sort(
+      (a, b) => nextPos[a] - nextPos[b] || a - b
+    );
+    for (let rank = 0; rank < n; rank++) {
+      pos[order[rank]] = rank / Math.max(1, n - 1);
+    }
+  }
+
+  const gateIdToOrigIdx = new Map<string, number>();
+  synth.gates.forEach((g, idx) => gateIdToOrigIdx.set(g.id, idx));
+
+  const topoRows = partitionGatesIntoRows(synth.gates, rowCountChoice);
+  const baryOrder = Array.from({ length: n }, (_, i) => i).sort((a, b) => pos[a] - pos[b] || a - b);
+  const baryRows = partitionGatesIntoRows(
+    baryOrder.map((gi) => synth.gates[gi]),
+    rowCountChoice
   );
 
-  // Group pins by signal net
-  const netPinsMap = new Map<string, PinCoord[]>();
-  for (const p of allPins) {
-    const arr = netPinsMap.get(p.net) || [];
-    arr.push(p);
-    netPinsMap.set(p.net, arr);
-  }
-  const allNetNames = Array.from(netPinsMap.keys()).sort();
+  // True physical row pitch & inter-row M3 spine cost:
+  // Any net crossing rows adds a vertical M3 spine + right-edge M2 routing trunks in every spanned row,
+  // so penalizing cuts proportionally to row width & height minimizes HPWL, M2 tracks, M3 spines & Die Area together!
+  const avgColsPerRow = Math.max(4, Math.ceil(n / Math.max(1, topoRows.length)));
+  const X_WEIGHT = 38;
+  const Y_WEIGHT = Math.max(100, 48 + Math.min(28, avgColsPerRow) * 8);
+  const CUT_PENALTY = Math.max(260, avgColsPerRow * 24 + Y_WEIGHT);
 
-  // Route every signal net in the upper M2/M3 channel (y >= 46λ) — 100% collision-free!
-  // Each pin launches cleanly UP from (pin.x, pin.y) via Via1 -> Via2 -> Metal3 overpass
-  // straight over the VDD rail (y=34..38, M1 only!) onto its dedicated Metal 2 horizontal track!
-  const channelBaseY = 48;
-  const trackPitch = 9;
-  const m2MinSp = tech.layers.metal2?.minSpacingLambda ?? 4;
-  const m3MinSp = tech.layers.metal3?.minSpacingLambda ?? 4;
-  const v2MinSp = tech.layers.via2?.minSpacingLambda ?? 3;
-
-  let rIdx = 0;
-  const addBox = (layer: LayoutBox['layer'], x1: number, y1: number, x2: number, y2: number) => {
-    topBoxes.push({
-      id: `synth-rt-${rIdx++}`,
-      layer,
-      x1: Math.round(Math.min(x1, x2)),
-      y1: Math.round(Math.min(y1, y2)),
-      x2: Math.round(Math.max(x1, x2)),
-      y2: Math.round(Math.max(y1, y2)),
-    });
+  const scoreRowCandidate = (rows: SynthGate[][]): number => {
+    const tmpR = new Int32Array(n);
+    const tmpC = new Int32Array(n);
+    for (let r = 0; r < rows.length; r++) {
+      for (let c = 0; c < rows[r].length; c++) {
+        const gi = gateIdToOrigIdx.get(rows[r][c].id)!;
+        tmpR[gi] = r;
+        tmpC[gi] = c;
+      }
+    }
+    let total = 0;
+    for (const ni of activeNetIds) {
+      const members = netList[ni];
+      let minC = Infinity;
+      let maxC = -Infinity;
+      let minR = Infinity;
+      let maxR = -Infinity;
+      for (let k = 0; k < members.length; k++) {
+        const gi = members[k];
+        if (tmpC[gi] < minC) minC = tmpC[gi];
+        if (tmpC[gi] > maxC) maxC = tmpC[gi];
+        if (tmpR[gi] < minR) minR = tmpR[gi];
+        if (tmpR[gi] > maxR) maxR = tmpR[gi];
+      }
+      const rowSpan = maxR - minR;
+      total +=
+        (maxC - minC) * X_WEIGHT +
+        rowSpan * Y_WEIGHT +
+        (rowSpan > 0 ? CUT_PENALTY + (avgColsPerRow - minC) * 14 : 0);
+    }
+    return total;
   };
 
-  interface RectTag {
-    x1: number;
-    y1: number;
-    x2: number;
-    y2: number;
-    net: string;
+  // Start from whichever seed (Topological vs Force-Directed Barycenter) has strictly lower HPWL+cut cost!
+  const initialRows =
+    scoreRowCandidate(baryRows) < scoreRowCandidate(topoRows) ? baryRows : topoRows;
+  const numRows = initialRows.length;
+
+  // Map each gate index to (row, col) slot for fast incremental HPWL + inter-row cut optimization
+  const slotRow = new Int32Array(n);
+  const slotCol = new Int32Array(n);
+  const rowSizes: number[] = initialRows.map((r) => r.length);
+
+  const rowSlots: number[][] = initialRows.map((row, r) =>
+    row.map((g, c) => {
+      const gi = gateIdToOrigIdx.get(g.id)!;
+      slotRow[gi] = r;
+      slotCol[gi] = c;
+      return gi;
+    })
+  );
+
+  const evalSingleNetCost = (ni: number): number => {
+    const members = netList[ni];
+    let minC = Infinity;
+    let maxC = -Infinity;
+    let minR = Infinity;
+    let maxR = -Infinity;
+    for (let k = 0; k < members.length; k++) {
+      const gi = members[k];
+      const c = slotCol[gi];
+      const r = slotRow[gi];
+      if (c < minC) minC = c;
+      if (c > maxC) maxC = c;
+      if (r < minR) minR = r;
+      if (r > maxR) maxR = r;
+    }
+    const rowSpan = maxR - minR;
+    return (
+      (maxC - minC) * X_WEIGHT +
+      rowSpan * Y_WEIGHT +
+      (rowSpan > 0 ? CUT_PENALTY + (useOnDieSpines ? 0 : (avgColsPerRow - minC) * 14) : 0)
+    );
+  };
+
+  const netCostCache = new Float64Array(netList.length);
+  let currentCost = 0;
+  for (const ni of activeNetIds) {
+    const c = evalSingleNetCost(ni);
+    netCostCache[ni] = c;
+    currentCost += c;
   }
-  const m2Used: RectTag[] = [];
-  const m3Used: RectTag[] = [];
-  const via2Used: Array<{ cx: number; cy: number; net: string }> = [];
 
-  const hasConflict = (
-    list: RectTag[],
-    x1: number,
-    y1: number,
-    x2: number,
-    y2: number,
-    net: string,
-    sp: number
-  ) =>
-    list.some((t) => {
-      const dx = Math.max(0, t.x1 - x2, x1 - t.x2);
-      const dy = Math.max(0, t.y1 - y2, y1 - t.y2);
-      const touch = dx === 0 && dy === 0;
-      const d = Math.hypot(dx, dy);
-      if (t.net !== net) return d < sp;
-      return !touch && d < sp;
-    });
+  // Helper to evaluate delta cost for swapping two gate indices gA and gB incrementally
+  const touchedMark = new Int32Array(netList.length);
+  let markEpoch = 1;
+  const touchedBuf: number[] = [];
 
-  const hasVia2Conflict = (cx: number, cy: number) =>
-    via2Used.some((v) => {
-      const dx = Math.max(0, Math.abs(v.cx - cx) - 2);
-      const dy = Math.max(0, Math.abs(v.cy - cy) - 2);
-      return Math.hypot(dx, dy) < v2MinSp;
-    });
+  const evalSwapDelta = (gA: number, gB: number): number => {
+    markEpoch++;
+    touchedBuf.length = 0;
+    const incA = activeGateNets[gA];
+    const incB = activeGateNets[gB];
+    for (let i = 0; i < incA.length; i++) {
+      const ni = incA[i];
+      if (touchedMark[ni] !== markEpoch) {
+        touchedMark[ni] = markEpoch;
+        touchedBuf.push(ni);
+      }
+    }
+    for (let i = 0; i < incB.length; i++) {
+      const ni = incB[i];
+      if (touchedMark[ni] !== markEpoch) {
+        touchedMark[ni] = markEpoch;
+        touchedBuf.push(ni);
+      }
+    }
 
-  allNetNames.forEach((netName, tIdx) => {
-    const pins = netPinsMap.get(netName)!;
-    const trackY = channelBaseY + tIdx * trackPitch;
-    const landedXs: number[] = [];
+    // Tentatively swap slots
+    const rA = slotRow[gA];
+    const cA = slotCol[gA];
+    slotRow[gA] = slotRow[gB];
+    slotCol[gA] = slotCol[gB];
+    slotRow[gB] = rA;
+    slotCol[gB] = cA;
 
-    for (const pin of pins) {
-      // Launch M1 -> Via1 -> M2 -> Via2 -> M3 right at the pin pad (every pin inside our
-      // std cells is >= 10λ away horizontally from neighboring pins, so M2/M3 pads never clash!)
-      let rx = pin.x;
-      // Extra safety: verify M3 vertical trunk doesn't clash with any other net's M3
-      if (hasConflict(m3Used, rx - 2, pin.y - 2, rx + 2, trackY + 2, netName, m3MinSp)) {
-        for (const off of [8, -8, 16, -16]) {
-          if (!hasConflict(m3Used, pin.x + off - 2, pin.y - 2, pin.x + off + 2, trackY + 2, netName, m3MinSp)) {
-            rx = pin.x + off;
-            break;
+    let delta = 0;
+    for (let i = 0; i < touchedBuf.length; i++) {
+      const ni = touchedBuf[i];
+      delta += evalSingleNetCost(ni) - netCostCache[ni];
+    }
+
+    // Revert tentative swap
+    slotRow[gB] = slotRow[gA];
+    slotCol[gB] = slotCol[gA];
+    slotRow[gA] = rA;
+    slotCol[gA] = cA;
+    return delta;
+  };
+
+  const commitSwap = (gA: number, gB: number, delta: number) => {
+    const rA = slotRow[gA];
+    const cA = slotCol[gA];
+    const rB = slotRow[gB];
+    const cB = slotCol[gB];
+    rowSlots[rA][cA] = gB;
+    rowSlots[rB][cB] = gA;
+    slotRow[gA] = rB;
+    slotCol[gA] = cB;
+    slotRow[gB] = rA;
+    slotCol[gB] = cA;
+    for (let i = 0; i < touchedBuf.length; i++) {
+      const ni = touchedBuf[i];
+      netCostCache[ni] = evalSingleNetCost(ni);
+    }
+    currentCost += delta;
+  };
+
+  // Step 2: Fast greedy horizontal + vertical neighbor swap polish (both 'barycenter' and warm-up for 'annealing')
+  const runGreedyPolish = (maxPasses: number) => {
+    for (let pass = 0; pass < maxPasses; pass++) {
+      let improved = false;
+      for (let r = 0; r < numRows; r++) {
+        const row = rowSlots[r];
+        for (let c = 0; c + 1 < row.length; c++) {
+          const gA = row[c];
+          const gB = row[c + 1];
+          const delta = evalSwapDelta(gA, gB);
+          if (delta < -0.5) {
+            commitSwap(gA, gB, delta);
+            improved = true;
+          }
+        }
+        // Also test direct vertical swaps with row r + 1 at the same column (collapses inter-row cuts!)
+        if (r + 1 < numRows) {
+          const nextRow = rowSlots[r + 1];
+          const minCols = Math.min(row.length, nextRow.length);
+          for (let c = 0; c < minCols; c++) {
+            const gA = row[c];
+            const gB = nextRow[c];
+            const delta = evalSwapDelta(gA, gB);
+            if (delta < -0.5) {
+              commitSwap(gA, gB, delta);
+              improved = true;
+            }
           }
         }
       }
+      if (!improved) break;
+    }
+  };
 
-      // Pin launch via stack (M1 already exists at pin pad!)
-      addBox('via1', pin.x - 1, pin.y - 1, pin.x + 1, pin.y + 1);
-      addBox('metal2', pin.x - 2, pin.y - 2, pin.x + 2, pin.y + 2);
-      m2Used.push({ x1: pin.x - 2, y1: pin.y - 2, x2: pin.x + 2, y2: pin.y + 2, net: netName });
+  runGreedyPolish(4);
 
-      if (rx !== pin.x) {
-        addBox('metal2', Math.min(pin.x, rx) - 2, pin.y - 2, Math.max(pin.x, rx) + 2, pin.y + 2);
-        m2Used.push({
-          x1: Math.min(pin.x, rx) - 2,
-          y1: pin.y - 2,
-          x2: Math.max(pin.x, rx) + 2,
-          y2: pin.y + 2,
-          net: netName,
-        });
+  // Step 3: Full Simulated Annealing HPWL + Inter-Row Cut Optimizer
+  // Temperature is calibrated to single-swap ΔE (independent of chip size n) so even 300-gate CPUs converge sharply!
+  if (strategy === 'annealing' && activeNetIds.length > 0) {
+    const rand = mulberry32(0x51a7e001 ^ (n * 2654435761));
+    let bestCost = currentCost;
+    let bestRowSlots = rowSlots.map((r) => [...r]);
+
+    const totalMoves = Math.min(20000, Math.max(2000, n * 68));
+    const tStart = 420;
+    const tEnd = 1.2;
+    const coolRatio = Math.pow(tEnd / tStart, 1 / totalMoves);
+    let temp = tStart;
+
+    for (let step = 0; step < totalMoves; step++) {
+      const r1 = Math.floor(rand() * numRows);
+      const c1 = Math.floor(rand() * rowSizes[r1]);
+      let r2 = r1;
+      if (numRows > 1 && rand() < 0.55) {
+        r2 = Math.floor(rand() * numRows);
       }
-
-      addBox('via2', rx - 1, pin.y - 1, rx + 1, pin.y + 1);
-      via2Used.push({ cx: rx, cy: pin.y, net: netName });
-      addBox('metal3', rx - 2, pin.y - 2, rx + 2, trackY + 2);
-      m3Used.push({ x1: rx - 2, y1: pin.y - 2, x2: rx + 2, y2: trackY + 2, net: netName });
-
-      // Drop Via2 down from M3 onto the horizontal M2 channel track at trackY!
-      if (!hasVia2Conflict(rx, trackY)) {
-        addBox('via2', rx - 1, trackY - 1, rx + 1, trackY + 1);
-        via2Used.push({ cx: rx, cy: trackY, net: netName });
+      const c2 = Math.floor(rand() * rowSizes[r2]);
+      if (r1 === r2 && c1 === c2) {
+        temp *= coolRatio;
+        continue;
       }
-      addBox('metal2', rx - 2, trackY - 2, rx + 2, trackY + 2);
-      m2Used.push({ x1: rx - 2, y1: trackY - 2, x2: rx + 2, y2: trackY + 2, net: netName });
-      landedXs.push(rx);
+      const gA = rowSlots[r1][c1];
+      const gB = rowSlots[r2][c2];
+      const delta = evalSwapDelta(gA, gB);
+      if (delta <= 0 || rand() < Math.exp(-delta / Math.max(0.5, temp))) {
+        commitSwap(gA, gB, delta);
+        if (currentCost < bestCost - 0.5) {
+          bestCost = currentCost;
+          bestRowSlots = rowSlots.map((r) => [...r]);
+        }
+      }
+      temp *= coolRatio;
     }
 
-    // Horizontal Metal 2 track connecting all pins of this net (extend primary I/Os slightly for clean probing)
-    const minX = Math.min(...landedXs) - 2;
-    const maxX = Math.max(...landedXs) + 2;
-    if (!hasConflict(m2Used, minX, trackY - 2, maxX, trackY + 2, netName, m2MinSp) || maxX > minX) {
-      addBox('metal2', minX, trackY - 2, maxX, trackY + 2);
-      m2Used.push({ x1: minX, y1: trackY - 2, x2: maxX, y2: trackY + 2, net: netName });
+    // Restore best SA state and apply a final 2-pass deterministic quench
+    for (let r = 0; r < numRows; r++) {
+      for (let c = 0; c < bestRowSlots[r].length; c++) {
+        const gi = bestRowSlots[r][c];
+        rowSlots[r][c] = gi;
+        slotRow[gi] = r;
+        slotCol[gi] = c;
+      }
     }
+    currentCost = 0;
+    for (const ni of activeNetIds) {
+      const c = evalSingleNetCost(ni);
+      netCostCache[ni] = c;
+      currentCost += c;
+    }
+    runGreedyPolish(3);
 
-    topLabels.push({
-      id: `synth-lbl-${netName}`,
-      text: netName,
-      x: Math.round((minX + maxX) / 2),
-      y: trackY,
-      layer: 'metal2',
-    });
-  });
+    return rowSlots.map((row) => row.map((gi) => synth.gates[gi]));
+  }
 
-  // Build exact Golden SPICE Netlist matching the synthesized transistors for 100% LVS CLEAN!
+  return rowSlots.map((row) => row.map((gi) => synth.gates[gi]));
+}
+
+function buildGoldenSpiceForGates(topCellName: string, gates: SynthGate[]): {
+  spiceText: string;
+  mosfetCount: number;
+} {
   const spiceLines: string[] = [
     `* Auto-Synthesized Golden Reference SPICE — ${topCellName}`,
-    `* Gates: ${synth.gates.map((g) => `${g.id}:${g.kind}`).join(', ')}`,
+    `* Gates: ${gates.map((g) => `${g.id}:${g.kind}`).join(', ')}`,
   ];
   let mIdx = 1;
   let mosfetCount = 0;
-  for (const g of synth.gates) {
+  for (const g of gates) {
     if (g.kind === 'INV') {
       spiceLines.push(`M${mIdx++} ${g.output} ${g.inputs[0]} VDD VDD PMOS W=8 L=2`);
       spiceLines.push(`M${mIdx++} ${g.output} ${g.inputs[0]} GND GND NMOS W=6 L=2`);
@@ -801,6 +1197,745 @@ export function synthesizeRtlToHierarchicalLayout(
       mosfetCount += 4;
     }
   }
+  return { spiceText: spiceLines.join('\n'), mosfetCount };
+}
+
+/**
+ * Places and routes any canonical CMOS gate netlist (from either real Yosys WASM
+ * or the instant built-in Boolean mapper) into a 0-DRC, 100% LVS-clean hierarchical
+ * SREF standard-cell layout supporting selectable VLSI P&R strategies:
+ *  - Placement: Topological, Barycenter Force-Directed, or Simulated Annealing (HPWL)
+ *  - Row Architecture: Standard unidirectional rows OR ASIC Flipped Shared-Rail (`flipY`) rows
+ *  - Routing: Left-Edge Packed M2 channel OR Dedicated Track-per-Net educational mode
+ */
+export function placeAndRouteSynthNetlist(
+  synth: SynthNetlist,
+  tech: TechFile,
+  customCellName?: string,
+  meta?: PlaceAndRouteMeta
+): RtlSynthResult {
+  const topCellName =
+    customCellName?.trim().replace(/[^A-Za-z0-9_]/g, '_').toUpperCase() ||
+    synth.topCellName;
+
+  const prOptions: Required<RtlPlaceAndRouteOptions> = {
+    placement: meta?.prOptions?.placement ?? DEFAULT_PR_OPTIONS.placement,
+    rowCount: meta?.prOptions?.rowCount ?? DEFAULT_PR_OPTIONS.rowCount,
+    rowStyle: meta?.prOptions?.rowStyle ?? DEFAULT_PR_OPTIONS.rowStyle,
+    routing: meta?.prOptions?.routing ?? DEFAULT_PR_OPTIONS.routing,
+  };
+
+  const { spiceText, mosfetCount } = buildGoldenSpiceForGates(topCellName, synth.gates);
+  const maxGates = meta?.maxPhysicalGates ?? 300;
+  const engine = meta?.engine ?? 'builtin';
+
+  if (synth.gates.length > maxGates) {
+    return {
+      topCellName,
+      primaryInputs: synth.primaryInputs,
+      primaryOutputs: synth.primaryOutputs,
+      gates: synth.gates,
+      boxes: [],
+      labels: [],
+      instances: [],
+      cellLibrary: {},
+      goldenSpiceNetlist: spiceText,
+      engine,
+      yosysVersion: meta?.yosysVersion,
+      gateLevelVerilog: meta?.gateLevelVerilog,
+      yosysLog: meta?.yosysLog,
+      sequentialCellCount: meta?.sequentialCellCount,
+      maxGatesExceeded: true,
+      prOptions,
+      stats: {
+        gateCount: synth.gates.length,
+        mosfetCount,
+        netCount: new Set(synth.gates.flatMap((g) => [...g.inputs, g.output])).size + 2,
+        rowCount: 0,
+        rowWidthLambda: 0,
+        totalHeightLambda: 0,
+        hpwlLambda: 0,
+        totalTrackCount: 0,
+        interRowNetCount: 0,
+        dieAreaUm2: 0,
+      },
+    };
+  }
+
+  const stdSpecs = buildUnifiedStdCellSpecs();
+  const cellLibrary: Record<string, CellDefinition> = {};
+  const instances: CellInstance[] = [];
+  const topBoxes: LayoutBox[] = [];
+  const topLabels: LayoutLabel[] = [];
+
+  const maxMetalLayers = tech.maxMetalLayers ?? 5;
+  const useOtcM4 = prOptions.routing === 'over_the_cell' && maxMetalLayers >= 4;
+  const useOtcM5 = prOptions.routing === 'over_the_cell' && maxMetalLayers >= 5;
+  const effectiveMaxMetal: 3 | 4 | 5 = useOtcM5 ? 5 : useOtcM4 ? 4 : 3;
+
+  // Run selected placement algorithm (Topological / Barycenter / Simulated Annealing HPWL)
+  const rowGates = placeGatesIntoRows(synth, prOptions.placement, prOptions.rowCount, useOtcM5);
+  const rowCount = rowGates.length;
+  const useFlippedShared = prOptions.rowStyle === 'flipped_shared' && rowCount >= 2;
+
+  interface PlacedCellDraft {
+    gate: SynthGate;
+    spec: StdCellSpec;
+    rowIdx: number;
+    x: number;
+    globalIdx: number;
+    flipY: boolean;
+  }
+  interface PinDraft {
+    net: string;
+    rowIdx: number;
+    x: number;
+    /** Offset relative to the row's bottom origin (0..40) AFTER applying flipY if any */
+    relY: number;
+  }
+
+  const placedCells: PlacedCellDraft[] = [];
+  const allPins: PinDraft[] = [];
+  const rowWidths: number[] = [];
+
+  let globalIdx = 0;
+  for (let r = 0; r < rowCount; r++) {
+    const isFlippedRow = useFlippedShared && r % 2 === 1;
+    let curX = 0;
+    for (const g of rowGates[r]) {
+      const spec = stdSpecs[g.kind];
+      cellLibrary[spec.id] = spec.def;
+      placedCells.push({
+        gate: g,
+        spec,
+        rowIdx: r,
+        x: curX,
+        globalIdx: globalIdx++,
+        flipY: isFlippedRow,
+      });
+
+      const mapPinY = (localY: number) => (isFlippedRow ? 40 - localY : localY);
+      if (g.kind === 'INV') {
+        allPins.push({ net: g.inputs[0], rowIdx: r, x: curX + spec.pins.A.x, relY: mapPinY(spec.pins.A.y) });
+        allPins.push({ net: g.output, rowIdx: r, x: curX + spec.pins.Y.x, relY: mapPinY(spec.pins.Y.y) });
+      } else {
+        allPins.push({ net: g.inputs[0], rowIdx: r, x: curX + spec.pins.A.x, relY: mapPinY(spec.pins.A.y) });
+        allPins.push({ net: g.inputs[1], rowIdx: r, x: curX + spec.pins.B.x, relY: mapPinY(spec.pins.B.y) });
+        allPins.push({ net: g.output, rowIdx: r, x: curX + spec.pins.Y.x, relY: mapPinY(spec.pins.Y.y) });
+      }
+      curX += spec.widthLambda;
+    }
+    rowWidths.push(Math.max(26, curX));
+  }
+
+  const maxRowWidth = Math.max(26, ...rowWidths);
+  const m1MinSp = tech.layers.metal1?.minSpacingLambda ?? 3;
+  const m2MinSp = tech.layers.metal2?.minSpacingLambda ?? 4;
+  const m3MinSp = tech.layers.metal3?.minSpacingLambda ?? 4;
+  const m4MinSp = tech.layers.metal4?.minSpacingLambda ?? 4;
+  const m5MinSp = tech.layers.metal5?.minSpacingLambda ?? 4;
+  const m5MinW = Math.max(4, tech.layers.metal5?.minWidthLambda ?? 4);
+  const m5Half = Math.ceil(m5MinW / 2);
+  const via4MinSp = tech.layers.via4?.minSpacingLambda ?? 3;
+  const nwellMinSp = tech.layers.nwell?.minSpacingLambda ?? 6;
+
+  const m1Gap = Math.max(4, m1MinSp + 1);
+  const trackPitch = useOtcM4
+    ? Math.max(9, m2MinSp + 5, m4MinSp + 5)
+    : Math.max(9, m2MinSp + 5);
+  const spinePitch = Math.max(8, m3MinSp + 5);
+  const m5ColPitch = Math.max(m5Half * 2 + m5MinSp + 1, 2 + via4MinSp + 4, 9);
+
+  // Over-the-Cell horizontal M4 track Y offsets inside each 40λ standard-cell row
+  // (4 tracks at +6, +15, +24, +33 for standard m4MinSp=4λ -> 5λ inter-track gap & 9λ gap across flipped pair!)
+  const otcOffsets: number[] = [];
+  if (useOtcM4) {
+    const otcPitch = Math.max(9, m4MinSp + 5);
+    for (let oy = 6; oy <= 34; oy += otcPitch) {
+      otcOffsets.push(oy);
+    }
+  }
+
+  const vddStrapX1 = -m1Gap - 4;
+  const vddStrapX2 = -m1Gap;
+  const vddTieX = -m1Gap - 2;
+
+  const gndStrapX1 = maxRowWidth + m1Gap;
+  const gndStrapX2 = maxRowWidth + m1Gap + 4;
+  const gndTieX = maxRowWidth + m1Gap + 2;
+
+  const spineBaseX = gndStrapX2 + m3MinSp + 4;
+
+  // Detect constant tie references to VDD / GND
+  const needsVddTie = allPins.some((p) => p.net === 'VDD');
+  const needsGndTie = allPins.some((p) => p.net === 'GND');
+  if (needsVddTie) {
+    allPins.push({ net: 'VDD', rowIdx: 0, x: vddTieX, relY: 36 });
+  }
+  if (needsGndTie) {
+    allPins.push({ net: 'GND', rowIdx: 0, x: gndTieX, relY: 2 });
+  }
+
+  // Group pins by signal net & allocate vertical inter-row spines:
+  // - Classic M1-M3 / 4M PDK: right-edge M3 spines
+  // - Over-the-Cell M2-M5 (5M/6M PDK): Manhattan vertical M5 spines packed directly OVER the silicon die near pin centroids!
+  const netPinsMap = new Map<string, PinDraft[]>();
+  for (const p of allPins) {
+    const arr = netPinsMap.get(p.net) || [];
+    arr.push(p);
+    netPinsMap.set(p.net, arr);
+  }
+  const allNetNames = Array.from(netPinsMap.keys()).sort();
+
+  const netSpineX = new Map<string, number>();
+  let spineCounter = 0;
+  const usedM5ColXs = new Set<number>();
+
+  if (useOtcM5) {
+    interface InterRowReq {
+      netName: string;
+      minRow: number;
+      maxRow: number;
+      centroidX: number;
+    }
+    const interReqs: InterRowReq[] = [];
+    for (const netName of allNetNames) {
+      const pins = netPinsMap.get(netName)!;
+      let minRow = Infinity;
+      let maxRow = -Infinity;
+      let sumX = 0;
+      for (const p of pins) {
+        if (p.rowIdx < minRow) minRow = p.rowIdx;
+        if (p.rowIdx > maxRow) maxRow = p.rowIdx;
+        sumX += p.x;
+      }
+      if (maxRow > minRow) {
+        interReqs.push({
+          netName,
+          minRow,
+          maxRow,
+          centroidX: sumX / pins.length,
+        });
+      }
+    }
+    // Pack longer vertical spans first so they claim optimal centroid M5 columns; short spans fill gaps!
+    interReqs.sort(
+      (a, b) =>
+        b.maxRow - b.minRow - (a.maxRow - a.minRow) ||
+        a.centroidX - b.centroidX ||
+        a.netName.localeCompare(b.netName)
+    );
+
+    const onDieCandXs: number[] = [];
+    for (let x = 6; x <= maxRowWidth - 6; x += m5ColPitch) {
+      onDieCandXs.push(x);
+    }
+    const onDieIntervals: Array<Array<{ minRow: number; maxRow: number }>> = onDieCandXs.map(
+      () => []
+    );
+    const overflowCols: Array<{ x: number; intervals: Array<{ minRow: number; maxRow: number }> }> =
+      [];
+    const overflowBaseX = gndStrapX2 + m5MinSp + 4;
+
+    const fitsInterval = (
+      ivs: Array<{ minRow: number; maxRow: number }>,
+      minRow: number,
+      maxRow: number
+    ) => ivs.every((iv) => iv.maxRow < minRow || maxRow < iv.minRow);
+
+    for (const req of interReqs) {
+      let bestCol = -1;
+      let bestDist = Infinity;
+      for (let c = 0; c < onDieCandXs.length; c++) {
+        if (!fitsInterval(onDieIntervals[c], req.minRow, req.maxRow)) continue;
+        const dist = Math.abs(onDieCandXs[c] - req.centroidX);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestCol = c;
+        }
+      }
+      if (bestCol >= 0) {
+        const sx = onDieCandXs[bestCol];
+        onDieIntervals[bestCol].push({ minRow: req.minRow, maxRow: req.maxRow });
+        netSpineX.set(req.netName, sx);
+        usedM5ColXs.add(sx);
+      } else {
+        let ovCol = overflowCols.find((oc) => fitsInterval(oc.intervals, req.minRow, req.maxRow));
+        if (!ovCol) {
+          ovCol = {
+            x: overflowBaseX + overflowCols.length * m5ColPitch,
+            intervals: [],
+          };
+          overflowCols.push(ovCol);
+        }
+        ovCol.intervals.push({ minRow: req.minRow, maxRow: req.maxRow });
+        netSpineX.set(req.netName, ovCol.x);
+        usedM5ColXs.add(ovCol.x);
+      }
+      spineCounter++;
+    }
+  } else {
+    for (const netName of allNetNames) {
+      const pins = netPinsMap.get(netName)!;
+      const distinctRows = new Set(pins.map((p) => p.rowIdx));
+      if (distinctRows.size > 1) {
+        netSpineX.set(netName, spineBaseX + spineCounter * spinePitch);
+        spineCounter++;
+      }
+    }
+  }
+
+  // Per-row horizontal track assignment:
+  // - 'left_edge': Classic Left-Edge M2 channel packing
+  // - 'dedicated': Dedicated M2 track per net (educational trace)
+  // - 'over_the_cell': 4 over-cell M4 tracks inside every 40λ row + dual stacked M2/M4 channel tracks!
+  interface RowTrackSegment {
+    net: string;
+    pins: PinDraft[];
+    spineX?: number;
+    segX1: number;
+    segX2: number;
+    trackIdx: number;
+    layer: 'metal2' | 'metal4';
+    overCell: boolean;
+  }
+
+  const rowSegments: RowTrackSegment[][] = Array.from({ length: rowCount }, () => []);
+  const rowTrackCounts: number[] = new Array(rowCount).fill(useOtcM4 ? 0 : 1);
+  let totalTrackCount = 0;
+  let m4TrackCount = 0;
+
+  for (let r = 0; r < rowCount; r++) {
+    const segs: RowTrackSegment[] = [];
+    for (const netName of allNetNames) {
+      const pinsInRow = netPinsMap.get(netName)!.filter((p) => p.rowIdx === r);
+      if (pinsInRow.length === 0) continue;
+      const sx = netSpineX.get(netName);
+      const xs = pinsInRow.map((p) => p.x);
+      if (sx !== undefined) xs.push(sx);
+      segs.push({
+        net: netName,
+        pins: pinsInRow,
+        spineX: sx,
+        segX1: Math.min(...xs) - 2,
+        segX2: Math.max(...xs) + 2,
+        trackIdx: 0,
+        layer: 'metal2',
+        overCell: false,
+      });
+    }
+
+    if (useOtcM4) {
+      const horizClearance = Math.max(m2MinSp, m4MinSp) + 2;
+      const otcSlots: Array<Array<{ x1: number; x2: number }>> = otcOffsets.map(() => []);
+
+      const mustM4: RowTrackSegment[] = [];
+      const flexSegs: RowTrackSegment[] = [];
+      for (const s of segs) {
+        if (useOtcM5 && s.spineX !== undefined) {
+          mustM4.push(s);
+        } else {
+          flexSegs.push(s);
+        }
+      }
+      mustM4.sort((a, b) => a.segX1 - b.segX1 || a.segX2 - b.segX2);
+      flexSegs.sort((a, b) => a.segX1 - b.segX1 || a.segX2 - b.segX2);
+
+      const tryPackOtc = (seg: RowTrackSegment): boolean => {
+        for (let t = 0; t < otcSlots.length; t++) {
+          const fits = otcSlots[t].every(
+            (iv) => seg.segX2 + horizClearance <= iv.x1 || iv.x2 + horizClearance <= seg.segX1
+          );
+          if (fits) {
+            otcSlots[t].push({ x1: seg.segX1, x2: seg.segX2 });
+            seg.layer = 'metal4';
+            seg.overCell = true;
+            seg.trackIdx = t;
+            return true;
+          }
+        }
+        return false;
+      };
+
+      const overflowMustM4: RowTrackSegment[] = [];
+      for (const s of mustM4) {
+        if (!tryPackOtc(s)) overflowMustM4.push(s);
+      }
+      const overflowFlex: RowTrackSegment[] = [];
+      for (const s of flexSegs) {
+        if (!tryPackOtc(s)) overflowFlex.push(s);
+      }
+
+      // Pack channel overflow across dual insulated M2 & M4 planes sharing identical Y slots!
+      const chanM4RightEdges: number[] = [];
+      const chanM2RightEdges: number[] = [];
+
+      const packOnPlane = (rightEdges: number[], seg: RowTrackSegment): number => {
+        for (let t = 0; t < rightEdges.length; t++) {
+          if (rightEdges[t] + horizClearance <= seg.segX1) {
+            rightEdges[t] = seg.segX2;
+            return t;
+          }
+        }
+        return -1;
+      };
+
+      for (const s of overflowMustM4) {
+        let assigned = packOnPlane(chanM4RightEdges, s);
+        if (assigned === -1) {
+          assigned = chanM4RightEdges.length;
+          chanM4RightEdges.push(s.segX2);
+        }
+        s.layer = 'metal4';
+        s.overCell = false;
+        s.trackIdx = assigned;
+      }
+
+      for (const s of overflowFlex) {
+        const m2Idx = packOnPlane(chanM2RightEdges, s);
+        if (m2Idx !== -1) {
+          s.layer = 'metal2';
+          s.overCell = false;
+          s.trackIdx = m2Idx;
+          continue;
+        }
+        const m4Idx = packOnPlane(chanM4RightEdges, s);
+        if (m4Idx !== -1) {
+          s.layer = 'metal4';
+          s.overCell = false;
+          s.trackIdx = m4Idx;
+          continue;
+        }
+        // Open a new track on whichever plane has fewer tracks (keeps channel height = max(M2, M4) minimal!)
+        if (chanM2RightEdges.length <= chanM4RightEdges.length) {
+          s.layer = 'metal2';
+          s.overCell = false;
+          s.trackIdx = chanM2RightEdges.length;
+          chanM2RightEdges.push(s.segX2);
+        } else {
+          s.layer = 'metal4';
+          s.overCell = false;
+          s.trackIdx = chanM4RightEdges.length;
+          chanM4RightEdges.push(s.segX2);
+        }
+      }
+
+      const otcUsed = otcSlots.filter((s) => s.length > 0).length;
+      const chanHeightTracks = Math.max(chanM2RightEdges.length, chanM4RightEdges.length);
+      rowTrackCounts[r] = chanHeightTracks;
+      m4TrackCount += otcUsed + chanM4RightEdges.length;
+      totalTrackCount += otcUsed + chanM4RightEdges.length + chanM2RightEdges.length;
+    } else if (prOptions.routing === 'dedicated') {
+      segs.sort((a, b) => a.net.localeCompare(b.net));
+      segs.forEach((seg, idx) => {
+        seg.trackIdx = idx;
+      });
+      rowTrackCounts[r] = Math.max(1, segs.length);
+      totalTrackCount += rowTrackCounts[r];
+    } else {
+      // Classic Left-Edge Algorithm: pack non-overlapping horizontal M2 tracks with safe spacing
+      segs.sort((a, b) => a.segX1 - b.segX1 || a.segX2 - b.segX2);
+      const trackRightEdges: number[] = [];
+      const m2HorizClearance = m2MinSp + 2;
+      for (const seg of segs) {
+        let assigned = -1;
+        for (let t = 0; t < trackRightEdges.length; t++) {
+          if (trackRightEdges[t] + m2HorizClearance <= seg.segX1) {
+            assigned = t;
+            trackRightEdges[t] = seg.segX2;
+            break;
+          }
+        }
+        if (assigned === -1) {
+          assigned = trackRightEdges.length;
+          trackRightEdges.push(seg.segX2);
+        }
+        seg.trackIdx = assigned;
+      }
+      rowTrackCounts[r] = Math.max(1, trackRightEdges.length);
+      totalTrackCount += rowTrackCounts[r];
+    }
+
+    rowSegments[r] = segs;
+  }
+
+  // Compute exact bottom Y origin & routing direction for every row
+  // - Standard rows: every row routes UP into its channel at rowY[r] + 48 + trackIdx * trackPitch (collapses cleanly if 0 channel tracks!)
+  // - Flipped Shared-Rail rows: rows pair back-to-back (Row 2k bottom normal, Row 2k+1 top flippedY)
+  //   sharing ONE merged N-Well (y+18..y+62) & ONE central VDD bus (y+34..y+46)!
+  //   Row 2k routes DOWN into its bottom channel; Row 2k+1 routes UP into its top channel -> ZERO collisions!
+  const rowBottomY: number[] = new Array(rowCount).fill(0);
+  const rowChannelDir: Array<1 | -1> = new Array(rowCount).fill(1);
+  const rowChannelBaseY: number[] = new Array(rowCount).fill(48);
+  const interRowPad = Math.max(14, nwellMinSp + 8);
+
+  if (!useFlippedShared) {
+    for (let r = 0; r < rowCount; r++) {
+      if (r > 0) {
+        const prevTopY =
+          rowTrackCounts[r - 1] > 0
+            ? rowChannelBaseY[r - 1] + (rowTrackCounts[r - 1] - 1) * trackPitch + 2
+            : rowBottomY[r - 1] + 40;
+        rowBottomY[r] = prevTopY + interRowPad;
+      }
+      rowChannelDir[r] = 1;
+      rowChannelBaseY[r] = rowBottomY[r] + 48;
+    }
+  } else {
+    // Pair 0..P-1: each pair occupies 80λ vertically (Row 2p: 0..40, Row 2p+1: 40..80 flipped!)
+    // Reserve space below Row 0 only if Row 0 actually needs downward channel tracks!
+    let curPairBaseY =
+      rowTrackCounts[0] > 0 ? (rowTrackCounts[0] - 1) * trackPitch + 16 : 0;
+    for (let r = 0; r < rowCount; r++) {
+      const isTopOfPair = r % 2 === 1;
+      if (!isTopOfPair) {
+        const hasPartnerAbove = r + 1 < rowCount;
+        if (r > 0) {
+          const prevHasChan = rowTrackCounts[r - 1] > 0;
+          const prevTopY = prevHasChan
+            ? rowChannelBaseY[r - 1] + (rowTrackCounts[r - 1] - 1) * trackPitch + 2
+            : rowBottomY[r - 1] + 40;
+          if (hasPartnerAbove && rowTrackCounts[r] > 0) {
+            // Previous row (r - 1) routed UP (or over-cell); current row (r) routes DOWN -> separate tracks cleanly!
+            const myDownChanH = (rowTrackCounts[r] - 1) * trackPitch + 12;
+            const sepPad = prevHasChan ? trackPitch : interRowPad;
+            curPairBaseY = prevTopY + sepPad + myDownChanH;
+          } else {
+            // Trailing single row or 0 downward channel tracks -> compact interRowPad
+            curPairBaseY = prevTopY + interRowPad;
+          }
+        }
+        rowBottomY[r] = curPairBaseY;
+        if (hasPartnerAbove) {
+          // Bottom of a flipped pair routes DOWN cleanly below GND rail
+          rowChannelDir[r] = -1;
+          rowChannelBaseY[r] = rowBottomY[r] - 10;
+        } else {
+          // Odd trailing single row routes UP like a normal row
+          rowChannelDir[r] = 1;
+          rowChannelBaseY[r] = rowBottomY[r] + 48;
+        }
+      } else {
+        // Top flipped partner abuts directly at pairBaseY + 40 (inst.y = pairBaseY + 80 with flipY: true!)
+        rowBottomY[r] = curPairBaseY + 40;
+        rowChannelDir[r] = 1;
+        rowChannelBaseY[r] = rowBottomY[r] + 48;
+      }
+    }
+  }
+
+  // Instantiate all SREF standard cells at their exact (x, y) and orientation (flipY for shared-rail pairs!)
+  const stamp = Date.now().toString(36);
+  for (const c of placedCells) {
+    instances.push({
+      id: `synth-inst-${c.globalIdx}-${stamp}`,
+      cellId: c.spec.id,
+      name: `${c.gate.id}_${c.gate.kind}`,
+      x: c.x,
+      y: c.flipY ? rowBottomY[c.rowIdx] + 40 : rowBottomY[c.rowIdx],
+      flipX: false,
+      flipY: c.flipY,
+      rot90: 0,
+      labelMode: 'none',
+    });
+  }
+
+  let rIdx = 0;
+  const addBox = (layer: LayoutBox['layer'], x1: number, y1: number, x2: number, y2: number) => {
+    topBoxes.push({
+      id: `synth-rt-${rIdx++}`,
+      layer,
+      x1: Math.round(Math.min(x1, x2)),
+      y1: Math.round(Math.min(y1, y2)),
+      x2: Math.round(Math.max(x1, x2)),
+      y2: Math.round(Math.max(y1, y2)),
+    });
+  };
+
+  // Helper returning each row's exact VDD and GND M1 rail Y bounds
+  const rowVddRange = (r: number): [number, number] => {
+    const isFlip = useFlippedShared && r % 2 === 1;
+    return isFlip
+      ? [rowBottomY[r] + 2, rowBottomY[r] + 6] // local 34..38 flipped around +40 -> 2..6 (abuts bottom row's 34..38!)
+      : [rowBottomY[r] + 34, rowBottomY[r] + 38];
+  };
+  const rowGndRange = (r: number): [number, number] => {
+    const isFlip = useFlippedShared && r % 2 === 1;
+    return isFlip
+      ? [rowBottomY[r] + 36, rowBottomY[r] + 40] // local 0..4 flipped around +40 -> 36..40
+      : [rowBottomY[r], rowBottomY[r] + 4];
+  };
+
+  // In Flipped Shared-Rail mode, bridge every back-to-back pair's VDD rails (y+34..38 & y+42..46)
+  // into ONE solid continuous 12λ shared VDD bus (zero M1 spacing error & zero contact clash!)
+  if (useFlippedShared) {
+    for (let r = 0; r + 1 < rowCount; r += 2) {
+      const pairW = Math.max(rowWidths[r], rowWidths[r + 1]);
+      addBox('metal1', 0, rowBottomY[r] + 34, pairW, rowBottomY[r] + 46);
+    }
+  }
+
+  // Emit continuous pure-M1 power straps when multi-row or when constant VDD/GND ties exist
+  if (rowCount > 1 || needsVddTie) {
+    const [firstVddY1] = rowVddRange(0);
+    const [, lastVddY2] = rowVddRange(rowCount - 1);
+    addBox('metal1', vddStrapX1, firstVddY1, vddStrapX2, lastVddY2);
+    for (let r = 0; r < rowCount; r++) {
+      const [vy1, vy2] = rowVddRange(r);
+      addBox('metal1', vddStrapX1, vy1, 0, vy2);
+    }
+  }
+  if (rowCount > 1 || needsGndTie) {
+    const [firstGndY1] = rowGndRange(0);
+    const [, lastGndY2] = rowGndRange(rowCount - 1);
+    addBox('metal1', gndStrapX1, firstGndY1, gndStrapX2, lastGndY2);
+    for (let r = 0; r < rowCount; r++) {
+      const [gy1, gy2] = rowGndRange(r);
+      addBox('metal1', rowWidths[r], gy1, gndStrapX2, gy2);
+    }
+  }
+
+  // Supply Port Labels on the continuous abutted VDD & GND rails of Row 0
+  const [v0y1, v0y2] = rowVddRange(0);
+  const [g0y1, g0y2] = rowGndRange(0);
+  topLabels.push(
+    { id: 'synth-lbl-vdd', text: 'VDD', x: 4, y: Math.round((v0y1 + v0y2) / 2), layer: 'metal1' },
+    { id: 'synth-lbl-gnd', text: 'GND', x: 4, y: Math.round((g0y1 + g0y2) / 2), layer: 'metal1' }
+  );
+
+  // Route every row's M1->Via1->M2->Via2->M3 pin trunks and M2 channel tracks, while computing exact HPWL!
+  const labeledNets = new Set<string>(['VDD', 'GND']);
+  const spineTrackYs = new Map<string, number[]>();
+  const netBbox = new Map<string, { minX: number; maxX: number; minY: number; maxY: number }>();
+
+  const touchNetBbox = (net: string, x: number, y: number) => {
+    const cur = netBbox.get(net);
+    if (!cur) {
+      netBbox.set(net, { minX: x, maxX: x, minY: y, maxY: y });
+    } else {
+      if (x < cur.minX) cur.minX = x;
+      if (x > cur.maxX) cur.maxX = x;
+      if (y < cur.minY) cur.minY = y;
+      if (y > cur.maxY) cur.maxY = y;
+    }
+  };
+
+  for (let r = 0; r < rowCount; r++) {
+    const dir = rowChannelDir[r];
+    for (const seg of rowSegments[r]) {
+      const trackY = seg.overCell
+        ? rowBottomY[r] + otcOffsets[seg.trackIdx]
+        : rowChannelBaseY[r] + dir * seg.trackIdx * trackPitch;
+
+      for (const pin of seg.pins) {
+        const py = rowBottomY[r] + pin.relY;
+        touchNetBbox(seg.net, pin.x, py);
+        // Pin launch via stack (M1 already exists at every std-cell pin pad & tie strap)
+        addBox('via1', pin.x - 1, py - 1, pin.x + 1, py + 1);
+        addBox('metal2', pin.x - 2, py - 2, pin.x + 2, py + 2);
+        addBox('via2', pin.x - 1, py - 1, pin.x + 1, py + 1);
+        addBox(
+          'metal3',
+          pin.x - 2,
+          Math.min(py, trackY) - 2,
+          pin.x + 2,
+          Math.max(py, trackY) + 2
+        );
+        if (seg.layer === 'metal4') {
+          // Climb M3 -> Via3 -> M4 horizontal over-the-cell or stacked channel track
+          addBox('via3', pin.x - 1, trackY - 1, pin.x + 1, trackY + 1);
+          addBox('metal4', pin.x - 2, trackY - 2, pin.x + 2, trackY + 2);
+        } else {
+          // Drop Via2 onto the horizontal M2 channel track at trackY
+          addBox('via2', pin.x - 1, trackY - 1, pin.x + 1, trackY + 1);
+          addBox('metal2', pin.x - 2, trackY - 2, pin.x + 2, trackY + 2);
+        }
+      }
+
+      if (seg.spineX !== undefined) {
+        if (useOtcM5) {
+          // Connect horizontal M4 track up to vertical over-the-cell M5 spine via Via4
+          addBox('via4', seg.spineX - 1, trackY - 1, seg.spineX + 1, trackY + 1);
+          addBox('metal4', seg.spineX - 2, trackY - 2, seg.spineX + 2, trackY + 2);
+          addBox('metal5', seg.spineX - m5Half, trackY - 2, seg.spineX + m5Half, trackY + 2);
+        } else if (seg.layer === 'metal4') {
+          // 4M PDK: connect horizontal M4 track down to vertical right-edge M3 spine via Via3
+          addBox('via3', seg.spineX - 1, trackY - 1, seg.spineX + 1, trackY + 1);
+          addBox('metal4', seg.spineX - 2, trackY - 2, seg.spineX + 2, trackY + 2);
+          addBox('metal3', seg.spineX - 2, trackY - 2, seg.spineX + 2, trackY + 2);
+        } else {
+          addBox('via2', seg.spineX - 1, trackY - 1, seg.spineX + 1, trackY + 1);
+          addBox('metal2', seg.spineX - 2, trackY - 2, seg.spineX + 2, trackY + 2);
+        }
+        const list = spineTrackYs.get(seg.net) || [];
+        list.push(trackY);
+        spineTrackYs.set(seg.net, list);
+      }
+
+      addBox(seg.layer, seg.segX1, trackY - 2, seg.segX2, trackY + 2);
+
+      if (!labeledNets.has(seg.net)) {
+        labeledNets.add(seg.net);
+        const rawMidX = Math.round((seg.segX1 + Math.min(seg.segX2, maxRowWidth)) / 2);
+        const labelX = Math.max(seg.segX1 + 2, Math.min(seg.segX2 - 2, rawMidX));
+        topLabels.push({
+          id: `synth-lbl-${seg.net}`,
+          text: seg.net,
+          x: labelX,
+          y: trackY,
+          layer: seg.layer,
+        });
+      }
+    }
+  }
+
+  // Emit collision-free vertical spines connecting inter-row nets (M5 over-cell in 5M/6M OTC, else M3)
+  const spineLayer: LayoutBox['layer'] = useOtcM5 ? 'metal5' : 'metal3';
+  const spineHalfW = useOtcM5 ? m5Half : 2;
+  for (const [netName, ys] of spineTrackYs.entries()) {
+    const sx = netSpineX.get(netName);
+    if (sx === undefined || ys.length < 2) continue;
+    const minY = Math.min(...ys) - 2;
+    const maxY = Math.max(...ys) + 2;
+    addBox(spineLayer, sx - spineHalfW, minY, sx + spineHalfW, maxY);
+  }
+
+  // Compute exact HPWL (Half-Perimeter Wirelength in λ) across all signal nets
+  let hpwlLambda = 0;
+  for (const [net, bb] of netBbox.entries()) {
+    if (net === 'VDD' || net === 'GND') continue;
+    hpwlLambda += (bb.maxX - bb.minX) + (bb.maxY - bb.minY);
+  }
+
+  // Compute true tight bounding width & height across all cells and routing
+  let minYAll = 0;
+  let maxYAll = 40;
+  for (let r = 0; r < rowCount; r++) {
+    minYAll = Math.min(minYAll, rowBottomY[r]);
+    maxYAll = Math.max(maxYAll, rowBottomY[r] + 40);
+    if (rowTrackCounts[r] > 0) {
+      const farTrackY =
+        rowChannelBaseY[r] + rowChannelDir[r] * (rowTrackCounts[r] - 1) * trackPitch;
+      minYAll = Math.min(minYAll, farTrackY - 4);
+      maxYAll = Math.max(maxYAll, farTrackY + 6);
+    }
+  }
+
+  let totalLeftX = rowCount > 1 || needsVddTie ? vddStrapX1 : 0;
+  let totalRightX = rowCount > 1 || needsGndTie ? gndStrapX2 : maxRowWidth;
+  if (!useOtcM5 && spineCounter > 0) {
+    totalRightX = Math.max(totalRightX, spineBaseX + (spineCounter - 1) * spinePitch + 4);
+  }
+  for (const b of topBoxes) {
+    if (b.x1 < totalLeftX) totalLeftX = b.x1;
+    if (b.x2 > totalRightX) totalRightX = b.x2;
+  }
+  const rowWidthLambda = Math.round(totalRightX - totalLeftX);
+  const totalHeightLambda = Math.round(maxYAll - minYAll);
+  const dieAreaUm2 = Number(
+    (rowWidthLambda * tech.lambdaUm * (totalHeightLambda * tech.lambdaUm)).toFixed(1)
+  );
+  const signalNetCount = allNetNames.filter((n) => n !== 'VDD' && n !== 'GND').length;
 
   return {
     topCellName,
@@ -811,13 +1946,187 @@ export function synthesizeRtlToHierarchicalLayout(
     labels: topLabels,
     instances,
     cellLibrary,
-    goldenSpiceNetlist: spiceLines.join('\n'),
+    goldenSpiceNetlist: spiceText,
+    engine,
+    yosysVersion: meta?.yosysVersion,
+    gateLevelVerilog: meta?.gateLevelVerilog,
+    yosysLog: meta?.yosysLog,
+    sequentialCellCount: meta?.sequentialCellCount,
+    prOptions,
     stats: {
       gateCount: synth.gates.length,
       mosfetCount,
-      netCount: allNetNames.length + 2,
-      rowWidthLambda: rowWidth,
-      totalHeightLambda: channelBaseY + allNetNames.length * trackPitch + 6,
+      netCount: signalNetCount + 2,
+      rowCount,
+      rowWidthLambda,
+      totalHeightLambda,
+      hpwlLambda: Math.round(hpwlLambda),
+      totalTrackCount,
+      interRowNetCount: spineCounter,
+      dieAreaUm2,
+      m4TrackCount: useOtcM4 ? m4TrackCount : 0,
+      m5ColumnCount: useOtcM5 ? usedM5ColXs.size : 0,
+      effectiveMaxMetal,
     },
+  };
+}
+
+export function synthesizeRtlToHierarchicalLayout(
+  code: string,
+  tech: TechFile,
+  customCellName?: string,
+  prOptions?: RtlPlaceAndRouteOptions
+): RtlSynthResult {
+  const synth = synthesizeBooleanToGates(code);
+  return placeAndRouteSynthNetlist(synth, tech, customCellName, {
+    engine: 'builtin',
+    prOptions,
+  });
+}
+
+// ============================================================================
+// 4. HARD MACRO (SUBCIRCUIT) PACKAGING & INCREMENTAL MACRO RE-SPIN HELPERS
+//    Packages a synthesized RTL block as a single origin-normalized CellDefinition
+//    with clean external-only port labels (primary I/O + VDD/GND) and rtlMeta so
+//    chip designers can place it alongside analog blocks and re-synthesize in place
+//    without touching the rest of the chip!
+// ============================================================================
+
+export interface RtlMacroBuildResult {
+  macroDef: CellDefinition;
+  dependencyLibrary: Record<string, CellDefinition>;
+  widthLambda: number;
+  heightLambda: number;
+}
+
+export function buildRtlMacroCellDefinition(
+  result: RtlSynthResult,
+  sourceVerilog: string,
+  existingCellId?: string
+): RtlMacroBuildResult {
+  // Compute exact tight local bounds across all top routing boxes and child std-cell instances
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+
+  for (const b of result.boxes) {
+    if (b.x1 < minX) minX = b.x1;
+    if (b.y1 < minY) minY = b.y1;
+    if (b.x2 > maxX) maxX = b.x2;
+    if (b.y2 > maxY) maxY = b.y2;
+  }
+  for (const inst of result.instances) {
+    const b = computeInstanceBounds(inst, result.cellLibrary);
+    if (b) {
+      if (b.x1 < minX) minX = b.x1;
+      if (b.y1 < minY) minY = b.y1;
+      if (b.x2 > maxX) maxX = b.x2;
+      if (b.y2 > maxY) maxY = b.y2;
+    }
+  }
+  if (!Number.isFinite(minX)) {
+    minX = 0;
+    minY = 0;
+    maxX = Math.max(26, result.stats.rowWidthLambda);
+    maxY = Math.max(40, result.stats.totalHeightLambda);
+  }
+
+  // Anchor bottom-left strictly at local (0, 0) so Macro Re-Spin never creeps left into neighbors!
+  const shiftX = -Math.round(minX);
+  const shiftY = -Math.round(minY);
+  const stamp = Date.now().toString(36);
+  const safeSlug = result.topCellName.toLowerCase().replace(/[^a-z0-9_]+/g, '_') || 'rtl_macro';
+  const cellId = existingCellId || `rtl-macro-${safeSlug}-${stamp}`;
+
+  const externalPortNames = new Set<string>([
+    'VDD',
+    'GND',
+    ...result.primaryInputs.map((p) => p.trim().toUpperCase()),
+    ...result.primaryOutputs.map((p) => p.trim().toUpperCase()),
+  ]);
+
+  const macroBoxes: LayoutBox[] = result.boxes.map((b, i) => ({
+    ...b,
+    id: `${cellId}-b${i}`,
+    x1: b.x1 + shiftX,
+    y1: b.y1 + shiftY,
+    x2: b.x2 + shiftX,
+    y2: b.y2 + shiftY,
+  }));
+
+  const macroInstances: CellInstance[] = result.instances.map((inst, i) => ({
+    ...inst,
+    id: `${cellId}-i${i}`,
+    x: inst.x + shiftX,
+    y: inst.y + shiftY,
+  }));
+
+  // Expose ONLY true Verilog module ports + VDD/GND as macro pins (keeps .subckt & Smart Pin Assist clean!)
+  const macroLabels: LayoutLabel[] = result.labels
+    .filter((l) => externalPortNames.has(l.text.trim().toUpperCase()))
+    .map((l, i) => ({
+      ...l,
+      id: `${cellId}-l${i}`,
+      x: l.x + shiftX,
+      y: l.y + shiftY,
+    }));
+
+  const macroDef: CellDefinition = {
+    id: cellId,
+    name: result.topCellName,
+    boxes: macroBoxes,
+    labels: macroLabels,
+    instances: macroInstances,
+    rtlMeta: {
+      sourceVerilog,
+      engine: result.engine,
+      yosysVersion: result.yosysVersion,
+      primaryInputs: [...result.primaryInputs],
+      primaryOutputs: [...result.primaryOutputs],
+      prOptions: { ...result.prOptions },
+    },
+  };
+
+  return {
+    macroDef,
+    dependencyLibrary: result.cellLibrary,
+    widthLambda: Math.round(maxX - minX),
+    heightLambda: Math.round(maxY - minY),
+  };
+}
+
+/**
+ * Computes a DRC-safe, 2λ-aligned placement origin immediately to the right of all existing
+ * layout shapes and cell instances so a new Hard Macro never overlaps the rest of the chip.
+ */
+export function computeNonOverlappingMacroOrigin(
+  activeBoxes: LayoutBox[],
+  activeInstances: CellInstance[],
+  cellLibrary: Record<string, CellDefinition>,
+  gapLambda = 24
+): { x: number; y: number } {
+  if (activeBoxes.length === 0 && activeInstances.length === 0) {
+    return { x: 0, y: 0 };
+  }
+  let maxX = -Infinity;
+  let minY = Infinity;
+  for (const b of activeBoxes) {
+    if (b.x2 > maxX) maxX = b.x2;
+    if (b.y1 < minY) minY = b.y1;
+  }
+  for (const inst of activeInstances) {
+    const b = computeInstanceBounds(inst, cellLibrary);
+    if (b) {
+      if (b.x2 > maxX) maxX = b.x2;
+      if (b.y1 < minY) minY = b.y1;
+    }
+  }
+  if (!Number.isFinite(maxX) || !Number.isFinite(minY)) {
+    return { x: 0, y: 0 };
+  }
+  return {
+    x: Math.ceil((maxX + gapLambda) / 2) * 2,
+    y: Math.floor(minY / 2) * 2,
   };
 }

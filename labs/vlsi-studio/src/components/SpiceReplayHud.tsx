@@ -20,6 +20,7 @@ import {
   SkipForward,
   Sparkles,
   Tag,
+  Terminal,
   X,
   Zap,
 } from 'lucide-react';
@@ -29,6 +30,11 @@ import {
   SpiceReplayFrame,
   SpiceReplaySummary,
 } from '../engine/spiceReplayEngine';
+import {
+  CompiledVectorCycle,
+  decodeBusValuesFromVoltages,
+  findActiveVectorCycle,
+} from '../engine/digitalVectorEngine';
 
 export interface SpiceReplayOptions {
   showVoltageTags: boolean;
@@ -43,6 +49,9 @@ export interface SpiceReplayHudProps {
   frame: SpiceReplayFrame;
   summary: SpiceReplaySummary;
   engineLabel: string;
+  programCycles?: CompiledVectorCycle[];
+  inputNets?: string[];
+  outputNets?: string[];
   isPlaying: boolean;
   loop: boolean;
   speed: 0.15 | 0.5 | 1 | 2;
@@ -61,6 +70,9 @@ export const SpiceReplayHud: React.FC<SpiceReplayHudProps> = ({
   frame,
   summary,
   engineLabel,
+  programCycles,
+  inputNets = [],
+  outputNets = [],
   isPlaying,
   loop,
   speed,
@@ -89,6 +101,17 @@ export const SpiceReplayHud: React.FC<SpiceReplayHudProps> = ({
 
   const isPowerSpikeNow =
     summary.peakIddUa > 5 && frame.iddUa >= summary.peakIddUa * 0.55;
+
+  const activeCycle = findActiveVectorCycle(programCycles, frame.timeNs);
+  const liveOutputBuses = decodeBusValuesFromVoltages(
+    frame.nodeVoltages,
+    frame.vdd,
+    inputNets,
+    outputNets
+  ).filter((b) => !b.isInput);
+  const showBusStrip = Boolean(
+    activeCycle || liveOutputBuses.some((b) => b.width >= 2)
+  );
 
   return (
     <div
@@ -354,6 +377,61 @@ export const SpiceReplayHud: React.FC<SpiceReplayHudProps> = ({
           </div>
         </div>
 
+        {/* Live Assembly Instruction & Multi-Bit Silicon Bus Telemetry Strip */}
+        {showBusStrip && (
+          <div
+            data-testid="spice-replay-bus-strip"
+            className="flex items-center justify-between gap-2 flex-wrap px-2.5 py-1.5 rounded-xl bg-slate-900/95 border border-slate-800 font-mono text-[11px] tabular-nums"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {activeCycle ? (
+                <>
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/45 text-emerald-300 font-semibold shrink-0">
+                    <Terminal className="w-3 h-3 shrink-0" />
+                    <span>
+                      C{activeCycle.index}/{programCycles?.length ?? 1}
+                    </span>
+                  </span>
+                  <span className="font-bold text-amber-300 shrink-0">
+                    {activeCycle.label}
+                  </span>
+                  {activeCycle.comment && (
+                    <span className="text-slate-400 truncate hidden md:inline">
+                      — {activeCycle.comment}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span className="text-slate-400 font-semibold shrink-0">
+                  {lang === 'en' ? 'LIVE BUSES' : 'CANLI VERİ YOLLARI'}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {liveOutputBuses.slice(0, 6).map((b) => (
+                <span
+                  key={b.name}
+                  title={`${b.name}[${b.width - 1}:0] = 0b${b.bin}`}
+                  className={`px-1.5 py-0.5 rounded border whitespace-nowrap ${
+                    b.hasTransition
+                      ? 'bg-amber-500/15 border-amber-400/50 text-amber-200'
+                      : 'bg-slate-950 border-slate-800 text-slate-200'
+                  }`}
+                >
+                  <span className="text-slate-400">{b.name}:</span>{' '}
+                  <b className={b.hasTransition ? 'text-amber-300' : 'text-sky-300'}>
+                    {b.hex}
+                  </b>
+                  {b.width > 1 && b.value !== null && (
+                    <span className="text-slate-400 ml-0.5">({b.value})</span>
+                  )}
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* Bottom Row: Full-Width Touch Scrubber on Mobile + Transport & Speed Picker cleanly underneath! */}
         <div className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-1.5 sm:gap-2">
           <div className="flex items-center gap-1 shrink-0 order-2 sm:order-none">
@@ -442,6 +520,24 @@ export const SpiceReplayHud: React.FC<SpiceReplayHudProps> = ({
                 />
               </svg>
             )}
+
+            {/* Assembly / Vector Cycle Boundary Ticks (click to jump straight to any instruction!) */}
+            {programCycles &&
+              programCycles.length > 1 &&
+              summary.durationNs > 0 &&
+              programCycles.map((cyc) => {
+                const startFrac = Math.max(
+                  0,
+                  Math.min(1, (cyc.tStartNs - summary.tStartNs) / summary.durationNs)
+                );
+                return (
+                  <span
+                    key={`cyc-tick-${cyc.index}`}
+                    style={{ left: `${(startFrac * 100).toFixed(2)}%` }}
+                    className="absolute top-0 bottom-0 w-px bg-emerald-400/35 pointer-events-none z-10"
+                  />
+                );
+              })}
 
             {/* Clickable Red Switching-Spike Quick-Jump Markers */}
             {summary.spikeFracs.map((sf, idx) => (

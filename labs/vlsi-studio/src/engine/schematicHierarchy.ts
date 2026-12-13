@@ -34,7 +34,13 @@ import {
 } from '../data/pdkDeviceCatalog';
 import { APP_VERSION } from '../data/releaseNotes';
 import { extractLayout } from './extractor';
-import { buildInstanceTransform, flattenHierarchy, transformPoint } from './hierarchyEngine';
+import {
+  buildInstanceTransform,
+  computeCellLocalBounds,
+  flattenHierarchy,
+  transformPoint,
+  transformRect,
+} from './hierarchyEngine';
 import {
   buildCleanSchematicFromMosfets,
   buildHierarchicalBlockSchematic,
@@ -101,11 +107,21 @@ export function sanitizeSpiceSubcktName(raw: string, fallback = 'SUBCELL'): stri
   return /^[0-9]/.test(clean) ? `C_${clean}` : clean;
 }
 
-function normNetName(raw: string): string {
-  const u = (raw || '').trim().toUpperCase().replace(/!$/, '');
-  if (u === '0' || u === 'VSS' || u === 'AVSS' || u === 'DVSS') return 'GND';
-  if (u === 'VCC' || u === 'AVDD' || u === 'DVDD') return 'VDD';
-  return u;
+export function normNetName(raw: string): string {
+  const clean = (raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/!$/, '')
+    .replace(/\+/g, '_P')
+    .replace(/-/g, '_N')
+    .replace(/\s+/g, '_')
+    .replace(/[^A-Z0-9_:]/g, '_')
+    .replace(/_+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (!clean) return '';
+  if (clean === '0' || clean === 'VSS' || clean === 'AVSS' || clean === 'DVSS') return 'GND';
+  if (clean === 'VCC' || clean === 'AVDD' || clean === 'DVDD') return 'VDD';
+  return clean;
 }
 
 function isSupplyOrGround(name: string): boolean {
@@ -256,7 +272,7 @@ export function extractSheetConnectivity(
     }
   }
 
-  // Unite matching global named labels / supply rails / ports
+  // Unite matching global named labels / supply rails / ports using canonical SPICE net names
   const namedAnchors = new Map<string, string>();
   for (const c of comps) {
     if (
@@ -270,8 +286,7 @@ export function extractSheetConnectivity(
       if (!wp) continue;
       const k = ptKey(wp.x, wp.y);
       const upper =
-        (c.kind === 'vdd' ? 'VDD' : c.kind === 'gnd' ? 'GND' : c.name.trim().toUpperCase()) ||
-        'NET';
+        (c.kind === 'vdd' ? 'VDD' : c.kind === 'gnd' ? 'GND' : normNetName(c.name)) || 'NET';
       if (namedAnchors.has(upper)) {
         unite(k, namedAnchors.get(upper)!);
       } else {
@@ -299,13 +314,16 @@ export function extractSheetConnectivity(
       const wp = getWorldPins(c, subcells)[0];
       if (!wp) continue;
       const r = find(ptKey(wp.x, wp.y));
-      const prio = c.kind === 'vdd' || c.kind === 'gnd' ? 4 : c.kind === 'net_label' ? 3 : 2;
+      // Explicit I/O ports (prio 3) MUST take precedence over net_label (prio 2) so a .subckt
+      // pin exposed via port_in/port_out NEVER detaches from its internal net!
+      const prio =
+        c.kind === 'vdd' || c.kind === 'gnd'
+          ? 4
+          : c.kind === 'port_in' || c.kind === 'port_out'
+          ? 3
+          : 2;
       const nm =
-        c.kind === 'vdd'
-          ? 'VDD'
-          : c.kind === 'gnd'
-          ? 'GND'
-          : c.name.trim().toUpperCase() || 'NET';
+        c.kind === 'vdd' ? 'VDD' : c.kind === 'gnd' ? 'GND' : normNetName(c.name) || 'NET';
       if (!rootDistinctPortLabels.has(r)) rootDistinctPortLabels.set(r, new Set());
       rootDistinctPortLabels.get(r)!.add(nm);
       if ((rootPrio.get(r) ?? 0) < prio) {
@@ -378,23 +396,41 @@ export function extractSheetConnectivity(
  * Infers the external block symbol pin interface directly from an internal schematic sheet:
  *   - `port_in`  -> left edge (ordered top-to-bottom by Y)
  *   - `port_out` -> right edge (ordered top-to-bottom by Y)
- *   - `vdd` (or PMOS VDD bulk) -> top edge (`VDD`)
- *   - `gnd` (or NMOS GND bulk) -> bottom edge (`GND`)
- *   - Fallback when no explicit ports exist: named non-auto `net_label` signals!
+ *   - External / undriven named `net_label` taps (e.g. `VBIAS`, `IREF`, `EN`) -> left/right edge
+ *   - `vdd` / `VDD` port / PMOS VDD bulk / child subcell VDD -> top edge (`VDD`)
+ *   - `gnd` / `GND` port / NMOS GND bulk / child subcell GND -> bottom edge (`GND`)
+ *   - Preserves previous user-chosen pin sides/roles when `prevPins` is supplied.
  */
 export function inferSubcellPinsFromSchematic(
   comps: SchematicComp[],
-  _wires: SchematicWire[] = [],
-  _subcells?: SchematicSubcellLibrary
+  wires: SchematicWire[] = [],
+  subcells?: SchematicSubcellLibrary,
+  prevPins?: SubcellPinDef[]
 ): SubcellPinDef[] {
+  const prevByName = new Map<string, SubcellPinDef>();
+  if (prevPins) {
+    for (const pp of prevPins) {
+      prevByName.set(normNetName(pp.name), pp);
+    }
+  }
+
+  const conn = extractSheetConnectivity(comps, wires, subcells);
   const seen = new Set<string>();
   const pins: SubcellPinDef[] = [];
-  const addPin = (name: string, side: SubcellPinDef['side'], role: SubcellPinDef['role']) => {
+  const addPin = (name: string, defaultSide: SubcellPinDef['side'], defaultRole: SubcellPinDef['role']) => {
     const nm = normNetName(name);
     if (!nm || seen.has(nm)) return;
     seen.add(nm);
-    pins.push({ name: nm, side, role });
+    const prev = prevByName.get(nm);
+    pins.push({
+      name: nm,
+      side: prev?.side ?? defaultSide,
+      role: prev?.role ?? defaultRole,
+    });
   };
+
+  let explicitVdd = false;
+  let explicitGnd = false;
 
   const inPorts = comps
     .filter((c) => c.kind === 'port_in')
@@ -404,37 +440,112 @@ export function inferSubcellPinsFromSchematic(
     .sort((a, b) => a.y - b.y || a.x - b.x);
 
   for (const p of inPorts) {
-    if (!isSupplyOrGround(p.name)) addPin(p.name, 'left', 'in');
+    const nm = normNetName(p.name);
+    if (nm === 'VDD') explicitVdd = true;
+    else if (nm === 'GND') explicitGnd = true;
+    else addPin(nm, 'left', 'in');
   }
   for (const p of outPorts) {
-    if (!isSupplyOrGround(p.name)) addPin(p.name, 'right', 'out');
+    const nm = normNetName(p.name);
+    if (nm === 'VDD') explicitVdd = true;
+    else if (nm === 'GND') explicitGnd = true;
+    else addPin(nm, 'right', 'out');
   }
 
-  // Fallback: if sheet has no explicit port_in/port_out yet, infer signal pins from named net_labels!
+  // Analyze device touches per net so undriven/single-ended named net_labels (e.g. VBIAS, EN, IREF)
+  // are never silently dropped even when other pins used port_in/port_out, while internal driven
+  // nodes (e.g. Q, QB, V1, TAIL) stay internal!
+  const devTouchCount = new Map<string, number>();
+  const hasInternalDriver = new Set<string>();
+  for (const c of comps) {
+    if (!['pmos', 'nmos', 'res', 'cap', 'subcell', 'vdc', 'vpulse'].includes(c.kind)) continue;
+    const wps = getWorldPins(c, subcells);
+    const childMaster = c.kind === 'subcell' && c.subcellId ? subcells?.[c.subcellId] : undefined;
+    for (const wp of wps) {
+      const nm = normNetName(conn.nodeNetMap.get(ptKey(wp.x, wp.y)) || '');
+      if (!nm || nm === 'NC') continue;
+      devTouchCount.set(nm, (devTouchCount.get(nm) ?? 0) + 1);
+      if (c.kind === 'pmos' || c.kind === 'nmos') {
+        if (wp.id === 'D' || wp.id === 'S') hasInternalDriver.add(nm);
+      } else if (c.kind === 'res' || c.kind === 'cap' || c.kind === 'vdc' || c.kind === 'vpulse') {
+        hasInternalDriver.add(nm);
+      } else if (c.kind === 'subcell') {
+        const pDef = (childMaster?.pins ?? c.symbolPins ?? []).find(
+          (sp) => normNetName(sp.name) === normNetName(wp.id)
+        );
+        if (!pDef || pDef.role === 'out' || pDef.role === 'inout') {
+          hasInternalDriver.add(nm);
+        }
+      }
+    }
+  }
+
+  const outRe = /^(OUT|VOUT|IOUT|Y\d*|Q\d*|QB\d*|COUT|ZERO|CLK_OUT)/i;
+  const sigLabels = comps
+    .filter((c) => c.kind === 'net_label' && !isSupplyOrGround(c.name) && !/^N\d+$/i.test(normNetName(c.name)))
+    .sort((a, b) => a.x - b.x || a.y - b.y);
+
   if (pins.length === 0) {
-    const sigLabels = comps
-      .filter((c) => c.kind === 'net_label' && !isSupplyOrGround(c.name) && !/^N\d+$/i.test(c.name.trim()))
-      .sort((a, b) => a.x - b.x || a.y - b.y);
-    const outRe = /^(OUT|VOUT|IOUT|Y\d*|Q|QB|COUT|ZERO|CLK_OUT)/i;
+    // Fallback: no explicit port_in/port_out yet -> infer all named net_labels as pins
     for (const lbl of sigLabels) {
       const nm = normNetName(lbl.name);
       if (outRe.test(nm)) addPin(nm, 'right', 'out');
       else addPin(nm, 'left', 'in');
     }
+  } else {
+    // Mixed ports + net_labels: expose named labels that are clearly external taps
+    // (only 1 device pin attached, OR gate-only / undriven inputs like VBIAS / CLK / EN)
+    for (const lbl of sigLabels) {
+      const nm = normNetName(lbl.name);
+      if (!nm || seen.has(nm)) continue;
+      const touches = devTouchCount.get(nm) ?? 0;
+      const isExternalTap = touches <= 1 || !hasInternalDriver.has(nm);
+      if (isExternalTap) {
+        if (outRe.test(nm)) addPin(nm, 'right', 'out');
+        else addPin(nm, 'left', 'in');
+      }
+    }
   }
 
-  const usesVdd = comps.some(
-    (c) =>
-      c.kind === 'vdd' ||
-      (c.kind === 'pmos' && normNetName(c.bulkNet || 'VDD') === 'VDD') ||
-      (c.kind === 'net_label' && normNetName(c.name) === 'VDD')
-  );
-  const usesGnd = comps.some(
-    (c) =>
-      c.kind === 'gnd' ||
-      (c.kind === 'nmos' && normNetName(c.bulkNet || 'GND') === 'GND') ||
-      (c.kind === 'net_label' && normNetName(c.name) === 'GND')
-  );
+  const usesVdd =
+    explicitVdd ||
+    conn.distinctNets.includes('VDD') ||
+    comps.some((c) => {
+      if (c.kind === 'vdd') return true;
+      if (c.kind === 'pmos' && normNetName(c.bulkNet || 'VDD') === 'VDD') return true;
+      if ((c.kind === 'net_label' || c.kind === 'port_in' || c.kind === 'port_out') && normNetName(c.name) === 'VDD') {
+        return true;
+      }
+      if (c.kind === 'subcell') {
+        const childPins = (c.subcellId ? subcells?.[c.subcellId]?.pins : undefined) ?? c.symbolPins ?? [];
+        if (childPins.some((p) => normNetName(p.name) === 'VDD')) {
+          const vddWp = getWorldPins(c, subcells).find((wp) => normNetName(wp.id) === 'VDD');
+          const wired = vddWp ? normNetName(conn.nodeNetMap.get(ptKey(vddWp.x, vddWp.y)) || '') : '';
+          return !wired || wired === 'VDD' || /^N\d+$/i.test(wired);
+        }
+      }
+      return false;
+    });
+
+  const usesGnd =
+    explicitGnd ||
+    conn.distinctNets.includes('GND') ||
+    comps.some((c) => {
+      if (c.kind === 'gnd') return true;
+      if (c.kind === 'nmos' && normNetName(c.bulkNet || 'GND') === 'GND') return true;
+      if ((c.kind === 'net_label' || c.kind === 'port_in' || c.kind === 'port_out') && normNetName(c.name) === 'GND') {
+        return true;
+      }
+      if (c.kind === 'subcell') {
+        const childPins = (c.subcellId ? subcells?.[c.subcellId]?.pins : undefined) ?? c.symbolPins ?? [];
+        if (childPins.some((p) => normNetName(p.name) === 'GND')) {
+          const gndWp = getWorldPins(c, subcells).find((wp) => normNetName(wp.id) === 'GND');
+          const wired = gndWp ? normNetName(conn.nodeNetMap.get(ptKey(gndWp.x, gndWp.y)) || '') : '';
+          return !wired || wired === 'GND' || /^N\d+$/i.test(wired);
+        }
+      }
+      return false;
+    });
 
   if (usesVdd) addPin('VDD', 'top', 'power');
   if (usesGnd) addPin('GND', 'bottom', 'ground');
@@ -516,7 +627,13 @@ export function updateMasterSubcellAndSync(
   nextMasterWires: SchematicWire[],
   topComps: SchematicComp[],
   subcells: SchematicSubcellLibrary,
-  overrideMeta?: { name?: string; symbolStyle?: SymbolStyle; accentColor?: string; description?: string }
+  overrideMeta?: {
+    name?: string;
+    symbolStyle?: SymbolStyle;
+    accentColor?: string;
+    description?: string;
+    customPins?: SubcellPinDef[];
+  }
 ): {
   nextTopComps: SchematicComp[];
   nextSubcells: SchematicSubcellLibrary;
@@ -525,7 +642,10 @@ export function updateMasterSubcellAndSync(
   if (!existing) {
     return { nextTopComps: topComps, nextSubcells: subcells };
   }
-  const nextPins = inferSubcellPinsFromSchematic(nextMasterComps, nextMasterWires, subcells);
+  const nextPins =
+    overrideMeta?.customPins && overrideMeta.customPins.length > 0
+      ? overrideMeta.customPins.map((p) => ({ ...p, name: normNetName(p.name) })).filter((p) => Boolean(p.name))
+      : inferSubcellPinsFromSchematic(nextMasterComps, nextMasterWires, subcells, existing.pins);
   const updatedDef: SchematicSubcellDef = {
     ...existing,
     name: overrideMeta?.name ? sanitizeSpiceSubcktName(overrideMeta.name, existing.name) : existing.name,
@@ -617,7 +737,13 @@ export function createSubcellFromSheet(
   comps: SchematicComp[],
   wires: SchematicWire[],
   existingLib: SchematicSubcellLibrary,
-  opts?: { symbolStyle?: SymbolStyle; accentColor?: string; description?: string; id?: string }
+  opts?: {
+    symbolStyle?: SymbolStyle;
+    accentColor?: string;
+    description?: string;
+    id?: string;
+    customPins?: SubcellPinDef[];
+  }
 ): SchematicSubcellDef {
   const cleanName = sanitizeSpiceSubcktName(name, 'SUBCELL');
   const baseId = opts?.id || `sub_${cleanName.toLowerCase()}`;
@@ -629,7 +755,10 @@ export function createSubcellFromSheet(
 
   const clonedComps: SchematicComp[] = JSON.parse(JSON.stringify(comps));
   const clonedWires: SchematicWire[] = JSON.parse(JSON.stringify(wires));
-  const pins = inferSubcellPinsFromSchematic(clonedComps, clonedWires, existingLib);
+  const pins =
+    opts?.customPins && opts.customPins.length > 0
+      ? opts.customPins.map((p) => ({ ...p, name: normNetName(p.name) })).filter((p) => Boolean(p.name))
+      : inferSubcellPinsFromSchematic(clonedComps, clonedWires, existingLib);
   const autoColor =
     opts?.accentColor ||
     SUBCELL_PALETTE[Object.keys(existingLib).length % SUBCELL_PALETTE.length];
@@ -644,6 +773,110 @@ export function createSubcellFromSheet(
     comps: clonedComps,
     wires: clonedWires,
   };
+}
+
+/**
+ * Re-attaches parent wires and directly anchored pin markers (`vdd`, `gnd`, `port_in`, `port_out`, `net_label`)
+ * whenever editing a subcell master shifts one or more pin terminal coordinates on parent instances!
+ */
+export function reattachParentSheetAfterMasterSync(
+  prevParentComps: SchematicComp[],
+  nextParentComps: SchematicComp[],
+  parentWires: SchematicWire[],
+  prevSubcells: SchematicSubcellLibrary,
+  nextSubcells: SchematicSubcellLibrary
+): { comps: SchematicComp[]; wires: SchematicWire[] } {
+  const movedPins = new Map<string, { oldX: number; oldY: number; newX: number; newY: number }>();
+
+  // Record every stationary component pin key so we never detach wires shared with another device
+  const stationaryPinKeys = new Set<string>();
+  const movedSubcellIds = new Set<string>();
+
+  for (const nc of nextParentComps) {
+    if (nc.kind !== 'subcell') continue;
+    const pc = prevParentComps.find((c) => c.id === nc.id);
+    if (!pc) continue;
+    const oldWps = getWorldPins(pc, prevSubcells);
+    const newWps = getWorldPins(nc, nextSubcells);
+    let anyMoved = false;
+    for (const ow of oldWps) {
+      const nw = newWps.find((p) => normNetName(p.id) === normNetName(ow.id));
+      if (nw && (nw.x !== ow.x || nw.y !== ow.y)) {
+        movedPins.set(ptKey(ow.x, ow.y), { oldX: ow.x, oldY: ow.y, newX: nw.x, newY: nw.y });
+        anyMoved = true;
+      }
+    }
+    if (anyMoved) movedSubcellIds.add(nc.id);
+  }
+
+  if (movedPins.size === 0) {
+    return { comps: nextParentComps, wires: parentWires };
+  }
+
+  for (const c of nextParentComps) {
+    if (movedSubcellIds.has(c.id)) continue;
+    if (['vdd', 'gnd', 'port_in', 'port_out', 'net_label'].includes(c.kind)) continue;
+    for (const wp of getWorldPins(c, nextSubcells)) {
+      stationaryPinKeys.add(ptKey(wp.x, wp.y));
+    }
+  }
+
+  // Translate directly-attached 1-pin markers (VDD/GND/Ports/Labels) whose pin sat on a moved subcell pin
+  const adjustedComps = nextParentComps.map((c) => {
+    if (!['vdd', 'gnd', 'port_in', 'port_out', 'net_label'].includes(c.kind)) return c;
+    const wp = getWorldPins(c, nextSubcells)[0];
+    if (!wp) return c;
+    const pk = ptKey(wp.x, wp.y);
+    const mv = movedPins.get(pk);
+    if (!mv || stationaryPinKeys.has(pk)) return c;
+    return {
+      ...c,
+      x: c.x + (mv.newX - mv.oldX),
+      y: c.y + (mv.newY - mv.oldY),
+    };
+  });
+
+  // Stretch parent wire endpoints cleanly to follow moved pins orthogonally!
+  const adjustedWires = parentWires.map((w) => {
+    if (w.points.length < 2) return w;
+    const pts = w.points.map((p) => ({ ...p }));
+    const firstKey = ptKey(pts[0].x, pts[0].y);
+    const firstMv = movedPins.get(firstKey);
+    if (firstMv && !stationaryPinKeys.has(firstKey)) {
+      const nextPt = pts[1];
+      const isHoriz = pts[0].y === nextPt.y;
+      const isVert = pts[0].x === nextPt.x;
+      if (isHoriz && firstMv.newY === firstMv.oldY) {
+        pts[0] = { x: firstMv.newX, y: firstMv.newY };
+      } else if (isVert && firstMv.newX === firstMv.oldX) {
+        pts[0] = { x: firstMv.newX, y: firstMv.newY };
+      } else if (firstMv.newX === firstMv.oldX || firstMv.newY === firstMv.oldY) {
+        pts.unshift({ x: firstMv.newX, y: firstMv.newY });
+      } else {
+        pts.unshift({ x: firstMv.newX, y: firstMv.newY }, { x: firstMv.newX, y: firstMv.oldY });
+      }
+    }
+    const lastIdx = pts.length - 1;
+    const lastKey = ptKey(pts[lastIdx].x, pts[lastIdx].y);
+    const lastMv = movedPins.get(lastKey);
+    if (lastMv && !stationaryPinKeys.has(lastKey)) {
+      const prevPt = pts[lastIdx - 1];
+      const isHoriz = pts[lastIdx].y === prevPt.y;
+      const isVert = pts[lastIdx].x === prevPt.x;
+      if (isHoriz && lastMv.newY === lastMv.oldY) {
+        pts[lastIdx] = { x: lastMv.newX, y: lastMv.newY };
+      } else if (isVert && lastMv.newX === lastMv.oldX) {
+        pts[lastIdx] = { x: lastMv.newX, y: lastMv.newY };
+      } else if (lastMv.newX === lastMv.oldX || lastMv.newY === lastMv.oldY) {
+        pts.push({ x: lastMv.newX, y: lastMv.newY });
+      } else {
+        pts.push({ x: lastMv.newX, y: lastMv.oldY }, { x: lastMv.newX, y: lastMv.newY });
+      }
+    }
+    return { ...w, points: pts };
+  });
+
+  return { comps: adjustedComps, wires: adjustedWires };
 }
 
 /**
@@ -918,8 +1151,134 @@ export function flattenSubcellInstanceInPlace(
 }
 
 /**
+ * Previews the exact external pins that `extractSelectionIntoSubcell` will infer for a given selection
+ * (used by the Create Subcell modal so designers can inspect & customize pins BEFORE creating the block!).
+ */
+export function previewSelectionSubcellPins(
+  selectedIds: string[],
+  comps: SchematicComp[],
+  wires: SchematicWire[],
+  subcells: SchematicSubcellLibrary
+): SubcellPinDef[] {
+  const selSet = new Set(selectedIds);
+  const selDevices = comps.filter(
+    (c) =>
+      selSet.has(c.id) &&
+      ['pmos', 'nmos', 'res', 'cap', 'subcell', 'vdc', 'vpulse'].includes(c.kind)
+  );
+  if (selDevices.length === 0) return [];
+
+  const conn = extractSheetConnectivity(comps, wires, subcells);
+  const unselectedComps = comps.filter((c) => !selSet.has(c.id));
+  const selAuxComps = comps.filter(
+    (c) =>
+      selSet.has(c.id) &&
+      ['port_in', 'port_out', 'vdd', 'gnd', 'net_label'].includes(c.kind)
+  );
+
+  // Preserve explicit port_in/port_out roles across the entire sheet (whether marquee-selected or not!)
+  const sheetPortRole = new Map<string, 'in' | 'out'>();
+  const selectedExplicitPortNets = new Set<string>();
+  for (const c of comps) {
+    if (c.kind === 'port_in') {
+      const nm = normNetName(c.name);
+      if (nm) sheetPortRole.set(nm, 'in');
+      if (selSet.has(c.id) && nm) selectedExplicitPortNets.add(nm);
+    } else if (c.kind === 'port_out') {
+      const nm = normNetName(c.name);
+      if (nm) sheetPortRole.set(nm, 'out');
+      if (selSet.has(c.id) && nm) selectedExplicitPortNets.add(nm);
+    } else if ((c.kind === 'vdd' || c.kind === 'gnd') && selSet.has(c.id)) {
+      selectedExplicitPortNets.add(c.kind === 'vdd' ? 'VDD' : 'GND');
+    }
+  }
+
+  const outerNets = new Set<string>(selectedExplicitPortNets);
+  for (const c of unselectedComps) {
+    for (const wp of getWorldPins(c, subcells)) {
+      const n = conn.nodeNetMap.get(ptKey(wp.x, wp.y));
+      if (n) outerNets.add(normNetName(n));
+    }
+  }
+
+  const selNetCounts = new Map<string, number>();
+  const selGateOnlyNets = new Set<string>();
+  const selChannelNets = new Set<string>();
+  let hasVdd = false;
+  let hasGnd = false;
+
+  for (const c of selDevices) {
+    if (c.kind === 'pmos') {
+      const bn = normNetName(c.bulkNet || 'VDD');
+      if (bn === 'VDD') hasVdd = true;
+      else if (bn === 'GND') hasGnd = true;
+      else if (bn && outerNets.has(bn)) selNetCounts.set(bn, (selNetCounts.get(bn) ?? 0) + 1);
+    } else if (c.kind === 'nmos') {
+      const bn = normNetName(c.bulkNet || 'GND');
+      if (bn === 'GND') hasGnd = true;
+      else if (bn === 'VDD') hasVdd = true;
+      else if (bn && outerNets.has(bn)) selNetCounts.set(bn, (selNetCounts.get(bn) ?? 0) + 1);
+    }
+    for (const wp of getWorldPins(c, subcells)) {
+      const n = normNetName(conn.nodeNetMap.get(ptKey(wp.x, wp.y)) || '');
+      if (!n) continue;
+      if (n === 'VDD') hasVdd = true;
+      else if (n === 'GND') hasGnd = true;
+      selNetCounts.set(n, (selNetCounts.get(n) ?? 0) + 1);
+      if (c.kind === 'pmos' || c.kind === 'nmos') {
+        if (wp.id === 'G') selGateOnlyNets.add(n);
+        else selChannelNets.add(n);
+      } else if (c.kind === 'res' || c.kind === 'cap' || c.kind === 'vdc' || c.kind === 'vpulse') {
+        selChannelNets.add(n);
+      } else if (c.kind === 'subcell') {
+        const master = c.subcellId ? subcells[c.subcellId] : undefined;
+        const pDef = (master?.pins ?? c.symbolPins ?? []).find((p) => normNetName(p.name) === normNetName(wp.id));
+        if (pDef?.role === 'out' || pDef?.role === 'inout') selChannelNets.add(n);
+        else if (pDef?.role === 'in') selGateOnlyNets.add(n);
+      }
+    }
+  }
+
+  // Also check selected named net_labels on gate-only / external nets
+  const selNamedLabelNets = new Set(
+    selAuxComps
+      .filter((c) => c.kind === 'net_label' && !isSupplyOrGround(c.name) && !/^N\d+$/i.test(normNetName(c.name)))
+      .map((c) => normNetName(c.name))
+  );
+
+  const inPins: SubcellPinDef[] = [];
+  const outPins: SubcellPinDef[] = [];
+  const seen = new Set<string>();
+
+  for (const [net, count] of selNetCounts.entries()) {
+    if (!net || net === 'NC' || isSupplyOrGround(net) || seen.has(net)) continue;
+    const isUndrivenNamedLabel = selNamedLabelNets.has(net) && !selChannelNets.has(net);
+    const isBoundary = outerNets.has(net) || count === 1 || isUndrivenNamedLabel;
+    if (!isBoundary) continue;
+    seen.add(net);
+    const explicitRole = sheetPortRole.get(net);
+    const isOut =
+      explicitRole === 'out'
+        ? true
+        : explicitRole === 'in'
+        ? false
+        : /^(OUT|VOUT|IOUT|Y\d*|Q\d*|QB\d*|COUT)/i.test(net) ||
+          (selChannelNets.has(net) && !selGateOnlyNets.has(net));
+    if (isOut) outPins.push({ name: net, side: 'right', role: 'out' });
+    else inPins.push({ name: net, side: 'left', role: 'in' });
+  }
+
+  const out: SubcellPinDef[] = [...inPins, ...outPins];
+  if (hasVdd) out.push({ name: 'VDD', side: 'top', role: 'power' });
+  if (hasGnd) out.push({ name: 'GND', side: 'bottom', role: 'ground' });
+  return out;
+}
+
+/**
  * Extracts a selected subset of components into a brand-new reusable Subcell Block,
  * replacing the selection on the parent sheet with an instantiated `subcell` symbol wired to the exact same boundary nets!
+ * Safely handles marquee selections that sweep up `port_in` / `port_out` / `vdd` / `gnd` / `net_label` symbols
+ * without EVER dropping boundary pins or stripping parent-sheet I/O ports!
  */
 export function extractSelectionIntoSubcell(
   newCellName: string,
@@ -927,7 +1286,12 @@ export function extractSelectionIntoSubcell(
   comps: SchematicComp[],
   wires: SchematicWire[],
   subcells: SchematicSubcellLibrary,
-  opts?: { symbolStyle?: SymbolStyle; accentColor?: string; description?: string }
+  opts?: {
+    symbolStyle?: SymbolStyle;
+    accentColor?: string;
+    description?: string;
+    customPins?: SubcellPinDef[];
+  }
 ): {
   nextComps: SchematicComp[];
   nextWires: SchematicWire[];
@@ -945,9 +1309,51 @@ export function extractSelectionIntoSubcell(
 
   const conn = extractSheetConnectivity(comps, wires, subcells);
   const unselectedComps = comps.filter((c) => !selSet.has(c.id));
+  const selAuxComps = comps.filter(
+    (c) =>
+      selSet.has(c.id) &&
+      ['port_in', 'port_out', 'vdd', 'gnd', 'net_label'].includes(c.kind)
+  );
 
-  // Discover all electrical nets touching unselected components (boundary nets!)
-  const outerNets = new Set<string>();
+  // Track ALL explicit port roles across the sheet, and specifically which port_in/port_out
+  // were swept up inside the user's marquee selection so we preserve them both inside AND on parent!
+  const sheetPortRole = new Map<string, 'in' | 'out'>();
+  const selectedPortKinds = new Map<string, 'port_in' | 'port_out'>();
+  const selectedExplicitPortNets = new Set<string>();
+  for (const c of comps) {
+    if (c.kind === 'port_in') {
+      const nm = normNetName(c.name);
+      if (nm) {
+        sheetPortRole.set(nm, 'in');
+        if (selSet.has(c.id)) {
+          selectedExplicitPortNets.add(nm);
+          selectedPortKinds.set(nm, 'port_in');
+        }
+      }
+    } else if (c.kind === 'port_out') {
+      const nm = normNetName(c.name);
+      if (nm) {
+        sheetPortRole.set(nm, 'out');
+        if (selSet.has(c.id)) {
+          selectedExplicitPortNets.add(nm);
+          selectedPortKinds.set(nm, 'port_out');
+        }
+      }
+    } else if ((c.kind === 'vdd' || c.kind === 'gnd') && selSet.has(c.id)) {
+      selectedExplicitPortNets.add(c.kind === 'vdd' ? 'VDD' : 'GND');
+    }
+  }
+
+  const unselectedExplicitPortNets = new Set<string>();
+  for (const c of unselectedComps) {
+    if (c.kind === 'port_in' || c.kind === 'port_out') {
+      const nm = normNetName(c.name);
+      if (nm) unselectedExplicitPortNets.add(nm);
+    }
+  }
+
+  // Discover all electrical nets touching unselected components PLUS marquee-selected explicit ports!
+  const outerNets = new Set<string>(selectedExplicitPortNets);
   for (const c of unselectedComps) {
     for (const wp of getWorldPins(c, subcells)) {
       const n = conn.nodeNetMap.get(ptKey(wp.x, wp.y));
@@ -960,12 +1366,23 @@ export function extractSelectionIntoSubcell(
   const selGateOnlyNets = new Set<string>();
   const selChannelNets = new Set<string>();
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  let innerHasVdd = false;
+  let innerHasGnd = false;
 
   for (const c of selDevices) {
     minX = Math.min(minX, c.x);
     maxX = Math.max(maxX, c.x);
     minY = Math.min(minY, c.y);
     maxY = Math.max(maxY, c.y);
+    if (c.kind === 'pmos') {
+      const bn = normNetName(c.bulkNet || 'VDD');
+      if (bn === 'VDD') innerHasVdd = true;
+      else if (bn === 'GND') innerHasGnd = true;
+    } else if (c.kind === 'nmos') {
+      const bn = normNetName(c.bulkNet || 'GND');
+      if (bn === 'GND') innerHasGnd = true;
+      else if (bn === 'VDD') innerHasVdd = true;
+    }
     for (const wp of getWorldPins(c, subcells)) {
       const n = normNetName(conn.nodeNetMap.get(ptKey(wp.x, wp.y)) || '');
       if (!n) continue;
@@ -973,9 +1390,22 @@ export function extractSelectionIntoSubcell(
       if (c.kind === 'pmos' || c.kind === 'nmos') {
         if (wp.id === 'G') selGateOnlyNets.add(n);
         else selChannelNets.add(n);
+      } else if (c.kind === 'res' || c.kind === 'cap' || c.kind === 'vdc' || c.kind === 'vpulse') {
+        selChannelNets.add(n);
+      } else if (c.kind === 'subcell') {
+        const master = c.subcellId ? subcells[c.subcellId] : undefined;
+        const pDef = (master?.pins ?? c.symbolPins ?? []).find((p) => normNetName(p.name) === normNetName(wp.id));
+        if (pDef?.role === 'out' || pDef?.role === 'inout') selChannelNets.add(n);
+        else if (pDef?.role === 'in') selGateOnlyNets.add(n);
       }
     }
   }
+
+  const selNamedLabelNets = new Set(
+    selAuxComps
+      .filter((c) => c.kind === 'net_label' && !isSupplyOrGround(c.name) && !/^N\d+$/i.test(normNetName(c.name)))
+      .map((c) => normNetName(c.name))
+  );
 
   const centerX = Math.round(((minX + maxX) / 2) / 20) * 20;
   const centerY = Math.round(((minY + maxY) / 2) / 20) * 20;
@@ -988,11 +1418,17 @@ export function extractSelectionIntoSubcell(
   const boundaryPinNets = new Map<string, string>(); // pinName -> parentNet
   const innerInPorts: string[] = [];
   const innerOutPorts: string[] = [];
-  let innerHasVdd = false;
-  let innerHasGnd = false;
+  if (innerHasVdd) boundaryPinNets.set('VDD', 'VDD');
+  if (innerHasGnd) boundaryPinNets.set('GND', 'GND');
+
+  // If customPins were explicitly provided by user, use their exact names & roles
+  const customPinSet = opts?.customPins
+    ? new Map(opts.customPins.map((p) => [normNetName(p.name), p]))
+    : null;
 
   let pSeq = 1;
   let inMinX = Infinity, inMaxX = -Infinity, inMinY = Infinity, inMaxY = -Infinity;
+  const placedInnerLabelPts = new Set<string>();
   selDevices.forEach((c) => {
     const cloned: SchematicComp = JSON.parse(JSON.stringify(c));
     cloned.x -= centerX - 360;
@@ -1009,17 +1445,24 @@ export function extractSelectionIntoSubcell(
       const np = newPins[pi];
       const net = normNetName(conn.nodeNetMap.get(ptKey(op.x, op.y)) || '');
       if (!net) return;
-      const isBoundary = outerNets.has(net) || (selNetCounts.get(net) ?? 0) === 1;
-      // Label every device pin directly so connectivity is 100% preserved with zero wire collisions!
-      innerComps.push({
-        id: `${uid}_nl_${pSeq++}`,
-        kind: 'net_label',
-        name: net,
-        x: np.x,
-        y: np.y,
-        rot90: 0,
-        flipX: false,
-      });
+      const isUndrivenNamedLabel = selNamedLabelNets.has(net) && !selChannelNets.has(net);
+      const isBoundary = customPinSet
+        ? customPinSet.has(net)
+        : outerNets.has(net) || (selNetCounts.get(net) ?? 0) === 1 || isUndrivenNamedLabel;
+      // Label every distinct pin point once so connectivity is 100% preserved with zero stacked labels!
+      const pinPtK = ptKey(np.x, np.y);
+      if (!placedInnerLabelPts.has(pinPtK)) {
+        placedInnerLabelPts.add(pinPtK);
+        innerComps.push({
+          id: `${uid}_nl_${pSeq++}`,
+          kind: 'net_label',
+          name: net,
+          x: np.x,
+          y: np.y,
+          rot90: 0,
+          flipX: false,
+        });
+      }
       if (net === 'VDD') {
         boundaryPinNets.set('VDD', 'VDD');
         innerHasVdd = true;
@@ -1028,9 +1471,16 @@ export function extractSelectionIntoSubcell(
         innerHasGnd = true;
       } else if (isBoundary && !boundaryPinNets.has(net)) {
         boundaryPinNets.set(net, net);
-        const isOut =
-          /^(OUT|VOUT|IOUT|Y\d*|Q|QB|COUT)/i.test(net) ||
-          (selChannelNets.has(net) && !selGateOnlyNets.has(net));
+        const customDef = customPinSet?.get(net);
+        const explicitRole = sheetPortRole.get(net);
+        const isOut = customDef
+          ? customDef.side === 'right' || customDef.role === 'out'
+          : explicitRole === 'out'
+          ? true
+          : explicitRole === 'in'
+          ? false
+          : /^(OUT|VOUT|IOUT|Y\d*|Q\d*|QB\d*|COUT)/i.test(net) ||
+            (selChannelNets.has(net) && !selGateOnlyNets.has(net));
         if (isOut) innerOutPorts.push(net);
         else innerInPorts.push(net);
       }
@@ -1069,9 +1519,9 @@ export function extractSelectionIntoSubcell(
   const instName = `U${uIdx}`;
 
   // Drop ALL wires that belonged exclusively to purely-internal nets of the extracted selection,
-  // plus any wire whose BOTH endpoints sat exclusively on removed device pins!
+  // plus any wire whose BOTH endpoints sat exclusively on removed components!
   const removedPinKeys = new Set<string>();
-  for (const c of selDevices) {
+  for (const c of [...selDevices, ...selAuxComps]) {
     for (const wp of getWorldPins(c, subcells)) removedPinKeys.add(ptKey(wp.x, wp.y));
   }
   const keptPinKeys = new Set<string>();
@@ -1087,11 +1537,12 @@ export function extractSelectionIntoSubcell(
     if (removedPinKeys.has(k0) && !keptPinKeys.has(k0) && removedPinKeys.has(k1) && !keptPinKeys.has(k1)) {
       return false;
     }
+    // Also drop dangling stubs that no longer touch ANY kept component pin
+    if (unselectedComps.length === 0) return false;
     return true;
   });
 
   // Preserve exact boundary net names on ANY unselected component pin whose net was shared with the extracted block!
-  // (Handles T-junctions, dropped internal trunks like Stage-1 vertical drains, and anonymous nets cleanly!)
   const extraBridgeLabels: SchematicComp[] = [];
   const existingLabelPts = new Set(
     unselectedComps
@@ -1173,7 +1624,7 @@ export function extractSelectionIntoSubcell(
 
   const newInstance = makeSubcellInstanceComp(newSubcell, instName, instX, instY, 0, false);
 
-  // Attach parent-side rails & net_labels onto the new block's pins so parent sheet stays 100% connected!
+  // Attach parent-side rails, restored port_in/port_out flags (if swept up in marquee!), or net_labels!
   const attachComps: SchematicComp[] = [];
   const attachWires: SchematicWire[] = [];
   geom.pins.forEach((gp, idx) => {
@@ -1185,10 +1636,20 @@ export function extractSelectionIntoSubcell(
     } else if (parentNet === 'GND') {
       attachComps.push({ id: `${uid}_pg_${idx}`, kind: 'gnd', name: 'GND', x: px, y: py + 20, rot90: 0, flipX: false });
     } else {
-      const dx = gp.side === 'left' ? -40 : gp.side === 'right' ? 40 : 0;
-      const dy = gp.side === 'top' ? -40 : gp.side === 'bottom' ? 40 : 0;
-      attachWires.push({ id: `${uid}_pw_${idx}`, points: [{ x: px, y: py }, { x: px + dx, y: py + dy }] });
-      attachComps.push({ id: `${uid}_pl_${idx}`, kind: 'net_label', name: parentNet, x: px + dx, y: py + dy, rot90: 0, flipX: false });
+      const restoredPortKind =
+        !unselectedExplicitPortNets.has(parentNet) ? selectedPortKinds.get(parentNet) : undefined;
+      if (restoredPortKind === 'port_in' && gp.side === 'left') {
+        attachWires.push({ id: `${uid}_pw_${idx}`, points: [{ x: px - 40, y: py }, { x: px, y: py }] });
+        attachComps.push({ id: `${uid}_ppi_${idx}`, kind: 'port_in', name: parentNet, x: px - 80, y: py, rot90: 0, flipX: false });
+      } else if (restoredPortKind === 'port_out' && gp.side === 'right') {
+        attachWires.push({ id: `${uid}_pw_${idx}`, points: [{ x: px, y: py }, { x: px + 40, y: py }] });
+        attachComps.push({ id: `${uid}_ppo_${idx}`, kind: 'port_out', name: parentNet, x: px + 80, y: py, rot90: 0, flipX: false });
+      } else {
+        const dx = gp.side === 'left' ? -40 : gp.side === 'right' ? 40 : 0;
+        const dy = gp.side === 'top' ? -40 : gp.side === 'bottom' ? 40 : 0;
+        attachWires.push({ id: `${uid}_pw_${idx}`, points: [{ x: px, y: py }, { x: px + dx, y: py + dy }] });
+        attachComps.push({ id: `${uid}_pl_${idx}`, kind: 'net_label', name: parentNet, x: px + dx, y: py + dy, rot90: 0, flipX: false });
+      }
     }
   });
 
@@ -1317,7 +1778,7 @@ export function analyzeHierarchicalSchematic(
         const gN = pinNet('G');
         const sN = pinNet('S');
         sheetMosPinNets?.set(c.id, { g: gN, d: dN, s: sN });
-        const bN = (c.bulkNet || (c.kind === 'pmos' ? 'VDD' : 'GND')).replace(/\s+/g, '_').toUpperCase();
+        const bN = normNetName(c.bulkNet || (c.kind === 'pmos' ? 'VDD' : 'GND')) || (c.kind === 'pmos' ? 'VDD' : 'GND');
         const wL = Math.max(2, Math.round(c.wLambda ?? (c.kind === 'pmos' ? 8 : 6)));
         const lL = Math.max(2, Math.round(c.lLambda ?? 2));
         const m = Math.max(1, Math.round(c.mult ?? 1));
@@ -1665,9 +2126,11 @@ function findLayoutNetAtWorldPoint(
 
 /**
  * Builds a genuine HIERARCHICAL BLOCK-DIAGRAM SCHEMATIC directly from a hierarchical Layout (`SREF`/`AREF`)!
- *   - Converts each multi-device Layout `CellDefinition` into an enterable `SchematicSubcellDef`
- *   - Places each `CellInstance` (including AREF tiles!) as a crisp `subcell` block (`XU1`, `XU2`...)
+ *   - Recursively converts multi-level Layout `CellDefinition` masters into enterable `SchematicSubcellDef`s
+ *     (supporting 1-level, 2-level, 3+ level nested SREFs!)
+ *   - Places each `CellInstance` (including AREF tiles!) as a crisp `subcell` block (`U1`, `U2`...)
  *     with exact pin-to-net connections resolved directly from top-level physical extraction!
+ *   - Guarantees 100% pin parity even for colon-prefixed layout labels or wire-connected internal nets!
  *   - Keeps top-level loose MOSFETs & R/C Passives (and single-passive SREFs like MIM Cap / Poly Res)
  *     at top level so the diagram looks like a true mixed-signal IC block schematic AND passes LVS 100%!
  */
@@ -1688,81 +2151,586 @@ export function buildHierarchicalSchematicFromLayoutSrefs(
   const nextSubcells: SchematicSubcellLibrary = { ...existingSubcells };
   const cellIdToSubDef = new Map<string, SchematicSubcellDef>();
   const cellIdToLocalPins = new Map<string, Array<{ pinName: string; x: number; y: number; layer: LayerId }>>();
+  const cellIdToLocalMosCenters = new Map<string, Array<{ cx: number; cy: number }>>();
 
-  // 1. Inspect every referenced Layout master cell; promote multi-device / MOSFET masters to schematic subcells!
-  //    (Keep single-passive SREFs like a lone MIM Cap or Poly Res as direct C/R symbols at top level!)
-  const referencedCellIds = new Set(instances.map((i) => i.cellId));
-  for (const cid of referencedCellIds) {
+  // Precompute which top-level layout nets touch geometry OUTSIDE a given instance (external wiring!),
+  // so we know for certain whether an internal net inside a `Make Subcell` master is tapped externally!
+  const topNetObjByName = new Map<string, ExtractionResult['nets'][number]>();
+  for (const n of topExtraction.nets) {
+    topNetObjByName.set(normNetName(n.name), n);
+  }
+  const cellBoundsCache = new Map<string, { x1: number; y1: number; x2: number; y2: number }>();
+  const getLocalBounds = (cid: string) => {
+    let b = cellBoundsCache.get(cid);
+    if (!b) {
+      const def = cellLibrary[cid];
+      b = def ? computeCellLocalBounds(def, cellLibrary) : { x1: 0, y1: 0, x2: 0, y2: 0 };
+      cellBoundsCache.set(cid, b);
+    }
+    return b;
+  };
+  const normTopBoxes = topBoxes.map((b) => ({
+    layer: b.layer,
+    x1: Math.min(b.x1, b.x2),
+    y1: Math.min(b.y1, b.y2),
+    x2: Math.max(b.x1, b.x2),
+    y2: Math.max(b.y1, b.y2),
+  }));
+  const findExternalWorldNetForLocalPoint = (
+    cid: string,
+    localX: number,
+    localY: number,
+    layer: LayerId
+  ): { isExternal: boolean; worldNet: string | null } => {
+    const instsOfCell = instances.filter((i) => i.cellId === cid);
+    const localB = getLocalBounds(cid);
+    for (const inst of instsOfCell) {
+      const cols = Math.max(1, inst.cols ?? 1);
+      const rows = Math.max(1, inst.rows ?? 1);
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < cols; c++) {
+          const xf = buildInstanceTransform(inst, c, r);
+          const wPt = transformPoint(localX, localY, xf);
+          const resolved = findLayoutNetAtWorldPoint(wPt.x, wPt.y, layer, topExtraction);
+          if (!resolved) continue;
+          const myPrefix = `${normNetName(cols * rows > 1 ? `${inst.name}_${c}_${r}` : inst.name)}:`;
+          const isAnonNet = /^N\d+$/i.test(resolved);
+          // Net explicitly labeled at top-level (no colon, non-anonymous) or merged into another
+          // instance's net -> definitely external! Anonymous internal nets (`N1..N42`) must pass
+          // the physical tile-bounds / top-box overlap check below so internal nets never leak as pins.
+          if (!isAnonNet && (!resolved.includes(':') || !resolved.startsWith(myPrefix))) {
+            return { isExternal: true, worldNet: resolved };
+          }
+          const netObj = topNetObjByName.get(resolved);
+          if (netObj) {
+            const tileB = transformRect(localB, xf);
+            for (const t of netObj.tiles) {
+              if (t.layer === 'nwell') continue;
+              // Tile extends physically outside this instance's bounding box -> external wiring!
+              if (
+                t.x1 < tileB.x1 - 0.1 ||
+                t.x2 > tileB.x2 + 0.1 ||
+                t.y1 < tileB.y1 - 0.1 ||
+                t.y2 > tileB.y2 + 0.1
+              ) {
+                return { isExternal: true, worldNet: resolved };
+              }
+              // Tile directly overlaps a top-level loose box on the same conducting layer!
+              for (const tb of normTopBoxes) {
+                if (
+                  tb.layer === t.layer &&
+                  Math.min(t.x2, tb.x2) > Math.max(t.x1, tb.x1) - 0.05 &&
+                  Math.min(t.y2, tb.y2) > Math.max(t.y1, tb.y1) - 0.05
+                ) {
+                  return { isExternal: true, worldNet: resolved };
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    return { isExternal: false, worldNet: null };
+  };
+  const isLocalPointExternallyConnected = (
+    cid: string,
+    localX: number,
+    localY: number,
+    layer: LayerId
+  ): boolean => findExternalWorldNetForLocalPoint(cid, localX, localY, layer).isExternal;
+
+  const inferStyleFromName = (name: string): SymbolStyle =>
+    /INV/i.test(name)
+      ? 'inv'
+      : /NAND/i.test(name)
+      ? 'nand'
+      : /NOR/i.test(name)
+      ? 'nor'
+      : /OTA|OPAMP|MILLER/i.test(name)
+      ? 'opamp'
+      : /BUF|STAGE/i.test(name)
+      ? 'buf'
+      : 'ic_block';
+
+  // Recursively convert any Layout CellDefinition into a SchematicSubcellDef + local pin anchor list!
+  const convertCellDef = (cid: string, visiting: Set<string>): SchematicSubcellDef | null => {
+    if (cellIdToSubDef.has(cid)) return cellIdToSubDef.get(cid)!;
+    if (visiting.has(cid)) return null;
     const def = cellLibrary[cid];
-    if (!def) continue;
+    if (!def) return null;
+    // Keep single-device primitive PCells (single MOSFET, single R/C, guard ring, tap) as flat
+    // schematic primitives rather than boxy subcircuit blocks!
+    if (
+      def.pcellParams &&
+      (def.pcellParams.kind === 'mosfet' ||
+        def.pcellParams.kind === 'poly_res' ||
+        def.pcellParams.kind === 'mim_cap' ||
+        def.pcellParams.kind === 'mom_cap' ||
+        def.pcellParams.kind === 'guard_ring' ||
+        def.pcellParams.kind === 'substrate_tap')
+    ) {
+      return null;
+    }
+
+    const nextVis = new Set(visiting);
+    nextVis.add(cid);
+
     const subFlat = flattenHierarchy(def.boxes, def.labels, def.instances ?? [], cellLibrary);
     const subExt = extractLayout(subFlat.boxes, subFlat.labels, tech, 'en');
     const subMosCount = subExt.mosfets.length;
     const subPasCount = subExt.passives?.length ?? 0;
 
-    // Promote to hierarchical block when it has >= 2 active MOSFETs OR (MOSFET + passive) OR >= 2 devices!
-    if (subMosCount + subPasCount < 2 && subMosCount < 1) continue;
-    // Skip single passive PCells (e.g. lone MIM Cap / MOM Cap / Poly Res) — keep those as clean C1/R1 symbols!
-    if (subMosCount === 0 && subPasCount <= 1) continue;
+    // Promote to hierarchical block when it has >= 1 MOSFET OR >= 2 passives
+    if (subMosCount + subPasCount < 2 && subMosCount < 1) return null;
+    if (subMosCount === 0 && subPasCount <= 1) return null;
 
-    const innerSnap = buildCleanSchematicFromMosfets(subExt.mosfets, subExt.passives ?? []);
-    const innerConn = extractSheetConnectivity(innerSnap.comps, innerSnap.wires, nextSubcells);
-    const inferredStyle: SymbolStyle = /INV/i.test(def.name)
-      ? 'inv'
-      : /NAND/i.test(def.name)
-      ? 'nand'
-      : /NOR/i.test(def.name)
-      ? 'nor'
-      : /OTA|OPAMP|MILLER/i.test(def.name)
-      ? 'opamp'
-      : 'ic_block';
+    const childInstances = def.instances ?? [];
+    let innerComps: SchematicComp[];
+    let innerWires: SchematicWire[];
 
-    // Collect local pin anchor coordinates in master layout coordinates (matching every label in subFlat)
-    const pinAnchors: Array<{ pinName: string; x: number; y: number; layer: LayerId }> = [];
-    const seenPins = new Set<string>();
-    for (const lbl of subFlat.labels) {
-      const pName = normNetName(lbl.text.includes(':') ? lbl.text.split(':').pop() || lbl.text : lbl.text);
-      if (!pName || seenPins.has(pName)) continue;
-      if (innerConn.distinctNets.includes(pName) || isSupplyOrGround(pName)) {
-        seenPins.add(pName);
-        pinAnchors.push({ pinName: pName, x: lbl.x, y: lbl.y, layer: lbl.layer });
+    // Check if this master itself contains nested multi-device child SREFs (multi-level hierarchy!)
+    const nestedPromoted = childInstances.filter((ci) => {
+      const cDef = convertCellDef(ci.cellId, nextVis);
+      return Boolean(cDef);
+    });
+
+    // For partial `Make Subcell` cuts where full-width VDD/GND rails or boundary wires stayed outside
+    // `def.boxes`, resolve anonymous internal nets (`n1`, `n5`, floating bulk `n3`) physically against
+    // `topExtraction` BEFORE building the internal schematic so supply rails & boundary nets never drift!
+    const anonNetRename = new Map<string, string>();
+    const anonNetAnchors = new Map<string, { x: number; y: number; layer: LayerId }>();
+    const existingSubNamedNets = new Set(
+      subExt.nets.map((n) => normNetName(n.name)).filter((nm) => nm && !/^N\d+$/i.test(nm))
+    );
+    const instsOfCell = instances.filter((i) => i.cellId === cid);
+    if (instsOfCell.length > 0) {
+      for (const sNet of subExt.nets) {
+        const sName = normNetName(sNet.name);
+        if (!sName || !/^N\d+$/i.test(sName) || sNet.tiles.length === 0) continue;
+        const probeTile =
+          sNet.tiles.find((t) => t.layer === 'metal2' || t.layer === 'metal1' || t.layer === 'metal3') ??
+          sNet.tiles.find((t) => t.layer === 'poly') ??
+          sNet.tiles.find((t) => t.layer === 'ndiff' || t.layer === 'pdiff') ??
+          sNet.tiles.find((t) => t.layer === 'ntap' || t.layer === 'ptap') ??
+          sNet.tiles[0];
+        if (!probeTile) continue;
+        const px = Math.round((probeTile.x1 + probeTile.x2) / 2);
+        const py = Math.round((probeTile.y1 + probeTile.y2) / 2);
+        const worldHits: string[] = [];
+        for (const inst of instsOfCell) {
+          const cols = Math.max(1, inst.cols ?? 1);
+          const rows = Math.max(1, inst.rows ?? 1);
+          for (let r = 0; r < rows; r++) {
+            for (let c = 0; c < cols; c++) {
+              const wPt = transformPoint(px, py, buildInstanceTransform(inst, c, r));
+              const wNet = findLayoutNetAtWorldPoint(wPt.x, wPt.y, probeTile.layer, topExtraction);
+              if (wNet) worldHits.push(wNet);
+            }
+          }
+        }
+        if (worldHits.length > 0 && worldHits.every((w) => w === 'VDD')) {
+          anonNetRename.set(sName, 'VDD');
+          if (!anonNetAnchors.has('VDD')) anonNetAnchors.set('VDD', { x: px, y: py, layer: probeTile.layer });
+        } else if (worldHits.length > 0 && worldHits.every((w) => w === 'GND')) {
+          anonNetRename.set(sName, 'GND');
+          if (!anonNetAnchors.has('GND')) anonNetAnchors.set('GND', { x: px, y: py, layer: probeTile.layer });
+        } else if (
+          worldHits.length === 1 &&
+          !worldHits[0].includes(':') &&
+          !/^N\d+$/i.test(worldHits[0]) &&
+          !existingSubNamedNets.has(worldHits[0])
+        ) {
+          anonNetRename.set(sName, worldHits[0]);
+          existingSubNamedNets.add(worldHits[0]);
+          anonNetAnchors.set(worldHits[0], { x: px, y: py, layer: probeTile.layer });
+        } else {
+          anonNetAnchors.set(sName, { x: px, y: py, layer: probeTile.layer });
+        }
       }
     }
 
-    // Ensure every pin anchor appears as an explicit port/rail inside the subcell schematic!
-    const masterComps: SchematicComp[] = [...innerSnap.comps];
+    const firstInstXf = instsOfCell.length > 0 ? buildInstanceTransform(instsOfCell[0], 0, 0) : null;
+    const mapAnon = (raw: string): string => {
+      const k = normNetName(raw);
+      return anonNetRename.get(k) ?? raw;
+    };
+    const enrichedSubMosfets: ExtractedMosfet[] = subExt.mosfets.map((m) => {
+      let bulk = mapAnon(m.bulkNet);
+      if ((!bulk || /^n\d+$/i.test(bulk.trim())) && firstInstXf) {
+        const lcx = (m.channelBbox.x1 + m.channelBbox.x2) / 2;
+        const lcy = (m.channelBbox.y1 + m.channelBbox.y2) / 2;
+        const wPt = transformPoint(lcx, lcy, firstInstXf);
+        const topMatch = topExtraction.mosfets.find((tm) => {
+          const tcx = (tm.channelBbox.x1 + tm.channelBbox.x2) / 2;
+          const tcy = (tm.channelBbox.y1 + tm.channelBbox.y2) / 2;
+          return Math.abs(tcx - wPt.x) <= 0.6 && Math.abs(tcy - wPt.y) <= 0.6;
+        });
+        if (topMatch && isSupplyOrGround(topMatch.bulkNet)) {
+          bulk = normNetName(topMatch.bulkNet);
+        }
+      }
+      return {
+        ...m,
+        drainNet: mapAnon(m.drainNet),
+        gateNet: mapAnon(m.gateNet),
+        sourceNet: mapAnon(m.sourceNet),
+        bulkNet: bulk,
+      };
+    });
+    const enrichedSubPassives: ExtractedPassive[] = (subExt.passives ?? []).map((p) => ({
+      ...p,
+      netA: mapAnon(p.netA),
+      netB: mapAnon(p.netB),
+    }));
+
+    if (nestedPromoted.length > 0) {
+      const nestedRes = buildHierarchicalSchematicFromLayoutSrefs(
+        def.boxes,
+        def.labels,
+        childInstances,
+        cellLibrary,
+        subExt,
+        tech,
+        nextSubcells
+      );
+      Object.assign(nextSubcells, nestedRes.subcells);
+      innerComps = nestedRes.comps;
+      innerWires = nestedRes.wires;
+    } else {
+      const innerSnap = buildCleanSchematicFromMosfets(enrichedSubMosfets, enrichedSubPassives);
+      innerComps = innerSnap.comps;
+      innerWires = innerSnap.wires;
+    }
+
+    const innerConn = extractSheetConnectivity(innerComps, innerWires, nextSubcells);
+    const inferredStyle = inferStyleFromName(def.name);
+
+    // Analyze which internal nets are driven AND consumed purely inside this master (like N_INT_1 / U1_NSER
+    // left over when a user runs `Make Subcell` on a full SDL/RTL circuit!) so we don't pollute external pins!
+    const innerDriven = new Set<string>();
+    const innerConsumed = new Set<string>();
+    const innerDevDeg = new Map<string, number>();
+    for (const c of innerComps) {
+      if (!['pmos', 'nmos', 'res', 'cap', 'subcell'].includes(c.kind)) continue;
+      for (const wp of getWorldPins(c, nextSubcells)) {
+        const nm = normNetName(innerConn.nodeNetMap.get(ptKey(wp.x, wp.y)) || '');
+        if (!nm || nm === 'NC' || isSupplyOrGround(nm)) continue;
+        innerDevDeg.set(nm, (innerDevDeg.get(nm) ?? 0) + 1);
+        if (c.kind === 'pmos' || c.kind === 'nmos') {
+          if (wp.id === 'G') innerConsumed.add(nm);
+          else innerDriven.add(nm);
+        } else if (c.kind === 'res' || c.kind === 'cap') {
+          innerDriven.add(nm);
+        } else if (c.kind === 'subcell') {
+          const cm = c.subcellId ? nextSubcells[c.subcellId] : undefined;
+          const pd = (cm?.pins ?? c.symbolPins ?? []).find((p) => normNetName(p.name) === normNetName(wp.id));
+          if (pd?.role === 'in') innerConsumed.add(nm);
+          else innerDriven.add(nm);
+        }
+      }
+    }
+
     const existingPorts = new Set(
-      masterComps
+      innerComps
         .filter((c) => c.kind === 'port_in' || c.kind === 'port_out' || c.kind === 'vdd' || c.kind === 'gnd')
         .map((c) => (c.kind === 'vdd' ? 'VDD' : c.kind === 'gnd' ? 'GND' : normNetName(c.name)))
     );
+
+    const isExplicitRtlMacro = Boolean(def.rtlMeta);
+    const rtlDeclaredInputs = new Set(
+      (def.rtlMeta?.primaryInputs ?? []).map((p) => normNetName(p)).filter(Boolean)
+    );
+    const rtlDeclaredOutputs = new Set(
+      (def.rtlMeta?.primaryOutputs ?? []).map((p) => normNetName(p)).filter(Boolean)
+    );
+    const rtlDeclaredAll = new Set<string>([...rtlDeclaredInputs, ...rtlDeclaredOutputs]);
+
+    // Collect local pin anchors from the master's OWN labels first, then fallback to flattened labels
+    const candidateLabels = def.labels.length > 0 ? def.labels : subFlat.labels;
+    const pinAnchors: Array<{ pinName: string; internalNet: string; x: number; y: number; layer: LayerId; promote: boolean }> = [];
+    const seenPins = new Set<string>();
+    for (const lbl of candidateLabels) {
+      const rawStripped = lbl.text.includes(':') ? lbl.text.split(':').pop() || lbl.text : lbl.text;
+      const pName = normNetName(rawStripped);
+      if (!pName || seenPins.has(pName)) continue;
+      if (isExplicitRtlMacro && !isSupplyOrGround(pName) && !rtlDeclaredAll.has(pName)) {
+        continue;
+      }
+      const physNet = findLayoutNetAtWorldPoint(lbl.x, lbl.y, lbl.layer, subExt);
+      const matchedInnerNet =
+        innerConn.distinctNets.includes(pName)
+          ? pName
+          : physNet && innerConn.distinctNets.includes(physNet)
+          ? physNet
+          : isSupplyOrGround(pName)
+          ? pName
+          : null;
+      if (!matchedInnerNet) continue;
+
+      const isAlreadyPort = existingPorts.has(pName) || isSupplyOrGround(pName);
+      const isExtWired = isLocalPointExternallyConnected(cid, lbl.x, lbl.y, lbl.layer);
+      const deg = innerDevDeg.get(matchedInnerNet) ?? 0;
+      const isInternalSeriesOrMid =
+        !isAlreadyPort &&
+        !isExtWired &&
+        (innerDriven.has(matchedInnerNet) &&
+          (innerConsumed.has(matchedInnerNet) || deg >= 2) &&
+          !/^(IN|VIN|VIP|INN|INP|OUT|VOUT|IOUT|IREF|VBIAS|IBIAS|TAIL|SRC|A|B|C|D|Y|Z|CLK|EN|RST|BL|BLB|WL)\d*$/i.test(pName));
+      // For pure intermediate nets (e.g. N_INT_1, N_INT_2, U1_NSER, U3_PSER, N1) that are NOT wired externally
+      // and NOT already cell I/O ports, keep them internal!
+      const isAutoInternal =
+        !isExplicitRtlMacro &&
+        !isAlreadyPort &&
+        !isExtWired &&
+        (/^(N_INT_|N\d+$|U\d+_|MID|INT)/i.test(pName) || isInternalSeriesOrMid);
+
+      seenPins.add(pName);
+      pinAnchors.push({
+        pinName: pName,
+        internalNet: matchedInnerNet,
+        x: lbl.x,
+        y: lbl.y,
+        layer: lbl.layer,
+        promote: isExplicitRtlMacro ? true : !isAutoInternal,
+      });
+    }
+
+    // Also scan ALL extracted conducting nets inside `def` for unlabeled boundary wires that
+    // physically connect to top-level / sibling geometry (crucial for partial `Make Subcell` cuts!).
+    // Skip for explicit RTL Hard Macros whose exact module interface is already declared in `def.rtlMeta`.
+    if (!isExplicitRtlMacro) {
+      for (const sNet of subExt.nets) {
+        const sName = normNetName(sNet.name);
+        if (!sName || isSupplyOrGround(sName) || seenPins.has(sName)) continue;
+        if (!innerConn.distinctNets.includes(sName)) continue;
+        const probeTile =
+          sNet.tiles.find((t) => t.layer === 'metal2' || t.layer === 'metal1' || t.layer === 'metal3') ??
+          sNet.tiles.find((t) => t.layer === 'poly') ??
+          sNet.tiles.find((t) => t.layer !== 'nwell');
+        if (!probeTile) continue;
+        const px = Math.round((probeTile.x1 + probeTile.x2) / 2);
+        const py = Math.round((probeTile.y1 + probeTile.y2) / 2);
+        const extProbe = findExternalWorldNetForLocalPoint(cid, px, py, probeTile.layer);
+        if (!extProbe.isExternal) continue;
+        const preferredClean =
+          extProbe.worldNet && !extProbe.worldNet.includes(':') && !isSupplyOrGround(extProbe.worldNet)
+            ? extProbe.worldNet
+            : sName;
+        const finalPinName = seenPins.has(preferredClean) || existingPorts.has(preferredClean) ? sName : preferredClean;
+        seenPins.add(sName);
+        seenPins.add(finalPinName);
+        pinAnchors.push({
+          pinName: finalPinName,
+          internalNet: sName,
+          x: px,
+          y: py,
+          layer: probeTile.layer,
+          promote: true,
+        });
+      }
+    }
+
+    // Ensure EVERY promoted pin anchor appears as an explicit port/rail inside the schematic subcell master!
+    const masterComps: SchematicComp[] = isExplicitRtlMacro
+      ? innerComps.map((c) => {
+          // Inside an RTL Hard Macro, any non-interface port_in/port_out stays an internal net_label
+          if (c.kind === 'port_in' || c.kind === 'port_out') {
+            const nm = normNetName(c.name);
+            if (!isSupplyOrGround(nm) && !rtlDeclaredAll.has(nm)) {
+              return { ...c, kind: 'net_label' as const };
+            }
+          }
+          return c;
+        })
+      : [...innerComps];
+    const masterWires: SchematicWire[] = [...innerWires];
+    if (isExplicitRtlMacro) {
+      existingPorts.clear();
+      for (const c of masterComps) {
+        if (c.kind === 'port_in' || c.kind === 'port_out') existingPorts.add(normNetName(c.name));
+        else if (c.kind === 'vdd') existingPorts.add('VDD');
+        else if (c.kind === 'gnd') existingPorts.add('GND');
+      }
+    }
+    let extraPortSeq = 1;
+    let maxRightX = 600;
+    let minLeftX = 80;
+    let midY = 240;
+    if (masterComps.length > 0) {
+      minLeftX = Math.min(...masterComps.map((c) => c.x));
+      maxRightX = Math.max(...masterComps.map((c) => c.x));
+      midY = Math.round(((Math.min(...masterComps.map((c) => c.y)) + Math.max(...masterComps.map((c) => c.y))) / 2) / 20) * 20;
+    }
+
     for (const pa of pinAnchors) {
+      if (!pa.promote) continue;
       if (existingPorts.has(pa.pinName)) continue;
-      // Promote matching net_label to port_in/port_out so the block symbol exposes this exact pin!
+      if (pa.pinName === 'VDD' || pa.pinName === 'GND') continue;
+
+      // 0. If `pa.internalNet` was already promoted as an anonymous `port_in`/`port_out` (e.g. N1 -> N_INT_1),
+      // rename that existing port + any sibling `net_label`s in-place instead of duplicating!
+      if (pa.pinName !== pa.internalNet && existingPorts.has(pa.internalNet)) {
+        const portIdx = masterComps.findIndex(
+          (c) =>
+            (c.kind === 'port_in' || c.kind === 'port_out') &&
+            normNetName(c.name) === pa.internalNet
+        );
+        if (portIdx >= 0) {
+          masterComps[portIdx] = { ...masterComps[portIdx], name: pa.pinName };
+          for (let mi = 0; mi < masterComps.length; mi++) {
+            if (
+              masterComps[mi].kind === 'net_label' &&
+              normNetName(masterComps[mi].name) === pa.internalNet
+            ) {
+              masterComps[mi] = { ...masterComps[mi], name: pa.pinName };
+            }
+          }
+          existingPorts.delete(pa.internalNet);
+          existingPorts.add(pa.pinName);
+          continue;
+        }
+      }
+
+      // 1. Promote matching net_label (by pinName or internalNet) to port_in / port_out!
       const lblIdx = masterComps.findIndex(
-        (c) => c.kind === 'net_label' && normNetName(c.name) === pa.pinName
+        (c) =>
+          c.kind === 'net_label' &&
+          (normNetName(c.name) === pa.pinName || normNetName(c.name) === pa.internalNet)
       );
+      const isOut = isExplicitRtlMacro
+        ? rtlDeclaredOutputs.has(pa.pinName)
+        : /^(OUT|VOUT|IOUT|Y\d*|Q\d*|QB\d*|COUT)/i.test(pa.pinName);
       if (lblIdx >= 0) {
         const old = masterComps[lblIdx];
-        const isOut = /^(OUT|VOUT|IOUT|Y\d*|Q|QB|COUT)/i.test(pa.pinName);
         masterComps[lblIdx] = {
           ...old,
+          name: pa.pinName,
           kind: isOut ? 'port_out' : 'port_in',
           x: old.x + (isOut ? 40 : -40),
+          rot90: 0,
+          flipX: false,
         };
+        // If we renamed an anonymous internal net (e.g. N3 -> N_INT_1), rename any sibling net_labels too!
+        if (pa.pinName !== pa.internalNet) {
+          for (let mi = 0; mi < masterComps.length; mi++) {
+            if (mi === lblIdx) continue;
+            if (
+              masterComps[mi].kind === 'net_label' &&
+              normNetName(masterComps[mi].name) === pa.internalNet
+            ) {
+              masterComps[mi] = { ...masterComps[mi], name: pa.pinName };
+            }
+          }
+        }
+        existingPorts.add(pa.pinName);
+      } else {
+        // 2. Net was connected purely via wires without a net_label -> attach an explicit port flag!
+        let netPt: { x: number; y: number } | null = null;
+        for (const [k, nm] of innerConn.nodeNetMap.entries()) {
+          if (nm === pa.internalNet || nm === pa.pinName) {
+            const [sx, sy] = k.split(',').map(Number);
+            netPt = { x: sx, y: sy };
+            break;
+          }
+        }
+        if (netPt) {
+          masterComps.push({
+            id: `hport_nl_${extraPortSeq}`,
+            kind: 'net_label',
+            name: pa.pinName,
+            x: netPt.x,
+            y: netPt.y,
+            rot90: 0,
+            flipX: false,
+          });
+        }
+        const px = isOut
+          ? Math.ceil((maxRightX + 120) / 20) * 20
+          : Math.floor((minLeftX - 120) / 20) * 20;
+        const py = midY + (extraPortSeq - 1) * 40;
+        masterComps.push({
+          id: `hport_${extraPortSeq++}`,
+          kind: isOut ? 'port_out' : 'port_in',
+          name: pa.pinName,
+          x: px,
+          y: py,
+          rot90: 0,
+          flipX: false,
+        });
         existingPorts.add(pa.pinName);
       }
     }
 
-    const subDef = createSubcellFromSheet(def.name, masterComps, innerSnap.wires, nextSubcells, {
-      symbolStyle: inferredStyle,
-      description: `Hierarchical Layout SREF (${subMosCount} MOS${subPasCount > 0 ? `, ${subPasCount} R/C` : ''})`,
+    const explicitRtlPins: SubcellPinDef[] | undefined = isExplicitRtlMacro
+      ? [
+          ...(def.rtlMeta?.primaryInputs ?? [])
+            .map((p) => normNetName(p))
+            .filter((nm) => nm && !isSupplyOrGround(nm) && seenPins.has(nm))
+            .map((name) => ({ name, side: 'left' as const, role: 'in' as const })),
+          ...(def.rtlMeta?.primaryOutputs ?? [])
+            .map((p) => normNetName(p))
+            .filter((nm) => nm && !isSupplyOrGround(nm) && seenPins.has(nm))
+            .map((name) => ({ name, side: 'right' as const, role: 'out' as const })),
+          { name: 'VDD', side: 'top' as const, role: 'power' as const },
+          { name: 'GND', side: 'bottom' as const, role: 'ground' as const },
+        ]
+      : undefined;
+
+    const subDef = createSubcellFromSheet(def.name, masterComps, masterWires, nextSubcells, {
+      symbolStyle: isExplicitRtlMacro ? 'ic_block' : inferredStyle,
+      description: isExplicitRtlMacro
+        ? `RTL Hard Macro (${def.rtlMeta?.engine === 'yosys' ? `Yosys ${def.rtlMeta.yosysVersion || '0.57'}` : 'Boolean'} · ${subMosCount} MOS)`
+        : `Hierarchical Layout SREF (${subMosCount} MOS${subPasCount > 0 ? `, ${subPasCount} R/C` : ''})`,
+      ...(explicitRtlPins && explicitRtlPins.length > 0 ? { customPins: explicitRtlPins } : {}),
     });
-    if (subDef.pins.length === 0) continue;
+    if (subDef.pins.length === 0) return null;
+
+    // Guarantee EVERY pin in `subDef.pins` has a physical anchor coordinate inside `def`
+    // (even if the user made a partial `Make Subcell` whose boundary metal pad had no local label!)
+    const resolvedAnchors: Array<{ pinName: string; x: number; y: number; layer: LayerId }> = [];
+    for (const pin of subDef.pins) {
+      const fromLbl = pinAnchors.find((a) => a.pinName === pin.name);
+      if (fromLbl) {
+        resolvedAnchors.push({ pinName: pin.name, x: fromLbl.x, y: fromLbl.y, layer: fromLbl.layer });
+        continue;
+      }
+      const fromAnon = anonNetAnchors.get(pin.name);
+      if (fromAnon) {
+        resolvedAnchors.push({ pinName: pin.name, x: fromAnon.x, y: fromAnon.y, layer: fromAnon.layer });
+        continue;
+      }
+      const subNet = subExt.nets.find((n) => normNetName(n.name) === pin.name);
+      if (subNet && subNet.tiles.length > 0) {
+        const prefTile =
+          subNet.tiles.find((t) => t.layer === 'metal2' || t.layer === 'metal1') ??
+          subNet.tiles.find((t) => t.layer !== 'nwell') ??
+          subNet.tiles[0];
+        resolvedAnchors.push({
+          pinName: pin.name,
+          x: Math.round((prefTile.x1 + prefTile.x2) / 2),
+          y: Math.round((prefTile.y1 + prefTile.y2) / 2),
+          layer: prefTile.layer,
+        });
+      }
+    }
 
     nextSubcells[subDef.id] = subDef;
     cellIdToSubDef.set(cid, subDef);
-    cellIdToLocalPins.set(cid, pinAnchors);
+    cellIdToLocalPins.set(cid, resolvedAnchors);
+    cellIdToLocalMosCenters.set(
+      cid,
+      subExt.mosfets.map((m) => ({
+        cx: (m.channelBbox.x1 + m.channelBbox.x2) / 2,
+        cy: (m.channelBbox.y1 + m.channelBbox.y2) / 2,
+      }))
+    );
+    return subDef;
+  };
+
+  // 1. Convert every referenced Layout master cell (recursively!)
+  const referencedCellIds = new Set(instances.map((i) => i.cellId));
+  for (const cid of referencedCellIds) {
+    convertCellDef(cid, new Set<string>());
   }
 
   // If no multi-device SREF blocks qualified, fall back cleanly to flat reconstruction
@@ -1776,6 +2744,7 @@ export function buildHierarchicalSchematicFromLayoutSrefs(
 
   // 2. Build LogicalSubcell blocks for every promoted SREF/AREF instance & resolve exact top-level nets!
   const promotedInstIds = new Set<string>();
+  const promotedWorldMosCenters: Array<{ cx: number; cy: number }> = [];
   const logicalBlocks: LogicalSubcell[] = [];
   const usedBlockNames = new Set<string>();
 
@@ -1784,12 +2753,17 @@ export function buildHierarchicalSchematicFromLayoutSrefs(
     const localAnchors = cellIdToLocalPins.get(inst.cellId);
     if (!subDef || !localAnchors) continue;
     promotedInstIds.add(inst.id);
+    const localMosCenters = cellIdToLocalMosCenters.get(inst.cellId) ?? [];
 
     const cols = Math.max(1, inst.cols ?? 1);
     const rows = Math.max(1, inst.rows ?? 1);
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
         const xf = buildInstanceTransform(inst, c, r);
+        for (const mc of localMosCenters) {
+          const wMc = transformPoint(mc.cx, mc.cy, xf);
+          promotedWorldMosCenters.push({ cx: wMc.x, cy: wMc.y });
+        }
         const tileTag = cols * rows > 1 ? `${inst.name}_${r}_${c}` : inst.name;
         let bName = sanitizeSpiceSubcktName(tileTag, `U${logicalBlocks.length + 1}`);
         if (!bName.startsWith('U') && !bName.startsWith('X')) bName = `U_${bName}`;
@@ -1803,7 +2777,23 @@ export function buildHierarchicalSchematicFromLayoutSrefs(
           const anchor = localAnchors.find((a) => a.pinName === pin.name);
           if (anchor) {
             const wPt = transformPoint(anchor.x, anchor.y, xf);
-            const resolved = findLayoutNetAtWorldPoint(wPt.x, wPt.y, anchor.layer, topExtraction);
+            let resolved = findLayoutNetAtWorldPoint(wPt.x, wPt.y, anchor.layer, topExtraction);
+            // Collapse physical split-island power names (VDD#2 -> VDD_2, GND#2 -> GND_2) back to
+            // logical VDD / GND rails in the schematic so unrouted power rails never become floating
+            // signal nets or fail LVS once physically stitched on the layout!
+            if (
+              (pin.role === 'power' || pin.name === 'VDD') &&
+              resolved &&
+              /^(VDD|VCC|AVDD|DVDD)_\d+$/i.test(resolved)
+            ) {
+              resolved = 'VDD';
+            } else if (
+              (pin.role === 'ground' || pin.name === 'GND') &&
+              resolved &&
+              /^(GND|VSS|AVSS|DVSS)_\d+$/i.test(resolved)
+            ) {
+              resolved = 'GND';
+            }
             pinNets[pin.name] = resolved || pin.name;
           } else {
             pinNets[pin.name] = pin.name;
@@ -1825,26 +2815,13 @@ export function buildHierarchicalSchematicFromLayoutSrefs(
   }
 
   // 3. Identify loose top-level MOSFETs & Passives NOT owned by any promoted SREF block!
+  // Matching by exact extracted channel centers guarantees ZERO boundary-straddling MOSFETs can vanish!
   const promotedHierGroupIds = new Set(Array.from(promotedInstIds).map((id) => `hier:${id}`));
-  const looseBoxes = flattenHierarchy(
-    topBoxes,
-    topLabels,
-    instances.filter((i) => !promotedInstIds.has(i.id)),
-    cellLibrary
-  ).boxes;
-
-  // Match loose MOSFETs by checking whether their channel center lies inside a loose poly box
   const looseMosfets: ExtractedMosfet[] = topExtraction.mosfets.filter((m) => {
     const cx = (m.channelBbox.x1 + m.channelBbox.x2) / 2;
     const cy = (m.channelBbox.y1 + m.channelBbox.y2) / 2;
-    return looseBoxes.some(
-      (b) =>
-        b.layer === 'poly' &&
-        !b.isResistorBody &&
-        cx >= Math.min(b.x1, b.x2) &&
-        cx <= Math.max(b.x1, b.x2) &&
-        cy >= Math.min(b.y1, b.y2) &&
-        cy <= Math.max(b.y1, b.y2)
+    return !promotedWorldMosCenters.some(
+      (p) => Math.abs(p.cx - cx) <= 0.6 && Math.abs(p.cy - cy) <= 0.6
     );
   });
 
@@ -1852,11 +2829,37 @@ export function buildHierarchicalSchematicFromLayoutSrefs(
     (p) => !p.groupId || !promotedHierGroupIds.has(p.groupId)
   );
 
+  // Clean up redundant single-instance prefix when a single wrapped subcell (`Make Subcell`)
+  // is the sole circuit on Layout (e.g. `I_MY_SUBCELL_0:A` -> clean top-level port `A`, `Y`!)
+  const promotedInPorts: string[] = [];
+  const promotedOutPorts: string[] = [];
+  if (logicalBlocks.length === 1 && looseMosfets.length === 0 && loosePassives.length === 0) {
+    const sole = logicalBlocks[0];
+    const usedClean = new Set<string>();
+    for (const pin of sole.pins) {
+      const rawNet = sole.pinNets[pin.name];
+      if (!rawNet || isSupplyOrGround(rawNet)) continue;
+      const cleanBase = rawNet.includes(':') ? normNetName(rawNet.split(':').pop() || pin.name) : rawNet;
+      if (cleanBase && !usedClean.has(cleanBase)) {
+        usedClean.add(cleanBase);
+        sole.pinNets[pin.name] = cleanBase;
+        if (pin.role === 'out' || pin.side === 'right') promotedOutPorts.push(cleanBase);
+        else promotedInPorts.push(cleanBase);
+      }
+    }
+  }
+
   // Collect explicit top-level input/output port hints
   const topPrimaryLabels = topLabels.filter((l) => !l.text.includes(':')).map((l) => normNetName(l.text));
-  const outRe = /^(OUT|VOUT|IOUT|Y\d*|Q|QB|COUT)/i;
-  const expOuts = topPrimaryLabels.filter((n) => !isSupplyOrGround(n) && outRe.test(n));
-  const expIns = topPrimaryLabels.filter((n) => !isSupplyOrGround(n) && !outRe.test(n));
+  const outRe = /^(OUT|VOUT|IOUT|Y\d*|Q\d*|QB\d*|COUT)/i;
+  const expOuts = [
+    ...promotedOutPorts,
+    ...topPrimaryLabels.filter((n) => !isSupplyOrGround(n) && outRe.test(n)),
+  ];
+  const expIns = [
+    ...promotedInPorts,
+    ...topPrimaryLabels.filter((n) => !isSupplyOrGround(n) && !outRe.test(n)),
+  ];
 
   const built = buildHierarchicalBlockSchematic(
     logicalBlocks,
@@ -1871,5 +2874,78 @@ export function buildHierarchicalSchematicFromLayoutSrefs(
     wires: built.wires,
     subcells: nextSubcells,
     blockCount: logicalBlocks.length,
+  };
+}
+
+export interface HierarchyMismatchReport {
+  mismatch: boolean;
+  layoutBlockCount: number;
+  schBlockCount: number;
+  layoutMasters: string[];
+  schMasters: string[];
+}
+
+/**
+ * Compares top-level hierarchical subcircuit structure between Layout (`SREF`/`AREF`) and Schematic (`subcell` blocks).
+ * Because flat LVS ignores hierarchy boundaries (a flat 10-MOS circuit and a 1-SREF wrapped 10-MOS subcell have identical
+ * flattened transistors!), this detector catches `Make Subcell`, `Flatten`, `Make Unique`, `Place Subcell`, and Undo/Redo
+ * hierarchy divergences before flat LVS can mask them!
+ */
+export function detectLayoutSchematicHierarchyMismatch(
+  layoutInstances: CellInstance[],
+  layoutCellLibrary: Record<string, CellDefinition>,
+  schComps: SchematicComp[],
+  schSubcells: SchematicSubcellLibrary = {}
+): HierarchyMismatchReport {
+  const layoutMasters: string[] = [];
+  for (const inst of layoutInstances) {
+    const def = layoutCellLibrary[inst.cellId];
+    if (!def) continue;
+    // Primitive single-device PDK PCells (MOSFET, R/C, guard ring, tap) map to schematic primitives, not subcell blocks.
+    if (
+      def.pcellParams &&
+      (def.pcellParams.kind === 'mosfet' ||
+        def.pcellParams.kind === 'poly_res' ||
+        def.pcellParams.kind === 'mim_cap' ||
+        def.pcellParams.kind === 'mom_cap' ||
+        def.pcellParams.kind === 'guard_ring' ||
+        def.pcellParams.kind === 'substrate_tap')
+    ) {
+      continue;
+    }
+    if (def.boxes.length < 4 && (def.instances?.length ?? 0) === 0) continue;
+    const tileCount = Math.max(1, inst.cols ?? 1) * Math.max(1, inst.rows ?? 1);
+    const normMaster = sanitizeSpiceSubcktName(def.name, 'SUBCELL');
+    for (let k = 0; k < tileCount; k++) {
+      layoutMasters.push(normMaster);
+    }
+  }
+  layoutMasters.sort();
+
+  const schMasters: string[] = [];
+  for (const c of schComps) {
+    if (c.kind !== 'subcell') continue;
+    const def = c.subcellId ? schSubcells[c.subcellId] : undefined;
+    const rawName = def?.name || c.subcellName || c.name;
+    schMasters.push(sanitizeSpiceSubcktName(rawName, 'SUBCELL'));
+  }
+  schMasters.sort();
+
+  let mismatch = layoutMasters.length !== schMasters.length;
+  if (!mismatch) {
+    for (let i = 0; i < layoutMasters.length; i++) {
+      if (layoutMasters[i] !== schMasters[i]) {
+        mismatch = true;
+        break;
+      }
+    }
+  }
+
+  return {
+    mismatch,
+    layoutBlockCount: layoutMasters.length,
+    schBlockCount: schMasters.length,
+    layoutMasters,
+    schMasters,
   };
 }

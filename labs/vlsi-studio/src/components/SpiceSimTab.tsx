@@ -22,6 +22,7 @@ import {
   Sliders,
   Sparkles,
   Table,
+  Terminal,
   TrendingUp,
   X,
   Zap,
@@ -68,6 +69,14 @@ import { SpiceSimGuideModal } from './SpiceSimGuideModal';
 import { InteractivePlotSurface } from './InteractivePlotSurface';
 import { Bsim4Corner } from '../engine/bsim4Models';
 import { ImportedSpiceSources } from '../engine/lvsEngine';
+import {
+  CompiledVectorCycle,
+  compileDigitalVectorProgram,
+  generateDefaultVectorProgram,
+  groupSignalBuses,
+  isBilgiCpu4Interface,
+  sampleCycleExecutionTrace,
+} from '../engine/digitalVectorEngine';
 import {
   FULL_SCOPE_VIEW,
   ScopeViewWindow,
@@ -137,6 +146,7 @@ interface SpiceSimTabProps {
     engineLabel: string;
     vdd: number;
     circuitSignature: string;
+    programCycles?: CompiledVectorCycle[];
   }) => void;
   onStopSiliconReplay?: () => void;
   onSeekSiliconReplayTimeNs?: (timeNs: number) => void;
@@ -146,6 +156,7 @@ interface SpiceSimTabProps {
       engineLabel: string;
       vdd: number;
       circuitSignature: string;
+      programCycles?: CompiledVectorCycle[];
     } | null
   ) => void;
 }
@@ -421,7 +432,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   const [riseTimePs, setRiseTimePs] = useState<number>(20);
   const [loadCapFf, setLoadCapFf] = useState<number>(15);
   const [digitalStopNs, setDigitalStopNs] = useState<number | null>(null);
-  const [stepPsChoice, setStepPsChoice] = useState<'auto' | number>(2);
+  const [stepPsChoice, setStepPsChoice] = useState<'auto' | number>(() =>
+    mosfets.length > 120 ? 'auto' : 2
+  );
+  const [showAllOpNodes, setShowAllOpNodes] = useState<boolean>(false);
+  const [showAllOpMos, setShowAllOpMos] = useState<boolean>(false);
   const [integrationMethod, setIntegrationMethod] = useState<TranIntegrationMethod>('trapezoidal');
   const [tranRunNonce, setTranRunNonce] = useState<number>(0);
   const [isSimulatingTran, setIsSimulatingTran] = useState<boolean>(false);
@@ -436,6 +451,13 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   const [millerRzOhm, setMillerRzOhm] = useState<number>(2000);
   const [mirrorLoadKOhm, setMirrorLoadKOhm] = useState<number>(8);
   const [pinStimuli, setPinStimuli] = useState<Record<string, PinStimulusConfig>>({});
+
+  // Assembly / Digital Bus Vector Testbench state (compiles directly to SPICE PWL for real BSIM4.8 + Replay on Silicon!)
+  const [openVectorDrawer, setOpenVectorDrawer] = useState<boolean>(false);
+  const [vectorProgramText, setVectorProgramText] = useState<string>('');
+  const [vectorCycleNs, setVectorCycleNs] = useState<number>(8.0);
+  const [vectorCompileErrors, setVectorCompileErrors] = useState<string[]>([]);
+  const [activeVectorCycles, setActiveVectorCycles] = useState<CompiledVectorCycle[]>([]);
 
   // Interactive Node / Pin Probe Picker state
   const [probedNets, setProbedNets] = useState<string[]>([]);
@@ -606,7 +628,15 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     setProbedNets(analogPreset.defaultProbes);
     setAnalogDurationNs(analogPreset.defaultDurationNs);
     setDigitalStopNs(null);
-    setStepPsChoice(analogPreset.kind === 'digital' ? 2 : 'auto');
+    setStepPsChoice(analogPreset.kind === 'digital' && simMosfets.length <= 120 ? 2 : 'auto');
+    setShowAllOpNodes(false);
+    setShowAllOpMos(false);
+    const starterVec = generateDefaultVectorProgram(classified.inputNets, classified.outputNets);
+    setVectorProgramText(starterVec.program);
+    setVectorCycleNs(starterVec.cyclePeriodNs);
+    setVectorCompileErrors([]);
+    setActiveVectorCycles([]);
+    setOpenVectorDrawer(starterVec.isCpuAsm);
     setUnityGainFeedback(false);
     setMillerCcFf(200);
     setMillerRzOhm(2000);
@@ -802,6 +832,15 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     [isAnalogCircuit, pinStimuli]
   );
 
+  // Separate sine/analog-preset timing from plain DC bias pins on digital/mixed circuits so
+  // editing a DC voltage on one pin NEVER hides Default Period or resets T_stop to 100ns!
+  const hasAnySineStim = useMemo(
+    () =>
+      isAnalogCircuit ||
+      Object.values(pinStimuli).some((s) => s.kind === 'sine'),
+    [isAnalogCircuit, pinStimuli]
+  );
+
   // All active stimulus-driven pins (auto-classified inputs + any custom user-added non-rail pin, excluding Hi-Z 'none'!)
   const activeDrivenNets = useMemo(() => {
     const validNonRail = new Set(
@@ -877,13 +916,23 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     return analogPreset.primaryOut || classified.outputNets[0] || firstSignalNet;
   }, [selectedTranOutput, analogPreset.primaryOut, classified.outputNets, firstSignalNet, simNets]);
 
-  // Compute total duration (analog sine duration vs digital step/clock/PWL stop time)
+  const hasAnyClockedStim = useMemo(
+    () =>
+      !hasAnySineStim ||
+      activeDrivenNets.some((n) => {
+        const k = pinStimuli[n]?.kind ?? 'clock';
+        return k === 'clock' || k === 'invert_clock';
+      }),
+    [hasAnySineStim, activeDrivenNets, pinStimuli]
+  );
+
+  // Compute total duration (always honor explicit user T_stop first, then analog sine vs digital period/step/PWL)
   const durationNs = useMemo(() => {
-    if (hasAnyAnalogStim) {
-      return Math.max(0.5, analogDurationNs);
-    }
     if (digitalStopNs !== null && Number.isFinite(digitalStopNs) && digitalStopNs >= 0.1) {
       return Number(digitalStopNs.toFixed(3));
+    }
+    if (hasAnySineStim) {
+      return Math.max(0.5, analogDurationNs);
     }
     let maxPwlT = 0;
     let maxCustomPer = 0;
@@ -923,17 +972,21 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     );
     const effPer = Math.max(basePeriodNs * Math.pow(2, numClocked - 1), maxCustomPer);
     return Number((effPer * 1.25).toFixed(2));
-  }, [hasAnyAnalogStim, analogDurationNs, digitalStopNs, basePeriodNs, activeDrivenNets, pinStimuli, simVdd]);
+  }, [hasAnySineStim, analogDurationNs, digitalStopNs, basePeriodNs, activeDrivenNets, pinStimuli, simVdd]);
 
   const effectiveStepPs = useMemo(() => {
     const tStartSafe = Math.max(0, Math.min(durationNs * 0.9, tranStartNs));
     const windowNs = Math.max(0.01, durationNs - tStartSafe);
+    const mosCount = simMosfets.length;
+    const targetAutoPts = mosCount > 400 ? 180 : mosCount > 120 ? 280 : 520;
+    const minAutoPs = mosCount > 400 ? 30 : mosCount > 120 ? 12 : 2;
+    const maxPtsCap = mosCount > 400 ? 450 : mosCount > 120 ? 900 : 2500;
     if (stepPsChoice === 'auto') {
-      return Math.max(2, Math.round((windowNs * 1000) / 520));
+      return Math.max(minAutoPs, Math.round((windowNs * 1000) / targetAutoPts));
     }
-    // Keep within 2500-step cap gracefully if user picks a huge T_stop with tiny dt
-    return Math.max(stepPsChoice, Number(((windowNs * 1000) / 2500).toFixed(2)));
-  }, [stepPsChoice, durationNs, tranStartNs]);
+    // Keep within safe WASM/memory step cap gracefully on huge VLSI circuits (1,000+ MOSFETs)
+    return Math.max(stepPsChoice, Number(((windowNs * 1000) / maxPtsCap).toFixed(2)));
+  }, [stepPsChoice, durationNs, tranStartNs, simMosfets.length]);
 
   const tranConfigObj = useMemo(
     () => ({
@@ -1105,6 +1158,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         engineLabel: activeTranEngineLabel,
         vdd: simVdd,
         circuitSignature: simSnapshot.circuitSignature,
+        programCycles: activeVectorCycles.length > 0 ? activeVectorCycles : undefined,
       });
     } else {
       onLatestTranResult(null);
@@ -1115,11 +1169,66 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     activeTranEngineLabel,
     simVdd,
     simSnapshot.circuitSignature,
+    activeVectorCycles,
     onLatestTranResult,
   ]);
 
+  // Detected digital input/output bus groups for the Assembly / Vector Testbench
+  const signalBusGroups = useMemo(
+    () => groupSignalBuses(classified.inputNets, classified.outputNets),
+    [classified.inputNets, classified.outputNets]
+  );
+  const isCpuAsmCircuit = useMemo(
+    () => isBilgiCpu4Interface(classified.inputNets, classified.outputNets),
+    [classified.inputNets, classified.outputNets]
+  );
+
+  // Transistor-verified execution trace sampled at the end of every Assembly / Vector cycle!
+  const vectorExecutionTrace = useMemo(() => {
+    if (activeVectorCycles.length === 0 || !hasValidFreshTran) return [];
+    return sampleCycleExecutionTrace(
+      activeVectorCycles,
+      tranResult.points,
+      simVdd,
+      classified.inputNets,
+      classified.outputNets
+    );
+  }, [activeVectorCycles, hasValidFreshTran, tranResult.points, simVdd, classified.inputNets, classified.outputNets]);
+
+  // Compile Assembly / Bus Vector Program -> exact setup/hold-safe SPICE PWL stimuli and launch BSIM4 .TRAN!
+  const handleRunVectorProgram = useCallback(() => {
+    const cur = latestLiveRef.current;
+    const curClassified = classifyCircuitNets(cur.mosfets, cur.nets);
+    const compiled = compileDigitalVectorProgram(
+      vectorProgramText,
+      curClassified.inputNets,
+      curClassified.outputNets,
+      {
+        vdd: cur.vddVoltage,
+        cyclePeriodNs: vectorCycleNs,
+        edgePs: Math.max(20, Math.min(80, riseTimePs)),
+      }
+    );
+    if (compiled.errors.length > 0) {
+      setVectorCompileErrors(compiled.errors);
+      return;
+    }
+    setVectorCompileErrors([]);
+    setPinStimuli(compiled.pinStimuli);
+    setDigitalStopNs(compiled.totalDurationNs);
+    setTranStartNs(0);
+    setStepPsChoice('auto');
+    setAutoScaleY(false);
+    if (compiled.recommendedProbes.length > 0) {
+      setProbedNets(compiled.recommendedProbes);
+    }
+    setActiveVectorCycles(compiled.cycles);
+    handleRunSimulation();
+  }, [vectorProgramText, vectorCycleNs, riseTimePs, handleRunSimulation]);
+
   // Quick 1-click Digital Stimulus Mode helper (Pulse Clock / Unit Step u(t) / Fall Step)
   const applyDigitalStimPreset = (mode: 'clock' | 'unit_step' | 'fall_step') => {
+    setActiveVectorCycles([]);
     // Also snapshot any pending layout edits when the user explicitly clicks a stimulus preset!
     const cur = latestLiveRef.current;
     const curClassified = classifyCircuitNets(cur.mosfets, cur.nets);
@@ -1134,18 +1243,25 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       const next = { ...prev };
       const pins = drivenPool.includes(primaryIn) ? drivenPool : [primaryIn, ...drivenPool];
       pins.forEach((inNet) => {
-        // Respect any pin the user explicitly disabled (Hi-Z / None) unless it is the primary input being toggled
-        if (inNet !== primaryIn && prev[inNet]?.kind === 'none') return;
+        const curCfg = prev[inNet];
+        // Respect any pin the user explicitly disabled (Hi-Z / None) or set as DC/IDC bias unless it is the primary input
+        if (
+          inNet !== primaryIn &&
+          (curCfg?.kind === 'none' || curCfg?.kind === 'dc' || curCfg?.kind === 'idc')
+        ) {
+          return;
+        }
         if (inNet === primaryIn) {
           next[inNet] = {
+            ...(curCfg || {}),
             kind: mode,
-            stepDelayNs: mode === 'clock' ? undefined : 0.2,
+            stepDelayNs: mode === 'clock' ? curCfg?.stepDelayNs : curCfg?.stepDelayNs ?? 0.2,
           };
         } else if (mode === 'unit_step' || mode === 'fall_step') {
           // Hold secondary inputs at active enable level so NAND/NOR/XOR gates respond cleanly to step!
-          next[inNet] = { kind: 'high' };
+          next[inNet] = { ...(curCfg || {}), kind: 'high' };
         } else {
-          next[inNet] = { kind: 'clock' };
+          next[inNet] = { ...(curCfg || {}), kind: 'clock' };
         }
       });
       return next;
@@ -1153,12 +1269,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     if (mode === 'unit_step' || mode === 'fall_step') {
       const isPassiveOnly = cur.mosfets.length === 0 && (cur.passives?.length ?? 0) > 0;
       setDigitalStopNs((prev) => (prev && prev > 1.2 ? prev : isPassiveOnly ? 5.0 : 1.2));
-      setStepPsChoice(isPassiveOnly ? 'auto' : 2);
-      setRiseTimePs(15);
-    } else {
-      setDigitalStopNs(null);
-      setStepPsChoice(2);
-      setRiseTimePs(20);
+      setStepPsChoice((prev) => (isPassiveOnly ? 'auto' : prev));
     }
     setAutoScaleY(false);
     if (cur.fingerprint !== simSnapshot.fingerprint) {
@@ -1534,7 +1645,12 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     simEngine === 'ngspice' && ngOpResult ? ngOpResult : fastOpResult;
 
   const truthTable = useMemo(() => {
-    if (analysisMode !== 'op' || isAnalogCircuit || simMosfets.length === 0) {
+    if (
+      analysisMode !== 'op' ||
+      isAnalogCircuit ||
+      simMosfets.length === 0 ||
+      simMosfets.length > 120
+    ) {
       return { inputNets: [], outputNets: [], rows: [] };
     }
     return generateSpiceTruthTable(simMosfets, simNets, simTech, simVdd);
@@ -5168,6 +5284,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                                 engineLabel: activeTranEngineLabel,
                                 vdd: simVdd,
                                 circuitSignature: simSnapshot.circuitSignature,
+                                programCycles:
+                                  activeVectorCycles.length > 0 ? activeVectorCycles : undefined,
                               });
                             }
                           }}
@@ -5545,6 +5663,257 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   </div>
                 )}
 
+                {/* 4B. LIVE TRANSISTOR-VERIFIED EXECUTION TRACE (Assembly / Bus Vector Program) */}
+                {vectorExecutionTrace.length > 0 && (
+                  <div
+                    data-testid="vector-execution-trace"
+                    className="bg-slate-950/90 border border-emerald-500/40 rounded-xl overflow-hidden"
+                  >
+                    <div className="px-3 py-2 border-b border-slate-800 flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-[11px] font-semibold text-emerald-300 flex items-center gap-1.5">
+                        <Terminal className="w-3.5 h-3.5 shrink-0" />
+                        <span>
+                          {lang === 'en'
+                            ? `Transistor-Verified Execution (${vectorExecutionTrace.length} cycles)`
+                            : `Transistör Seviyesi Çalışma İzi (${vectorExecutionTrace.length} çevrim)`}
+                        </span>
+                      </span>
+                      {onStartSiliconReplay && hasValidFreshTran && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onStartSiliconReplay({
+                              tran: tranResult,
+                              engineLabel: activeTranEngineLabel,
+                              vdd: simVdd,
+                              circuitSignature: simSnapshot.circuitSignature,
+                              programCycles: activeVectorCycles,
+                            })
+                          }
+                          className="px-2 py-0.5 rounded-md bg-slate-800/85 hover:bg-slate-700 border border-amber-400/50 text-amber-300 text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                        >
+                          <Zap className="w-3 h-3" />
+                          <span>
+                            {lang === 'en' ? 'Replay on Silicon' : 'Silikonda İzle'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                    <div className="overflow-x-auto max-h-44 overflow-y-auto">
+                      <table className="w-full text-left font-mono text-[11px] tabular-nums">
+                        <thead className="bg-slate-900 text-slate-400 border-b border-slate-800 sticky top-0">
+                          <tr>
+                            <th className="py-1 px-2">#</th>
+                            <th className="py-1 px-2">
+                              {lang === 'en' ? 'Asm / Vector' : 'Komut / Vektör'}
+                            </th>
+                            {vectorExecutionTrace[0].outputs.slice(0, 6).map((ob) => (
+                              <th key={ob.name} className="py-1 px-2 text-sky-300">
+                                {ob.name}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/70">
+                          {vectorExecutionTrace.map(({ cycle, outputs }) => {
+                            const isCurReplay =
+                              isSiliconReplayActive &&
+                              siliconReplayTimeNs !== null &&
+                              siliconReplayTimeNs >= cycle.tStartNs &&
+                              siliconReplayTimeNs < cycle.tEndNs;
+                            return (
+                              <tr
+                                key={cycle.index}
+                                onClick={() => {
+                                  if (!isSiliconReplayActive && onStartSiliconReplay && hasValidFreshTran) {
+                                    onStartSiliconReplay({
+                                      tran: tranResult,
+                                      engineLabel: activeTranEngineLabel,
+                                      vdd: simVdd,
+                                      circuitSignature: simSnapshot.circuitSignature,
+                                      programCycles: activeVectorCycles,
+                                    });
+                                  }
+                                  onSeekSiliconReplayTimeNs?.(cycle.sampleTimeNs);
+                                }}
+                                title={
+                                  lang === 'en'
+                                    ? `Click to jump Silicon Replay to Cycle ${cycle.index} (${cycle.sampleTimeNs.toFixed(1)} ns)`
+                                    : `Silikon Replay'i Çevrim ${cycle.index} (${cycle.sampleTimeNs.toFixed(1)} ns) anına atlamak için tıklayın`
+                                }
+                                className={`cursor-pointer transition ${
+                                  isCurReplay
+                                    ? 'bg-emerald-500/15 text-white'
+                                    : 'hover:bg-slate-900/80 text-slate-200'
+                                }`}
+                              >
+                                <td className="py-1 px-2 text-slate-400">C{cycle.index}</td>
+                                <td className="py-1 px-2 font-semibold text-amber-300 whitespace-nowrap">
+                                  {cycle.label}
+                                </td>
+                                {outputs.slice(0, 6).map((ob) => (
+                                  <td key={ob.name} className="py-1 px-2 whitespace-nowrap">
+                                    <span
+                                      className={
+                                        ob.hasTransition
+                                          ? 'text-amber-300'
+                                          : ob.value === null
+                                          ? 'text-slate-500'
+                                          : 'text-emerald-300 font-semibold'
+                                      }
+                                    >
+                                      {ob.hex}
+                                    </span>
+                                    {ob.width > 1 && ob.value !== null && (
+                                      <span className="text-slate-400 ml-1">({ob.value})</span>
+                                    )}
+                                  </td>
+                                ))}
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+
+                {/* 4C. ASSEMBLY / DIGITAL BUS VECTOR PROGRAM (Compiles to real BSIM4 SPICE PWL!) */}
+                {!isAnalogCircuit && classified.inputNets.length > 0 && (
+                  <div className="bg-slate-950/85 border border-slate-800 rounded-xl overflow-hidden">
+                    <button
+                      type="button"
+                      data-testid="tran-drawer-vector-asm"
+                      onClick={() => setOpenVectorDrawer((v) => !v)}
+                      className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-slate-900/70 transition cursor-pointer"
+                    >
+                      <span className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-200">
+                        {openVectorDrawer ? (
+                          <ChevronDown className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        )}
+                        <Terminal className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        <span>
+                          {isCpuAsmCircuit
+                            ? lang === 'en'
+                              ? 'CPU Assembly Program (BSIM4 PWL)'
+                              : 'CPU Assembly Programı (BSIM4 PWL)'
+                            : lang === 'en'
+                            ? 'Bus / Vector Program (SPICE PWL)'
+                            : 'Veri Yolu / Vektör Programı (SPICE PWL)'}
+                        </span>
+                      </span>
+                      <span className="font-mono text-[11px] text-slate-400 tabular-nums truncate">
+                        {activeVectorCycles.length > 0
+                          ? `${activeVectorCycles.length} cyc · ${(activeVectorCycles.length * vectorCycleNs).toFixed(0)}ns`
+                          : isCpuAsmCircuit
+                          ? 'LDI · ADD · SUB · XOR'
+                          : `${signalBusGroups.filter((b) => b.isInput).length} in`}
+                      </span>
+                    </button>
+
+                    {openVectorDrawer && (
+                      <div className="px-3 pb-3 pt-2 border-t border-slate-800/80 space-y-2">
+                        <div className="text-[11px] font-mono text-slate-400 leading-relaxed break-words">
+                          <span className="text-slate-300 font-semibold">IN:</span>{' '}
+                          {signalBusGroups
+                            .filter((b) => b.isInput)
+                            .map((b) => (b.width > 1 ? `${b.name}[${b.width - 1}:0]` : b.name))
+                            .join(', ') || '—'}
+                          {' · '}
+                          <span className="text-slate-300 font-semibold">OUT:</span>{' '}
+                          <span className="text-sky-300">
+                            {signalBusGroups
+                              .filter((b) => !b.isInput)
+                              .slice(0, 8)
+                              .map((b) => (b.width > 1 ? `${b.name}[${b.width - 1}:0]` : b.name))
+                              .join(', ') || '—'}
+                          </span>
+                        </div>
+
+                        <textarea
+                          data-testid="vector-program-editor"
+                          aria-label={
+                            lang === 'en'
+                              ? 'Assembly or Bus Vector Program'
+                              : 'Assembly veya Veri Yolu Vektör Programı'
+                          }
+                          value={vectorProgramText}
+                          onChange={(e) => {
+                            setVectorProgramText(e.target.value);
+                            if (vectorCompileErrors.length > 0) setVectorCompileErrors([]);
+                          }}
+                          rows={6}
+                          spellCheck={false}
+                          className="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 font-mono text-[11px] text-emerald-300 focus:outline-none focus:border-emerald-500 leading-relaxed resize-y"
+                          placeholder={
+                            isCpuAsmCircuit
+                              ? 'RST\nLDI 5\nMOVB\nLDI 3\nADD'
+                              : 'A=0x1 B=0x2 ; Cycle 0\nA=0x3 B=0x1 ; Cycle 1'
+                          }
+                        />
+
+                        {vectorCompileErrors.length > 0 && (
+                          <div className="px-2.5 py-1.5 rounded-lg bg-rose-950/60 border border-rose-500/50 text-rose-200 font-mono text-[11px] space-y-0.5">
+                            {vectorCompileErrors.slice(0, 3).map((e, i) => (
+                              <div key={i}>{e}</div>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <label className="flex items-center gap-1.5 text-[11px] text-slate-300">
+                            <span>{lang === 'en' ? 'Clock T:' : 'Saat T:'}</span>
+                            <select
+                              data-testid="vector-cycle-period-select"
+                              value={vectorCycleNs}
+                              onChange={(e) => setVectorCycleNs(Number(e.target.value))}
+                              className="bg-slate-900 border border-slate-700 rounded-md px-1.5 py-1 font-mono text-[11px] text-slate-100 tabular-nums cursor-pointer"
+                            >
+                              <option value={2}>2 ns (500 MHz)</option>
+                              <option value={4}>4 ns (250 MHz)</option>
+                              <option value={6}>6 ns (167 MHz)</option>
+                              <option value={8}>8 ns (125 MHz)</option>
+                              <option value={12}>12 ns (83 MHz)</option>
+                            </select>
+                          </label>
+
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const def = generateDefaultVectorProgram(
+                                  classified.inputNets,
+                                  classified.outputNets
+                                );
+                                setVectorProgramText(def.program);
+                                setVectorCycleNs(def.cyclePeriodNs);
+                                setVectorCompileErrors([]);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/85 text-slate-200 text-[11px] font-semibold cursor-pointer"
+                            >
+                              {lang === 'en' ? 'Reset' : 'Sıfırla'}
+                            </button>
+                            <button
+                              type="button"
+                              data-testid="run-vector-program-btn"
+                              onClick={handleRunVectorProgram}
+                              disabled={ngRunning || isSimulatingTran}
+                              className="px-3 py-1 rounded-lg bg-emerald-700 hover:bg-emerald-600 disabled:opacity-45 border border-emerald-500/45 text-white text-[11px] font-semibold flex items-center gap-1.5 transition cursor-pointer"
+                            >
+                              <Play className="w-3 h-3" />
+                              <span>
+                                {lang === 'en' ? 'Run Program (BSIM4)' : 'Programı Çalıştır (BSIM4)'}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {/* 5. ACCORDION 1: Sources & Ports (Zero duplicates — single clean place for all inputs, modes & pins!) */}
                 <div className="bg-slate-950/80 border border-slate-800 rounded-xl overflow-hidden">
                   <button
@@ -5565,7 +5934,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       {activeTranInput}→{activeTranOutput}
                       {unityGainFeedback
                         ? ' · Unity-FB'
-                        : !hasAnyAnalogStim
+                        : !hasAnySineStim
                         ? ` · ${activeDigitalPresetKind === 'unit_step' ? 'Step' : activeDigitalPresetKind === 'fall_step' ? 'Fall' : 'Pulse'}`
                         : ` · ${activeDrivenNets.length} pins`}
                     </span>
@@ -5602,7 +5971,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                               : `Birim Kazanç (${analogPreset.primaryOut}→${analogPreset.invFeedbackInput})`}
                           </button>
                         </div>
-                      ) : !hasAnyAnalogStim ? (
+                      ) : !hasAnySineStim ? (
                         <div className="grid grid-cols-3 gap-1 bg-slate-900 p-0.5 rounded-lg border border-slate-800 text-[10px] font-bold">
                           <button
                             type="button"
@@ -5786,15 +6155,16 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                           <input
                             type="number"
                             data-testid="tran-tstop-input"
-                            step={hasAnyAnalogStim ? 10 : 0.5}
+                            step={hasAnySineStim ? 10 : 0.5}
                             min={0.1}
                             max={100000}
-                            value={hasAnyAnalogStim ? analogDurationNs : durationNs}
+                            value={durationNs}
                             onChange={(e) => {
                               const v = parseFloat(e.target.value);
                               if (!Number.isFinite(v) || v <= 0) return;
-                              if (hasAnyAnalogStim) setAnalogDurationNs(Math.max(0.5, Math.min(100000, v)));
-                              else setDigitalStopNs(Math.max(0.1, Math.min(100000, v)));
+                              const clamped = Math.max(0.1, Math.min(100000, v));
+                              setDigitalStopNs(clamped);
+                              setAnalogDurationNs(clamped);
                             }}
                             className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-1 text-sky-300 font-bold"
                           />
@@ -5925,7 +6295,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       </div>
 
                       {/* Digital Base Clock Period (Slider + Exact Numeric Input) */}
-                      {!hasAnyAnalogStim && (
+                      {hasAnyClockedStim && (
                         <div>
                           <div className="flex items-center justify-between text-[10.5px] mb-0.5">
                             <span className="text-slate-300">
@@ -6364,13 +6734,45 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
                 {/* Analog Node Voltages & Total Node Capacitances */}
                 <div className="space-y-1.5">
-                  <div className="font-bold text-slate-400 uppercase text-[10px]">
-                    {lang === 'en'
-                      ? 'SPICE .OP Node Voltages & Extracted Total Capacitance'
-                      : 'SPICE .OP Düğüm Gerilimleri ve Toplam Kapasitans'}
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-bold text-slate-400 uppercase text-[10px]">
+                      {lang === 'en'
+                        ? `SPICE .OP Node Voltages & Capacitance (${simNets.length})`
+                        : `SPICE .OP Düğüm Gerilimleri & Kapasitans (${simNets.length})`}
+                    </div>
+                    {simNets.length > 60 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllOpNodes((v) => !v)}
+                        className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 cursor-pointer"
+                      >
+                        {showAllOpNodes
+                          ? lang === 'en'
+                            ? 'Top 60'
+                            : 'İlk 60'
+                          : lang === 'en'
+                            ? `Show all ${simNets.length}`
+                            : `Tümünü göster (${simNets.length})`}
+                      </button>
+                    )}
                   </div>
                   <div className="grid grid-cols-2 gap-1.5">
-                    {simNets.map((n) => {
+                    {(showAllOpNodes
+                      ? simNets
+                      : [...simNets]
+                          .sort((a, b) => {
+                            const rank = (n: ExtractedNet) =>
+                              n.isSupply || n.isGround
+                                ? 0
+                                : n.isLabeled && !/^N_(?:Y|INT|W)\d+$/i.test(n.name)
+                                  ? 1
+                                  : n.isLabeled
+                                    ? 2
+                                    : 3;
+                            return rank(a) - rank(b);
+                          })
+                          .slice(0, 60)
+                    ).map((n) => {
                       const v = opResult.nodeVoltages[n.name] ?? 0;
                       const cTot = opResult.nodeCapsFf[n.name] ?? n.totalCapFf;
                       const isSel = highlightedNetId === n.id;
@@ -6421,13 +6823,30 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
 
                 {/* MOSFET Small-Signal & Operating Point Inspector */}
                 <div className="space-y-1.5">
-                  <div className="font-bold text-slate-400 uppercase text-[10px]">
-                    {lang === 'en'
-                      ? 'MOSFET Operating Regions, Id, gm & Vth'
-                      : 'MOSFET Çalışma Bölgeleri (Kesim / Triyot / Doyum), Id & gm'}
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-bold text-slate-400 uppercase text-[10px]">
+                      {lang === 'en'
+                        ? `MOSFET Operating Regions, Id, gm & Vth (${simMosfets.length})`
+                        : `MOSFET Çalışma Bölgeleri, Id & gm (${simMosfets.length})`}
+                    </div>
+                    {simMosfets.length > 60 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllOpMos((v) => !v)}
+                        className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-200 cursor-pointer"
+                      >
+                        {showAllOpMos
+                          ? lang === 'en'
+                            ? 'First 60'
+                            : 'İlk 60'
+                          : lang === 'en'
+                            ? `Show all ${simMosfets.length}`
+                            : `Tümünü göster (${simMosfets.length})`}
+                      </button>
+                    )}
                   </div>
                   <div className="space-y-1.5">
-                    {simMosfets.map((m) => {
+                    {(showAllOpMos ? simMosfets : simMosfets.slice(0, 60)).map((m) => {
                       const mop = opResult.mosfetOps[m.id];
                       if (!mop) return null;
                       const isSel = highlightedMosfetId === m.id;
@@ -8118,7 +8537,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   {lang === 'en' ? 'Unity-Gain' : 'Birim Kazanç'}
                 </button>
               </div>
-            ) : !hasAnyAnalogStim ? (
+            ) : !hasAnySineStim ? (
               <div className="grid grid-cols-3 gap-1 bg-slate-900 p-0.5 rounded-lg border border-slate-800 text-[10px] font-bold">
                 <button
                   type="button"
@@ -8166,15 +8585,16 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                 <input
                   type="number"
                   data-testid="scope-tstop-input"
-                  step={hasAnyAnalogStim ? 10 : 0.5}
+                  step={hasAnySineStim ? 10 : 0.5}
                   min={0.1}
                   max={100000}
-                  value={hasAnyAnalogStim ? analogDurationNs : durationNs}
+                  value={durationNs}
                   onChange={(e) => {
                     const v = parseFloat(e.target.value);
                     if (!Number.isFinite(v) || v <= 0) return;
-                    if (hasAnyAnalogStim) setAnalogDurationNs(Math.max(0.5, Math.min(100000, v)));
-                    else setDigitalStopNs(Math.max(0.1, Math.min(100000, v)));
+                    const clamped = Math.max(0.1, Math.min(100000, v));
+                    setDigitalStopNs(clamped);
+                    setAnalogDurationNs(clamped);
                   }}
                   className="w-full bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-sky-300 font-bold"
                 />
@@ -8256,7 +8676,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
               </label>
             </div>
 
-            {!hasAnyAnalogStim && (
+            {hasAnyClockedStim && (
               <div>
                 <div className="flex items-center justify-between text-[11px] mb-1">
                   <span>{lang === 'en' ? 'Default Period:' : 'Varsayılan Periyot:'}</span>

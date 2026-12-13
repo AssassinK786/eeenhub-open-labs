@@ -28,9 +28,112 @@ export interface ReleaseEntry {
 
 export const RELEASE_NOTES: ReleaseEntry[] = [
   {
-    version: '1.8.2',
+    version: '1.9.0',
     dateEn: 'Latest Release',
     dateTr: 'Son Sürüm',
+    headlineEn:
+      'Advanced Place & Route (Simulated Annealing & Flipped Shared-Rail), 1,088-MOSFET CPU Assembly on Real BSIM4.8 Silicon, Replay on Silicon, Graphite Desktop EDA Redesign & Step-by-Step Workflow Guides',
+    headlineTr:
+      'Gelişmiş Yerleştirme & Yönlendirme (Simulated Annealing & Flipped Shared-Rail), 1.088 MOSFET’li CPU’da Gerçek BSIM4.8 Assembly, Silikonda Canlı Oynatma, Grafit Masaüstü EDA Arayüzü & Adım Adım Rehberler',
+    highlights: [
+      {
+        tagEn: 'Assembly on BSIM4',
+        tagTr: 'BSIM4 Assembly',
+        titleEn: 'Run Real Assembly & Bus Vector Programs on 1,088+ Synthesized BSIM4.8 MOSFETs',
+        titleTr: '1.088+ Sentezlenmiş BSIM4.8 MOSFET Üzerinde Gerçek Assembly & Bus Vektörleri',
+        detailEn:
+          'Synthesize the built-in 294-cell / 1,088-MOSFET 4-Bit Harvard RISC CPU (or any custom Verilog-2005 design), write Assembly (RST, LDI, MOVB, ADD, SUB, AND, XOR, NOP, JZ) or universal bus vectors compiled to setup/hold-safe SPICE PWL stimuli, inspect transistor-verified cycle traces (PC, ACC, REG_B, CF, ZF), probe real Sky130A setup-time f_max limits (8 ns vs. 4 ns), and animate live register voltages directly on Metal 1–3 via Replay on Silicon.',
+        detailTr:
+          '294 hücre / 1.088 MOSFET’li 4-Bit Harvard RISC CPU (veya kendi Verilog-2005 tasarımınız) sentezleyip Assembly (RST, LDI, MOVB, ADD, SUB, AND, XOR, NOP, JZ) veya evrensel veri yolu vektörlerini setup/hold korumalı SPICE PWL sinyallerine derleyin; transistör doğrulamalı çalışma izini (PC, ACC, REG_B, CF, ZF) ve gerçek Sky130A setup-time sınırını (8 ns vs. 4 ns) inceleyip Silikonda Oynat ile Metal 1–3 üzerinde canlı izleyin.',
+      },
+      {
+        tagEn: 'Advanced P&R',
+        tagTr: 'Gelişmiş P&R',
+        titleEn: 'Simulated Annealing, Flipped Shared-Rail, Over-the-Cell Manhattan (M2–M5) Router & Design Reports',
+        titleTr: 'Simulated Annealing, Ters Ortak Ray, Hücre Üstü Manhattan (M2–M5) Yönlendirici & Tasarım Raporu',
+        detailEn:
+          'Switch live (<10 ms) between Topological, Barycenter, and Simulated Annealing placement, Standard vs. ASIC Flipped Shared-Rail alternating rows, and Left-Edge (M2/M3), Dedicated, or PDK-aware Over-the-Cell Manhattan HVHV (M2–M5) routing (up to -82% die area & -57% HPWL on the 1,088-MOS CPU with an educational Manhattan & inter-layer coupling trade-off guide) — plus printable/PDF & Markdown RTL Design Reports, deep 0.02× zoom-out, O(1) fast 3D Silicon Explorer, and lag-free 1,088-MOSFET SPICE.',
+        detailTr:
+          'Yosys’i yeniden çalıştırmadan (<10 ms) Topological, Barycenter ve Simulated Annealing yerleşimi, Standart vs. ASIC Ters Ortak Ray satırları ile Left-Edge (M2/M3), Ayrı Ray veya PDK-duyarlı Hücre Üstü Manhattan (M2–M5) yönlendirmeyi canlı kıyaslayın (1.088 MOS CPU’da -%82 alan & -%57 HPWL, Manhattan ve kuplaj uyarısıyla); ayrıca yazdırılabilir/PDF & Markdown RTL Tasarım Raporu, 0.02× derin zoom-out ve hızlı 3B Silikon Keşfi eklendi.',
+      },
+      {
+        tagEn: 'Graphite EDA & Guides',
+        tagTr: 'Grafit EDA & Rehber',
+        titleEn: 'Graphite Desktop Workstation UI, 5-Tab Inspector, Lazy Schematic (-193 KB) & Step-by-Step Guides',
+        titleTr: 'Grafit Masaüstü EDA Arayüzü, 5 Sekmeli Panel, Lazy Şema (-193 KB) & Adım Adım Rehberler',
+        detailEn:
+          'Replaced blue-tinted web surfaces with a calm matte Graphite/Carbon workstation theme so CMOS mask layers pop cleanly, unified the right inspector into 5 spacious flush tabs (SPICE, LVS, Circuit, DRC, Sim) with collapsible SPICE options, lazy-loaded Schematic Composer (-193 KB initial JS), added a non-intrusive interactive Workflow Guide (Guide button & Welcome quick-start), and kept 1-click Modes access.',
+        detailTr:
+          'Varsayılan arayüz CMOS maske katmanlarını öne çıkaran mat Grafit/Karbon masaüstü EDA paletine geçirildi; sağ panel 5 ferah sekmeye (SPICE, LVS, Circuit, DRC, Sim) ve katlanabilir SPICE ayarlarına sadeleştirildi; Şema Editörü isteğe bağlı yüklenecek şekilde bölündü (-193 KB ilk JS) ve tüm ana akışları sırayla gösteren etkileşimli Rehber (Guide) paneli eklendi.',
+      },
+      {
+        tagEn: 'Substrate ERC',
+        tagTr: 'Alttaş ERC',
+        titleEn: 'Guard-Ring & Substrate Soft-Connect DRC/ERC (Catches Silent VDD–GND Wafer Shorts)',
+        titleTr: 'Koruma Halkası & P-Substrat Soft-Connect DRC/ERC (Sessiz VDD–GND Kısa Devre Koruması)',
+        detailEn:
+          'Detects classic real-silicon tape-out failures that standard RC post-layout extractors miss: P-Tap wired to VDD across the shared conductive P-Substrate (SUBSTRATE.VDD_GND_SHORT), active signals shorted to GND via P-Tap (SUBSTRATE.SOFT_SHORT), N-Tap tied to GND causing forward-biased well latch-up (WELL.NTAP_TIED_TO_GND), plus geometric N-Tap-outside-N-Well and P-Tap-inside-N-Well polarity errors — while respecting Triple-Well isolated Deep N-Well P-Wells.',
+        detailTr:
+          'Klasik RC post-layout simülasyonlarının kaçırabildiği ölümcül gerçek çip hatalarını yakalar: ortak P-Substrat üzerinden VDD’ye bağlı P-Tap (SUBSTRATE.VDD_GND_SHORT), P-Tap üzerinden GND’ye kısa devre olan sinyaller (SUBSTRATE.SOFT_SHORT), GND’ye bağlı N-Tap / ileri yönlü kuyu latch-up’ı (WELL.NTAP_TIED_TO_GND), N-Well dışında N-Tap ve N-Well içinde P-Tap polarite hataları — Triple-Well izole Deep N-Well P-Kuyularına saygı duyarak.',
+      },
+    ],
+  },
+  {
+    version: '1.8.4',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
+    headlineEn:
+      'Real Yosys 0.57 WASM Verilog-to-GDSII Synthesis, Mixed-Signal Hard Macros, Incremental Macro Re-Spin (ECO) & SPICE Period/DC Persistence',
+    headlineTr:
+      'Gerçek Yosys 0.57 WASM Verilog→GDSII Sentezi, Mixed-Signal Hard Macro, Yerinde Makro Güncelleme (ECO) & SPICE Periyot/DC Kalıcılığı',
+    highlights: [
+      {
+        tagEn: 'Yosys 0.57 WASM',
+        tagTr: 'Yosys 0.57 WASM',
+        titleEn: 'Lazy-Loaded Open-Source Yosys + ABC Synthesis for Combinational & Sequential Verilog',
+        titleTr: 'Kombinasyonel & Ardışıl Verilog için İsteğe Bağlı Açık Kaynak Yosys + ABC Sentezi',
+        detailEn:
+          'Integrated ISC-licensed Yosys 0.57 WASM + ABC in a self-hosted, on-demand Web Worker with an explicit one-time ~10.8 MB download disclosure, live progress & cancel controls, instant 0 MB offline Boolean fallback, multi-row standard-cell P&R with Left-Edge M2 track packing and M3 vertical spines, gate-level Verilog (.v) & Yosys stat inspection, and 0-DRC / LVS-clean GDSII export.',
+        detailTr:
+          'ISC lisanslı Yosys 0.57 WASM + ABC motoru, tek seferlik ~10,8 MB indirme uyarısı, canlı % ilerleme/iptal ve 0 MB çevrimdışı Boolean modu ile isteğe bağlı Web Worker olarak eklendi; çok satırlı P&R, Left-Edge M2 kanal paketleme, M3 omurga, kapı seviyesi Verilog (.v) & stat günlüğü ve 0 DRC / LVS temiz GDSII çıktısı sunuyor.',
+      },
+      {
+        tagEn: 'Hard Macro & ECO',
+        tagTr: 'Hard Macro & ECO',
+        titleEn: 'Mixed-Signal Hard Macro Insertion, Clean Module-Only Pins & In-Place Macro Re-Spin',
+        titleTr: 'Mixed-Signal Hard Macro Ekleme, Temiz Modül Pinleri & Yerinde Makro Güncelleme',
+        detailEn:
+          'Insert synthesized Verilog blocks directly alongside existing analog/CMOS circuits as origin-anchored SREF Hard Macros with external-only Verilog I/O + VDD/GND pins (clean 6-pin schematic blocks and .subckt headers), edit 2 lines of Verilog via the on-canvas Edit RTL button, and update only that macro in place while keeping the rest of the chip pinned. Also fixed SPICE Period/T_stop retention when adding DC biases or switching right-panel tabs.',
+        detailTr:
+          'Sentezlenen Verilog blokları mevcut analog/CMOS devrelerin yanına yalnızca modül portlarını açan SREF Hard Macro olarak eklenebilir (temiz şematik bloklar ve .subckt başlıkları); tuvaldeki Edit RTL butonu ile Verilog düzenlenip çipin kalanı sabit kalarak yalnızca o makro yerinde güncellenebilir. Ayrıca DC bias değişimi ve sekme geçişlerinde SPICE Periyot/T_stop kalıcılığı düzeltildi.',
+      },
+    ],
+  },
+  {
+    version: '1.8.3',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
+    headlineEn:
+      'True Hierarchical SPICE .subckt / X-Instance Extraction, Hierarchical SDL Layout & Multi-Level LVS Equivalence',
+    headlineTr:
+      'Gerçek Hiyerarşik SPICE .subckt / X-Örneği Çıkarımı, Hiyerarşik SDL Serimi & Çok Katmanlı LVS Eşdeğerliği',
+    highlights: [
+      {
+        tagEn: 'Hierarchical .subckt',
+        tagTr: 'Hiyerarşik .subckt',
+        titleEn: 'Post-Order SPICE .subckt / X-Instance Export & Recursive Hierarchical LVS',
+        titleTr: 'Post-Order SPICE .subckt / X-Örneği Dışa Aktarımı & Özyinelemeli Hiyerarşik LVS',
+        detailEn:
+          'Upgraded the hierarchy, schematic, and SPICE engines so multi-level SREF/subcell layouts and block schematics emit true post-order .subckt definitions with X-instances, strict internal net scoping without sibling shorts, hierarchical Schematic-Driven Layout (SDL) placement, and full LVS + ngspice-46 BSIM4 equivalence.',
+        detailTr:
+          'Hiyerarşi, şema ve SPICE motorları çok katmanlı SREF/alt-hücre tasarımlarından gerçek post-order .subckt tanımları ve X-örnekleri üretecek şekilde yükseltildi; kardeş düğüm çakışması olmadan katı iç ağ izolasyonu, hiyerarşik SDL serimi ve tam LVS + ngspice-46 BSIM4 eşdeğerliği eklendi.',
+      },
+    ],
+  },
+  {
+    version: '1.8.2',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
     headlineEn:
       'Precision EDA Instrument UI Overhaul, IBM Plex Sans + JetBrains Mono Typography, Instant Synchronous Theme Switching, 43% Lighter Initial Load & Full Modal Polish',
     headlineTr:

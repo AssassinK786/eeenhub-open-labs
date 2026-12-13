@@ -189,6 +189,246 @@ function buildSplitNetDrcWarnings(
   });
 }
 
+/**
+ * Substrate & Guard-Ring Soft-Connect DRC / ERC Checks:
+ * Catches real-silicon catastrophic tape-out bugs that classic RC post-layout
+ * extractors often miss because they omit global P-Substrate conductivity:
+ *  1. TAP.NTAP_OUTSIDE_NWELL — N-Tap (n+ well tie) placed outside an N-Well
+ *  2. TAP.PTAP_INSIDE_NWELL  — P-Tap (p+ substrate tie) placed inside an N-Well
+ *  3. SUBSTRATE.VDD_GND_SHORT — Global P-Substrate P-Tap wired to VDD (ohmic wafer short to GND!)
+ *  4. SUBSTRATE.SOFT_SHORT    — Global P-Substrate P-Tap wired to an active non-ground signal while GND taps exist
+ *  5. WELL.NTAP_TIED_TO_GND   — Contacted N-Tap / N-Well guard ring wired to GND (forward-biased well diode & latch-up!)
+ */
+function buildSubstrateTapDrcErrors(
+  boxes: LayoutBox[],
+  nets: ExtractedNet[],
+  lang: Language
+): DrcViolation[] {
+  const ntapBoxes: LayoutBox[] = [];
+  const ptapBoxes: LayoutBox[] = [];
+  const nwellBoxes: LayoutBox[] = [];
+  const dnwellBoxes: LayoutBox[] = [];
+  const contactBoxes: LayoutBox[] = [];
+
+  for (const b of boxes) {
+    if (b.layer === 'ntap') ntapBoxes.push(b);
+    else if (b.layer === 'ptap') ptapBoxes.push(b);
+    else if (b.layer === 'nwell') nwellBoxes.push(b);
+    else if (b.layer === 'dnwell') dnwellBoxes.push(b);
+    else if (b.layer === 'contact') contactBoxes.push(b);
+  }
+
+  if (ntapBoxes.length === 0 && ptapBoxes.length === 0) return [];
+
+  const overlapsStrict = (a: Rect, b: Rect) =>
+    Math.min(a.x2, b.x2) > Math.max(a.x1, b.x1) &&
+    Math.min(a.y2, b.y2) > Math.max(a.y1, b.y1);
+
+  const pointInAnyRect = (x: number, y: number, rects: Rect[]) =>
+    rects.some((r) => x >= r.x1 && x <= r.x2 && y >= r.y1 && y <= r.y2);
+
+  const isCoveredByNwell = (tb: Rect): boolean => {
+    if (nwellBoxes.length === 0) return false;
+    const epsX = Math.min(0.25, (tb.x2 - tb.x1) * 0.1);
+    const epsY = Math.min(0.25, (tb.y2 - tb.y1) * 0.1);
+    const cx = (tb.x1 + tb.x2) / 2;
+    const cy = (tb.y1 + tb.y2) / 2;
+    return (
+      pointInAnyRect(cx, cy, nwellBoxes) &&
+      pointInAnyRect(tb.x1 + epsX, tb.y1 + epsY, nwellBoxes) &&
+      pointInAnyRect(tb.x2 - epsX, tb.y1 + epsY, nwellBoxes) &&
+      pointInAnyRect(tb.x1 + epsX, tb.y2 - epsY, nwellBoxes) &&
+      pointInAnyRect(tb.x2 - epsX, tb.y2 - epsY, nwellBoxes)
+    );
+  };
+
+  const violations: DrcViolation[] = [];
+  let seq = 1;
+
+  // 1. Geometric Polarity Check: N-Tap MUST be enclosed inside an N-Well
+  let ntapOutCount = 0;
+  for (const tb of ntapBoxes) {
+    if (!isCoveredByNwell(tb)) {
+      if (ntapOutCount < 20) {
+        violations.push({
+          id: `drc-tap-nw-${seq++}`,
+          ruleCode: 'TAP.NTAP_OUTSIDE_NWELL',
+          severity: 'error',
+          title:
+            lang === 'en'
+              ? 'N-Tap Placed Outside N-Well!'
+              : 'N-Tap, N-Well Dışına Yerleştirilmiş!',
+          message:
+            lang === 'en'
+              ? 'N-Tap (n+ well contact) must lie inside an N-Well. Outside N-Well it forms a parasitic n+/P-Sub diode instead of biasing a well. Enclose it with N-Well or replace with P-Tap for a substrate tie.'
+              : 'N-Tap (n+ kuyu kontağı) mutlaka bir N-Well içinde olmalıdır. N-Well dışında parazitik n+/P-Sub diyodu oluşturur ve kuyuyu bağlamaz. N-Well ile kuşatın veya substrat bağlantısı için P-Tap kullanın.',
+          bbox: { x1: tb.x1, y1: tb.y1, x2: tb.x2, y2: tb.y2 },
+        });
+      }
+      ntapOutCount++;
+    }
+  }
+
+  // 2. Geometric Polarity Check: P-Tap MUST lie outside N-Well (never inside an N-Well!)
+  let ptapInCount = 0;
+  for (const tb of ptapBoxes) {
+    const insideNw = nwellBoxes.some((nw) => overlapsStrict(tb, nw));
+    if (insideNw) {
+      if (ptapInCount < 20) {
+        violations.push({
+          id: `drc-tap-pw-${seq++}`,
+          ruleCode: 'TAP.PTAP_INSIDE_NWELL',
+          severity: 'error',
+          title:
+            lang === 'en'
+              ? 'P-Tap Placed Inside N-Well (Wrong Polarity!)'
+              : 'P-Tap, N-Well İçine Yerleştirilmiş (Yanlış Polarite!)',
+          message:
+            lang === 'en'
+              ? 'P-Tap (p+ substrate contact) cannot be placed inside an N-Well — it forms a p+/N-Well diode instead of an ohmic well contact and risks latch-up or VDD–GND short. Use N-Tap inside N-Well, or move P-Tap to P-Substrate.'
+              : 'P-Tap (p+ substrat kontağı) N-Well içine konulamaz — omik kuyu kontağı yerine p+/N-Well diyodu oluşturur ve latch-up / VDD–GND kısa devresi riski yaratır. N-Well içinde N-Tap kullanın veya P-Tap’i P-Substrat’a taşıyın.',
+          bbox: { x1: tb.x1, y1: tb.y1, x2: tb.x2, y2: tb.y2 },
+        });
+      }
+      ptapInCount++;
+    }
+  }
+
+  // Build fast tap-tile lookup tables from extracted nets
+  const ptapTiles: Array<{ net: ExtractedNet; x1: number; y1: number; x2: number; y2: number }> = [];
+  const ntapTiles: Array<{ net: ExtractedNet; x1: number; y1: number; x2: number; y2: number }> = [];
+  for (const net of nets) {
+    for (const t of net.tiles) {
+      if (t.layer === 'ptap') ptapTiles.push({ net, x1: t.x1, y1: t.y1, x2: t.x2, y2: t.y2 });
+      else if (t.layer === 'ntap') ntapTiles.push({ net, x1: t.x1, y1: t.y1, x2: t.x2, y2: t.y2 });
+    }
+  }
+
+  const baseToken = (raw: string) => raw.split(':').pop()!.split('#')[0].trim();
+  const isGroundLike = (net: ExtractedNet) =>
+    net.isGround ||
+    isGroundName(baseToken(net.name)) ||
+    (net.originalLabel ? isGroundName(baseToken(net.originalLabel)) : false);
+  const isSupplyLike = (net: ExtractedNet) =>
+    net.isSupply ||
+    isSupplyName(baseToken(net.name)) ||
+    (net.originalLabel ? isSupplyName(baseToken(net.originalLabel)) : false);
+  const isPlaceholderTapName = (net: ExtractedNet) =>
+    /^(SUB_RING|SUB_TAP|NWELL_RING|NW_TAP|PTAP|NTAP|SRC|SOURCE|BULK|SUB)(_\d+)?$/i.test(
+      baseToken(net.name)
+    );
+
+  const findTapNet = (
+    tb: Rect,
+    tiles: Array<{ net: ExtractedNet; x1: number; y1: number; x2: number; y2: number }>
+  ): ExtractedNet | null => {
+    for (const t of tiles) {
+      if (overlapsStrict(tb, t)) return t.net;
+    }
+    return null;
+  };
+
+  const mergeBbox = (a: Rect | undefined, b: Rect): Rect =>
+    a
+      ? {
+          x1: Math.min(a.x1, b.x1),
+          y1: Math.min(a.y1, b.y1),
+          x2: Math.max(a.x2, b.x2),
+          y2: Math.max(a.y2, b.y2),
+        }
+      : { x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 };
+
+  // 3 & 4. Global P-Substrate Soft-Connect Check (ignores isolated Triple-Well DNW P-Wells!)
+  const globalPtapByNet = new Map<string, { net: ExtractedNet; bbox: Rect }>();
+  let globalGroundTapNet: ExtractedNet | null = null;
+
+  for (const tb of ptapBoxes) {
+    if (nwellBoxes.some((nw) => overlapsStrict(tb, nw))) continue;
+    // Skip isolated P-Well inside Triple-Well Deep N-Well (electrically isolated from global wafer substrate!)
+    if (dnwellBoxes.some((dw) => overlapsStrict(tb, dw))) continue;
+    const isContacted = contactBoxes.some((c) => overlapsStrict(c, tb));
+    if (!isContacted) continue;
+    const net = findTapNet(tb, ptapTiles);
+    if (!net) continue;
+
+    if (isGroundLike(net)) {
+      if (!globalGroundTapNet) globalGroundTapNet = net;
+    }
+    const existing = globalPtapByNet.get(net.id);
+    globalPtapByNet.set(net.id, { net, bbox: mergeBbox(existing?.bbox, tb) });
+  }
+
+  for (const { net, bbox } of globalPtapByNet.values()) {
+    if (isSupplyLike(net)) {
+      violations.push({
+        id: `drc-sub-vdd-short-${seq++}`,
+        ruleCode: 'SUBSTRATE.VDD_GND_SHORT',
+        severity: 'error',
+        title:
+          lang === 'en'
+            ? `VDD–GND Short via P-Substrate (Wrong Guard-Ring Tap on "${net.name}")!`
+            : `P-Substrat Üzerinden VDD–GND Kısa Devresi ("${net.name}" Hattında Yanlış P-Tap)!`,
+        message:
+          lang === 'en'
+            ? `Contacted P-Tap on "${net.name}" connects the supply directly to the conductive P-Substrate wafer, creating a catastrophic low-ohm short to GND across the chip! Classic post-layout RC SPICE can miss this while the fabricated silicon comes back dead-shorted. Use N-Tap inside an N-Well for VDD guard rings, or tie P-Tap to GND.`
+            : `"${net.name}" hattındaki kontaklı P-Tap, beslemeyi ortak iletken P-Substrat’a doğrudan bağlayarak tüm çip gövdesi üzerinden GND’ye ölümcül düşük ohmlu kısa devre oluşturuyor! Klasik post-layout RC SPICE bunu kaçırabilir ama çip fabrikadan VDD–GND kısa devre gelir. VDD koruma halkası için N-Well içinde N-Tap kullanın veya bu P-Tap’i GND’ye bağlayın.`,
+        bbox,
+      });
+    } else if (
+      globalGroundTapNet &&
+      !isGroundLike(net) &&
+      !isPlaceholderTapName(net) &&
+      !net.name.includes(':') &&
+      (net.connectedTerminals.length > 0 || net.isLabeled)
+    ) {
+      violations.push({
+        id: `drc-sub-soft-short-${seq++}`,
+        ruleCode: 'SUBSTRATE.SOFT_SHORT',
+        severity: 'error',
+        title:
+          lang === 'en'
+            ? `Substrate Soft-Connect Short ("${net.name}" ↔ GND via P-Tap)!`
+            : `P-Substrat Soft-Connect Kısa Devresi ("${net.name}" ↔ GND)!`,
+        message:
+          lang === 'en'
+            ? `Contacted P-Tap on "${net.name}" shares the common conductive P-Substrate with Ground ("${globalGroundTapNet.name}"), shorting "${net.name}" to GND through the silicon wafer (which classic RC post-layout SPICE can miss). Tie P-Taps only to GND, or isolate with a Deep N-Well.`
+            : `"${net.name}" hattındaki kontaklı P-Tap, ortak iletken P-Substrat’ı Toprak ("${globalGroundTapNet.name}") ile paylaşıyor ve silisyum gövde üzerinden "${net.name}" düğümünü GND’ye kısa devre ediyor (klasik RC post-layout SPICE bunu kaçırabilir). P-Tap’leri yalnızca GND’ye bağlayın veya Deep N-Well ile izole edin.`,
+        bbox,
+      });
+    }
+  }
+
+  // 5. N-Well / N-Tap Wrong-Bias Check: Contacted N-Tap wired to GND -> Forward-Biased Well Diode & Latch-Up Short!
+  const gndNtapByNet = new Map<string, { net: ExtractedNet; bbox: Rect }>();
+  for (const tb of ntapBoxes) {
+    const isContacted = contactBoxes.some((c) => overlapsStrict(c, tb));
+    if (!isContacted) continue;
+    const net = findTapNet(tb, ntapTiles);
+    if (!net || !isGroundLike(net)) continue;
+    const existing = gndNtapByNet.get(net.id);
+    gndNtapByNet.set(net.id, { net, bbox: mergeBbox(existing?.bbox, tb) });
+  }
+
+  for (const { net, bbox } of gndNtapByNet.values()) {
+    violations.push({
+      id: `drc-well-gnd-short-${seq++}`,
+      ruleCode: 'WELL.NTAP_TIED_TO_GND',
+      severity: 'error',
+      title:
+        lang === 'en'
+          ? `N-Well Tap Tied to GND ("${net.name}") — Forward-Biased Well / Latch-Up Short!`
+          : `N-Well Tap GND’ye Bağlı ("${net.name}") — İleri Yönlü Kuyu Diyodu / Latch-Up Kısa Devresi!`,
+      message:
+        lang === 'en'
+          ? `Contacted N-Tap / N-Well guard ring on "${net.name}" is wired to Ground instead of VDD. In CMOS silicon, tying an N-Well to GND forward-biases PMOS p+/N-Well junctions, triggering destructive latch-up and a VDD–GND short! Use P-Tap (outside N-Well) for GND guard rings, or tie this N-Tap to VDD.`
+          : `"${net.name}" hattındaki kontaklı N-Tap / N-Well koruma halkası VDD yerine Toprak (GND) hattına bağlanmış! Gerçek CMOS silisyumda N-Kuyu’yu GND’ye bağlamak PMOS p+/N-Well jonksiyonlarını ileri yönde kutuplayarak yıkıcı latch-up ve VDD–GND kısa devresine yol açar. GND koruma halkası için N-Well dışında P-Tap kullanın veya bu N-Tap’i VDD’ye bağlayın.`,
+      bbox,
+    });
+  }
+
+  return violations;
+}
+
 function formatSpicePassiveValue(kind: 'res' | 'cap', valueSi: number): string {
   if (!Number.isFinite(valueSi) || valueSi <= 0) return kind === 'res' ? '1k' : '50f';
   if (kind === 'res') {
@@ -1849,6 +2089,8 @@ function extractLayoutFastSpatial(
     return a.name.localeCompare(b.name);
   });
 
+  drcViolations.push(...buildSubstrateTapDrcErrors(boxes, nets, lang));
+
   const passives = extractLayoutPassives(boxes, nets, tech);
   return { mosfets, passives, nets, drcViolations, splitNets, shortedLabels };
 }
@@ -2767,9 +3009,10 @@ export function extractLayout(
     return a.name.localeCompare(b.name);
   });
 
-  // 9. Run Design Rule Checks (DRC) + Shorted-Label ERC Errors + Split-Net Open-Label ERC Warnings
+  // 9. Run Design Rule Checks (DRC) + Shorted-Label ERC + Substrate/Guard-Ring Soft-Connect + Split-Net Warnings
   const drcViolations = [
     ...buildShortedLabelDrcErrors(shortedLabels, lang),
+    ...buildSubstrateTapDrcErrors(boxes, nets, lang),
     ...buildSplitNetDrcWarnings(splitNets, lang),
     ...runDrcChecks(
       boxes,

@@ -23,6 +23,7 @@ import {
   RefMosfet,
   RefPassive,
 } from '../engine/lvsEngine';
+import { summarizeHierarchicalSpice } from '../engine/hierarchicalSdlEngine';
 
 interface SpiceToLayoutTabProps {
   lang: Language;
@@ -50,6 +51,7 @@ interface SpiceToLayoutTabProps {
 
 export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
   lang,
+  tech,
   extraction,
   refNetlistText,
   onChangeRefNetlistText,
@@ -72,6 +74,10 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
   const detectedSources = useMemo(
     () => parseSpiceSourcesAndBiases(refNetlistText),
     [refNetlistText]
+  );
+  const hierSummary = useMemo(
+    () => summarizeHierarchicalSpice(refNetlistText, tech),
+    [refNetlistText, tech]
   );
 
   const handleSpiceFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -108,34 +114,21 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
 
   return (
     <div className="flex-1 overflow-y-auto p-3.5 space-y-3 text-xs">
-      {/* Intro Banner */}
-      <div className="p-3 rounded-xl bg-slate-950/85 border border-slate-800 space-y-1">
-        <div className="flex items-center gap-2 font-bold text-sm text-slate-100">
-          <Wand2 className="w-4 h-4 text-emerald-400 shrink-0" />
-          <span>
-            {lang === 'en'
-              ? 'SPICE → Layout Auto-Builder'
-              : 'SPICE → Layout Devre Üretici'}
-          </span>
-        </div>
-        <p className="text-[11px] text-slate-400 leading-snug">
-          {lang === 'en'
-            ? 'Pick a circuit or paste a SPICE netlist below, then either auto-route it in 1 click or place transistors to practice manual routing with live guides.'
-            : 'Aşağıdan hazır bir devre seçin veya kendi SPICE netlistinizi yapıştırın; ister 1 tıkla otomatik bağlatın, ister kılavuz çizgileriyle kendiniz çizin.'}
-        </p>
-      </div>
-
       {/* STEP 1: Pick Template or Paste SPICE */}
-      <div className="bg-slate-800/50 border border-slate-700/80 rounded-xl p-3 space-y-2.5">
+      <div className="bg-slate-950/60 border border-slate-800 rounded-lg p-3 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
-          <span className="font-bold uppercase tracking-wider text-[10px] text-sky-400 flex items-center gap-1.5">
-            <span className="w-4 h-4 rounded-full bg-sky-500/20 border border-sky-400/50 text-sky-300 flex items-center justify-center text-[9.5px] font-bold">
-              1
-            </span>
+          <span
+            className="font-bold uppercase tracking-wider text-[10px] text-slate-300 flex items-center gap-1.5"
+            title={
+              lang === 'en'
+                ? 'Pick a preset or paste/import SPICE, then auto-route in 1 click or place devices for guided manual routing.'
+                : 'Hazır devre seçin veya SPICE yapıştırın; 1 tıkla otomatik bağlayın ya da kılavuzlarla manuel çizin.'
+            }
+          >
             <span>
               {lang === 'en'
-                ? 'Choose Circuit or Paste SPICE'
-                : 'Devre Seç veya SPICE Yapıştır'}
+                ? '1. SPICE Netlist'
+                : '1. SPICE Netlist'}
             </span>
           </span>
           <div className="flex items-center gap-1.5 shrink-0">
@@ -218,6 +211,20 @@ export const SpiceToLayoutTab: React.FC<SpiceToLayoutTabProps> = ({
           placeholder="M1 OUT IN VDD VDD PMOS W=8 L=2&#10;M2 OUT IN GND GND NMOS W=6 L=2"
           className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2 font-mono text-[11px] text-emerald-300 focus:outline-none focus:border-emerald-500 leading-relaxed resize-y"
         />
+
+        {hierSummary.hasHierarchy && (
+          <div
+            data-testid="hierarchical-spice-sref-banner"
+            className="p-2 rounded-lg bg-violet-950/35 border border-violet-500/40 text-[11px] font-mono text-violet-200 flex items-center gap-1.5"
+          >
+            <Box className="w-3.5 h-3.5 text-violet-300 shrink-0" />
+            <span className="leading-snug">
+              {lang === 'en'
+                ? `Hierarchical SPICE detected: ${hierSummary.topBlockCount} subcell block(s) (${hierSummary.subcktDefCount} .subckt master) — preserved as SREF subcircuits on Layout.`
+                : `Hiyerarşik SPICE algılandı: ${hierSummary.topBlockCount} alt devre bloğu (${hierSummary.subcktDefCount} .subckt tanımı) — Layout’ta gerçek SREF alt devre olarak korunur.`}
+            </span>
+          </div>
+        )}
 
         {detectedSources.hasAnySources && (
           <div

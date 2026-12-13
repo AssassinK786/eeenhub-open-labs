@@ -1981,11 +1981,36 @@ export function diffLayoutAgainstSchematic(
   extractedMosfets: ExtractedMosfet[],
   schComps: SchematicComp[],
   extractedPassives: ExtractedPassive[] = [],
-  schMosPinNets?: Map<string, { g: string; d: string; s: string }>
+  schMosPinNets?: Map<string, { g: string; d: string; s: string }>,
+  subcells?: SchematicSubcellLibrary
 ): LayoutToSchematicDiff {
   const { active: foldedLayout, ignoredDummyFingerCount } =
     foldLayoutMosfetsWithDummies(extractedMosfets);
-  const schMos = schComps
+
+  interface DiffSchMos {
+    id: string;
+    name: string;
+    type: 'pmos' | 'nmos';
+    wLambda: number;
+    lLambda: number;
+    origMult: number;
+    remainingMult: number;
+    g: string;
+    sdKey: string;
+    fromSubcell: boolean;
+  }
+  interface DiffSchPassive {
+    id: string;
+    name: string;
+    kind: 'res' | 'cap';
+    nameUpper: string;
+    value?: string;
+    pdkModel?: string;
+    matched: boolean;
+    fromSubcell: boolean;
+  }
+
+  const schMos: DiffSchMos[] = schComps
     .filter((c) => c.kind === 'pmos' || c.kind === 'nmos')
     .map((c) => {
       const pn = schMosPinNets?.get(c.id);
@@ -2000,8 +2025,70 @@ export function diffLayoutAgainstSchematic(
         remainingMult: origMult,
         g: pn ? normNet(pn.g) : '',
         sdKey: pn ? [normNet(pn.d), normNet(pn.s)].sort().join('::') : '',
+        fromSubcell: false,
       };
     });
+
+  const schPassives: DiffSchPassive[] = schComps
+    .filter((c) => c.kind === 'res' || c.kind === 'cap')
+    .map((c) => ({
+      id: c.id,
+      name: c.name,
+      kind: c.kind as 'res' | 'cap',
+      nameUpper: c.name.trim().toUpperCase(),
+      value: c.value,
+      pdkModel: c.pdkModel,
+      matched: false,
+      fromSubcell: false,
+    }));
+
+  // Also account for ALL MOSFETs & R/C Passives instantiated inside hierarchical `subcell` blocks
+  // so Layout -> Schematic diff NEVER sees subcell devices as "new/missing" and never duplicates them!
+  if (subcells) {
+    let vIdx = 0;
+    const collectSubcellDevices = (list: SchematicComp[], path: string, stack: Set<string>) => {
+      for (const c of list) {
+        if (c.kind !== 'subcell' || !c.subcellId) continue;
+        if (stack.has(c.subcellId)) continue;
+        const master = subcells[c.subcellId];
+        if (!master) continue;
+        const nextStack = new Set(stack);
+        nextStack.add(c.subcellId);
+        const instPath = path ? `${path}:${c.name}` : c.name;
+        for (const mc of master.comps) {
+          if (mc.kind === 'pmos' || mc.kind === 'nmos') {
+            const origMult = Math.max(1, Math.round(mc.mult ?? 1));
+            schMos.push({
+              id: `submos_${vIdx++}`,
+              name: `${instPath}:${mc.name}`,
+              type: mc.kind,
+              wLambda: mc.wLambda ?? (mc.kind === 'pmos' ? 8 : 6),
+              lLambda: mc.lLambda ?? 2,
+              origMult,
+              remainingMult: origMult,
+              g: '',
+              sdKey: '',
+              fromSubcell: true,
+            });
+          } else if (mc.kind === 'res' || mc.kind === 'cap') {
+            schPassives.push({
+              id: `subpas_${vIdx++}`,
+              name: `${instPath}:${mc.name}`,
+              kind: mc.kind,
+              nameUpper: mc.name.trim().toUpperCase(),
+              value: mc.value,
+              pdkModel: mc.pdkModel,
+              matched: false,
+              fromSubcell: true,
+            });
+          } else if (mc.kind === 'subcell' && mc.subcellId) {
+            collectSubcellDevices([mc], instPath, nextStack);
+          }
+        }
+      }
+    };
+    collectSubcellDevices(schComps, '', new Set<string>());
+  }
 
   const layoutFingerCount = foldedLayout.reduce((acc, f) => acc + f.mult, 0);
   const schematicSymbolCount = schMos.length;
@@ -2025,6 +2112,7 @@ export function diffLayoutAgainstSchematic(
       const gNorm = normNet(rl.dev.g);
       const match = schMos.find(
         (s) =>
+          !s.fromSubcell &&
           s.remainingMult > 0 &&
           s.type === rl.dev.type &&
           s.wLambda === rl.dev.wLambda &&
@@ -2064,12 +2152,14 @@ export function diffLayoutAgainstSchematic(
     }
   }
 
-  // Pass 2: finger-level multiset fallback ONLY when topology pin map wasn't supplied
-  if (!schMosPinNets || schMosPinNets.size === 0) {
+  // Pass 2: finger-level multiset fallback when topology pin map wasn't supplied OR for subcell-owned MOSFETs
+  const hasSubcellMos = schMos.some((s) => s.fromSubcell);
+  if (!schMosPinNets || schMosPinNets.size === 0 || hasSubcellMos) {
     for (const rl of remLayout) {
       if (rl.remainingMult <= 0) continue;
       for (const s of schMos) {
         if (s.remainingMult <= 0) continue;
+        if (schMosPinNets && schMosPinNets.size > 0 && !s.fromSubcell) continue;
         if (
           s.type === rl.dev.type &&
           s.wLambda === rl.dev.wLambda &&
@@ -2095,17 +2185,6 @@ export function diffLayoutAgainstSchematic(
   }
 
   // Diff physical R/C passives: Pass 1 by (kind + exact name), Pass 2 by (kind + value within 25%)
-  const schPassives = schComps
-    .filter((c) => c.kind === 'res' || c.kind === 'cap')
-    .map((c) => ({
-      id: c.id,
-      name: c.name,
-      kind: c.kind as 'res' | 'cap',
-      nameUpper: c.name.trim().toUpperCase(),
-      value: c.value,
-      pdkModel: c.pdkModel,
-      matched: false,
-    }));
   const layoutPassiveMatched = new Uint8Array(extractedPassives.length);
   const passiveUpdates: SchematicPassiveUpdate[] = [];
 
@@ -2119,21 +2198,23 @@ export function diffLayoutAgainstSchematic(
     if (hit) {
       hit.matched = true;
       layoutPassiveMatched[li] = 1;
-      const valChanged = !passiveValuesApproxMatch(lp.kind, lp.valueSi, hit.value, 1.05);
-      const modelChanged =
-        Boolean(lp.pdkModel) &&
-        Boolean(hit.pdkModel) &&
-        lp.pdkModel!.toLowerCase() !== hit.pdkModel!.toLowerCase();
-      if (valChanged || modelChanged) {
-        passiveUpdates.push({
-          compId: hit.id,
-          compName: hit.name,
-          kind: hit.kind,
-          oldValue: hit.value || '',
-          newValue: lp.valueText,
-          oldModel: hit.pdkModel,
-          newModel: lp.pdkModel,
-        });
+      if (!hit.fromSubcell) {
+        const valChanged = !passiveValuesApproxMatch(lp.kind, lp.valueSi, hit.value, 1.05);
+        const modelChanged =
+          Boolean(lp.pdkModel) &&
+          Boolean(hit.pdkModel) &&
+          lp.pdkModel!.toLowerCase() !== hit.pdkModel!.toLowerCase();
+        if (valChanged || modelChanged) {
+          passiveUpdates.push({
+            compId: hit.id,
+            compName: hit.name,
+            kind: hit.kind,
+            oldValue: hit.value || '',
+            newValue: lp.valueText,
+            oldModel: hit.pdkModel,
+            newModel: lp.pdkModel,
+          });
+        }
       }
     }
   });
@@ -2156,10 +2237,10 @@ export function diffLayoutAgainstSchematic(
   const addedPassives: ExtractedPassive[] = extractedPassives.filter(
     (_, li) => !layoutPassiveMatched[li]
   );
-  const removedSchPassives = schPassives.filter((sp) => !sp.matched);
+  const removedSchPassives = schPassives.filter((sp) => !sp.matched && !sp.fromSubcell);
   const removedPassiveCount = removedSchPassives.length;
 
-  const removedSchMos = schMos.filter((s) => s.remainingMult > 0);
+  const removedSchMos = schMos.filter((s) => s.remainingMult > 0 && !s.fromSubcell);
   const removedCompIds = [
     ...removedSchMos.map((s) => s.id),
     ...removedSchPassives.map((sp) => sp.id),
@@ -2175,7 +2256,9 @@ export function diffLayoutAgainstSchematic(
   const addedResCount = addedPassives.filter((p) => p.kind === 'res').length;
   const addedCapCount = addedPassives.filter((p) => p.kind === 'cap').length;
   const totalAddedSymbolCount = addedDevices.length + addedPassives.length;
-  const removedFingerCount = schMos.reduce((acc, s) => acc + s.remainingMult, 0);
+  const removedFingerCount = schMos
+    .filter((s) => !s.fromSubcell)
+    .reduce((acc, s) => acc + s.remainingMult, 0);
   const unmatchedSchematicCount = removedCompIds.length;
 
   return {

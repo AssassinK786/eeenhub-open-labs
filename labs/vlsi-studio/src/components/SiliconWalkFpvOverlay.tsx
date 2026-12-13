@@ -27,6 +27,7 @@ import {
   Eye,
   Flame,
   Layers,
+  Loader2,
   LogOut,
   Navigation,
   RotateCcw,
@@ -50,7 +51,8 @@ import { SimResult } from '../engine/quickSim';
 import {
   computeConductorShading,
   computeSafePlazaSpawn,
-  resolveBoxNetName,
+  createNetTileSpatialIndex,
+  resolveBoxNetNameIndexed,
   SiliconWalkColorMode,
   voltageNormToHex,
 } from '../engine/siliconWalkShading';
@@ -1001,6 +1003,26 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
   const [phaseLabel, setPhaseLabel] = useState<'diving' | 'active' | 'exiting'>('diving');
   const [overlayVisible, setOverlayVisible] = useState(false);
   const [webglError, setWebglError] = useState<string | null>(null);
+  const [buildProgress, setBuildProgress] = useState<{
+    active: boolean;
+    pct: number;
+    done: number;
+    total: number;
+    stage: 'index' | 'mesh' | 'vias' | 'ready';
+  }>(() => ({
+    active: boxes.length > 350,
+    pct: boxes.length > 350 ? 5 : 100,
+    done: 0,
+    total: boxes.length,
+    stage: boxes.length > 350 ? 'index' : 'ready',
+  }));
+  const isBuildingRef = useRef<boolean>(boxes.length > 350);
+  const exitingImmediateRef = useRef<boolean>(false);
+  const minimapCacheRef = useRef<{ canvas: HTMLCanvasElement | null; size: number; version: number }>({
+    canvas: null,
+    size: 0,
+    version: -1,
+  });
   const [hudStatus, setHudStatus] = useState<{
     surface: string;
     netName: string | null;
@@ -1312,9 +1334,11 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
       layer: 'metal1' as LayerId,
     },
     grappleHit: null as GrappleHit | null,
-    // Cinematic state: 'diving' (0..1.95s) -> 'active' -> 'exiting' (0..0.72s)
+    // Cinematic state: 'diving' -> 'active' -> 'exiting' (real wall-clock paced so large chips never drag!)
     phase: 'diving' as 'diving' | 'active' | 'exiting',
     phaseTime: 0,
+    diveWallStart: typeof performance !== 'undefined' ? performance.now() : 0,
+    exitWallStart: 0,
     exitStart: { x: 0, y: 5, z: 20, lx: 0, ly: 1, lz: 0 },
     aimedTarget: null as TargetInfo | null,
   });
@@ -1487,13 +1511,17 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
     );
   }, [tourLandmarks, tourIdx, lang, showHudToast]);
 
-  // Trigger smooth cinematic reverse-ascension exit!
+  // Trigger smooth cinematic reverse-ascension exit (instant only if still loading or on 2nd Exit/Esc press)
   const triggerCinematicExit = useCallback(() => {
     if (document.pointerLockElement) {
       document.exitPointerLock?.();
     }
     const c = camRef.current;
-    if (c.phase === 'exiting') return;
+    if (isBuildingRef.current || c.phase === 'exiting') {
+      exitingImmediateRef.current = true;
+      onExit();
+      return;
+    }
     c.exitStart = {
       x: c.smoothCamX,
       y: c.smoothCamY,
@@ -1504,10 +1532,11 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
     };
     c.phase = 'exiting';
     c.phaseTime = 0;
+    c.exitWallStart = performance.now();
     setPhaseLabel('exiting');
-  }, []);
+  }, [onExit]);
 
-  // Build WebGL geometry buffers, 3D AABB Colliders (with Net attribution!) & Via Elevators
+  // Build WebGL geometry buffers, O(1) spatial-hash net/via lookups & cached minimap in non-blocking chunks
   const solidMeshRef = useRef<{ data: Float32Array; vertCount: number; version: number }>({
     data: new Float32Array(0),
     vertCount: 0,
@@ -1517,144 +1546,291 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
   const viasRef = useRef<ViaElevator[]>([]);
 
   useEffect(() => {
+    let cancelled = false;
+    let chunkRaf = 0;
+    const totalBoxes = boxes.length;
+    const useChunked = totalBoxes > 350;
+    const { cx, cy } = chipBounds;
+    const vddNominal = tech.defaultVdd ?? 1.8;
+    const nodeVoltages = simResult?.nodeVoltages;
+
+    if (useChunked) {
+      isBuildingRef.current = true;
+      setBuildProgress({ active: true, pct: 6, done: 0, total: totalBoxes, stage: 'index' });
+    } else {
+      isBuildingRef.current = false;
+    }
+
+    const resolvedCache = new Map<LayerId, ReturnType<typeof resolvePhysicalLayer>>();
+    const bandCache = new Map<LayerId, ReturnType<typeof getLayerBand>>();
+    const viaLayerCache = new Map<LayerId, boolean>();
+    const getResolved = (lid: LayerId) => {
+      let r = resolvedCache.get(lid);
+      if (!r) {
+        r = resolvePhysicalLayer(lid, tech);
+        resolvedCache.set(lid, r);
+      }
+      return r;
+    };
+    const getBand = (lid: LayerId) => {
+      let b = bandCache.get(lid);
+      if (!b) {
+        b = getLayerBand(lid, tech);
+        bandCache.set(lid, b);
+      }
+      return b;
+    };
+    const checkViaLayer = (lid: LayerId) => {
+      let v = viaLayerCache.get(lid);
+      if (v === undefined) {
+        v = isViaLayer(lid, tech);
+        viaLayerCache.set(lid, v);
+      }
+      return v;
+    };
+
     const verts: number[] = [];
     const colliders: ColliderBox[] = [];
-    const { cx, cy } = chipBounds;
+    const viaColliders: ColliderBox[] = [];
+    const METAL_BUCKET_SIZE = 16;
+    const metalBuckets = new Map<string, Array<{ box: ColliderBox; pdkLabel: string }>>();
 
     // 1. Massive dark obsidian wafer foundation slab beneath the chip (scales to any chip size!)
     const slabHalf = Math.max(110, chipBounds.span * 2.6);
     pushBoxPrism(verts, -slabHalf, -1.6, -slabHalf, slabHalf, -0.02, slabHalf, [0.025, 0.055, 0.11], 0.08);
 
-    // 2. Every physical CMOS layout box extruded to its true 3D height band with calibrated voltage/layer contrast!
-    const vddNominal = tech.defaultVdd ?? 1.8;
-    const nodeVoltages = simResult?.nodeVoltages;
+    const netIndex = createNetTileSpatialIndex(nets, 16);
+    let boxCursor = 0;
 
-    for (const b of boxes) {
-      const resolved = resolvePhysicalLayer(b.layer, tech);
-      if (!resolved.isPhysical) continue;
-      if (isLayerHiddenByXray(b.layer, xrayMode, tech)) continue;
-      const band = getLayerBand(b.layer, tech);
-      const x1 = Math.min(b.x1, b.x2) - cx;
-      const x2 = Math.max(b.x1, b.x2) - cx;
-      const z1 = -(Math.max(b.y1, b.y2) - cy);
-      const z2 = -(Math.min(b.y1, b.y2) - cy);
-      if (x2 - x1 < 0.05 || z2 - z1 < 0.05) continue;
+    const finalizeScene = () => {
+      if (cancelled) return;
 
-      const hitNetName = resolveBoxNetName(b, resolved, nets);
+      // 2B. Luminous conducting MOSFET inversion-channel glow strips whenever a transistor is ON!
+      if (simResult?.mosfetStates && xrayMode !== 'beol') {
+        for (const m of mosfets) {
+          if (simResult.mosfetStates[m.id] !== 'ON') continue;
+          const mx1 = Math.min(m.channelBbox.x1, m.channelBbox.x2) - cx;
+          const mx2 = Math.max(m.channelBbox.x1, m.channelBbox.x2) - cx;
+          const mz1 = -(Math.max(m.channelBbox.y1, m.channelBbox.y2) - cy);
+          const mz2 = -(Math.min(m.channelBbox.y1, m.channelBbox.y2) - cy);
+          if (mx2 - mx1 < 0.05 || mz2 - mz1 < 0.05) continue;
+          const chCol: [number, number, number] = m.type === 'nmos' ? [0.18, 0.98, 0.72] : [1.0, 0.68, 0.16];
+          pushBoxPrism(verts, mx1 - 0.06, 0.45, mz1 - 0.06, mx2 + 0.06, 0.55, mz2 + 0.06, chCol, 0.96);
+        }
+      }
 
-      if (band.y2 > 0.06) {
-        colliders.push({
-          x1,
-          x2,
-          y1: Math.max(0, band.y1),
-          y2: band.y2,
-          z1,
-          z2,
-          layer: b.layer,
-          netName: hitNetName,
+      // 2C. O(V) Spatial-Hash Via Elevators (eliminates 24M nested collider scan on large chips!)
+      const vias: ViaElevator[] = [];
+      for (let vi = 0; vi < viaColliders.length; vi++) {
+        const cBox = viaColliders[vi];
+        const vResolved = getResolved(cBox.layer);
+        const vcx = (cBox.x1 + cBox.x2) * 0.5;
+        const vcz = (cBox.z1 + cBox.z2) * 0.5;
+        let topLandY = cBox.y2;
+        let targetLayer = vResolved.viaLevel === 0 ? 'METAL1' : `METAL${vResolved.viaLevel + 1}`;
+        const key = `${Math.floor(vcx / METAL_BUCKET_SIZE)},${Math.floor(vcz / METAL_BUCKET_SIZE)}`;
+        const bucket = metalBuckets.get(key);
+        if (bucket) {
+          for (let mi = 0; mi < bucket.length; mi++) {
+            const { box: mBox, pdkLabel } = bucket[mi];
+            if (
+              vcx >= mBox.x1 - 0.5 &&
+              vcx <= mBox.x2 + 0.5 &&
+              vcz >= mBox.z1 - 0.5 &&
+              vcz <= mBox.z2 + 0.5 &&
+              mBox.y1 <= cBox.y2 + 0.45 &&
+              mBox.y2 >= cBox.y2 - 0.15
+            ) {
+              if (mBox.y2 > topLandY) {
+                topLandY = mBox.y2;
+                targetLayer = pdkLabel;
+              }
+            }
+          }
+        }
+        vias.push({
+          cx: vcx,
+          cz: vcz,
+          y1: cBox.y1,
+          y2: cBox.y2,
+          landY: topLandY,
+          layer: cBox.layer,
+          targetLayer,
         });
       }
 
-      const isConductive =
-        resolved.role === 'metal' ||
-        resolved.role === 'poly' ||
-        resolved.role === 'diff' ||
-        resolved.role === 'tap' ||
-        resolved.isViaOrContact;
-      const isSubstrateOrWell =
-        resolved.role === 'well' || b.layer === 'nwell' || b.layer === 'dnwell' || b.layer === 'hv_ox';
-      const netV = hitNetName && nodeVoltages ? nodeVoltages[hitNetName] : undefined;
-
-      const shaded = computeConductorShading({
-        layer: b.layer,
-        baseColor: band.color,
-        baseEmissive: band.emissive,
-        isConductive,
-        isViaOrContact: resolved.isViaOrContact,
-        isSubstrateOrWell,
-        nodeVoltage: netV,
-        vddVoltage: vddNominal,
-        colorMode,
-      });
-
-      pushBoxPrism(verts, x1, band.y1, z1, x2, band.y2, z2, shaded.color, shaded.emissive);
-    }
-
-    // 2B. Luminous conducting MOSFET inversion-channel glow strips whenever a transistor is ON!
-    if (simResult?.mosfetStates && xrayMode !== 'beol') {
-      for (const m of mosfets) {
-        if (simResult.mosfetStates[m.id] !== 'ON') continue;
-        const mx1 = Math.min(m.channelBbox.x1, m.channelBbox.x2) - cx;
-        const mx2 = Math.max(m.channelBbox.x1, m.channelBbox.x2) - cx;
-        const mz1 = -(Math.max(m.channelBbox.y1, m.channelBbox.y2) - cy);
-        const mz2 = -(Math.min(m.channelBbox.y1, m.channelBbox.y2) - cy);
-        if (mx2 - mx1 < 0.05 || mz2 - mz1 < 0.05) continue;
-        const chCol: [number, number, number] = m.type === 'nmos' ? [0.18, 0.98, 0.72] : [1.0, 0.68, 0.16];
-        pushBoxPrism(verts, mx1 - 0.06, 0.45, mz1 - 0.06, mx2 + 0.06, 0.55, mz2 + 0.06, chCol, 0.96);
-      }
-    }
-
-    // Build rideable VLSI Via Elevators dynamically for ANY PDK Contact/Via layer (Contact, Via1..Via11, TopVia1/2, Mcon!)
-    const vias: ViaElevator[] = [];
-    for (const cBox of colliders) {
-      if (!isViaLayer(cBox.layer, tech)) continue;
-      const vResolved = resolvePhysicalLayer(cBox.layer, tech);
-      const vcx = (cBox.x1 + cBox.x2) * 0.5;
-      const vcz = (cBox.z1 + cBox.z2) * 0.5;
-      let topLandY = cBox.y2;
-      let targetLayer = vResolved.viaLevel === 0 ? 'METAL1' : `METAL${vResolved.viaLevel + 1}`;
-      // Snap landing elevation directly onto the top of the overlapping upper metal!
-      for (const mBox of colliders) {
-        const mRes = resolvePhysicalLayer(mBox.layer, tech);
-        if (mRes.role !== 'metal') continue;
-        if (
-          vcx >= mBox.x1 - 0.5 &&
-          vcx <= mBox.x2 + 0.5 &&
-          vcz >= mBox.z1 - 0.5 &&
-          vcz <= mBox.z2 + 0.5 &&
-          mBox.y1 <= cBox.y2 + 0.45 &&
-          mBox.y2 >= cBox.y2 - 0.15
-        ) {
-          if (mBox.y2 > topLandY) {
-            topLandY = mBox.y2;
-            targetLayer = mRes.pdkLabel.toUpperCase();
-          }
+      // 3. Glowing 3D floating diamond/obelisk beacons above every Port & DRC Anomaly (live voltage glow!)
+      for (const t of targets) {
+        if (t.kind === 'port') {
+          const col = hexToRgb01(t.color);
+          const s = 0.48;
+          const vRatio =
+            t.nodeVoltage !== undefined ? Math.max(0, Math.min(1, t.nodeVoltage / Math.max(0.2, vddNominal))) : 0.65;
+          const beaconEm = 0.18 + vRatio * 1.02;
+          const stalkEm = 0.10 + vRatio * 0.68;
+          pushBoxPrism(verts, t.wx - s, t.wy - s, t.wz - s, t.wx + s, t.wy + s, t.wz + s, col, beaconEm);
+          pushBoxPrism(verts, t.wx - 0.1, 0.1, t.wz - 0.1, t.wx + 0.1, t.wy - s, t.wz + 0.1, col, stalkEm);
+        } else if (t.kind === 'drc') {
+          const s = 0.60;
+          pushBoxPrism(verts, t.wx - s, t.wy - s, t.wz - s, t.wx + s, t.wy + s, t.wz + s, [1.0, 0.18, 0.30], 1.15);
         }
       }
-      vias.push({
-        cx: vcx,
-        cz: vcz,
-        y1: cBox.y1,
-        y2: cBox.y2,
-        landY: topLandY,
-        layer: cBox.layer,
-        targetLayer,
-      });
-    }
 
-    // 3. Glowing 3D floating diamond/obelisk beacons above every Port & DRC Anomaly (live voltage glow!)
-    for (const t of targets) {
-      if (t.kind === 'port') {
-        const col = hexToRgb01(t.color);
-        const s = 0.48;
-        const vRatio =
-          t.nodeVoltage !== undefined ? Math.max(0, Math.min(1, t.nodeVoltage / Math.max(0.2, vddNominal))) : 0.65;
-        const beaconEm = 0.18 + vRatio * 1.02;
-        const stalkEm = 0.10 + vRatio * 0.68;
-        pushBoxPrism(verts, t.wx - s, t.wy - s, t.wz - s, t.wx + s, t.wy + s, t.wz + s, col, beaconEm);
-        pushBoxPrism(verts, t.wx - 0.1, 0.1, t.wz - 0.1, t.wx + 0.1, t.wy - s, t.wz + 0.1, col, stalkEm);
-      } else if (t.kind === 'drc') {
-        const s = 0.60;
-        pushBoxPrism(verts, t.wx - s, t.wy - s, t.wz - s, t.wx + s, t.wy + s, t.wz + s, [1.0, 0.18, 0.30], 1.15);
+      // 4. Pre-render static 112x112 minimap once offscreen (zero per-frame fillRect overhead!)
+      if (typeof document !== 'undefined') {
+        const mmSize = 112;
+        const off = document.createElement('canvas');
+        off.width = mmSize;
+        off.height = mmSize;
+        const octx = off.getContext('2d');
+        if (octx) {
+          const scaleMm = (mmSize * 0.72) / Math.max(24, chipBounds.span);
+          const mmCx = mmSize * 0.5;
+          const mmCy = mmSize * 0.5;
+          for (let i = 0; i < boxes.length; i++) {
+            const b = boxes[i];
+            if (b.layer === 'nwell' || b.layer === 'dnwell') continue;
+            const bx1 = mmCx + (Math.min(b.x1, b.x2) - cx) * scaleMm;
+            const by1 = mmCy - (Math.max(b.y1, b.y2) - cy) * scaleMm;
+            const bw = Math.max(1.2, Math.abs(b.x2 - b.x1) * scaleMm);
+            const bh = Math.max(1.2, Math.abs(b.y2 - b.y1) * scaleMm);
+            octx.fillStyle = b.layer.startsWith('metal')
+              ? 'rgba(0, 240, 255, 0.45)'
+              : b.layer === 'poly'
+              ? 'rgba(255, 75, 100, 0.55)'
+              : 'rgba(52, 211, 153, 0.35)';
+            octx.fillRect(bx1, by1, bw, bh);
+          }
+        }
+        minimapCacheRef.current = {
+          canvas: off,
+          size: mmSize,
+          version: solidMeshRef.current.version + 1,
+        };
       }
+
+      collidersRef.current = colliders;
+      viasRef.current = vias;
+      solidMeshRef.current = {
+        data: new Float32Array(verts),
+        vertCount: verts.length / 12,
+        version: solidMeshRef.current.version + 1,
+      };
+      if (isBuildingRef.current) {
+        isBuildingRef.current = false;
+        camRef.current.diveWallStart = performance.now();
+        setBuildProgress({ active: false, pct: 100, done: totalBoxes, total: totalBoxes, stage: 'ready' });
+      }
+    };
+
+    const processChunk = () => {
+      if (cancelled) return;
+      const tStart = performance.now();
+      const budgetMs = useChunked ? 11 : 1000;
+
+      while (boxCursor < totalBoxes) {
+        const b = boxes[boxCursor++];
+        const resolved = getResolved(b.layer);
+        if (!resolved.isPhysical) continue;
+        if (isLayerHiddenByXray(b.layer, xrayMode, tech)) continue;
+        const band = getBand(b.layer);
+        const x1 = Math.min(b.x1, b.x2) - cx;
+        const x2 = Math.max(b.x1, b.x2) - cx;
+        const z1 = -(Math.max(b.y1, b.y2) - cy);
+        const z2 = -(Math.min(b.y1, b.y2) - cy);
+        if (x2 - x1 < 0.05 || z2 - z1 < 0.05) continue;
+
+        const hitNetName = resolveBoxNetNameIndexed(b, resolved, netIndex);
+
+        if (band.y2 > 0.06) {
+          const cBox: ColliderBox = {
+            x1,
+            x2,
+            y1: Math.max(0, band.y1),
+            y2: band.y2,
+            z1,
+            z2,
+            layer: b.layer,
+            netName: hitNetName,
+          };
+          colliders.push(cBox);
+          if (checkViaLayer(b.layer)) {
+            viaColliders.push(cBox);
+          } else if (resolved.role === 'metal') {
+            const pdkLabel = resolved.pdkLabel.toUpperCase();
+            const gx1 = Math.floor((x1 - 0.5) / METAL_BUCKET_SIZE);
+            const gx2 = Math.floor((x2 + 0.5) / METAL_BUCKET_SIZE);
+            const gz1 = Math.floor((z1 - 0.5) / METAL_BUCKET_SIZE);
+            const gz2 = Math.floor((z2 + 0.5) / METAL_BUCKET_SIZE);
+            for (let gx = gx1; gx <= gx2; gx++) {
+              for (let gz = gz1; gz <= gz2; gz++) {
+                const key = `${gx},${gz}`;
+                let arr = metalBuckets.get(key);
+                if (!arr) {
+                  arr = [];
+                  metalBuckets.set(key, arr);
+                }
+                arr.push({ box: cBox, pdkLabel });
+              }
+            }
+          }
+        }
+
+        const isConductive =
+          resolved.role === 'metal' ||
+          resolved.role === 'poly' ||
+          resolved.role === 'diff' ||
+          resolved.role === 'tap' ||
+          resolved.isViaOrContact;
+        const isSubstrateOrWell =
+          resolved.role === 'well' || b.layer === 'nwell' || b.layer === 'dnwell' || b.layer === 'hv_ox';
+        const netV = hitNetName && nodeVoltages ? nodeVoltages[hitNetName] : undefined;
+
+        const shaded = computeConductorShading({
+          layer: b.layer,
+          baseColor: band.color,
+          baseEmissive: band.emissive,
+          isConductive,
+          isViaOrContact: resolved.isViaOrContact,
+          isSubstrateOrWell,
+          nodeVoltage: netV,
+          vddVoltage: vddNominal,
+          colorMode,
+        });
+
+        pushBoxPrism(verts, x1, band.y1, z1, x2, band.y2, z2, shaded.color, shaded.emissive);
+
+        if (useChunked && (boxCursor & 127) === 0 && performance.now() - tStart >= budgetMs) {
+          const pct = Math.min(92, Math.max(8, Math.round(10 + (boxCursor / Math.max(1, totalBoxes)) * 82)));
+          setBuildProgress({
+            active: true,
+            pct,
+            done: boxCursor,
+            total: totalBoxes,
+            stage: 'mesh',
+          });
+          chunkRaf = requestAnimationFrame(processChunk);
+          return;
+        }
+      }
+
+      if (useChunked) {
+        setBuildProgress({ active: true, pct: 95, done: totalBoxes, total: totalBoxes, stage: 'vias' });
+        chunkRaf = requestAnimationFrame(finalizeScene);
+      } else {
+        finalizeScene();
+      }
+    };
+
+    if (useChunked) {
+      chunkRaf = requestAnimationFrame(processChunk);
+    } else {
+      processChunk();
     }
 
-    collidersRef.current = colliders;
-    viasRef.current = vias;
-    solidMeshRef.current = {
-      data: new Float32Array(verts),
-      vertCount: verts.length / 12,
-      version: solidMeshRef.current.version + 1,
+    return () => {
+      cancelled = true;
+      if (chunkRaf) cancelAnimationFrame(chunkRaf);
     };
   }, [boxes, tech, chipBounds, targets, nets, mosfets, simResult, xrayMode, colorMode]);
 
@@ -2032,7 +2208,12 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
     };
 
     const tick = (now: number) => {
-      if (disposed) return;
+      if (disposed || exitingImmediateRef.current) return;
+      if (isBuildingRef.current) {
+        lastNow = now;
+        rafId = requestAnimationFrame(tick);
+        return;
+      }
       const dt = Math.min(0.05, Math.max(0.004, (now - lastNow) / 1000));
       lastNow = now;
       elapsed += dt;
@@ -2090,14 +2271,14 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
       );
 
       if (c.phase === 'diving') {
-        c.phaseTime += dt;
         const DIVE_DUR = 1.95;
+        c.phaseTime = Math.max(0, (now - c.diveWallStart) / 1000);
         const p = Math.min(1, c.phaseTime / DIVE_DUR);
 
-        const extT = Math.min(1, c.phaseTime / 0.62);
+        const extT = Math.min(1, p / 0.35);
         extrudeScale = Math.max(0.02, Math.min(1.06, easeOutBack(extT)));
 
-        const swoopRaw = Math.max(0, Math.min(1, (c.phaseTime - 0.24) / (DIVE_DUR - 0.24)));
+        const swoopRaw = Math.max(0, Math.min(1, (p - 0.12) / 0.88));
         const s = easeInOutCubic(swoopRaw);
         const orbitAngle = Math.sin(s * Math.PI) * 0.50;
 
@@ -2135,8 +2316,8 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
           setPhaseLabel('active');
         }
       } else if (c.phase === 'exiting') {
-        c.phaseTime += dt;
         const EXIT_DUR = 0.72;
+        c.phaseTime = Math.max(0, (now - c.exitWallStart) / 1000);
         const p = Math.min(1, c.phaseTime / EXIT_DUR);
         const s = easeInOutCubic(p);
 
@@ -2924,18 +3105,23 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
           const mmCx = mmX + mmSize * 0.5;
           const mmCy = mmY + mmSize * 0.5;
 
-          for (const b of live.boxes) {
-            if (b.layer === 'nwell' || b.layer === 'dnwell') continue;
-            const bx1 = mmCx + (Math.min(b.x1, b.x2) - cx) * scaleMm;
-            const by1 = mmCy - (Math.max(b.y1, b.y2) - cy) * scaleMm;
-            const bw = Math.max(1.5, Math.abs(b.x2 - b.x1) * scaleMm);
-            const bh = Math.max(1.5, Math.abs(b.y2 - b.y1) * scaleMm);
-            hctx.fillStyle = b.layer.startsWith('metal')
-              ? 'rgba(0, 240, 255, 0.45)'
-              : b.layer === 'poly'
-              ? 'rgba(255, 75, 100, 0.55)'
-              : 'rgba(52, 211, 153, 0.35)';
-            hctx.fillRect(bx1, by1, bw, bh);
+          const cachedMm = minimapCacheRef.current.canvas;
+          if (cachedMm) {
+            hctx.drawImage(cachedMm, mmX, mmY, mmSize, mmSize);
+          } else {
+            for (const b of live.boxes) {
+              if (b.layer === 'nwell' || b.layer === 'dnwell') continue;
+              const bx1 = mmCx + (Math.min(b.x1, b.x2) - cx) * scaleMm;
+              const by1 = mmCy - (Math.max(b.y1, b.y2) - cy) * scaleMm;
+              const bw = Math.max(1.5, Math.abs(b.x2 - b.x1) * scaleMm);
+              const bh = Math.max(1.5, Math.abs(b.y2 - b.y1) * scaleMm);
+              hctx.fillStyle = b.layer.startsWith('metal')
+                ? 'rgba(0, 240, 255, 0.45)'
+                : b.layer === 'poly'
+                ? 'rgba(255, 75, 100, 0.55)'
+                : 'rgba(52, 211, 153, 0.35)';
+              hctx.fillRect(bx1, by1, bw, bh);
+            }
           }
 
           const pxMm = mmCx + c.x * scaleMm;
@@ -3288,8 +3474,56 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
         </div>
       )}
 
-      {/* Clean Minimalist HUD (shown after 1.95s cinematic dive-in completes) */}
-      {phaseLabel === 'active' && (
+      {/* Non-Blocking Live % Progress Overlay while building large 3D Silicon Chips */}
+      {buildProgress.active && !webglError && (
+        <div
+          data-testid="silicon-walk-progress-overlay"
+          className="absolute inset-0 z-30 flex items-center justify-center bg-slate-950/88 backdrop-blur-sm p-4"
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-slate-900 border border-slate-700 p-5 shadow-2xl space-y-3 text-slate-200">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Loader2 className="w-4 h-4 text-sky-400 animate-spin shrink-0" />
+                <span className="text-sm font-semibold text-white truncate">
+                  {lang === 'en' ? 'Building 3D Silicon Wafer…' : '3B Silikon Yonga Hazırlanıyor…'}
+                </span>
+              </div>
+              <span className="font-mono text-sm font-bold text-sky-300 tabular-nums shrink-0">
+                {buildProgress.pct}%
+              </span>
+            </div>
+            <div className="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-sky-500 transition-[width] duration-100"
+                style={{ width: `${Math.max(4, Math.min(100, buildProgress.pct))}%` }}
+              />
+            </div>
+            <div className="flex items-center justify-between gap-2 text-xs text-slate-400 font-mono tabular-nums">
+              <span>
+                {buildProgress.stage === 'index'
+                  ? lang === 'en'
+                    ? 'Indexing nets…'
+                    : 'Ağlar indeksleniyor…'
+                  : buildProgress.stage === 'vias'
+                  ? lang === 'en'
+                    ? 'Linking via elevators…'
+                    : 'Via asansörleri kuruluyor…'
+                  : `${buildProgress.done.toLocaleString()} / ${buildProgress.total.toLocaleString()} ${lang === 'en' ? 'shapes' : 'şekil'}`}
+              </span>
+              <button
+                type="button"
+                onClick={onExit}
+                className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-sans text-xs font-semibold cursor-pointer"
+              >
+                {lang === 'en' ? 'Cancel' : 'İptal'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Clean Minimalist HUD (shown after cinematic dive-in completes) */}
+      {phaseLabel === 'active' && !buildProgress.active && (
         <>
           {/* ================= MOBILE & COMPACT UNIFIED NON-OVERLAPPING TOP HUD ================= */}
           {isCompactHud ? (

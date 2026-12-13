@@ -57,13 +57,13 @@ import {
   sampleSpiceReplayFrame,
 } from './engine/spiceReplayEngine';
 import { SpiceReplayHud, SpiceReplayOptions } from './components/SpiceReplayHud';
+import { CompiledVectorCycle } from './engine/digitalVectorEngine';
 import {
   ArcadeFxSettings,
   DEFAULT_ARCADE_FX_SETTINGS,
 } from './engine/arcadeFx';
 import { buildDaVinciCodexPosterSvg } from './engine/daVinciCodex';
 import { EditorTool, LayoutCanvas } from './components/LayoutCanvas';
-import { SchematicTab } from './components/SchematicTab';
 import type { SpiceAnalysisMode } from './components/SpiceSimTab';
 import type { TextbookViewMode } from './components/VlsiTextbookModal';
 import { VlsiTextbookAction } from './data/vlsiTextbook';
@@ -113,6 +113,8 @@ const loadLabReportModal = () =>
   import('./components/LabReportModal').then((m) => ({ default: m.LabReportModal }));
 const loadSettingsModal = () =>
   import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }));
+const loadSchematicEditorModal = () =>
+  import('./components/SchematicEditorModal').then((m) => ({ default: m.SchematicEditorModal }));
 
 // Silent 1-time hover prefetch so frequently used tabs/modals open in ~0ms on click
 const prefetchedLoaders = new WeakSet<() => Promise<unknown>>();
@@ -140,6 +142,7 @@ const PCellModal = React.lazy(loadPCellModal);
 const RtlSynthModal = React.lazy(loadRtlSynthModal);
 const LabReportModal = React.lazy(loadLabReportModal);
 const SettingsModal = React.lazy(loadSettingsModal);
+const SchematicEditorModal = React.lazy(loadSchematicEditorModal);
 import { APP_VERSION, SEEN_VERSION_STORAGE_KEY } from './data/releaseNotes';
 import {
   APP_THEMES,
@@ -153,12 +156,17 @@ import {
 } from './data/themes';
 import {
   getPersistedSchematicPinNames,
+  invalidatePersistedSchematicSync,
   markPersistedSchematicSyncedWithLayout,
-  SchematicEditorModal,
   syncPersistedSchematicDraft,
-} from './components/SchematicEditorModal';
+} from './engine/schematicDraftStore';
 import { WelcomeModal } from './components/WelcomeModal';
-import { RtlSynthResult } from './engine/rtlSynthesizer';
+import { WorkflowGuideId, WorkflowGuidePanel } from './components/WorkflowGuidePanel';
+import {
+  buildRtlMacroCellDefinition,
+  computeNonOverlappingMacroOrigin,
+  RtlSynthResult,
+} from './engine/rtlSynthesizer';
 import { autoFixDrcViolation, isDrcViolationAutoFixable } from './engine/drcAutoFix';
 import { decodeCircuitFromHash } from './engine/shareAndReport';
 import {
@@ -197,6 +205,11 @@ import {
   runLvsVerification,
   syncSchematicToLayoutEco,
 } from './engine/lvsEngine';
+import {
+  generateHierarchicalSdlLayoutFromSpice,
+  hasHierarchicalSubcircuits,
+  syncHierarchicalSchematicToLayoutEco,
+} from './engine/hierarchicalSdlEngine';
 import {
   Box,
   CloudLightning,
@@ -280,9 +293,6 @@ export function App() {
   // Language state: English by default for English-medium VLSI courses, toggleable to Turkish
   const [lang, setLang] = useState<Language>('en');
 
-  // Unified industrial Clean workspace mode
-  const uiMode: 'clean' | 'studio' = 'clean';
-
   const isCompactViewportNow = () =>
     typeof window !== 'undefined' &&
     (window.innerWidth < 768 || (window.innerHeight < 520 && window.innerWidth < 960));
@@ -295,6 +305,8 @@ export function App() {
   const [isMobileViewport, setIsMobileViewport] = useState<boolean>(isCompactViewportNow);
   const [isLandscapePhone, setIsLandscapePhone] = useState<boolean>(isLandscapePhoneNow);
   const [isRightPanelOpen, setIsRightPanelOpen] = useState<boolean>(true);
+  const [isWorkflowGuideOpen, setIsWorkflowGuideOpen] = useState<boolean>(false);
+  const [activeWorkflowGuideId, setActiveWorkflowGuideId] = useState<WorkflowGuideId>('cpu_asm');
   const [isMobileInspectorOpen, setIsMobileInspectorOpen] = useState<boolean>(false);
   const [mobileInspectorExpanded, setMobileInspectorExpanded] = useState<boolean>(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState<boolean>(false);
@@ -422,6 +434,7 @@ export function App() {
   const [isSubcircuitModalOpen, setIsSubcircuitModalOpen] = useState(false);
   const [isPCellModalOpen, setIsPCellModalOpen] = useState(false);
   const [isRtlSynthModalOpen, setIsRtlSynthModalOpen] = useState(false);
+  const [rtlEditTargetCellId, setRtlEditTargetCellId] = useState<string | null>(null);
   const [isSchematicEditorOpen, setIsSchematicEditorOpen] = useState(false);
   const [isLabReportModalOpen, setIsLabReportModalOpen] = useState(false);
   const [currentExampleId, setCurrentExampleId] = useState<string>(EXAMPLE_CELLS[0].id);
@@ -822,6 +835,16 @@ export function App() {
         boxes: def.boxes.map((b) => ({ ...b })),
         labels: def.labels.map((l) => ({ ...l })),
         instances: (def.instances || []).map((i) => ({ ...i })),
+        ...(def.rtlMeta
+          ? {
+              rtlMeta: {
+                ...def.rtlMeta,
+                primaryInputs: [...def.rtlMeta.primaryInputs],
+                primaryOutputs: [...def.rtlMeta.primaryOutputs],
+                ...(def.rtlMeta.prOptions ? { prOptions: { ...def.rtlMeta.prOptions } } : {}),
+              },
+            }
+          : {}),
       };
     }
     return out;
@@ -1028,10 +1051,16 @@ export function App() {
   const [showDrcOverlay, setShowDrcOverlay] = useState(true);
   const [showGridNumbers, setShowGridNumbers] = useState(true);
 
-  // Right Panel Tabs & Highlights
+  // Right Panel Tabs & Highlights (5 clean desktop tabs: SPICE | LVS | Circuit | DRC | Sim)
   const [rightTab, setRightTab] = useState<
-    'spice' | 'schematic' | 'lvs' | 'mosfets' | 'nets' | 'drc' | 'sim'
+    'spice' | 'lvs' | 'circuit' | 'drc' | 'sim'
   >('spice');
+  const [circuitSubTab, setCircuitSubTab] = useState<'mosfets' | 'nets'>('mosfets');
+  const [openSpiceOptions, setOpenSpiceOptions] = useState(false);
+  const [hasMountedSimTab, setHasMountedSimTab] = useState(false);
+  useEffect(() => {
+    if (rightTab === 'sim') setHasMountedSimTab(true);
+  }, [rightTab]);
   const [spiceSubTab, setSpiceSubTab] = useState<'export' | 'generate'>('export');
   const [highlightedNetId, setHighlightedNetId] = useState<string | null>(null);
   const [highlightedMosfetId, setHighlightedMosfetId] = useState<string | null>(
@@ -1061,6 +1090,7 @@ export function App() {
   const [spiceOptions, setSpiceOptions] = useState<SpiceExportOptions>({
     cellName: 'CMOS_INVERTER',
     asSubckt: false,
+    preserveHierarchy: true,
     includeAreaPerim: true,
     includeParasiticCaps: true,
     minParasiticCapFf: 0.05,
@@ -1219,6 +1249,7 @@ export function App() {
       };
       const wasEmpty = activeBoxes.length === 0 && activeInstances.length === 0;
       pushHistory(activeBoxes, activeLabels, [...activeInstances, newInst], nextLib);
+      invalidatePersistedSchematicSync();
       setSelectedInstanceId(newInst.id);
       setLeftHierOpen(true);
       if (wasEmpty) {
@@ -1247,15 +1278,54 @@ export function App() {
       );
       if (!res) return;
       pushHistory(res.nextBoxes, res.nextLabels, res.nextInstances, res.nextLibrary);
+      if (editStack.length === 0) {
+        const flatNext = flattenHierarchy(
+          res.nextBoxes,
+          res.nextLabels,
+          res.nextInstances,
+          res.nextLibrary
+        );
+        const extNext = extractLayout(flatNext.boxes, flatNext.labels, tech, lang);
+        const synced = syncPersistedSchematicDraft(
+          null,
+          cellName,
+          extNext.mosfets,
+          extNext.passives ?? [],
+          {
+            topBoxes: res.nextBoxes,
+            topLabels: res.nextLabels,
+            instances: res.nextInstances,
+            cellLibrary: res.nextLibrary,
+            extraction: extNext,
+            tech,
+          }
+        );
+        if (synced.hierarchicalSpice) {
+          setRefNetlistText(synced.hierarchicalSpice);
+        }
+      } else {
+        invalidatePersistedSchematicSync();
+      }
       setSelectedInstanceId(res.createdInstance.id);
       setLeftHierOpen(true);
       showStatusBanner(
         lang === 'en'
-          ? `Created hierarchical subcell "${res.createdCell.name}" (${res.createdInstance.name}) — Double-click to Edit-in-Place!`
-          : `"${res.createdCell.name}" hiyerarşik alt hücresi oluşturuldu (${res.createdInstance.name}) — Çift tıklayıp yerinde düzenleyin!`
+          ? `Created hierarchical subcell "${res.createdCell.name}" (${res.createdInstance.name}) & synced to Schematic — Double-click to Edit-in-Place!`
+          : `"${res.createdCell.name}" hiyerarşik alt hücresi oluşturuldu (${res.createdInstance.name}) ve Şematiğe senkronlandı — Çift tıklayıp yerinde düzenleyin!`
       );
     },
-    [activeBoxes, activeLabels, activeInstances, cellLibrary, pushHistory, lang, showStatusBanner]
+    [
+      activeBoxes,
+      activeLabels,
+      activeInstances,
+      cellLibrary,
+      editStack.length,
+      cellName,
+      tech,
+      pushHistory,
+      lang,
+      showStatusBanner,
+    ]
   );
 
   const handleFlattenInstance = useCallback(
@@ -1269,14 +1339,55 @@ export function App() {
       );
       if (!res) return;
       pushHistory(res.nextBoxes, res.nextLabels, res.nextInstances);
+      if (editStack.length === 0) {
+        const flatNext = flattenHierarchy(
+          res.nextBoxes,
+          res.nextLabels,
+          res.nextInstances,
+          cellLibrary
+        );
+        const extNext = extractLayout(flatNext.boxes, flatNext.labels, tech, lang);
+        const synced = syncPersistedSchematicDraft(
+          null,
+          cellName,
+          extNext.mosfets,
+          extNext.passives ?? [],
+          {
+            topBoxes: res.nextBoxes,
+            topLabels: res.nextLabels,
+            instances: res.nextInstances,
+            cellLibrary,
+            extraction: extNext,
+            tech,
+          }
+        );
+        if (synced.hierarchicalSpice) {
+          setRefNetlistText(synced.hierarchicalSpice);
+        } else if (synced.flatSpice) {
+          setRefNetlistText(synced.flatSpice);
+        }
+      } else {
+        invalidatePersistedSchematicSync();
+      }
       setSelectedInstanceId(null);
       showStatusBanner(
         lang === 'en'
-          ? `Flattened instance into ${res.addedBoxIds.length} editable local shapes`
-          : `Örnek ${res.addedBoxIds.length} adet yerel şekle düzleştirildi`
+          ? `Flattened instance into ${res.addedBoxIds.length} editable local shapes & updated Schematic`
+          : `Örnek ${res.addedBoxIds.length} adet yerel şekle düzleştirildi ve Şematik güncellendi`
       );
     },
-    [activeBoxes, activeLabels, activeInstances, cellLibrary, pushHistory, lang, showStatusBanner]
+    [
+      activeBoxes,
+      activeLabels,
+      activeInstances,
+      cellLibrary,
+      editStack.length,
+      cellName,
+      tech,
+      pushHistory,
+      lang,
+      showStatusBanner,
+    ]
   );
 
   const handleMakeInstanceUnique = useCallback(
@@ -1284,6 +1395,7 @@ export function App() {
       const res = makeInstanceUnique(activeInstances, instId, cellLibrary);
       if (!res) return;
       pushHistory(activeBoxes, activeLabels, res.nextInstances, res.nextLibrary);
+      invalidatePersistedSchematicSync();
       showStatusBanner(
         lang === 'en'
           ? `Cloned independent master cell "${res.newMaster.name}"`
@@ -1418,24 +1530,107 @@ export function App() {
       autoRoute = false,
       suggestedCellName?: string,
       passives?: RefPassive[],
-      preserveSchematicDraft = false
+      preserveSchematicDraft = false,
+      sourceSpiceText?: string
     ) => {
-      const activePassives = passives ?? parseSpiceReferencePassives(refNetlistText);
+      const effectiveSpice = sourceSpiceText ?? refNetlistText;
+      const activePassives = passives ?? parseSpiceReferencePassives(effectiveSpice);
       if (devices.length === 0 && activePassives.length === 0) return;
       // Auto-import any V/I DC bias, VDD, AC excitation & .ac frequency directives from SPICE deck!
-      const parsedSources = parseSpiceSourcesAndBiases(refNetlistText);
+      const parsedSources = parseSpiceSourcesAndBiases(effectiveSpice);
       if (parsedSources.hasAnySources || parsedSources.acSweep) {
         if (parsedSources.vddVoltage !== undefined) {
           setSpiceOptions((prev) => ({ ...prev, vddVoltage: parsedSources.vddVoltage! }));
         }
         setImportedSpiceSourcesSignal({ sources: parsedSources, nonce: Date.now() });
       }
-      const sdl = generateSdlLayoutFromNetlist(devices, tech, autoRoute, activePassives);
+
       const nextName = suggestedCellName || cellName;
       if (suggestedCellName) setCellName(suggestedCellName);
       setCurrentExampleId('custom');
       setEditStack([]);
       setSelectedInstanceId(null);
+
+      // TRUE HIERARCHICAL SDL: Preserve `.subckt` + `XU...` subcircuits as real Layout SREF instances!
+      const hierSdl = hasHierarchicalSubcircuits(effectiveSpice)
+        ? generateHierarchicalSdlLayoutFromSpice(effectiveSpice, tech, autoRoute)
+        : null;
+
+      if (hierSdl) {
+        pushHistory(hierSdl.boxes, hierSdl.labels, hierSdl.instances, hierSdl.cellLibrary, true);
+        setLeftHierOpen(true);
+        setShowFlylines(true);
+        setActiveTool(autoRoute ? 'select' : 'wire');
+        setActiveLayer('metal1');
+        setHighlightedNetId(null);
+        setHighlightedMosfetId(null);
+        setHighlightedDrcId(null);
+        setHighlightedFlylineId(null);
+        setFitRequestKey((k) => k + 1);
+
+        const flatHier = flattenHierarchy(
+          hierSdl.boxes,
+          hierSdl.labels,
+          hierSdl.instances,
+          hierSdl.cellLibrary
+        );
+        const sdlExt = extractLayout(flatHier.boxes, flatHier.labels, tech, lang);
+        if (!preserveSchematicDraft) {
+          syncPersistedSchematicDraft(
+            null,
+            nextName,
+            sdlExt.mosfets,
+            sdlExt.passives ?? [],
+            hierSdl.instances.length <= 24
+              ? {
+                  topBoxes: hierSdl.boxes,
+                  topLabels: hierSdl.labels,
+                  instances: hierSdl.instances,
+                  cellLibrary: hierSdl.cellLibrary,
+                  extraction: sdlExt,
+                  tech,
+                }
+              : undefined
+          );
+        }
+        const sdlLvs = runLvsVerification(
+          devices,
+          sdlExt,
+          lang,
+          12,
+          activePassives,
+          flatHier.boxes,
+          flatHier.labels
+        );
+        const drcCount = sdlExt.drcViolations.length;
+        const pasTxt = hierSdl.passiveCount > 0 ? ` + ${hierSdl.passiveCount} R/C` : '';
+        const blockTagEn = `${hierSdl.instanceCount} SREF subcell(s) (${hierSdl.placedCount} MOS${pasTxt})`;
+        const blockTagTr = `${hierSdl.instanceCount} SREF alt devre (${hierSdl.placedCount} MOS${pasTxt})`;
+        if (autoRoute) {
+          const verdictEn =
+            drcCount === 0 && sdlLvs.status === 'pass'
+              ? '0 DRC & LVS CLEAN!'
+              : `DRC: ${drcCount} · LVS: ${sdlLvs.status === 'pass' ? 'CLEAN' : `${sdlLvs.issues.length} issue(s)`}`;
+          const verdictTr =
+            drcCount === 0 && sdlLvs.status === 'pass'
+              ? '0 DRC & LVS TEMİZ!'
+              : `DRC: ${drcCount} · LVS: ${sdlLvs.status === 'pass' ? 'TEMİZ' : `${sdlLvs.issues.length} uyarı`}`;
+          showStatusBanner(
+            lang === 'en'
+              ? `Hierarchical Layout Built: ${blockTagEn} — ${verdictEn}`
+              : `Hiyerarşik Layout Kuruldu: ${blockTagTr} — ${verdictTr}`
+          );
+        } else {
+          showStatusBanner(
+            lang === 'en'
+              ? `Placed ${blockTagEn} as hierarchical SREFs (DRC: ${drcCount}) — route between blocks with Wire (W)!`
+              : `${blockTagTr} hiyerarşik SREF olarak yerleştirildi (DRC: ${drcCount}) — blokları Yol (W) ile bağlayın!`
+          );
+        }
+        return;
+      }
+
+      const sdl = generateSdlLayoutFromNetlist(devices, tech, autoRoute, activePassives);
       pushHistory(sdl.boxes, sdl.labels, [], {}, true);
       setShowFlylines(true);
       setActiveTool(autoRoute ? 'select' : 'wire');
@@ -1509,7 +1704,22 @@ export function App() {
         result.cellLibrary
       );
       const extSyn = extractLayout(flatSyn.boxes, flatSyn.labels, tech, lang);
-      syncPersistedSchematicDraft(null, result.topCellName, extSyn.mosfets, extSyn.passives ?? []);
+      syncPersistedSchematicDraft(
+        null,
+        result.topCellName,
+        extSyn.mosfets,
+        extSyn.passives ?? [],
+        result.instances.length > 0 && result.instances.length <= 24
+          ? {
+              topBoxes: result.boxes,
+              topLabels: result.labels,
+              instances: result.instances,
+              cellLibrary: result.cellLibrary,
+              extraction: extSyn,
+              tech,
+            }
+          : undefined
+      );
       pushHistory(
         result.boxes,
         result.labels,
@@ -1526,14 +1736,208 @@ export function App() {
       setHighlightedFlylineId(null);
       setFitRequestKey((k) => k + 1);
       setIsRtlSynthModalOpen(false);
+      setRtlEditTargetCellId(null);
+      const engineTag =
+        result.engine === 'yosys'
+          ? `Yosys ${result.yosysVersion || '0.57'} · `
+          : '';
       showStatusBanner(
         lang === 'en'
-          ? `Synthesized ${result.topCellName}: ${result.instances.length} SREF std cells (${result.stats.mosfetCount} MOS) — 0 DRC & LVS CLEAN!`
-          : `${result.topCellName} sentezlendi: ${result.instances.length} SREF standart hücre (${result.stats.mosfetCount} MOS) — 0 DRC & LVS TEMİZ!`
+          ? `${engineTag}Synthesized ${result.topCellName}: ${result.instances.length} SREF std cells (${result.stats.mosfetCount} MOS) — 0 DRC & LVS CLEAN!`
+          : `${engineTag}${result.topCellName} sentezlendi: ${result.instances.length} SREF standart hücre (${result.stats.mosfetCount} MOS) — 0 DRC & LVS TEMİZ!`
       );
     },
     [tech, pushHistory, lang, showStatusBanner]
   );
+
+  const handleInsertSynthesizedMacro = useCallback(
+    (result: RtlSynthResult, sourceVerilog: string) => {
+      const { macroDef, dependencyLibrary } = buildRtlMacroCellDefinition(result, sourceVerilog);
+      const nextLib = cloneLibrary(cellLibrary);
+      for (const [depId, depDef] of Object.entries(dependencyLibrary)) {
+        if (!nextLib[depId]) {
+          nextLib[depId] = depDef;
+        }
+      }
+
+      // Ensure distinct master name if another unrelated cell already uses it
+      const existingNames = new Set(
+        Object.values(nextLib).map((c) => c.name.trim().toUpperCase())
+      );
+      let finalMacroName = macroDef.name;
+      let nameIdx = 2;
+      while (existingNames.has(finalMacroName.trim().toUpperCase())) {
+        finalMacroName = `${macroDef.name}_${nameIdx++}`;
+      }
+      macroDef.name = finalMacroName;
+      nextLib[macroDef.id] = macroDef;
+
+      const origin = computeNonOverlappingMacroOrigin(
+        activeBoxes,
+        activeInstances,
+        cellLibrary,
+        24
+      );
+      const usedInstNames = new Set(activeInstances.map((i) => i.name.toUpperCase()));
+      let instIdx = 1;
+      let instName = `X_${finalMacroName}_${instIdx}`;
+      while (usedInstNames.has(instName.toUpperCase())) {
+        instIdx++;
+        instName = `X_${finalMacroName}_${instIdx}`;
+      }
+
+      const newInst: CellInstance = {
+        id: `rtl-inst-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        cellId: macroDef.id,
+        name: instName,
+        x: origin.x,
+        y: origin.y,
+        flipX: false,
+        flipY: false,
+        rot90: 0,
+        labelMode: 'prefix',
+      };
+
+      const nextInstances = [...activeInstances, newInst];
+      pushHistory(activeBoxes, activeLabels, nextInstances, nextLib);
+      if (!activeEditFrame) {
+        const flatNext = flattenHierarchy(activeBoxes, activeLabels, nextInstances, nextLib);
+        const extNext = extractLayout(flatNext.boxes, flatNext.labels, tech, lang);
+        const synced = syncPersistedSchematicDraft(
+          null,
+          cellName,
+          extNext.mosfets,
+          extNext.passives ?? [],
+          {
+            topBoxes: activeBoxes,
+            topLabels: activeLabels,
+            instances: nextInstances,
+            cellLibrary: nextLib,
+            extraction: extNext,
+            tech,
+          }
+        );
+        if (synced.hierarchicalSpice) {
+          setRefNetlistText(synced.hierarchicalSpice);
+        }
+      }
+      setSelectedInstanceId(newInst.id);
+      setLeftHierOpen(true);
+      setActiveTool('select');
+      setHighlightedNetId(null);
+      setHighlightedMosfetId(null);
+      setHighlightedDrcId(null);
+      setFitRequestKey((k) => k + 1);
+      setIsRtlSynthModalOpen(false);
+      setRtlEditTargetCellId(null);
+      const engineTag =
+        result.engine === 'yosys' ? `Yosys ${result.yosysVersion || '0.57'} · ` : '';
+      showStatusBanner(
+        lang === 'en'
+          ? `${engineTag}Inserted Hard Macro ${finalMacroName} (${instName} · ${result.instances.length} std cells, ${result.stats.mosfetCount} MOS) — existing chip untouched!`
+          : `${engineTag}${finalMacroName} Hard Macro eklendi (${instName} · ${result.instances.length} standart hücre, ${result.stats.mosfetCount} MOS) — mevcut çip korundu!`
+      );
+    },
+    [
+      activeBoxes,
+      activeLabels,
+      activeInstances,
+      activeEditFrame,
+      cellLibrary,
+      cellName,
+      tech,
+      pushHistory,
+      lang,
+      showStatusBanner,
+    ]
+  );
+
+  const handleUpdateSynthesizedMacroInPlace = useCallback(
+    (targetCellId: string, result: RtlSynthResult, sourceVerilog: string) => {
+      const existingMaster = cellLibrary[targetCellId];
+      if (!existingMaster) {
+        handleInsertSynthesizedMacro(result, sourceVerilog);
+        return;
+      }
+      const { macroDef, dependencyLibrary } = buildRtlMacroCellDefinition(
+        result,
+        sourceVerilog,
+        targetCellId
+      );
+      const nextLib = cloneLibrary(cellLibrary);
+      for (const [depId, depDef] of Object.entries(dependencyLibrary)) {
+        if (!nextLib[depId]) {
+          nextLib[depId] = depDef;
+        }
+      }
+      nextLib[targetCellId] = macroDef;
+
+      // Keep every top-level box, label, wire, and instance placement 100% pinned in place!
+      pushHistory(activeBoxes, activeLabels, activeInstances, nextLib);
+      if (!activeEditFrame) {
+        const flatNext = flattenHierarchy(activeBoxes, activeLabels, activeInstances, nextLib);
+        const extNext = extractLayout(flatNext.boxes, flatNext.labels, tech, lang);
+        const synced = syncPersistedSchematicDraft(
+          null,
+          cellName,
+          extNext.mosfets,
+          extNext.passives ?? [],
+          {
+            topBoxes: activeBoxes,
+            topLabels: activeLabels,
+            instances: activeInstances,
+            cellLibrary: nextLib,
+            extraction: extNext,
+            tech,
+          }
+        );
+        if (synced.hierarchicalSpice) {
+          setRefNetlistText(synced.hierarchicalSpice);
+        }
+      }
+      setLeftHierOpen(true);
+      setIsRtlSynthModalOpen(false);
+      setRtlEditTargetCellId(null);
+      const engineTag =
+        result.engine === 'yosys' ? `Yosys ${result.yosysVersion || '0.57'} · ` : '';
+      showStatusBanner(
+        lang === 'en'
+          ? `${engineTag}Updated Hard Macro ${macroDef.name} in place (${result.instances.length} std cells · ${result.stats.mosfetCount} MOS) — rest of chip unchanged!`
+          : `${engineTag}${macroDef.name} Hard Macro yerinde güncellendi (${result.instances.length} standart hücre · ${result.stats.mosfetCount} MOS) — çipin kalanı sabit kaldı!`
+      );
+    },
+    [
+      activeBoxes,
+      activeLabels,
+      activeInstances,
+      activeEditFrame,
+      cellLibrary,
+      cellName,
+      tech,
+      pushHistory,
+      handleInsertSynthesizedMacro,
+      lang,
+      showStatusBanner,
+    ]
+  );
+
+  const activeRtlMacroTarget = useMemo(() => {
+    const candidateCellId =
+      rtlEditTargetCellId ||
+      (selectedInstanceId
+        ? activeInstances.find((i) => i.id === selectedInstanceId)?.cellId ?? null
+        : null);
+    if (!candidateCellId) return null;
+    const master = cellLibrary[candidateCellId];
+    if (!master?.rtlMeta) return null;
+    const instanceCount = activeInstances.filter((i) => i.cellId === candidateCellId).length;
+    return {
+      cellId: master.id,
+      cellName: master.name,
+      instanceCount: Math.max(1, instanceCount),
+      rtlMeta: master.rtlMeta,
+    };
+  }, [rtlEditTargetCellId, selectedInstanceId, activeInstances, cellLibrary]);
 
   const handleApplySynthesizedLayout = useCallback(
     (result: RtlSynthResult) => {
@@ -1583,7 +1987,14 @@ export function App() {
       const parsedPassives = parseSpiceReferencePassives(spiceText);
       if (parsedMos.length === 0 && parsedPassives.length === 0) return;
       markNextLayoutSyncedRef.current = true;
-      executeGenerateSdlLayout(parsedMos, autoRoute, suggestedCellName, parsedPassives, true);
+      executeGenerateSdlLayout(
+        parsedMos,
+        autoRoute,
+        suggestedCellName,
+        parsedPassives,
+        true,
+        spiceText
+      );
       if (!autoRoute && (parsedMos.length > 0 || parsedPassives.length > 0)) {
         setRightTab('spice');
         setSpiceSubTab('generate');
@@ -1599,11 +2010,74 @@ export function App() {
       const parsedPassives = parseSpiceReferencePassives(spiceText);
       if (parsedMos.length === 0 && parsedPassives.length === 0) return;
 
-      // If canvas is currently empty, place devices cleanly from scratch
+      // If canvas is currently empty, place devices (or hierarchical subcells!) cleanly from scratch
       if (activeBoxes.length === 0 && activeInstances.length === 0) {
         markNextLayoutSyncedRef.current = true;
-        executeGenerateSdlLayout(parsedMos, false, suggestedCellName, parsedPassives, true);
+        executeGenerateSdlLayout(
+          parsedMos,
+          false,
+          suggestedCellName,
+          parsedPassives,
+          true,
+          spiceText
+        );
         return;
+      }
+
+      // HIERARCHICAL ECO SYNC: Preserve existing SREF subcells & routing, add new subcells as real SREFs!
+      if (editStack.length === 0 && hasHierarchicalSubcircuits(spiceText)) {
+        const hierEco = syncHierarchicalSchematicToLayoutEco(
+          activeBoxes,
+          activeLabels,
+          activeInstances,
+          cellLibrary,
+          spiceText,
+          tech
+        );
+        if (hierEco) {
+          const hasHierChanges =
+            hierEco.addedInstanceCount > 0 ||
+            hierEco.removedInstanceCount > 0 ||
+            hierEco.updatedMasterCount > 0 ||
+            hierEco.addedMosCount > 0 ||
+            hierEco.addedPassiveCount > 0 ||
+            hierEco.removedMosCount > 0 ||
+            hierEco.removedPassiveCount > 0 ||
+            hierEco.updatedPassiveCount > 0;
+          setShowFlylines(true);
+          if (!hasHierChanges) {
+            markPersistedSchematicSyncedWithLayout(extraction.mosfets, extraction.passives ?? []);
+            showStatusBanner(
+              lang === 'en'
+                ? 'LVS Reference updated — all hierarchical subcells already exist on Layout (routing preserved)!'
+                : 'LVS Referansı güncellendi — şemadaki tüm alt devreler zaten Layout’ta mevcut (routing korundu)!'
+            );
+            return;
+          }
+          markNextLayoutSyncedRef.current = true;
+          pushHistory(hierEco.boxes, hierEco.labels, hierEco.instances, hierEco.cellLibrary);
+          setLeftHierOpen(true);
+          if (hierEco.addedInstanceCount > 0 || hierEco.addedMosCount > 0 || hierEco.addedPassiveCount > 0) {
+            setActiveTool('wire');
+            setActiveLayer('metal1');
+            setFitRequestKey((k) => k + 1);
+          }
+          const parts: string[] = [];
+          if (hierEco.addedInstanceCount > 0) parts.push(`+${hierEco.addedInstanceCount} SREF`);
+          if (hierEco.removedInstanceCount > 0) parts.push(`-${hierEco.removedInstanceCount} SREF`);
+          if (hierEco.updatedMasterCount > 0) parts.push(`~${hierEco.updatedMasterCount} Master`);
+          if (hierEco.addedMosCount > 0) parts.push(`+${hierEco.addedMosCount} MOS`);
+          if (hierEco.addedPassiveCount > 0) parts.push(`+${hierEco.addedPassiveCount} R/C`);
+          if (hierEco.removedMosCount > 0) parts.push(`-${hierEco.removedMosCount} MOS`);
+          if (hierEco.removedPassiveCount > 0) parts.push(`-${hierEco.removedPassiveCount} R/C`);
+          if (hierEco.updatedPassiveCount > 0) parts.push(`~${hierEco.updatedPassiveCount} R/C`);
+          showStatusBanner(
+            lang === 'en'
+              ? `Hierarchical ECO Sync (${parts.join(' · ')}) — subcells & routing preserved!`
+              : `Hiyerarşik ECO Senkron (${parts.join(' · ')}) — alt devreler ve routing korundu!`
+          );
+          return;
+        }
       }
 
       // Full Non-Destructive Bidirectional ECO Sync:
@@ -1670,6 +2144,8 @@ export function App() {
       activeBoxes,
       activeLabels,
       activeInstances,
+      cellLibrary,
+      editStack.length,
       flattened.boxes,
       extraction,
       executeGenerateSdlLayout,
@@ -1826,7 +2302,7 @@ export function App() {
     };
   }, [showStatusBanner]);
 
-  // Generate Live SPICE Netlist
+  // Generate Live SPICE Netlist (preserving Layout SREF/AREF subcells as genuine `.subckt` + `X...` calls!)
   const spiceNetlist = useMemo(
     () =>
       generateSpiceNetlist(
@@ -1836,9 +2312,17 @@ export function App() {
           ...spiceOptions,
           cellName,
         },
-        lang
+        lang,
+        instances.length > 0
+          ? {
+              topBoxes: boxes,
+              topLabels: labels,
+              instances,
+              cellLibrary,
+            }
+          : undefined
       ),
-    [extraction, tech, spiceOptions, cellName, lang]
+    [extraction, tech, spiceOptions, cellName, lang, boxes, labels, instances, cellLibrary]
   );
 
   // Quick DC Logic Simulation & Shannon Switch View (1937) state
@@ -1860,6 +2344,7 @@ export function App() {
   const [isStormMode, setIsStormMode] = useState(false);
   /** Experimental Silicon Walk 3D First-Person Die Explorer (local test prototype) */
   const [isSiliconWalkOpen, setIsSiliconWalkOpen] = useState(false);
+  const handleExitSiliconWalk = useCallback(() => setIsSiliconWalkOpen(false), []);
   /** Claude E. Shannon (1937) Story & Live Switching Algebra Modal */
   const [isShannonStoryOpen, setIsShannonStoryOpen] = useState(false);
   /** 2D FFT 193nm DUV / EUV Photolithography & Auto-OPC Simulator Modal */
@@ -1936,6 +2421,7 @@ export function App() {
     engineLabel: string;
     vdd: number;
     circuitSignature: string;
+    programCycles?: CompiledVectorCycle[];
   } | null>(null);
   /** True after user edits/breaks the layout until a fresh .TRAN simulation completes for the new circuit */
   const [hasUserEditedSinceTran, setHasUserEditedSinceTran] = useState(false);
@@ -2010,7 +2496,13 @@ export function App() {
   ]);
 
   const handleStartSiliconReplay = useCallback(
-    (payload: { tran: TranSimResult; engineLabel: string; vdd: number; circuitSignature: string }) => {
+    (payload: {
+      tran: TranSimResult;
+      engineLabel: string;
+      vdd: number;
+      circuitSignature: string;
+      programCycles?: CompiledVectorCycle[];
+    }) => {
       if (!payload.tran || payload.tran.points.length < 2) return;
       // Refuse stale payloads whose circuit signature no longer matches the live layout
       if (payload.circuitSignature !== liveCircuitSignatureRef.current) {
@@ -2059,6 +2551,7 @@ export function App() {
         engineLabel: string;
         vdd: number;
         circuitSignature: string;
+        programCycles?: CompiledVectorCycle[];
       } | null
     ) => {
       // Discard stale or error-cleared results (e.g. async response arriving after layout was modified)
@@ -3092,7 +3585,22 @@ export function App() {
     } else {
       setRefNetlistText('* Empty cell — add devices in Schematic or Layout\n');
     }
-    syncPersistedSchematicDraft(ex.id, ex.name, extEx.mosfets, extEx.passives ?? []);
+    syncPersistedSchematicDraft(
+      ex.id,
+      ex.name,
+      extEx.mosfets,
+      extEx.passives ?? [],
+      exInsts.length > 0 && exInsts.length <= 24
+        ? {
+            topBoxes: exBoxes,
+            topLabels: exLabels,
+            instances: exInsts,
+            cellLibrary: exLib,
+            extraction: extEx,
+            tech,
+          }
+        : undefined
+    );
 
     // Pre-seed meaningful demo logic vectors when loading CPU ALU / Full-Chip ASIC examples!
     if (ex.id === 'alu4_risc_core') {
@@ -3149,8 +3657,16 @@ export function App() {
       setActiveTool(action.tool);
     }
     if (action.rightTab) {
-      setIsRightPanelOpen(true);
-      setRightTab(action.rightTab);
+      if (action.rightTab === 'schematic') {
+        setIsSchematicEditorOpen(true);
+      } else if (action.rightTab === 'mosfets' || action.rightTab === 'nets') {
+        setIsRightPanelOpen(true);
+        setRightTab('circuit');
+        setCircuitSubTab(action.rightTab);
+      } else {
+        setIsRightPanelOpen(true);
+        setRightTab(action.rightTab);
+      }
     }
     if (action.spiceMode) {
       setIsRightPanelOpen(true);
@@ -3333,8 +3849,26 @@ export function App() {
     );
     const extImp = extractLayout(flatImp.boxes, flatImp.labels, tech, lang);
     if (extImp.mosfets.length > 0 || (extImp.passives?.length ?? 0) > 0) {
-      setRefNetlistText(buildReferenceNetlistFromExtraction(extImp, imported.cellName));
-      syncPersistedSchematicDraft(null, imported.cellName, extImp.mosfets, extImp.passives ?? []);
+      const syncedImp = syncPersistedSchematicDraft(
+        null,
+        imported.cellName,
+        extImp.mosfets,
+        extImp.passives ?? [],
+        hasHier
+          ? {
+              topBoxes: imported.boxes,
+              topLabels: imported.labels,
+              instances: imported.instances ?? [],
+              cellLibrary: imported.cellLibrary ?? {},
+              extraction: extImp,
+              tech,
+            }
+          : undefined
+      );
+      setRefNetlistText(
+        syncedImp.hierarchicalSpice ||
+          buildReferenceNetlistFromExtraction(extImp, imported.cellName)
+      );
     }
     if (hasHier) setLeftHierOpen(true);
     setHighlightedNetId(null);
@@ -3453,8 +3987,26 @@ export function App() {
               );
               const extImp = extractLayout(flatImp.boxes, flatImp.labels, activeTech, lang);
               if (extImp.mosfets.length > 0 || (extImp.passives?.length ?? 0) > 0) {
-                setRefNetlistText(buildReferenceNetlistFromExtraction(extImp, nextName));
-                syncPersistedSchematicDraft(null, nextName, extImp.mosfets, extImp.passives ?? []);
+                const syncedProj = syncPersistedSchematicDraft(
+                  null,
+                  nextName,
+                  extImp.mosfets,
+                  extImp.passives ?? [],
+                  (proj.instances?.length ?? 0) > 0
+                    ? {
+                        topBoxes: proj.boxes,
+                        topLabels: proj.labels || [],
+                        instances: proj.instances || [],
+                        cellLibrary: proj.cellLibrary || {},
+                        extraction: extImp,
+                        tech: activeTech,
+                      }
+                    : undefined
+                );
+                setRefNetlistText(
+                  syncedProj.hierarchicalSpice ||
+                    buildReferenceNetlistFromExtraction(extImp, nextName)
+                );
               }
               setFitRequestKey((k) => k + 1);
             };
@@ -3492,10 +4044,9 @@ export function App() {
     setTimeout(() => setCopiedSpice(false), 2000);
   };
 
-  const isClean = uiMode === 'clean';
   const showRightSidebar = isMobileViewport
     ? isMobileInspectorOpen
-    : !isZenMode && (!isClean || isRightPanelOpen);
+    : !isZenMode && isRightPanelOpen;
 
   // One-time eye-level "Modes menu is right here!" spotlight callout on BOTH Desktop & Mobile
   // right after entering v1.7.0 (waits for splash/welcome/modals so it never clashes!)
@@ -3536,9 +4087,7 @@ export function App() {
         }`}
       >
       <header
-        className={`min-h-12 px-2 py-1.5 vlsi-chrome-header border-b border-slate-800/90 flex items-center justify-between gap-1 shrink-0 relative z-30 max-w-full ${
-          isClean ? 'overflow-visible' : 'overflow-x-auto'
-        }`}
+        className="min-h-12 px-2 py-1.5 vlsi-chrome-header border-b border-slate-800/90 flex items-center justify-between gap-1 shrink-0 relative z-30 max-w-full overflow-visible"
       >
         {/* Left: Brand & Example Selector */}
         <div className="flex items-center gap-1.5 shrink-0">
@@ -3570,13 +4119,6 @@ export function App() {
                   )}
                 </button>
               </div>
-              {!isClean && (
-                <p className="text-[9.5px] text-slate-400 leading-none hidden 2xl:block whitespace-nowrap">
-                  {lang === 'en'
-                    ? 'by Baykal Sarıoğlu • CMOS Layout, DRC & SPICE'
-                    : 'Baykal Sarıoğlu • CMOS Layout, DRC & SPICE'}
-                </p>
-              )}
             </div>
           </div>
 
@@ -3584,15 +4126,10 @@ export function App() {
 
           {/* Example Switcher */}
           <div className="flex items-center gap-1 shrink-0">
-            {!isClean && (
-              <span className="text-[11px] text-slate-400 hidden 2xl:inline">
-                {lang === 'en' ? 'Example:' : 'Örnek:'}
-              </span>
-            )}
             <select
               value={currentExampleId}
               onChange={(e) => handleLoadExample(e.target.value)}
-              className="bg-slate-800 border border-slate-700 hover:border-slate-600 rounded-lg px-1.5 py-1 text-[11px] text-slate-100 font-medium focus:outline-none focus:border-sky-500 max-w-[92px] xl:max-w-[96px] 2xl:max-w-[168px] truncate"
+              className="bg-slate-800 border border-slate-700 hover:border-slate-600 rounded-lg px-1.5 py-1 text-[11px] text-slate-100 font-medium focus:outline-none focus:border-sky-500 max-w-[80px] xl:max-w-[82px] 2xl:max-w-[168px] truncate"
             >
               {currentExampleId === 'custom' && (
                 <option value="custom" disabled>
@@ -3642,9 +4179,9 @@ export function App() {
                   : 'Yeni Boş Devre — boş tuvalden yeni proje başlat'
               }
               aria-label={lang === 'en' ? 'New Blank Circuit' : 'Yeni Boş Devre'}
-              className="flex items-center gap-1 bg-slate-800/80 hover:bg-slate-700/90 border border-slate-700/85 hover:border-slate-600 rounded-lg px-1.5 py-1 text-[11px] font-semibold text-slate-200 hover:text-white transition shrink-0"
+              className="flex items-center gap-1 bg-slate-800/80 hover:bg-slate-700/90 border border-slate-700/85 hover:border-slate-600 rounded-md px-1.5 py-1 text-[11px] font-semibold text-slate-200 hover:text-white transition shrink-0 cursor-pointer"
             >
-              <FilePlus2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <FilePlus2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               <span className="hidden 2xl:inline">
                 {lang === 'en' ? 'New' : 'Yeni'}
               </span>
@@ -3658,13 +4195,7 @@ export function App() {
             [
               {
                 id: 'draw',
-                label: isClean
-                  ? lang === 'en'
-                    ? 'Draw'
-                    : 'Çiz'
-                  : lang === 'en'
-                  ? 'Draw (D)'
-                  : 'Çiz (D)',
+                label: lang === 'en' ? 'Draw' : 'Çiz',
                 icon: PenTool,
                 tip:
                   lang === 'en'
@@ -3673,13 +4204,7 @@ export function App() {
               },
               {
                 id: 'wire',
-                label: isClean
-                  ? lang === 'en'
-                    ? 'Wire'
-                    : 'Yol'
-                  : lang === 'en'
-                  ? 'Wire (W)'
-                  : 'Yol (W)',
+                label: lang === 'en' ? 'Wire' : 'Yol',
                 icon: Route,
                 tip:
                   lang === 'en'
@@ -3688,13 +4213,7 @@ export function App() {
               },
               {
                 id: 'select',
-                label: isClean
-                  ? lang === 'en'
-                    ? 'Select'
-                    : 'Seç'
-                  : lang === 'en'
-                  ? 'Select (V)'
-                  : 'Seç (V)',
+                label: lang === 'en' ? 'Select' : 'Seç',
                 icon: MousePointer,
                 tip:
                   lang === 'en'
@@ -3703,13 +4222,7 @@ export function App() {
               },
               {
                 id: 'erase',
-                label: isClean
-                  ? lang === 'en'
-                    ? 'Erase'
-                    : 'Silgi'
-                  : lang === 'en'
-                  ? 'Erase (E)'
-                  : 'Silgi (E)',
+                label: lang === 'en' ? 'Erase' : 'Silgi',
                 icon: Eraser,
                 tip:
                   lang === 'en'
@@ -3718,13 +4231,7 @@ export function App() {
               },
               {
                 id: 'probe',
-                label: isClean
-                  ? lang === 'en'
-                    ? 'Probe'
-                    : 'İzle'
-                  : lang === 'en'
-                  ? 'Probe (S)'
-                  : 'İzle (S)',
+                label: lang === 'en' ? 'Probe' : 'İzle',
                 icon: Zap,
                 tip:
                   lang === 'en'
@@ -3733,13 +4240,7 @@ export function App() {
               },
               {
                 id: 'label',
-                label: isClean
-                  ? lang === 'en'
-                    ? 'Label'
-                    : 'Etiket'
-                  : lang === 'en'
-                  ? 'Label (L)'
-                  : 'Etiket (L)',
+                label: lang === 'en' ? 'Label' : 'Etiket',
                 icon: Tag,
                 tip:
                   lang === 'en'
@@ -3748,13 +4249,7 @@ export function App() {
               },
               {
                 id: 'ruler',
-                label: isClean
-                  ? lang === 'en'
-                    ? 'Ruler'
-                    : 'Cetvel'
-                  : lang === 'en'
-                  ? 'Ruler (K)'
-                  : 'Cetvel (K)',
+                label: lang === 'en' ? 'Ruler' : 'Cetvel',
                 icon: Ruler,
                 tip:
                   lang === 'en'
@@ -3763,13 +4258,7 @@ export function App() {
               },
               {
                 id: 'cut',
-                label: isClean
-                  ? lang === 'en'
-                    ? 'Cut'
-                    : 'Kesit'
-                  : lang === 'en'
-                  ? 'Cut (C)'
-                  : 'Kesit (C)',
+                label: lang === 'en' ? 'Cut' : 'Kesit',
                 icon: Scissors,
                 tip:
                   lang === 'en'
@@ -3810,14 +4299,11 @@ export function App() {
                 ? `Undo (Ctrl+Z) — ${past.length} step(s)`
                 : `Geri Al (Ctrl+Z) — ${past.length} adım`
             }
-            className="flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold bg-slate-800/80 hover:bg-slate-700 disabled:opacity-35 disabled:pointer-events-none text-slate-100 border border-slate-700/80 whitespace-nowrap transition"
+            className="flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold bg-slate-800/80 hover:bg-slate-700 disabled:opacity-35 disabled:pointer-events-none text-slate-100 border border-slate-700/80 hover:border-slate-600 whitespace-nowrap transition cursor-pointer"
           >
-            <Undo2 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-            {!isClean && (
-              <span className="hidden xl:inline">{lang === 'en' ? 'Undo' : 'Geri'}</span>
-            )}
+            <Undo2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
             {past.length > 0 && (
-              <span className="text-[9.5px] font-mono px-1 rounded bg-slate-900 text-sky-300">
+              <span className="text-[10px] font-mono px-1 rounded bg-slate-900 text-slate-300 tabular-nums">
                 {past.length}
               </span>
             )}
@@ -3830,14 +4316,11 @@ export function App() {
                 ? `Redo (Ctrl+Y / Ctrl+Shift+Z) — ${future.length} step(s)`
                 : `İleri Al (Ctrl+Y / Ctrl+Shift+Z) — ${future.length} adım`
             }
-            className="flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold bg-slate-800/80 hover:bg-slate-700 disabled:opacity-35 disabled:pointer-events-none text-slate-100 border border-slate-700/80 whitespace-nowrap transition"
+            className="flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold bg-slate-800/80 hover:bg-slate-700 disabled:opacity-35 disabled:pointer-events-none text-slate-100 border border-slate-700/80 hover:border-slate-600 whitespace-nowrap transition cursor-pointer"
           >
-            <Redo2 className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-            {!isClean && (
-              <span className="hidden xl:inline">{lang === 'en' ? 'Redo' : 'İleri'}</span>
-            )}
+            <Redo2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
             {future.length > 0 && (
-              <span className="text-[9.5px] font-mono px-1 rounded bg-slate-900 text-sky-300">
+              <span className="text-[10px] font-mono px-1 rounded bg-slate-900 text-slate-300 tabular-nums">
                 {future.length}
               </span>
             )}
@@ -3848,14 +4331,19 @@ export function App() {
           {/* Prominent Top-Level Full-Screen Schematic Composer (Always Visible!) */}
           <button
             onClick={() => setIsSchematicEditorOpen(true)}
+            onPointerEnter={() => prefetchChunk(loadSchematicEditorModal)}
             title={
               lang === 'en'
                 ? 'Open Full-Screen Schematic Composer (Draw MOSFET/R/C/Source Schematics, ERC & Push to Layout)'
                 : 'Tam Ekran Şema Editörünü Aç (MOSFET/R/C/Kaynak Şema Çizimi, ERC ve Layout’a Aktarım)'
             }
-            className="flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border border-slate-700/85 hover:border-emerald-500/50 whitespace-nowrap transition cursor-pointer"
+            className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
+              isSchematicEditorOpen
+                ? 'bg-sky-600 border-sky-400 text-white shadow-sm'
+                : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-slate-600'
+            }`}
           >
-            <Waypoints className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <Waypoints className={`w-3.5 h-3.5 shrink-0 ${isSchematicEditorOpen ? 'text-white' : 'text-slate-400'}`} />
             <span>{lang === 'en' ? 'Schematic' : 'Şema'}</span>
           </button>
 
@@ -3881,10 +4369,10 @@ export function App() {
             className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
               isPdkMenuOpen || placingCell
                 ? 'bg-sky-600 border-sky-400 text-white shadow-sm'
-                : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-fuchsia-500/50'
+                : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-slate-600'
             }`}
           >
-            <Plus className={`w-3.5 h-3.5 shrink-0 ${isPdkMenuOpen || placingCell ? 'text-white' : 'text-fuchsia-400'}`} />
+            <Plus className={`w-3.5 h-3.5 shrink-0 ${isPdkMenuOpen || placingCell ? 'text-white' : 'text-slate-400'}`} />
             <span>PDK</span>
             <ChevronDown
               className={`w-3 h-3 opacity-75 transition-transform ${
@@ -3893,35 +4381,34 @@ export function App() {
             />
           </button>
 
-          {isClean ? (
-            /* Clean UI (Default): Unified Industrial Generators & Synthesis Menu */
-            <div ref={buildMenuRef} className="relative">
-              <button
-                type="button"
-                aria-haspopup="menu"
-                aria-expanded={isBuildMenuOpen}
-                onClick={() => {
-                  setIsPdkMenuOpen(false);
-                  setIsBuildMenuOpen((v) => !v);
-                }}
-                className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition ${
-                  isBuildMenuOpen
-                    ? 'bg-sky-600 border-sky-400 text-white shadow'
-                    : 'bg-slate-800/90 hover:bg-slate-700 border-slate-700 text-slate-100'
-                }`}
-                title={
-                  lang === 'en'
-                    ? 'Layout Generators & Synthesis: PCells, RTL→GDSII, SPICE→Layout & Subcell Library'
-                    : 'Layout Üreticiler & Sentez: PCells, RTL→GDSII, SPICE→Layout ve Alt Hücreler'
-                }
-              >
-                <Sparkles className="w-3.5 h-3.5 text-fuchsia-400 shrink-0" />
-                <span>{lang === 'en' ? 'Generate' : 'Üret'}</span>
-                <ChevronDown className="w-3 h-3 opacity-80" />
-              </button>
+          {/* Unified Industrial Generators & Synthesis Menu */}
+          <div ref={buildMenuRef} className="relative">
+            <button
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={isBuildMenuOpen}
+              onClick={() => {
+                setIsPdkMenuOpen(false);
+                setIsBuildMenuOpen((v) => !v);
+              }}
+              className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
+                isBuildMenuOpen
+                  ? 'bg-sky-600 border-sky-400 text-white shadow-sm'
+                  : 'bg-slate-800/80 hover:bg-slate-700/90 border-slate-700/85 hover:border-slate-600 text-slate-100'
+              }`}
+              title={
+                lang === 'en'
+                  ? 'Layout Generators & Synthesis: PCells, RTL→GDSII, SPICE→Layout & Subcell Library'
+                  : 'Layout Üreticiler & Sentez: PCells, RTL→GDSII, SPICE→Layout ve Alt Hücreler'
+              }
+            >
+              <Sparkles className={`w-3.5 h-3.5 shrink-0 ${isBuildMenuOpen ? 'text-white' : 'text-slate-400'}`} />
+              <span>{lang === 'en' ? 'Generate' : 'Üret'}</span>
+              <ChevronDown className="w-3 h-3 opacity-80" />
+            </button>
 
-              {isBuildMenuOpen && (
-                <div className="absolute left-0 top-9 w-72 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl py-1.5 text-xs z-50 origin-top-left vlsi-popover-in">
+            {isBuildMenuOpen && (
+              <div className="absolute left-0 top-9 w-72 bg-slate-900 border border-slate-700/90 rounded-lg shadow-2xl py-1.5 text-xs z-50 origin-top-left vlsi-popover-in">
                   <button
                     onClick={() => {
                       setIsBuildMenuOpen(false);
@@ -4008,48 +4495,7 @@ export function App() {
                   </button>
                 </div>
               )}
-            </div>
-          ) : (
-            /* Studio UI: All Classic Generator Controls Inline */
-            <>
-              <button
-                onClick={() => setIsPCellModalOpen(true)}
-                className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold bg-slate-800 hover:bg-slate-700 text-fuchsia-300 border border-slate-700 whitespace-nowrap transition"
-              >
-                <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                <span>PCells</span>
-              </button>
-              <button
-                onClick={() => setIsSubcircuitModalOpen(true)}
-                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition ${
-                  placingCell
-                    ? 'bg-cyan-500 text-slate-950 border-cyan-300 animate-pulse'
-                    : 'bg-slate-800 hover:bg-slate-700 text-cyan-300 border-slate-700'
-                }`}
-              >
-                <Layers className="w-3.5 h-3.5 shrink-0" />
-                <span>{lang === 'en' ? 'Subcells' : 'Alt Devre'}</span>
-              </button>
-              <button
-                onClick={openSpiceToLayout}
-                className={`flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition ${
-                  rightTab === 'spice' && spiceSubTab === 'generate' && showRightSidebar
-                    ? 'bg-emerald-600 text-white border-emerald-400'
-                    : 'bg-slate-800 hover:bg-slate-700 text-emerald-300 border-slate-700'
-                }`}
-              >
-                <Wand2 className="w-3.5 h-3.5 shrink-0" />
-                <span>{lang === 'en' ? 'SPICE→Layout' : 'SPICE→Çiz'}</span>
-              </button>
-              <button
-                onClick={() => setIsRtlSynthModalOpen(true)}
-                className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold bg-slate-800 hover:bg-slate-700 text-teal-300 border border-slate-700 whitespace-nowrap transition"
-              >
-                <Boxes className="w-3.5 h-3.5 shrink-0" />
-                <span>RTL→GDS</span>
-              </button>
-            </>
-          )}
+          </div>
 
           {/* ---- 3D WORLDS DROPDOWN (3D Silicon Stack + Silicon Explorer 3D Jetpack) ---- */}
           <div ref={menu3DRef} className="relative">
@@ -4077,10 +4523,10 @@ export function App() {
               className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
                 is3DMenuOpen || is3DModalOpen || isSiliconWalkOpen
                   ? 'bg-sky-600 text-white border-sky-400 shadow-sm'
-                  : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-sky-500/50'
+                  : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-slate-600'
               }`}
             >
-              <Box className={`w-3.5 h-3.5 shrink-0 ${is3DMenuOpen || is3DModalOpen || isSiliconWalkOpen ? 'text-white' : 'text-sky-400'}`} />
+              <Box className={`w-3.5 h-3.5 shrink-0 ${is3DMenuOpen || is3DModalOpen || isSiliconWalkOpen ? 'text-white' : 'text-slate-400'}`} />
               <span>{lang === 'en' ? '3D' : '3B'}</span>
               <ChevronDown
                 className={`w-3 h-3 opacity-80 transition-transform ${
@@ -4092,9 +4538,9 @@ export function App() {
             {is3DMenuOpen && (
               <div
                 data-testid="toolbar-3d-menu-popover"
-                className="absolute left-0 top-9 w-72 bg-slate-900/98 border border-sky-500/45 rounded-xl shadow-[0_20px_50px_rgba(0,0,0,0.72)] backdrop-blur-xl p-2 text-xs text-slate-100 space-y-1.5 z-50 origin-top-left vlsi-popover-in"
+                className="absolute left-0 top-9 w-72 bg-slate-900 border border-slate-700/90 rounded-lg shadow-2xl p-1.5 text-xs text-slate-100 space-y-1 z-50 origin-top-left vlsi-popover-in"
               >
-                <div className="px-1.5 py-0.5 text-[9.5px] font-bold uppercase tracking-wider text-sky-300/90">
+                <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
                   {lang === 'en' ? '3D Silicon Views' : '3B Silikon Görünümleri'}
                 </div>
 
@@ -4105,14 +4551,12 @@ export function App() {
                     setIs3DMenuOpen(false);
                     setIs3DModalOpen(true);
                   }}
-                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-slate-800 hover:border-sky-400/55 bg-slate-950/75 hover:bg-slate-800/70 text-left transition cursor-pointer"
+                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-md border border-transparent hover:border-slate-700 hover:bg-slate-800/80 text-left transition cursor-pointer"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-7 h-7 rounded-lg bg-sky-500/20 border border-sky-400/40 text-sky-300 flex items-center justify-center shrink-0">
-                      <Layers className="w-4 h-4" />
-                    </div>
+                    <Layers className="w-4 h-4 text-slate-400 shrink-0" />
                     <div className="min-w-0">
-                      <div className="font-bold text-[11.5px] text-slate-100 leading-tight">
+                      <div className="font-semibold text-[11.5px] text-slate-100 leading-tight">
                         {lang === 'en' ? '3D Silicon Stack' : '3B Silikon Yığını'}
                       </div>
                       <div className="text-[10px] text-slate-400 truncate">
@@ -4131,30 +4575,25 @@ export function App() {
                     setIs3DMenuOpen(false);
                     setIsSiliconWalkOpen(true);
                   }}
-                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-sky-500/45 hover:border-sky-400 bg-slate-950/90 hover:bg-slate-800/80 text-left transition cursor-pointer"
+                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-md border border-transparent hover:border-slate-700 hover:bg-slate-800/80 text-left transition cursor-pointer"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-7 h-7 rounded-lg bg-cyan-400/20 border border-cyan-400/45 text-cyan-300 flex items-center justify-center shrink-0">
-                      <Box className="w-4 h-4" />
-                    </div>
+                    <Box className="w-4 h-4 text-sky-400 shrink-0" />
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-cyan-100 leading-tight">
+                      <div className="flex items-center gap-1.5 font-semibold text-[11.5px] text-slate-100 leading-tight">
                         <span>{lang === 'en' ? 'Silicon Explorer 3D' : 'Silikon Keşfi 3B'}</span>
-                        <span className="px-1 rounded bg-cyan-500/25 border border-cyan-400/45 text-[8.5px] font-mono text-cyan-200">
-                          3RD
-                        </span>
-                        <span className="px-1 rounded bg-slate-800 text-[9px] font-mono text-cyan-300">
+                        <span className="px-1 rounded bg-slate-800 text-[9px] font-mono text-slate-300">
                           ⇧F
                         </span>
                       </div>
                       <div className="text-[10px] text-slate-400 truncate">
                         {lang === 'en'
-                          ? 'Jetpack Mini Engineer · ISO, Via Lift & Grapple'
-                          : 'Jetpack Mühendisi · ISO, Via Asansörü & Kanca'}
+                          ? '3D walkthrough · ISO, Via Lift & Grapple'
+                          : '3B gezinti · ISO, Via Asansörü & Kanca'}
                       </div>
                     </div>
                   </div>
-                  <span className="px-2 py-0.5 rounded-md bg-cyan-400 text-slate-950 font-bold text-[10px] shrink-0">
+                  <span className="px-2 py-0.5 rounded bg-sky-600 text-white font-semibold text-[10px] shrink-0">
                     {lang === 'en' ? 'Dive' : 'Dal'}
                   </span>
                 </button>
@@ -4162,53 +4601,65 @@ export function App() {
             )}
           </div>
 
-          {/* ---- FAB & PACKAGING DROPDOWN (Cleanroom Fab, Litho/OPC, Microscope/FIB-SEM & JEDEC Package) ---- */}
+          {/* ---- UNIFIED LAB DROPDOWN (Cleanroom Fab, Litho, Microscope, Package & VLSI 101 Textbook) ---- */}
           <div ref={fabMenuRef} className="relative">
-            <button
-              type="button"
-              data-testid="toolbar-fab-menu-btn"
-              aria-haspopup="menu"
-              aria-expanded={isFabMenuOpen}
-              onPointerEnter={() => {
-                prefetchChunk(loadFabProcessModal);
-                prefetchChunk(loadLithoSimModal);
-                prefetchChunk(loadMicroscopePhotoModal);
-                prefetchChunk(loadFullChipModal);
-              }}
-              onClick={() => {
-                setIsFileMenuOpen(false);
-                setIsBuildMenuOpen(false);
-                setIs3DMenuOpen(false);
-                setIsModesMenuOpen(false);
-                setIsFabMenuOpen((v) => !v);
-              }}
-              title={
-                lang === 'en'
-                  ? 'Cleanroom Fabrication, 193nm Litho & OPC, Microscope/FIB-SEM & JEDEC IC Packages'
-                  : 'Temiz Oda Üretim, 193nm Litografi & OPC, Mikroskop/FIB-SEM ve JEDEC Çip Paketleri'
-              }
-              className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
-                isFabMenuOpen || isFabProcessOpen || isLithoSimOpen || isMicroscopeOpen || isFullChipModalOpen
-                  ? 'bg-amber-600 text-white border-amber-400 shadow-sm'
-                  : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-amber-500/50'
-              }`}
-            >
-              <Factory className={`w-3.5 h-3.5 shrink-0 ${isFabMenuOpen || isFabProcessOpen || isLithoSimOpen || isMicroscopeOpen || isFullChipModalOpen ? 'text-white' : 'text-amber-400'}`} />
-              <span>{lang === 'en' ? 'Fab' : 'Fabrika'}</span>
-              <ChevronDown
-                className={`w-3 h-3 opacity-80 transition-transform ${
-                  isFabMenuOpen ? 'rotate-180' : ''
-                }`}
-              />
-            </button>
+            {(() => {
+              const isLabBtnActive =
+                isFabMenuOpen ||
+                isFabProcessOpen ||
+                isLithoSimOpen ||
+                isMicroscopeOpen ||
+                isFullChipModalOpen ||
+                isTextbookOpen;
+              return (
+                <button
+                  type="button"
+                  data-testid="toolbar-fab-menu-btn"
+                  aria-haspopup="menu"
+                  aria-expanded={isFabMenuOpen}
+                  onPointerEnter={() => {
+                    prefetchChunk(loadFabProcessModal);
+                    prefetchChunk(loadLithoSimModal);
+                    prefetchChunk(loadMicroscopePhotoModal);
+                    prefetchChunk(loadFullChipModal);
+                    prefetchChunk(loadVlsiTextbookModal);
+                  }}
+                  onClick={() => {
+                    setIsFileMenuOpen(false);
+                    setIsBuildMenuOpen(false);
+                    setIs3DMenuOpen(false);
+                    setIsModesMenuOpen(false);
+                    setIsFabMenuOpen((v) => !v);
+                  }}
+                  title={
+                    lang === 'en'
+                      ? 'Cleanroom Fab, Lithography, Microscope, Package & VLSI 101 Textbook'
+                      : 'Temiz Oda Fabrika, Litografi, Mikroskop, Paket ve VLSI 101 Ders Kitabı'
+                  }
+                  className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
+                    isLabBtnActive
+                      ? 'bg-sky-600 text-white border-sky-400 shadow-sm'
+                      : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-slate-600'
+                  }`}
+                >
+                  <Factory className={`w-3.5 h-3.5 shrink-0 ${isLabBtnActive ? 'text-white' : 'text-slate-400'}`} />
+                  <span>{lang === 'en' ? 'Lab' : 'Lab'}</span>
+                  <ChevronDown
+                    className={`w-3 h-3 opacity-80 transition-transform ${
+                      isFabMenuOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+              );
+            })()}
 
             {isFabMenuOpen && (
               <div
                 data-testid="toolbar-fab-menu-popover"
-                className="absolute left-0 top-9 w-80 bg-slate-900/98 border border-amber-500/45 rounded-xl shadow-[0_20px_50px_rgba(0,0,0,0.72)] backdrop-blur-xl p-2 text-xs text-slate-100 space-y-1.5 z-50 origin-top-left vlsi-popover-in"
+                className="absolute left-0 top-9 w-76 bg-slate-900 border border-slate-700/90 rounded-lg shadow-2xl p-1.5 text-xs text-slate-100 space-y-1 z-50 origin-top-left vlsi-popover-in"
               >
-                <div className="px-1.5 py-0.5 text-[9.5px] font-bold uppercase tracking-wider text-amber-300/90">
-                  {lang === 'en' ? 'Cleanroom Fab & Inspection' : 'Temiz Oda Üretim & İnceleme'}
+                <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  {lang === 'en' ? 'Cleanroom Fab & Packaging' : 'Temiz Oda Üretim & Paket'}
                 </div>
 
                 {/* 1. Fab Time-Machine */}
@@ -4219,28 +4670,23 @@ export function App() {
                     setIsFabMenuOpen(false);
                     setIsFabProcessOpen(true);
                   }}
-                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-slate-800 hover:border-amber-400/60 bg-slate-950/85 hover:bg-slate-800/80 text-left transition cursor-pointer"
+                  className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-md hover:bg-slate-800 text-left transition cursor-pointer"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-7 h-7 rounded-lg bg-amber-500/15 border border-amber-400/35 text-amber-300 flex items-center justify-center shrink-0">
-                      <Factory className="w-4 h-4" />
-                    </div>
+                    <Factory className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-slate-100 leading-tight">
-                        <span>{lang === 'en' ? 'Fab Time-Machine' : 'Fabrika Zaman Makinesi'}</span>
-                        <span className="px-1 rounded bg-slate-800 text-[9px] font-mono text-amber-300">
-                          ⇧P
-                        </span>
+                      <div className="font-semibold text-[11.5px] text-slate-100 leading-tight">
+                        {lang === 'en' ? 'Fab Time-Machine' : 'Fabrika Zaman Makinesi'}
                       </div>
                       <div className="text-[10px] text-slate-400 truncate">
                         {lang === 'en'
-                          ? 'Wafer → All PDK layers → Dicing → Packaging'
+                          ? 'Wafer → All PDK layers → Dicing → Package'
                           : 'Wafer → Tüm PDK katmanları → Kesim → Paket'}
                       </div>
                     </div>
                   </div>
-                  <span className="px-2 py-0.5 rounded-md bg-amber-600 text-white font-bold text-[10px] shrink-0">
-                    {lang === 'en' ? 'Play' : 'Oynat'}
+                  <span className="px-1 rounded bg-slate-800 text-[9.5px] font-mono text-slate-400 shrink-0">
+                    ⇧P
                   </span>
                 </button>
 
@@ -4252,29 +4698,24 @@ export function App() {
                     setIsFabMenuOpen(false);
                     setIsLithoSimOpen(true);
                   }}
-                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-slate-800 hover:border-fuchsia-400/60 bg-slate-950/85 hover:bg-slate-800/80 text-left transition cursor-pointer"
+                  className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-md hover:bg-slate-800 text-left transition cursor-pointer"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-7 h-7 rounded-lg bg-fuchsia-500/15 border border-fuchsia-400/35 text-fuchsia-300 flex items-center justify-center shrink-0">
-                      <Sun className="w-4 h-4" />
-                    </div>
+                    <Sun className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-slate-100 leading-tight">
-                        <span>{lang === 'en' ? '193nm Litho & OPC' : '193nm Litografi & OPC'}</span>
-                        <span className="px-1 rounded bg-fuchsia-500/20 border border-fuchsia-400/40 text-[8.5px] font-mono text-fuchsia-300">
-                          FFT
-                        </span>
-                        <span className="px-1 rounded bg-slate-800 text-[9px] font-mono text-fuchsia-300">
-                          ⇧L
-                        </span>
+                      <div className="font-semibold text-[11.5px] text-slate-100 leading-tight">
+                        {lang === 'en' ? '193nm Litho & OPC' : '193nm Litografi & OPC'}
                       </div>
                       <div className="text-[10px] text-slate-400 truncate">
                         {lang === 'en'
-                          ? 'Real DUV/EUV diffraction, Bridging & MB-OPC'
-                          : 'Gerçek DUV/EUV kırınımı, Köprülenme & OPC'}
+                          ? 'DUV/EUV FFT diffraction, Bridging & MB-OPC'
+                          : 'DUV/EUV FFT kırınımı, Köprülenme & OPC'}
                       </div>
                     </div>
                   </div>
+                  <span className="px-1 rounded bg-slate-800 text-[9.5px] font-mono text-slate-400 shrink-0">
+                    ⇧L
+                  </span>
                 </button>
 
                 {/* 3. Microscope & FIB-SEM */}
@@ -4285,18 +4726,13 @@ export function App() {
                     setIsFabMenuOpen(false);
                     setIsMicroscopeOpen(true);
                   }}
-                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-slate-800 hover:border-emerald-400/60 bg-slate-950/85 hover:bg-slate-800/80 text-left transition cursor-pointer"
+                  className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-md hover:bg-slate-800 text-left transition cursor-pointer"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-7 h-7 rounded-lg bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 flex items-center justify-center shrink-0">
-                      <Microscope className="w-4 h-4" />
-                    </div>
+                    <Microscope className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-slate-100 leading-tight">
-                        <span>{lang === 'en' ? 'Microscope & FIB-SEM' : 'Mikroskop & FIB-SEM'}</span>
-                        <span className="px-1 rounded bg-slate-800 text-[9px] font-mono text-emerald-300">
-                          ⇧M
-                        </span>
+                      <div className="font-semibold text-[11.5px] text-slate-100 leading-tight">
+                        {lang === 'en' ? 'Microscope & FIB-SEM' : 'Mikroskop & FIB-SEM'}
                       </div>
                       <div className="text-[10px] text-slate-400 truncate">
                         {lang === 'en'
@@ -4305,9 +4741,10 @@ export function App() {
                       </div>
                     </div>
                   </div>
+                  <span className="px-1 rounded bg-slate-800 text-[9.5px] font-mono text-slate-400 shrink-0">
+                    ⇧M
+                  </span>
                 </button>
-
-                <div className="my-1 border-t border-slate-800" />
 
                 {/* 4. Real JEDEC IC Package & PCB */}
                 <button
@@ -4317,14 +4754,12 @@ export function App() {
                     setIsFabMenuOpen(false);
                     setIsFullChipModalOpen(true);
                   }}
-                  className="w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border border-slate-800 hover:border-amber-400/55 bg-slate-950/75 hover:bg-slate-800/70 text-left transition cursor-pointer"
+                  className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-md hover:bg-slate-800 text-left transition cursor-pointer"
                 >
                   <div className="flex items-center gap-2.5 min-w-0">
-                    <div className="w-7 h-7 rounded-lg bg-amber-500/15 border border-amber-400/35 text-amber-300 flex items-center justify-center shrink-0">
-                      <Cpu className="w-4 h-4" />
-                    </div>
+                    <Cpu className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     <div className="min-w-0">
-                      <div className="font-bold text-[11.5px] text-slate-100 leading-tight">
+                      <div className="font-semibold text-[11.5px] text-slate-100 leading-tight">
                         {lang === 'en' ? 'JEDEC Package & PCB' : 'JEDEC Paket & PCB'}
                       </div>
                       <div className="text-[10px] text-slate-400 truncate">
@@ -4335,52 +4770,96 @@ export function App() {
                     </div>
                   </div>
                 </button>
+
+                <div className="my-1 border-t border-slate-800" />
+                <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  {lang === 'en' ? 'Interactive Course' : 'Etkileşimli Ders'}
+                </div>
+
+                {/* 5. VLSI 101 Interactive Textbook */}
+                <button
+                  type="button"
+                  data-testid="lab-menu-textbook-btn"
+                  onClick={() => {
+                    setIsFabMenuOpen(false);
+                    setIsTextbookOpen((v) => !v);
+                  }}
+                  className="w-full flex items-center justify-between gap-2 px-2 py-1.5 rounded-md hover:bg-slate-800 text-left transition cursor-pointer"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <BookOpen className={`w-3.5 h-3.5 shrink-0 ${isTextbookOpen ? 'text-sky-400' : 'text-slate-400'}`} />
+                    <div className="min-w-0">
+                      <div className="font-semibold text-[11.5px] text-slate-100 leading-tight">
+                        {lang === 'en' ? 'VLSI 101 Textbook (8 Ch.)' : 'VLSI 101 Ders Kitabı (8 Blm.)'}
+                      </div>
+                      <div className="text-[10px] text-slate-400 truncate">
+                        {lang === 'en'
+                          ? 'Side-by-side interactive CMOS course & labs'
+                          : 'Yan yana etkileşimli CMOS dersi ve lablar'}
+                      </div>
+                    </div>
+                  </div>
+                  {isTextbookOpen && (
+                    <span className="px-1.5 py-0.5 rounded bg-sky-600/20 border border-sky-500/40 text-sky-300 text-[9.5px] font-semibold shrink-0">
+                      {lang === 'en' ? 'Open' : 'Açık'}
+                    </span>
+                  )}
+                </button>
               </div>
             )}
           </div>
 
+          {/* Step-by-Step Interactive Workflow Guide Button */}
           <button
-            onPointerEnter={() => prefetchChunk(loadVlsiTextbookModal)}
-            onClick={() => setIsTextbookOpen((v) => !v)}
+            type="button"
+            data-testid="toolbar-guide-btn"
+            aria-pressed={isWorkflowGuideOpen}
+            onClick={() => {
+              setIsFileMenuOpen(false);
+              setIsBuildMenuOpen(false);
+              setIs3DMenuOpen(false);
+              setIsFabMenuOpen(false);
+              setIsModesMenuOpen(false);
+              setIsWorkflowGuideOpen((v) => !v);
+            }}
             title={
               lang === 'en'
-                ? 'Open Interactive VLSI 101 → Tape-Out Side-by-Side Textbook (8 Chapters)'
-                : 'Etkileşimli VLSI 101 → Tape-Out Yan Yana Ders Kitabını Aç (8 Bölüm)'
+                ? 'Step-by-Step Workflow Guides (Verilog CPU → GDS → Assembly, Schematic → LVS, Macro ECO, Sign-Off & 3D)'
+                : 'Adım Adım Çalışma Rehberleri (Verilog CPU → GDS → Assembly, Şema → LVS, Makro ECO, Sign-Off & 3B)'
             }
             className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
-              isTextbookOpen
-                ? 'bg-rose-600 text-white border-rose-400 shadow-sm'
-                : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-rose-500/50'
+              isWorkflowGuideOpen
+                ? 'bg-sky-600 text-white border-sky-400 shadow-sm'
+                : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-slate-600'
             }`}
           >
-            <BookOpen className={`w-3.5 h-3.5 shrink-0 ${isTextbookOpen ? 'text-white' : 'text-rose-400'}`} />
-            <span>{lang === 'en' ? 'Book' : 'Kitap'}</span>
+            <Compass className={`w-3.5 h-3.5 shrink-0 ${isWorkflowGuideOpen ? 'text-white' : 'text-slate-400'}`} />
+            <span>{lang === 'en' ? 'Guide' : 'Rehber'}</span>
           </button>
         </div>
 
-        {/* Right: Clean UI Grouped Menu OR Studio UI Full Controls + UI Mode Switcher */}
+        {/* Right: File, Share, Inspector Toggle, Theme, Settings & Language */}
         <div className="flex items-center gap-1 shrink-0">
-          {isClean ? (
-            /* ---- CLEAN UI MODE: Unified File & Tools Dropdown ---- */
-            <div ref={fileMenuRef} className="relative">
-              <button
-                type="button"
-                aria-haspopup="menu"
-                aria-expanded={isFileMenuOpen}
-                onClick={() => setIsFileMenuOpen((v) => !v)}
-                className={`flex items-center gap-1 px-1.5 py-1 rounded-lg border text-[11px] font-semibold transition whitespace-nowrap ${
-                  isFileMenuOpen
-                    ? 'bg-sky-600 border-sky-400 text-white'
-                    : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-100'
-                }`}
-              >
-                <FolderOpen className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                <span>{lang === 'en' ? 'File' : 'Dosya'}</span>
-                <ChevronDown className="w-3 h-3 opacity-80" />
-              </button>
+          {/* Unified File & Tools Dropdown */}
+          <div ref={fileMenuRef} className="relative">
+            <button
+              type="button"
+              aria-haspopup="menu"
+              aria-expanded={isFileMenuOpen}
+              onClick={() => setIsFileMenuOpen((v) => !v)}
+              className={`flex items-center gap-1 px-1.5 py-1 rounded-md border text-[11px] font-semibold transition whitespace-nowrap cursor-pointer ${
+                isFileMenuOpen
+                  ? 'bg-sky-600 border-sky-400 text-white'
+                  : 'bg-slate-800/80 hover:bg-slate-700/90 border-slate-700/85 hover:border-slate-600 text-slate-100'
+              }`}
+            >
+              <FolderOpen className={`w-3.5 h-3.5 shrink-0 ${isFileMenuOpen ? 'text-white' : 'text-slate-400'}`} />
+              <span>{lang === 'en' ? 'File' : 'Dosya'}</span>
+              <ChevronDown className="w-3 h-3 opacity-80" />
+            </button>
 
-              {isFileMenuOpen && (
-                <div className="absolute right-0 top-9 w-60 bg-slate-900 border border-slate-700 rounded-xl shadow-2xl py-1.5 text-xs z-50 origin-top-right vlsi-popover-in">
+            {isFileMenuOpen && (
+              <div className="absolute right-0 top-9 w-60 bg-slate-900 border border-slate-700/90 rounded-lg shadow-2xl py-1.5 text-xs z-50 origin-top-right vlsi-popover-in">
                   <button
                     type="button"
                     data-testid="file-new-blank-btn"
@@ -4636,68 +5115,7 @@ export function App() {
                   </a>
                 </div>
               )}
-            </div>
-          ) : (
-            /* ---- STUDIO UI MODE: All Classic Power-User Controls Inline ---- */
-            <>
-              <button
-                onClick={() => setIsTechModalOpen(true)}
-                className="flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-medium text-slate-200 whitespace-nowrap shrink-0"
-                title={
-                  lang === 'en'
-                    ? 'Edit Technology File (.prm / .tech), DRC Rules & SPICE Models'
-                    : 'Teknoloji Dosyası (.prm / .tech), DRC Kuralları ve SPICE Modellerini Düzenle'
-                }
-              >
-                <Sliders className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                <span>{lang === 'en' ? 'Tech/DRC' : 'Teknoloji'}</span>
-              </button>
-
-              <button
-                onClick={() => fileInputRef.current?.click()}
-                className="flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-medium text-slate-200 whitespace-nowrap shrink-0"
-                title={
-                  lang === 'en'
-                    ? 'Open GDSII (.gds), Magic (.mag), or Project (.vlsi.json) file'
-                    : 'GDSII (.gds), Magic (.mag) veya Proje (.vlsi.json) Dosyası Aç'
-                }
-              >
-                <Upload className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                <span>{lang === 'en' ? 'Open' : 'Aç'}</span>
-              </button>
-
-              <button
-                onClick={handleExportGds}
-                className="flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-950/80 hover:bg-emerald-900/80 border border-emerald-500/60 text-[11px] font-bold text-emerald-200 whitespace-nowrap shrink-0"
-                title={
-                  lang === 'en'
-                    ? `Export standard binary GDSII (.gds) for KLayout, Magic & IC layout tools (${getGdsLayerMapForTech(tech).mapName} layer map, 1nm DB unit)`
-                    : `KLayout, Magic ve standart IC layout araçlarıyla açılabilen ikili GDSII (.gds) indir (${getGdsLayerMapForTech(tech).mapName} katman haritası)`
-                }
-              >
-                <Download className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                <span>.gds</span>
-              </button>
-
-              <button
-                onClick={() =>
-                  downloadTextFile(
-                    `${cellName.toLowerCase()}.mag`,
-                    exportMagicMagFile(flattened.boxes, flattened.labels, tech)
-                  )
-                }
-                className="flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-medium text-slate-200 whitespace-nowrap shrink-0"
-                title={
-                  lang === 'en'
-                    ? 'Save layout in standard Magic (.mag) format'
-                    : 'Çizimi standart Magic (.mag) formatında kaydet'
-                }
-              >
-                <Download className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                <span>.mag</span>
-              </button>
-            </>
-          )}
+          </div>
 
           {/* Lab Sign-Off Certificate & 1-Click Shareable Circuit URL Button */}
           <button
@@ -4707,218 +5125,88 @@ export function App() {
                 ? 'Generate Printable Classroom Lab Sign-Off Certificate (PDF/HTML) or 1-Click Shareable Circuit URL'
                 : 'Yazdırılabilir Lab Onay Sertifikası (PDF/HTML) veya 1-Tık Paylaşım Linki Oluştur'
             }
-            className="flex items-center gap-1 px-1.5 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700/90 border border-slate-700/85 hover:border-amber-500/50 text-[11px] font-semibold text-slate-100 hover:text-white whitespace-nowrap shrink-0 transition cursor-pointer"
+            className="flex items-center gap-1 px-1.5 py-1 rounded-md bg-slate-800/80 hover:bg-slate-700/90 border border-slate-700/85 hover:border-slate-600 text-[11px] font-semibold text-slate-100 hover:text-white whitespace-nowrap shrink-0 transition cursor-pointer"
           >
-            <Share2 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <Share2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
             <span className="hidden 2xl:inline">{lang === 'en' ? 'Share' : 'Paylaş'}</span>
           </button>
 
           {/* Collapsible Right Inspector Toggle */}
-          {isClean && (
-            <button
-              onClick={() => setIsRightPanelOpen((v) => !v)}
-              className={`p-1.5 rounded-lg border transition shrink-0 ${
-                isRightPanelOpen
-                  ? 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-sky-400'
-                  : 'bg-sky-600/20 hover:bg-sky-600/30 border-sky-500/50 text-sky-300'
-              }`}
-              title={
-                isRightPanelOpen
-                  ? lang === 'en'
-                    ? 'Hide Right Inspector (expand layout canvas)'
-                    : 'Sağ Paneli Gizle (çizim alanını genişlet)'
-                  : lang === 'en'
-                  ? 'Show SPICE / Schematic / DRC / Sim Inspector'
-                  : 'SPICE / Şema / DRC / Sim Panelini Göster'
-              }
-            >
-              {isRightPanelOpen ? (
-                <PanelRightClose className="w-3.5 h-3.5" />
-              ) : (
-                <PanelRightOpen className="w-3.5 h-3.5" />
-              )}
-            </button>
-          )}
+          <button
+            onClick={() => setIsRightPanelOpen((v) => !v)}
+            className={`p-1.5 rounded-md border transition shrink-0 cursor-pointer ${
+              isRightPanelOpen
+                ? 'bg-slate-800/80 hover:bg-slate-700 border-slate-700/85 hover:border-slate-600 text-slate-300'
+                : 'bg-sky-600/20 hover:bg-sky-600/30 border-sky-500/50 text-sky-300'
+            }`}
+            title={
+              isRightPanelOpen
+                ? lang === 'en'
+                  ? 'Hide Right Inspector (expand layout canvas)'
+                  : 'Sağ Paneli Gizle (çizim alanını genişlet)'
+                : lang === 'en'
+                ? 'Show SPICE / LVS / DRC / Sim Inspector'
+                : 'SPICE / LVS / DRC / Sim Panelini Göster'
+            }
+          >
+            {isRightPanelOpen ? (
+              <PanelRightClose className="w-3.5 h-3.5" />
+            ) : (
+              <PanelRightOpen className="w-3.5 h-3.5" />
+            )}
+          </button>
 
-          {/* Unified Lab Modes Menu (Zen · Shannon · Da Vinci · Neon Grid · Storm · Arcade) + One-Time Discovery Callout */}
-          <div className="relative shrink-0">
-            {(() => {
-              const hasActiveMode =
-                isShannonMode ||
-                isDaVinciMode ||
-                isNeonGridMode ||
-                isStormMode ||
-                arcadeSettings.enabled;
-              const isTipHighlighted =
-                showModesTip &&
-                !isZenMode &&
-                !isMobileViewport &&
-                !isWelcomeOpen &&
-                !isAnyModalOpen &&
-                !isModesMenuOpen;
-              return (
-                <button
-                  type="button"
-                  data-testid="toolbar-modes-menu-btn"
-                  aria-haspopup="menu"
-                  aria-expanded={isModesMenuOpen}
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    dismissModesTip();
-                    setIs3DMenuOpen(false);
-                    setIsFabMenuOpen(false);
-                    setIsFileMenuOpen(false);
-                    setIsBuildMenuOpen(false);
-                    setIsPdkMenuOpen(false);
-                    setIsModesMenuOpen((v) => !v);
-                  }}
-                  className={`flex items-center gap-1 px-1.5 py-1 rounded-lg border text-[11px] font-semibold shrink-0 transition ${
-                    isModesMenuOpen || hasActiveMode
-                      ? 'bg-sky-700 border-sky-400 text-white shadow-sm'
-                      : isTipHighlighted
-                      ? 'bg-sky-700/35 border-sky-400 text-sky-100 ring-2 ring-sky-400/60'
-                      : 'bg-slate-800/90 hover:bg-slate-700/90 border-slate-700 hover:border-sky-400/60 text-slate-200 hover:text-white'
+          {/* Studio Modes Menu (Zen · Shannon · Replay · Da Vinci · Neon · Storm · Arcade) */}
+          {(() => {
+            const hasActiveMode =
+              isShannonMode ||
+              isSpiceReplayActive ||
+              isDaVinciMode ||
+              isNeonGridMode ||
+              isStormMode ||
+              arcadeSettings.enabled;
+            return (
+              <button
+                type="button"
+                data-testid="toolbar-modes-menu-btn"
+                aria-haspopup="menu"
+                aria-expanded={isModesMenuOpen}
+                onMouseDown={(e) => e.stopPropagation()}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  dismissModesTip();
+                  setIs3DMenuOpen(false);
+                  setIsFabMenuOpen(false);
+                  setIsFileMenuOpen(false);
+                  setIsBuildMenuOpen(false);
+                  setIsPdkMenuOpen(false);
+                  setIsModesMenuOpen((v) => !v);
+                }}
+                className={`flex items-center gap-1 px-1.5 py-1 rounded-md border text-[11px] font-semibold shrink-0 transition cursor-pointer ${
+                  isModesMenuOpen || hasActiveMode
+                    ? 'bg-sky-600 border-sky-400 text-white shadow-sm'
+                    : 'bg-slate-800/80 hover:bg-slate-700/90 border-slate-700/85 hover:border-slate-600 text-slate-200 hover:text-white'
+                }`}
+                title={
+                  lang === 'en'
+                    ? 'Studio Modes — Zen (Z), Shannon (Shift+S), Replay SPICE on Silicon, Da Vinci (Shift+D), Neon Grid (Shift+N), Storm (Shift+R), Arcade FX'
+                    : 'Stüdyo Modları — Zen (Z), Shannon (Shift+S), Silikon Üzerinde SPICE Oynatma, Da Vinci (Shift+D), Neon Izgara (Shift+N), Yağmur (Shift+R), Arcade FX'
+                }
+              >
+                <Sparkles
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    isModesMenuOpen || hasActiveMode ? 'text-white' : 'text-slate-400'
                   }`}
-                  title={
-                    lang === 'en'
-                      ? 'Lab Modes — Zen (Z), Shannon (Shift+S), Da Vinci (Shift+D), Neon Grid (Shift+N), Storm & Leaves (Shift+R), Arcade FX'
-                      : 'Stüdyo Modları — Zen (Z), Shannon (Shift+S), Da Vinci (Shift+D), Neon Izgara (Shift+N), Yağmur & Fırtına (Shift+R), Arcade FX'
-                  }
-                >
-                  <Sparkles
-                    className={`w-3.5 h-3.5 ${
-                      isNeonGridMode
-                        ? 'text-cyan-300'
-                        : isStormMode
-                        ? 'text-sky-300'
-                        : arcadeSettings.enabled
-                        ? 'text-fuchsia-300'
-                        : isDaVinciMode
-                        ? 'text-amber-200'
-                        : isShannonMode
-                        ? 'text-amber-300'
-                        : 'text-indigo-300'
-                    }`}
-                  />
-                  <span className="hidden 2xl:inline">{lang === 'en' ? 'Modes' : 'Modlar'}</span>
-                  <ChevronDown
-                    className={`w-3 h-3 text-slate-400 transition-transform ${
-                      isModesMenuOpen ? 'rotate-180 text-white' : ''
-                    }`}
-                  />
-                </button>
-              );
-            })()}
-
-            {showModesTip &&
-              !isZenMode &&
-              !isMobileViewport &&
-              !isWelcomeOpen &&
-              !isAnyModalOpen &&
-              !isModesMenuOpen && (
-                <div
-                  role="status"
-                  className="absolute top-11 right-0 z-40 w-[328px] rounded-2xl bg-slate-900/96 border border-slate-700 shadow-2xl backdrop-blur-xl text-left overflow-visible origin-top-right vlsi-popover-in"
-                >
-                  {/* Upward Pointer Caret aimed straight at the Modes button */}
-                  <div
-                    aria-hidden="true"
-                    className="absolute -top-1.5 right-6 w-3 h-3 rotate-45 bg-slate-900 border-l border-t border-slate-700"
-                  />
-
-                  <div className="relative p-3.5 space-y-2.5">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <div className="w-7 h-7 rounded-lg bg-sky-700 border border-sky-500/50 flex items-center justify-center shadow-sm shrink-0">
-                          <Sparkles className="w-3.5 h-3.5 text-white" />
-                        </div>
-                        <div>
-                          <div className="text-[12.5px] font-bold text-slate-100 leading-tight">
-                            {lang === 'en'
-                              ? 'Studio Modes are right here!'
-                              : 'Stüdyo Modları tam burada!'}
-                          </div>
-                          <div className="text-[10px] font-semibold text-indigo-300">
-                            Zen · Shannon (1937) · Arcade FX
-                          </div>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={dismissModesTip}
-                        aria-label={lang === 'en' ? 'Dismiss Modes tip' : 'İpucunu kapat'}
-                        className="p-1 rounded-full text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer shrink-0"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-
-                    <p className="text-[11px] leading-relaxed text-slate-300">
-                      {lang === 'en'
-                        ? 'Open this menu anytime to switch to Zen Canvas, turn MOSFETs into 1937 Shannon switches, or unleash playful Arcade charge critters.'
-                        : 'İstediğiniz an bu menüden saf Zen tuvaline geçin, transistörleri 1937 Shannon anahtarlarına dönüştürün veya Arcade karakterlerini canlandırın.'}
-                    </p>
-
-                    {/* 1-Click Mode Preview Chips */}
-                    <div className="grid grid-cols-3 gap-1.5 pt-0.5">
-                      <button
-                        type="button"
-                        onClick={enterZenMode}
-                        className="flex flex-col items-center justify-center gap-1 px-2 py-2 rounded-xl bg-indigo-500/18 hover:bg-indigo-500/32 border border-indigo-400/50 text-indigo-200 hover:text-white text-[11px] font-bold transition cursor-pointer"
-                      >
-                        <Feather className="w-3.5 h-3.5 text-indigo-300" />
-                        <span>Zen</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          dismissModesTip();
-                          setIsShannonMode(true);
-                        }}
-                        className="flex flex-col items-center justify-center gap-1 px-2 py-2 rounded-xl bg-amber-500/18 hover:bg-amber-500/32 border border-amber-400/50 text-amber-200 hover:text-white text-[11px] font-bold transition cursor-pointer"
-                      >
-                        <ToggleRight className="w-3.5 h-3.5 text-amber-300" />
-                        <span>Shannon</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          dismissModesTip();
-                          setArcadeSettings((prev) => ({ ...prev, enabled: true }));
-                          setShowArcadeFxDetails(true);
-                          setIsModesMenuOpen(true);
-                        }}
-                        className="flex flex-col items-center justify-center gap-1 px-2 py-2 rounded-xl bg-fuchsia-500/18 hover:bg-fuchsia-500/32 border border-fuchsia-400/50 text-fuchsia-200 hover:text-white text-[11px] font-bold transition cursor-pointer"
-                      >
-                        <Sparkles className="w-3.5 h-3.5 text-fuchsia-300" />
-                        <span>Arcade</span>
-                      </button>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2 pt-0.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          dismissModesTip();
-                          setIsModesMenuOpen(true);
-                        }}
-                        className="flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-sky-700 hover:bg-sky-600 text-white text-[11px] font-bold shadow-sm transition cursor-pointer"
-                      >
-                        <span>{lang === 'en' ? 'Open Modes Menu' : 'Modlar Menüsünü Aç'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={dismissModesTip}
-                        className="px-2.5 py-1.5 rounded-xl text-[11px] font-medium text-slate-400 hover:text-slate-100 hover:bg-slate-800/80 transition cursor-pointer"
-                      >
-                        {lang === 'en' ? 'Later' : 'Sonra'}
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-          </div>
+                />
+                <span className="hidden 2xl:inline">{lang === 'en' ? 'Modes' : 'Modlar'}</span>
+                <ChevronDown
+                  className={`w-3 h-3 transition-transform ${
+                    isModesMenuOpen || hasActiveMode ? 'text-white' : 'text-slate-400'
+                  } ${isModesMenuOpen ? 'rotate-180' : ''}`}
+                />
+              </button>
+            );
+          })()}
 
           {/* Quick Light / Dark Toggle (Synced across EEENHUB Suite!) */}
           <button
@@ -4926,7 +5214,7 @@ export function App() {
             onClick={() =>
               setThemeId((cur) => (isLightTheme(cur) ? lastDarkThemeRef.current : lastLightThemeRef.current))
             }
-            className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 hover:text-white shrink-0 transition"
+            className="p-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700/85 hover:border-slate-600 text-slate-400 hover:text-white shrink-0 transition cursor-pointer"
             title={
               lang === 'en'
                 ? 'Quick Light / Dark Theme Toggle'
@@ -4934,48 +5222,38 @@ export function App() {
             }
           >
             {isCurrentThemeLight ? (
-              <Moon className="w-3.5 h-3.5 text-indigo-400" />
+              <Moon className="w-3.5 h-3.5" />
             ) : (
-              <Sun className="w-3.5 h-3.5 text-amber-400" />
+              <Sun className="w-3.5 h-3.5" />
             )}
           </button>
 
           {/* Settings & Color Themes Button */}
           <button
             onClick={() => setIsSettingsOpen(true)}
-            className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 hover:text-white shrink-0 transition"
+            className="p-1.5 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700/85 hover:border-slate-600 text-slate-400 hover:text-white shrink-0 transition cursor-pointer"
             title={
               lang === 'en'
-                ? 'Settings & Color Themes (Midnight, Tokyo Night, Dracula, Nord...)'
-                : 'Ayarlar ve Renk Temaları (Obsidyen, Tokyo Night, Dracula, Nord...)'
+                ? 'Settings & Color Themes (Graphite, Tokyo Night, Dracula, Nord, Industrial Paper...)'
+                : 'Ayarlar ve Renk Temaları (Grafit, Tokyo Night, Dracula, Nord, Aydınlık Kağıt...)'
             }
           >
-            <Settings className="w-3.5 h-3.5 text-sky-400" />
+            <Settings className="w-3.5 h-3.5" />
           </button>
 
           {/* Language Switcher EN / TR */}
           <button
             onClick={() => setLang((prev) => (prev === 'en' ? 'tr' : 'en'))}
-            className="flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-slate-100 whitespace-nowrap shrink-0"
+            className="flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700/85 hover:border-slate-600 text-[11px] font-semibold text-slate-200 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
             title={
               lang === 'en'
                 ? 'Switch Language (English → Türkçe)'
                 : 'Dili Değiştir (Türkçe → English)'
             }
           >
-            <Globe className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-            <span className="text-sky-300">{lang === 'en' ? 'EN' : 'TR'}</span>
+            <Globe className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <span className="text-slate-200">{lang === 'en' ? 'EN' : 'TR'}</span>
           </button>
-
-          {!isClean && (
-            <button
-              onClick={() => setIsHelpOpen(true)}
-              className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 shrink-0"
-              title={lang === 'en' ? 'Quick Guide' : 'Kullanım Kılavuzu'}
-            >
-              <HelpCircle className="w-4 h-4 text-sky-400" />
-            </button>
-          )}
         </div>
       </header>
       </div>
@@ -5011,13 +5289,13 @@ export function App() {
           className={`zen-chrome-side hidden md:flex bg-slate-900 flex-col shrink-0 select-none overflow-hidden ${
             isZenMode
               ? 'zen-entering w-0 border-r-0 opacity-0 pointer-events-none'
-              : `zen-exiting ${isClean ? 'w-56' : 'w-64'} border-r border-slate-800 opacity-100`
+              : 'zen-exiting w-56 border-r border-slate-800 opacity-100'
           }`}
         >
           <div
-            className={`zen-chrome-side-inner flex flex-col flex-1 min-h-0 overflow-hidden ${
-              isClean ? 'w-56' : 'w-64'
-            } ${isZenMode ? '-translate-x-6' : 'translate-x-0'}`}
+            className={`zen-chrome-side-inner flex flex-col flex-1 min-h-0 overflow-hidden w-56 ${
+              isZenMode ? '-translate-x-6' : 'translate-x-0'
+            }`}
           >
           {/* Prominent Live PDK Switcher Card (Always Visible in the Layout Window!) */}
           <div className="p-2.5 border-b border-slate-800 bg-slate-950/60 space-y-1.5 shrink-0">
@@ -5221,17 +5499,12 @@ export function App() {
                             </span>
                           )}
                         </div>
-                        {showPdkTag && (l.pdkLayerName || typeof l.gdsLayer === 'number') ? (
+                        {showPdkTag && (l.pdkLayerName || typeof l.gdsLayer === 'number') && (
                           <div className="text-[9.5px] text-slate-400 font-mono truncate">
                             {l.pdkLayerName || l.name}
                             {typeof l.gdsLayer === 'number' ? ` · ${l.gdsLayer}/${l.gdsDatatype ?? 0}` : ''}
                           </div>
-                        ) : !isClean ? (
-                          <div className="text-[10px] text-slate-400 font-mono">
-                            min:{l.minWidthLambda}λ |{' '}
-                            {lang === 'en' ? 'space' : 'boşluk'}:{l.minSpacingLambda}λ
-                          </div>
-                        ) : null}
+                        )}
                       </div>
                     </div>
 
@@ -5489,30 +5762,18 @@ export function App() {
             })()}
           </div>
 
-          {/* Active Layer Rule Card (Full card in Studio UI; sleek single-line footer in Clean UI) */}
+          {/* Active Layer Rule Strip */}
           {(() => {
             const actDef = getLayerDefSafe(tech, activeLayer);
-            return isClean ? (
+            return (
               <div className="mx-2 my-1 px-2.5 py-1.5 rounded-lg bg-slate-800/50 border border-slate-800 text-[11px] flex items-center justify-between shrink-0">
                 <span className="font-semibold text-sky-300 truncate">
                   {getLayerDisplayName(actDef, lang)}
                 </span>
-                <span className="font-mono text-[10.5px] text-amber-300 shrink-0 ml-1">
+                <span className="font-mono text-[10.5px] text-amber-300 shrink-0 ml-1 tabular-nums">
                   min {actDef.minWidthLambda}λ (
                   {(actDef.minWidthLambda * tech.lambdaUm).toFixed(2)}µm)
                 </span>
-              </div>
-            ) : (
-              <div className="mx-2.5 my-1 p-2 rounded-lg bg-slate-800/60 border border-slate-700/70 text-xs space-y-0.5 shrink-0">
-                <div className="font-semibold text-sky-300 flex items-center justify-between">
-                  <span>{getLayerDisplayName(actDef, lang)}</span>
-                  <span className="font-mono text-[11px] text-amber-300">
-                    Min {actDef.minWidthLambda}λ
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-300 leading-snug">
-                  {getLayerDescription(actDef, lang)}
-                </p>
               </div>
             );
           })()}
@@ -5607,20 +5868,41 @@ export function App() {
                             </span>
                           )}
                         </div>
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleEnterEditInPlace(inst, 0, 0);
-                          }}
-                          className="px-1.5 py-0.5 rounded bg-cyan-700/80 hover:bg-cyan-600 text-white text-[9.5px] font-bold shrink-0"
-                          title={
-                            lang === 'en'
-                              ? 'Edit in Place (X)'
-                              : 'Yerinde Düzenle (X)'
-                          }
-                        >
-                          {lang === 'en' ? 'Edit' : 'Gir'}
-                        </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {master?.rtlMeta && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedInstanceId(inst.id);
+                                setRtlEditTargetCellId(master.id);
+                                setIsRtlSynthModalOpen(true);
+                              }}
+                              className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-emerald-500/50 text-emerald-300 font-mono text-[11px] font-semibold cursor-pointer"
+                              title={
+                                lang === 'en'
+                                  ? 'Edit Verilog & Re-Synthesize Macro In-Place (Rest of Chip Fixed)'
+                                  : 'Verilog Düzenle & Makroyu Yerinde Yeniden Sentezle (Çipin Kalanı Sabit)'
+                              }
+                            >
+                              RTL
+                            </button>
+                          )}
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleEnterEditInPlace(inst, 0, 0);
+                            }}
+                            className="px-1.5 py-0.5 rounded bg-cyan-700/80 hover:bg-cyan-600 text-white text-[9.5px] font-bold shrink-0"
+                            title={
+                              lang === 'en'
+                                ? 'Edit in Place (X)'
+                                : 'Yerinde Düzenle (X)'
+                            }
+                          >
+                            {lang === 'en' ? 'Edit' : 'Gir'}
+                          </button>
+                        </div>
                       </div>
                     );
                   })
@@ -5629,20 +5911,19 @@ export function App() {
             )}
           </div>
 
-          {/* Placed Labels / Ports List (Collapsible in Clean UI, Always Open in Studio UI) */}
+          {/* Placed Labels / Ports List (Collapsible) */}
           <div className="px-3 py-2 border-t border-slate-800 shrink-0">
             <div className="flex items-center justify-between">
               <button
                 type="button"
-                onClick={() => isClean && setLeftPortsOpen((v) => !v)}
-                className="flex items-center gap-1 font-bold uppercase tracking-wider text-[10px] text-sky-400 hover:text-sky-300"
+                onClick={() => setLeftPortsOpen((v) => !v)}
+                className="flex items-center gap-1 font-bold uppercase tracking-wider text-[10px] text-sky-400 hover:text-sky-300 cursor-pointer"
               >
-                {isClean &&
-                  (leftPortsOpen ? (
-                    <ChevronDown className="w-3 h-3" />
-                  ) : (
-                    <ChevronRight className="w-3 h-3" />
-                  ))}
+                {leftPortsOpen ? (
+                  <ChevronDown className="w-3 h-3" />
+                ) : (
+                  <ChevronRight className="w-3 h-3" />
+                )}
                 <span>
                   {lang === 'en'
                     ? `Ports (${labels.length})`
@@ -5669,7 +5950,7 @@ export function App() {
                 {lang === 'en' ? '+ Add' : '+ Ekle'}
               </button>
             </div>
-            {(!isClean || leftPortsOpen) && (
+            {leftPortsOpen && (
               <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1 mt-1.5">
                 {schematicLabelStatus.unplaced.length > 0 && (
                   <div className="p-1.5 rounded-lg bg-amber-950/35 border border-amber-500/35 space-y-1">
@@ -5760,24 +6041,23 @@ export function App() {
             )}
           </div>
 
-          {/* Canvas Display Toggles (Collapsible in Clean UI, Always Open in Studio UI) */}
+          {/* Canvas Display Toggles (Collapsible) */}
           <div className="px-3 py-2 border-t border-slate-800 space-y-1 text-xs shrink-0">
             <button
               type="button"
-              onClick={() => isClean && setLeftOverlaysOpen((v) => !v)}
-              className="flex items-center gap-1 font-bold uppercase tracking-wider text-[10px] text-slate-400 hover:text-slate-200 w-full text-left"
+              onClick={() => setLeftOverlaysOpen((v) => !v)}
+              className="flex items-center gap-1 font-bold uppercase tracking-wider text-[10px] text-slate-400 hover:text-slate-200 w-full text-left cursor-pointer"
             >
-              {isClean &&
-                (leftOverlaysOpen ? (
-                  <ChevronDown className="w-3 h-3" />
-                ) : (
-                  <ChevronRight className="w-3 h-3" />
-                ))}
+              {leftOverlaysOpen ? (
+                <ChevronDown className="w-3 h-3" />
+              ) : (
+                <ChevronRight className="w-3 h-3" />
+              )}
               <span>
                 {lang === 'en' ? 'View & Overlays' : 'Görünüm Ayarları'}
               </span>
             </button>
-            {(!isClean || leftOverlaysOpen) && (
+            {leftOverlaysOpen && (
               <div className="space-y-1 pt-1">
                 <label
                   className="flex items-center gap-2 cursor-pointer text-sky-300 hover:text-white font-medium"
@@ -5969,7 +6249,6 @@ export function App() {
             showTransistorOverlay={showTransistorOverlay}
             showDrcOverlay={showDrcOverlay}
             showGridNumbers={showGridNumbers}
-            uiMode={uiMode}
             fitRequestKey={fitRequestKey}
             vddVoltage={spiceOptions.vddVoltage}
             flylines={flylines}
@@ -5995,6 +6274,10 @@ export function App() {
             onMakeSubcellFromSelection={handleMakeSubcellFromSelection}
             onFlattenInstance={handleFlattenInstance}
             onMakeInstanceUnique={handleMakeInstanceUnique}
+            onEditRtlMacro={(targetId) => {
+              setRtlEditTargetCellId(targetId);
+              setIsRtlSynthModalOpen(true);
+            }}
             onUpdatePCellInstance={handleUpdatePCellInstance}
             onUpdateGroupedPCell={handleUpdateGroupedPCell}
             signoffReport={signoffReport}
@@ -6056,6 +6339,9 @@ export function App() {
               frame={spiceReplayFrame}
               summary={spiceReplaySummary}
               engineLabel={latestTranPayload.engineLabel}
+              programCycles={latestTranPayload.programCycles}
+              inputNets={latestTranPayload.tran.inputNets}
+              outputNets={latestTranPayload.tran.outputNets}
               isPlaying={isSpiceReplayPlaying}
               loop={spiceReplayLoop}
               speed={spiceReplaySpeed}
@@ -6101,7 +6387,7 @@ export function App() {
                 <div
                   ref={modesMenuRef}
                   onMouseDown={(e) => e.stopPropagation()}
-                  className={`fixed z-50 w-[min(324px,calc(100vw-20px))] max-h-[78dvh] overflow-y-auto rounded-2xl bg-slate-900/96 border border-indigo-500/45 shadow-[0_20px_55px_rgba(0,0,0,0.68)] backdrop-blur-xl p-3 text-xs text-slate-100 space-y-2 vlsi-popover-in ${
+                  className={`fixed z-50 w-[min(324px,calc(100vw-20px))] max-h-[78dvh] overflow-y-auto rounded-lg bg-slate-900 border border-slate-700/90 shadow-2xl p-3 text-xs text-slate-100 space-y-2 vlsi-popover-in ${
                     isMobileViewport
                       ? 'vlsi-bottom-above-dock left-1/2 -translate-x-1/2'
                       : isZenMode
@@ -7611,50 +7897,6 @@ export function App() {
                 </button>
               </div>
 
-          {/* Compact Mobile-Only "Modes menu is right here!" Pointer Pill aimed at bottom dock Modes button */}
-          {isMobileViewport &&
-            showModesTip &&
-            !isWelcomeOpen &&
-            !isAnyModalOpen &&
-            !isModesMenuOpen &&
-            !isMobileMenuOpen &&
-            !isMobileLayersOpen &&
-            !isMobileInspectorOpen && (
-              <div
-                role="status"
-                className="fixed vlsi-bottom-above-dock left-1/2 -translate-x-1/2 z-30 max-w-[calc(100vw-20px)] rounded-2xl bg-slate-900/96 border border-indigo-400/70 shadow-[0_12px_34px_rgba(0,0,0,0.6)] backdrop-blur-xl px-3 py-2 text-[11px] text-slate-100 flex items-center gap-2 vlsi-popover-in"
-              >
-                <div
-                  aria-hidden="true"
-                  className="absolute -bottom-1.5 left-1/2 -translate-x-1/2 w-3 h-3 rotate-45 bg-slate-900 border-r border-b border-indigo-400/70"
-                />
-                <Sparkles className="w-3.5 h-3.5 text-fuchsia-300 shrink-0" />
-                <span className="font-semibold leading-tight truncate">
-                  {lang === 'en'
-                    ? 'Modes are right here! (Shannon · Arcade)'
-                    : 'Modlar tam burada! (Shannon · Arcade)'}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    dismissModesTip();
-                    setIsModesMenuOpen(true);
-                  }}
-                  className="px-2 py-0.5 rounded-lg bg-sky-700 hover:bg-sky-600 text-white font-bold text-[11px] shrink-0"
-                >
-                  {lang === 'en' ? 'Open' : 'Aç'}
-                </button>
-                <button
-                  type="button"
-                  onClick={dismissModesTip}
-                  aria-label={lang === 'en' ? 'Dismiss' : 'Kapat'}
-                  className="p-0.5 rounded-full text-slate-400 hover:text-white shrink-0"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-
           {/* ==================== COMPACT MOBILE QUICK MENU SHEET (Never covers whole screen!) ==================== */}
           {isMobileViewport && isMobileMenuOpen && (
             <>
@@ -7662,10 +7904,10 @@ export function App() {
                 className="fixed inset-0 z-40 bg-black/50 backdrop-blur-[2px]"
                 onClick={() => setIsMobileMenuOpen(false)}
               />
-              <div className="fixed top-12 right-2 z-50 w-[min(308px,calc(100vw-16px))] max-h-[78dvh] overflow-y-auto rounded-2xl bg-slate-900/95 border border-slate-700/80 shadow-2xl backdrop-blur-xl p-3 space-y-3 text-xs text-slate-100 vlsi-popover-in">
+              <div className="fixed top-12 right-2 z-50 w-[min(308px,calc(100vw-16px))] max-h-[78dvh] overflow-y-auto rounded-xl bg-slate-900/96 border border-slate-700/90 shadow-2xl backdrop-blur-xl p-3 space-y-3 text-xs text-slate-100 vlsi-popover-in">
                 <div className="flex items-center justify-between pb-2 border-b border-slate-800">
                   <div className="flex items-center gap-2 min-w-0">
-                    <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-sky-500 to-indigo-600 flex items-center justify-center shrink-0">
+                    <div className="w-6 h-6 rounded-lg bg-sky-700 border border-sky-500/40 flex items-center justify-center shrink-0">
                       <Cpu className="w-3.5 h-3.5 text-white" />
                     </div>
                     <div className="truncate">
@@ -7693,7 +7935,8 @@ export function App() {
                     type="button"
                     onClick={() => {
                       setIsMobileMenuOpen(false);
-                      setRightTab('mosfets');
+                      setRightTab('circuit');
+                      setCircuitSubTab('mosfets');
                       setIsMobileInspectorOpen(true);
                     }}
                     className="py-1.5 px-1 rounded-lg bg-slate-950/90 border border-slate-800 text-emerald-300 font-bold"
@@ -7757,12 +8000,11 @@ export function App() {
                       type="button"
                       onClick={() => {
                         setIsMobileMenuOpen(false);
-                        setRightTab('schematic');
-                        setIsMobileInspectorOpen(true);
+                        setIsSchematicEditorOpen(true);
                       }}
-                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-200 font-bold text-left"
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-slate-800/90 border border-slate-700 text-slate-200 font-semibold text-left"
                     >
-                      <Zap className="w-4 h-4 text-amber-400 shrink-0" />
+                      <Waypoints className="w-4 h-4 text-slate-300 shrink-0" />
                       <span>{lang === 'en' ? 'Schematic' : 'Şema'}</span>
                     </button>
                     <button
@@ -7866,14 +8108,33 @@ export function App() {
                   <div className="grid grid-cols-2 gap-1.5">
                     <button
                       type="button"
+                      data-testid="mobile-menu-guide-btn"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setIsWorkflowGuideOpen((v) => !v);
+                      }}
+                      className={`col-span-2 flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border font-semibold text-left cursor-pointer ${
+                        isWorkflowGuideOpen
+                          ? 'bg-sky-700 border-sky-500 text-white'
+                          : 'bg-slate-800/90 border-slate-700 text-slate-100 hover:bg-slate-700/90'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Compass className={`w-4 h-4 shrink-0 ${isWorkflowGuideOpen ? 'text-white' : 'text-sky-400'}`} />
+                        <span>{lang === 'en' ? 'Workflow Guides (Step-by-Step)' : 'Adım Adım Rehberler'}</span>
+                      </span>
+                      <ChevronRight className="w-3.5 h-3.5 opacity-75 shrink-0" />
+                    </button>
+                    <button
+                      type="button"
                       data-testid="mobile-menu-pdk-insert-btn"
                       onClick={() => {
                         setIsMobileMenuOpen(false);
                         setIsPdkMenuOpen(true);
                       }}
-                      className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-fuchsia-600/25 border border-fuchsia-400/55 text-fuchsia-100 font-bold text-left"
+                      className="flex items-center gap-2 px-2.5 py-2 rounded-lg bg-slate-800/90 border border-slate-700 text-slate-100 font-semibold text-left"
                     >
-                      <Plus className="w-4 h-4 text-fuchsia-300 shrink-0" />
+                      <Plus className="w-4 h-4 text-slate-400 shrink-0" />
                       <span>{lang === 'en' ? 'PDK Devices' : 'PDK Ekle'}</span>
                     </button>
                     <button
@@ -8287,12 +8548,12 @@ export function App() {
               </div>
             </div>
           )}
-          {/* Right Panel Navigation Tabs (Horizontally scrollable readable pills on Mobile; 7-col flush hairline tabs on Desktop!) */}
+          {/* Right Panel Navigation Tabs (Horizontally scrollable pills on Mobile; 5 spacious flush hairline tabs on Desktop!) */}
           <div
             className={
               isMobileViewport
                 ? 'flex items-center gap-1 overflow-x-auto vlsi-no-scrollbar vlsi-tab-fade-r border-b border-slate-800 bg-slate-950/75 px-2 pr-6 py-1.5 shrink-0'
-                : 'grid grid-cols-7 border-b border-slate-800 bg-slate-950/70 shrink-0'
+                : 'grid grid-cols-5 border-b border-slate-800 bg-slate-950/70 shrink-0'
             }
           >
             <button
@@ -8304,15 +8565,14 @@ export function App() {
                         ? 'bg-sky-500/20 border-sky-400 text-sky-300'
                         : 'bg-slate-900 border-slate-800 text-slate-400'
                     }`
-                  : `flex items-center justify-center gap-1 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer ${
+                  : `flex items-center justify-center gap-1 px-1.5 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer ${
                       rightTab === 'spice'
-                        ? 'border-sky-400 text-sky-400 bg-slate-900'
+                        ? 'border-sky-400 text-white bg-slate-900'
                         : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
                     }`
               }
             >
-              <FileCode2 className="w-3 h-3 shrink-0 hidden xl:inline" />
-              <span>{isMobileViewport ? (lang === 'en' ? 'Netlist' : 'Netlist') : 'SPICE'}</span>
+              <span>{isMobileViewport ? 'Netlist' : 'SPICE'}</span>
             </button>
 
             <button
@@ -8322,47 +8582,22 @@ export function App() {
                 isMobileViewport
                   ? `order-first shrink-0 flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition whitespace-nowrap ${
                       rightTab === 'sim'
-                        ? 'bg-emerald-500/20 border-emerald-400 text-emerald-300'
+                        ? 'bg-sky-500/20 border-sky-400 text-sky-300'
                         : 'bg-slate-900 border-slate-800 text-slate-300'
                     }`
-                  : `order-last flex items-center justify-center gap-1 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer ${
+                  : `order-last flex items-center justify-center gap-1 px-1.5 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer ${
                       rightTab === 'sim'
-                        ? 'border-emerald-400 text-emerald-400 bg-slate-900'
+                        ? 'border-sky-400 text-white bg-slate-900'
                         : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
                     }`
               }
               title={
                 lang === 'en'
-                  ? 'Run Built-in Analog SPICE Simulator (.TRAN, .DC, .AC Bode PEX, PVT Corners, .OP)'
-                  : 'Yerleşik Analog SPICE Simülatörü (.TRAN, .DC, .AC Bode PEX, PVT Köşeleri, .OP)'
+                  ? 'Run Built-in Analog/Digital SPICE Simulator (.TRAN, .DC, .AC, .OP, PVT, .NOISE)'
+                  : 'Yerleşik Analog/Sayısal SPICE Simülatörü (.TRAN, .DC, .AC, .OP, PVT, .NOISE)'
               }
             >
-              <Activity className="w-3 h-3 shrink-0 hidden xl:inline" />
               <span>{isMobileViewport ? 'SPICE Sim' : 'Sim'}</span>
-            </button>
-
-            <button
-              onClick={() => setRightTab('schematic')}
-              className={
-                isMobileViewport
-                  ? `shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition whitespace-nowrap ${
-                      rightTab === 'schematic'
-                        ? 'bg-amber-500/20 border-amber-400 text-amber-300'
-                        : 'bg-slate-900 border-slate-800 text-slate-400'
-                    }`
-                  : `flex items-center justify-center gap-0.5 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer ${
-                      rightTab === 'schematic'
-                        ? 'border-amber-400 text-amber-300 bg-slate-900'
-                        : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
-                    }`
-              }
-              title={
-                lang === 'en'
-                  ? 'Live Extracted IEEE CMOS Schematic with 2-way Cross-Probing'
-                  : 'Canlı Özütlenen IEEE CMOS Transistör Şeması (2 Yönlü Etkileşimli)'
-              }
-            >
-              <span>{lang === 'en' ? 'Sch' : 'Şema'}</span>
             </button>
 
             <button
@@ -8371,12 +8606,12 @@ export function App() {
                 isMobileViewport
                   ? `shrink-0 flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition whitespace-nowrap ${
                       rightTab === 'lvs'
-                        ? 'bg-fuchsia-500/20 border-fuchsia-400 text-fuchsia-300'
+                        ? 'bg-sky-500/20 border-sky-400 text-sky-300'
                         : 'bg-slate-900 border-slate-800 text-slate-400'
                     }`
-                  : `flex items-center justify-center gap-1 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer ${
+                  : `flex items-center justify-center gap-1.5 px-1.5 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer ${
                       rightTab === 'lvs'
-                        ? 'border-fuchsia-400 text-fuchsia-300 bg-slate-900'
+                        ? 'border-sky-400 text-white bg-slate-900'
                         : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
                     }`
               }
@@ -8399,43 +8634,27 @@ export function App() {
             </button>
 
             <button
-              onClick={() => setRightTab('mosfets')}
+              onClick={() => setRightTab('circuit')}
               className={
                 isMobileViewport
                   ? `shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition whitespace-nowrap ${
-                      rightTab === 'mosfets'
+                      rightTab === 'circuit'
                         ? 'bg-sky-500/20 border-sky-400 text-sky-300'
                         : 'bg-slate-900 border-slate-800 text-slate-400'
                     }`
-                  : `flex items-center justify-center gap-0.5 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer tabular-nums ${
-                      rightTab === 'mosfets'
-                        ? 'border-sky-400 text-sky-400 bg-slate-900'
+                  : `flex items-center justify-center gap-1 px-1.5 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer tabular-nums ${
+                      rightTab === 'circuit'
+                        ? 'border-sky-400 text-white bg-slate-900'
                         : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
                     }`
               }
-            >
-              <span>MOS({extraction.mosfets.length})</span>
-            </button>
-
-            <button
-              onClick={() => setRightTab('nets')}
-              className={
-                isMobileViewport
-                  ? `shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition whitespace-nowrap ${
-                      rightTab === 'nets'
-                        ? 'bg-sky-500/20 border-sky-400 text-sky-300'
-                        : 'bg-slate-900 border-slate-800 text-slate-400'
-                    }`
-                  : `flex items-center justify-center gap-0.5 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer tabular-nums ${
-                      rightTab === 'nets'
-                        ? 'border-sky-400 text-sky-400 bg-slate-900'
-                        : 'border-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-900/45'
-                    }`
+              title={
+                lang === 'en'
+                  ? `Extracted Devices (${extraction.mosfets.length} MOSFETs) & Electrical Nets (${extraction.nets.length})`
+                  : `Özütlenen Elemanlar (${extraction.mosfets.length} MOSFET) ve Elektriksel Ağlar (${extraction.nets.length})`
               }
             >
-              <span>
-                {lang === 'en' ? 'Net' : 'Düğ'}({extraction.nets.length})
-              </span>
+              <span>{lang === 'en' ? 'Circuit' : 'Devre'}</span>
             </button>
 
             <button
@@ -8449,9 +8668,9 @@ export function App() {
                         ? 'bg-rose-950/60 border-rose-500/60 text-rose-300'
                         : 'bg-slate-900 border-slate-800 text-slate-400'
                     }`
-                  : `flex items-center justify-center gap-1 px-1 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer tabular-nums ${
+                  : `flex items-center justify-center gap-1 px-1.5 py-2.5 text-[11px] font-semibold border-b-2 transition whitespace-nowrap cursor-pointer tabular-nums ${
                       rightTab === 'drc'
-                        ? 'border-sky-400 text-sky-400 bg-slate-900'
+                        ? 'border-sky-400 text-white bg-slate-900'
                         : extraction.drcViolations.length > 0 || signoffHardErrorCount > 0
                         ? 'border-transparent text-rose-300 hover:text-rose-200 hover:bg-slate-900/45'
                         : signoffWarnCount > 0
@@ -8490,53 +8709,34 @@ export function App() {
             />
           )}
 
-          {/* TAB 1B: LIVE EXTRACTED CMOS SCHEMATIC & COMPOSER */}
-          {rightTab === 'schematic' && (
-            <SchematicTab
-              lang={lang}
-              cellName={cellName}
-              mosfets={extraction.mosfets}
-              passives={extraction.passives ?? []}
-              nets={extraction.nets}
-              tech={tech}
-              simResult={simResult}
-              vddVoltage={spiceOptions.vddVoltage}
-              highlightedNetId={highlightedNetId}
-              highlightedMosfetId={highlightedMosfetId}
-              onSelectNet={(netId) => setHighlightedNetId(netId)}
-              onSelectMosfet={(mosId) => setHighlightedMosfetId(mosId)}
-              onOpenSchematicEditor={() => setIsSchematicEditorOpen(true)}
-            />
-          )}
-
           {/* TAB 1: SPICE HUB — Layout → SPICE (Export) & SPICE → Layout (Auto-Builder) */}
           {rightTab === 'spice' && (
             <div className="flex-1 flex flex-col min-h-0">
               {/* Crisp 2-Way Mode Switcher: Export vs. Generate */}
               <div className="px-3.5 pt-3 pb-2.5 border-b border-slate-800/80 bg-slate-950/35 shrink-0">
-                <div className="grid grid-cols-2 gap-1 p-1 rounded-xl vlsi-tool-group">
+                <div className="grid grid-cols-2 gap-1 p-1 rounded-lg vlsi-tool-group">
                   <button
                     onClick={() => setSpiceSubTab('export')}
-                    className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                    className={`py-1.5 px-2 rounded-md text-[11px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
                       spiceSubTab === 'export'
-                        ? 'bg-sky-600 text-white shadow-sm'
-                        : 'text-slate-400 hover:text-slate-200'
+                        ? 'bg-slate-800 text-white border border-slate-600'
+                        : 'text-slate-400 hover:text-slate-200 border border-transparent'
                     }`}
                   >
-                    <FileCode2 className="w-3.5 h-3.5 shrink-0" />
+                    <FileCode2 className="w-3.5 h-3.5 shrink-0 text-slate-400" />
                     <span>
                       {lang === 'en' ? 'Layout → SPICE' : 'Çizim → SPICE'}
                     </span>
                   </button>
                   <button
                     onClick={() => setSpiceSubTab('generate')}
-                    className={`py-1.5 px-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
+                    className={`py-1.5 px-2 rounded-md text-[11px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
                       spiceSubTab === 'generate'
-                        ? 'bg-emerald-700 text-white shadow-sm'
-                        : 'text-slate-400 hover:text-slate-200'
+                        ? 'bg-slate-800 text-white border border-slate-600'
+                        : 'text-slate-400 hover:text-slate-200 border border-transparent'
                     }`}
                   >
-                    <Wand2 className="w-3.5 h-3.5 shrink-0" />
+                    <Wand2 className="w-3.5 h-3.5 shrink-0 text-slate-400" />
                     <span>
                       {lang === 'en' ? 'SPICE → Layout' : 'SPICE → Çizim'}
                     </span>
@@ -8570,20 +8770,34 @@ export function App() {
                 />
               ) : (
                 <div className="flex-1 flex flex-col min-h-0 p-3.5 space-y-3 overflow-y-auto">
-              <div className="bg-slate-800/60 border border-slate-700/80 rounded-lg p-3 space-y-2.5 text-xs">
+              <div className="bg-slate-950/60 border border-slate-800 rounded-lg p-2.5 space-y-2 text-xs">
                 <div className="flex items-center justify-between gap-2">
-                  <label className="text-slate-300 font-semibold">
-                    {lang === 'en' ? 'Cell Name:' : 'Hücre Adı:'}
+                  <label className="text-slate-400 font-semibold text-[11px] shrink-0">
+                    {lang === 'en' ? 'Cell:' : 'Hücre:'}
                   </label>
                   <input
                     type="text"
                     value={cellName}
                     onChange={(e) => setCellName(e.target.value)}
-                    className="flex-1 bg-slate-900 border border-slate-700 rounded px-2.5 py-1 font-mono text-xs text-white"
+                    className="flex-1 min-w-0 bg-slate-900 border border-slate-700 rounded-md px-2 py-1 font-mono text-xs text-white"
                   />
+                  <button
+                    type="button"
+                    data-testid="spice-options-toggle"
+                    onClick={() => setOpenSpiceOptions((v) => !v)}
+                    className={`px-2 py-1 rounded-md border text-[11px] font-semibold flex items-center gap-1 transition shrink-0 cursor-pointer ${
+                      openSpiceOptions
+                        ? 'bg-slate-800 border-slate-600 text-white'
+                        : 'bg-slate-900 border-slate-700/85 text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    <Settings className="w-3 h-3 text-slate-400" />
+                    <span>{lang === 'en' ? 'Options' : 'Ayarlar'}</span>
+                  </button>
                 </div>
 
-                <div className="grid grid-cols-2 gap-1.5 pt-1">
+                {openSpiceOptions && (
+                <div className="grid grid-cols-2 gap-1.5 pt-2 border-t border-slate-800">
                   <label className="flex items-center gap-1.5 cursor-pointer text-slate-300">
                     <input
                       type="checkbox"
@@ -8680,6 +8894,26 @@ export function App() {
                   <label className="flex items-center gap-1.5 cursor-pointer text-slate-300">
                     <input
                       type="checkbox"
+                      checked={spiceOptions.preserveHierarchy !== false}
+                      onChange={(e) =>
+                        setSpiceOptions({
+                          ...spiceOptions,
+                          preserveHierarchy: e.target.checked,
+                        })
+                      }
+                      className="rounded accent-violet-500"
+                      data-testid="spice-preserve-hierarchy-toggle"
+                    />
+                    <span>
+                      {lang === 'en'
+                        ? 'Hierarchical (.subckt)'
+                        : 'Hiyerarşik (.subckt)'}
+                    </span>
+                  </label>
+
+                  <label className="flex items-center gap-1.5 cursor-pointer text-slate-300">
+                    <input
+                      type="checkbox"
                       checked={spiceOptions.asSubckt}
                       onChange={(e) =>
                         setSpiceOptions({
@@ -8691,8 +8925,8 @@ export function App() {
                     />
                     <span>
                       {lang === 'en'
-                        ? 'Wrap in .subckt'
-                        : '.subckt Alt-Devre'}
+                        ? 'Wrap Top in .subckt'
+                        : 'Üstü .subckt Sar'}
                     </span>
                   </label>
 
@@ -8711,6 +8945,7 @@ export function App() {
                     <span>.option scale (λ)</span>
                   </label>
                 </div>
+                )}
               </div>
 
               {/* Action Buttons (Secondary export strip so Run SPICE Simulator owns primary CTA focus) */}
@@ -8785,10 +9020,20 @@ export function App() {
               {/* Live SPICE Code Area */}
               <div className="flex-1 flex flex-col min-h-0 rounded-xl border border-slate-800 bg-slate-950 overflow-hidden">
                 <div className="flex items-center justify-between px-3 py-1.5 bg-slate-900/75 border-b border-slate-800 text-[11px] text-slate-400 shrink-0">
-                  <span className="font-semibold text-slate-300">
-                    {lang === 'en'
-                      ? 'Live Extracted SPICE Netlist'
-                      : 'Canlı Çıkarılan SPICE Netlist'}
+                  <span className="font-semibold text-slate-300 flex items-center gap-1.5">
+                    <span>
+                      {lang === 'en'
+                        ? 'Live Extracted SPICE Netlist'
+                        : 'Canlı Çıkarılan SPICE Netlist'}
+                    </span>
+                    {instances.length > 0 && spiceOptions.preserveHierarchy !== false && (
+                      <span
+                        data-testid="spice-hier-mode-badge"
+                        className="px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-400/35 text-violet-300 font-mono text-[11px] leading-none"
+                      >
+                        .subckt
+                      </span>
+                    )}
                   </span>
                   <span className="font-mono text-sky-400 tabular-nums">
                     1λ = {tech.lambdaUm} µm
@@ -8803,198 +9048,184 @@ export function App() {
             </div>
           )}
 
-          {/* TAB 2: EXTRACTED MOSFETS */}
-          {rightTab === 'mosfets' && (
-            <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5">
-              <div className="text-xs text-slate-400">
-                {lang === 'en' ? (
-                  <>
-                    Transistors extracted from <b>Poly ∩ Diffusion</b> overlaps
-                    with S/D junction area & perimeter:
-                  </>
-                ) : (
-                  <>
-                    Çizimdeki <b>Poly ∩ Diffusion</b> kesişimlerinden otomatik
-                    özütlenen transistörler ve S/D jonksiyon ölçüleri:
-                  </>
-                )}
+          {/* TAB 2: CIRCUIT INSPECTOR (Unified Extracted MOSFETs + Electrical Nets) */}
+          {rightTab === 'circuit' && (
+            <div className="flex-1 flex flex-col min-h-0">
+              <div className="px-3.5 pt-3 pb-2.5 border-b border-slate-800/80 bg-slate-950/35 shrink-0">
+                <div className="grid grid-cols-2 gap-1 p-1 rounded-lg vlsi-tool-group">
+                  <button
+                    type="button"
+                    onClick={() => setCircuitSubTab('mosfets')}
+                    className={`py-1.5 px-2 rounded-md text-[11px] font-semibold font-mono tabular-nums transition cursor-pointer ${
+                      circuitSubTab === 'mosfets'
+                        ? 'bg-slate-800 text-white border border-slate-600'
+                        : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                    }`}
+                  >
+                    MOSFETs ({extraction.mosfets.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCircuitSubTab('nets')}
+                    className={`py-1.5 px-2 rounded-md text-[11px] font-semibold font-mono tabular-nums transition cursor-pointer ${
+                      circuitSubTab === 'nets'
+                        ? 'bg-slate-800 text-white border border-slate-600'
+                        : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                    }`}
+                  >
+                    {lang === 'en' ? 'Nets' : 'Ağlar'} ({extraction.nets.length})
+                  </button>
+                </div>
               </div>
 
-              {extraction.mosfets.length === 0 ? (
-                <div className="p-6 text-center bg-slate-800/40 rounded-lg border border-slate-800 text-xs text-slate-400">
-                  {lang === 'en' ? (
-                    <>
-                      No MOSFETs extracted yet. Cross <b>Polysilicon (5)</b> over{' '}
-                      <b>N+ Diffusion (1)</b> or <b>P+ Diffusion (2)</b> to form
-                      a transistor.
-                    </>
+              {circuitSubTab === 'mosfets' ? (
+                <div className="flex-1 overflow-y-auto p-3.5 space-y-2">
+                  {extraction.mosfets.length === 0 ? (
+                    <div className="p-6 text-center bg-slate-950/60 rounded-lg border border-slate-800 text-xs text-slate-400">
+                      {lang === 'en' ? (
+                        <>
+                          No MOSFETs extracted yet. Cross <b>Polysilicon (5)</b> over{' '}
+                          <b>N+ Diffusion (1)</b> or <b>P+ Diffusion (2)</b> to form
+                          a transistor.
+                        </>
+                      ) : (
+                        <>
+                          Henüz transistör oluşmadı. Bir MOSFET oluşturmak için{' '}
+                          <b>N-Diffusion (1)</b> veya <b>P-Diffusion (2)</b>{' '}
+                          katmanının üstünden <b>Polysilicon (5)</b> geçirin.
+                        </>
+                      )}
+                    </div>
                   ) : (
                     <>
-                      Henüz transistör oluşmadı. Bir MOSFET oluşturmak için{' '}
-                      <b>N-Diffusion (1)</b> veya <b>P-Diffusion (2)</b>{' '}
-                      katmanının üstünden <b>Polysilicon (5)</b> geçirin.
+                      {extraction.mosfets.slice(0, 120).map((m) => (
+                        <div
+                          key={m.id}
+                          onMouseEnter={() => setHighlightedMosfetId(m.id)}
+                          onMouseLeave={() => setHighlightedMosfetId(null)}
+                          className={`p-2.5 rounded-lg border transition cursor-pointer ${
+                            highlightedMosfetId === m.id
+                              ? 'bg-slate-800 border-sky-400'
+                              : 'bg-slate-950/65 border-slate-800 hover:border-slate-700'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 mb-1.5">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[11px] font-mono font-semibold ${
+                                m.type === 'nmos'
+                                  ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35'
+                                  : 'bg-amber-500/15 text-amber-300 border border-amber-500/35'
+                              }`}
+                            >
+                              {m.id} · {m.type.toUpperCase()}
+                            </span>
+                            <span className="font-mono text-[11px] font-semibold text-slate-200 tabular-nums">
+                              W/L {m.wUm}µm / {m.lUm}µm
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-4 gap-1 text-[11px] bg-slate-900/90 p-1.5 rounded border border-slate-800 mb-1.5 font-mono">
+                            <div>
+                              <span className="text-slate-500 block text-[10px]">D</span>
+                              <span className="text-sky-300 font-semibold truncate block">{m.drainNet}</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-500 block text-[10px]">G</span>
+                              <span className="text-rose-300 font-semibold truncate block">{m.gateNet}</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-500 block text-[10px]">S</span>
+                              <span className="text-emerald-300 font-semibold truncate block">{m.sourceNet}</span>
+                            </div>
+                            <div>
+                              <span className="text-slate-500 block text-[10px]">B</span>
+                              <span className="text-amber-300 font-semibold truncate block">{m.bulkNet}</span>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono text-slate-400 tabular-nums">
+                            <div>AD: <b className="text-slate-200">{m.adUm2} µm²</b></div>
+                            <div>AS: <b className="text-slate-200">{m.asUm2} µm²</b></div>
+                            <div>PD: <b className="text-slate-200">{m.pdUm} µm</b></div>
+                            <div>PS: <b className="text-slate-200">{m.psUm} µm</b></div>
+                          </div>
+
+                          {m.warnings.length > 0 && (
+                            <div className="mt-1.5 text-[11px] text-rose-300 bg-rose-950/40 border border-rose-800/50 rounded px-2 py-1">
+                              {m.warnings.map((w, i) => (
+                                <div key={i}>• {w}</div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                      {extraction.mosfets.length > 120 && (
+                        <div className="text-center font-mono text-[11px] text-slate-400 py-1.5">
+                          +{extraction.mosfets.length - 120} {lang === 'en' ? 'more MOSFETs (inspect in SPICE / .OP)' : 'MOSFET daha (SPICE / .OP sekmesinde inceleyin)'}
+                        </div>
+                      )}
                     </>
                   )}
                 </div>
               ) : (
-                extraction.mosfets.map((m) => (
-                  <div
-                    key={m.id}
-                    onMouseEnter={() => setHighlightedMosfetId(m.id)}
-                    onMouseLeave={() => setHighlightedMosfetId(null)}
-                    className={`p-3 rounded-lg border transition cursor-pointer ${
-                      highlightedMosfetId === m.id
-                        ? 'bg-slate-800 border-amber-400'
-                        : 'bg-slate-800/50 border-slate-700/80 hover:border-slate-600'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between mb-2">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={`px-2 py-0.5 rounded text-xs font-bold ${
-                            m.type === 'nmos'
-                              ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                              : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                          }`}
-                        >
-                          {m.id} • {m.type.toUpperCase()}
-                        </span>
-                        <span className="font-mono text-xs font-bold text-white">
-                          W/L = {m.wLambda}λ / {m.lLambda}λ ({m.wUm}µm / {m.lUm}µm)
-                        </span>
-                      </div>
-                    </div>
+                <div className="flex-1 overflow-y-auto p-3.5 space-y-1.5">
+                  {extraction.nets.slice(0, 150).map((net) => {
+                    const isSel = highlightedNetId === net.id;
+                    return (
+                      <div
+                        key={net.id}
+                        role="button"
+                        tabIndex={0}
+                        aria-pressed={isSel}
+                        onClick={() => setHighlightedNetId(isSel ? null : net.id)}
+                        onKeyDown={(e) => {
+                          if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                            e.preventDefault();
+                            setHighlightedNetId(isSel ? null : net.id);
+                          }
+                        }}
+                        className={`p-2 rounded-lg border cursor-pointer transition text-xs ${
+                          isSel
+                            ? 'bg-sky-950/60 border-sky-400'
+                            : 'bg-slate-950/65 border-slate-800 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="font-mono font-semibold text-xs text-white truncate">
+                              {net.name}
+                            </span>
+                            {net.isSupply && (
+                              <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-500/15 text-amber-300 border border-amber-500/35 shrink-0">
+                                VDD
+                              </span>
+                            )}
+                            {net.isGround && (
+                              <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 shrink-0">
+                                GND
+                              </span>
+                            )}
+                          </div>
+                          <span className="font-mono text-[11px] text-sky-300 font-semibold tabular-nums shrink-0">
+                            {net.totalCapFf.toFixed(2)} fF
+                          </span>
+                        </div>
 
-                    <div className="grid grid-cols-4 gap-1.5 text-[11px] bg-slate-900/90 p-2 rounded border border-slate-800 mb-2 font-mono">
-                      <div>
-                        <span className="text-slate-500 block text-[10px]">
-                          DRAIN (D)
-                        </span>
-                        <span className="text-sky-300 font-bold">
-                          {m.drainNet}
-                        </span>
+                        {net.connectedTerminals.length > 0 && (
+                          <div className="mt-1 text-[11px] font-mono text-slate-400 truncate">
+                            {net.connectedTerminals.join(', ')}
+                          </div>
+                        )}
                       </div>
-                      <div>
-                        <span className="text-slate-500 block text-[10px]">
-                          GATE (G)
-                        </span>
-                        <span className="text-red-300 font-bold">
-                          {m.gateNet}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="text-slate-500 block text-[10px]">
-                          SOURCE (S)
-                        </span>
-                        <span className="text-emerald-300 font-bold">
-                          {m.sourceNet}
-                        </span>
-                      </div>
-                      <div>
-                        <span className="text-slate-500 block text-[10px]">
-                          BULK (B)
-                        </span>
-                        <span className="text-amber-300 font-bold">
-                          {m.bulkNet}
-                        </span>
-                      </div>
+                    );
+                  })}
+                  {extraction.nets.length > 150 && (
+                    <div className="text-center font-mono text-[11px] text-slate-400 py-1.5">
+                      +{extraction.nets.length - 150} {lang === 'en' ? 'more nets' : 'düğüm daha'}
                     </div>
-
-                    <div className="grid grid-cols-2 gap-2 text-[11px] font-mono text-slate-300">
-                      <div className="bg-slate-900/50 px-2 py-1 rounded">
-                        <span className="text-slate-400">AD:</span>{' '}
-                        <b>{m.adLambda2}λ²</b> ({m.adUm2} µm²)
-                      </div>
-                      <div className="bg-slate-900/50 px-2 py-1 rounded">
-                        <span className="text-slate-400">AS:</span>{' '}
-                        <b>{m.asLambda2}λ²</b> ({m.asUm2} µm²)
-                      </div>
-                      <div className="bg-slate-900/50 px-2 py-1 rounded">
-                        <span className="text-slate-400">PD:</span>{' '}
-                        <b>{m.pdLambda}λ</b> ({m.pdUm} µm)
-                      </div>
-                      <div className="bg-slate-900/50 px-2 py-1 rounded">
-                        <span className="text-slate-400">PS:</span>{' '}
-                        <b>{m.psLambda}λ</b> ({m.psUm} µm)
-                      </div>
-                    </div>
-
-                    {m.warnings.length > 0 && (
-                      <div className="mt-2 text-[11px] text-red-300 bg-red-950/50 border border-red-800/60 rounded px-2 py-1">
-                        {m.warnings.map((w, i) => (
-                          <div key={i}>• {w}</div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ))
+                  )}
+                </div>
               )}
-            </div>
-          )}
-
-          {/* TAB 3: ELECTRICAL NODES & PARASITICS */}
-          {rightTab === 'nets' && (
-            <div className="flex-1 overflow-y-auto p-3.5 space-y-2">
-              <div className="text-xs text-slate-400 mb-2">
-                {lang === 'en'
-                  ? 'Click any node to highlight all its connected layers and contacts on the canvas:'
-                  : 'Bir düğüme tıkladığınızda çizim üzerindeki tüm bağlı katmanları ve kontakları aydınlatılır:'}
-              </div>
-              {extraction.nets.map((net) => {
-                const isSel = highlightedNetId === net.id;
-                return (
-                  <div
-                    key={net.id}
-                    role="button"
-                    tabIndex={0}
-                    aria-pressed={isSel}
-                    onClick={() => setHighlightedNetId(isSel ? null : net.id)}
-                    onKeyDown={(e) => {
-                      if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                        e.preventDefault();
-                        setHighlightedNetId(isSel ? null : net.id);
-                      }
-                    }}
-                    className={`p-2.5 rounded-lg border cursor-pointer transition text-xs ${
-                      isSel
-                        ? 'bg-sky-950/60 border-sky-400'
-                        : 'bg-slate-800/50 border-slate-700/70 hover:bg-slate-800'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono font-bold text-sm text-white">
-                          {net.name}
-                        </span>
-                        {net.isSupply && (
-                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40">
-                            {lang === 'en' ? 'Supply (VDD)' : 'Besleme (VDD)'}
-                          </span>
-                        )}
-                        {net.isGround && (
-                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                            {lang === 'en' ? 'Ground (0)' : 'Toprak (0)'}
-                          </span>
-                        )}
-                      </div>
-                      <span className="font-mono text-sky-300 font-semibold">
-                        Cpar = {net.totalCapFf.toFixed(3)} fF
-                      </span>
-                    </div>
-
-                    {net.connectedTerminals.length > 0 && (
-                      <div className="mt-1 text-[11px] text-slate-300">
-                        {lang === 'en'
-                          ? 'Connected Terminals:'
-                          : 'Bağlı MOSFET Uçları:'}{' '}
-                        <span className="font-mono text-emerald-300">
-                          {net.connectedTerminals.join(', ')}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
             </div>
           )}
 
@@ -9003,16 +9234,16 @@ export function App() {
             <div className="flex-1 flex flex-col min-h-0">
               <div className="px-3.5 pt-3 pb-2 border-b border-slate-800/80 bg-slate-950/40 shrink-0 space-y-2">
                 <div className="flex items-center gap-1.5">
-                  <div className="flex-1 grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-950 border border-slate-800">
+                  <div className="flex-1 grid grid-cols-2 gap-1 p-1 rounded-lg vlsi-tool-group">
                     <button
                       onClick={() => {
                         setDrcSubTab('drc');
                         setShowDrcGlossary(false);
                       }}
-                      className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
+                      className={`py-1.5 px-2 rounded-md text-[11px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
                         drcSubTab === 'drc' && !showDrcGlossary
-                          ? 'bg-sky-600 text-white shadow'
-                          : 'text-slate-400 hover:text-slate-200'
+                          ? 'bg-slate-800 text-white border border-slate-600'
+                          : 'text-slate-400 hover:text-slate-200 border border-transparent'
                       }`}
                     >
                       <span>
@@ -9026,13 +9257,13 @@ export function App() {
                         setDrcSubTab('signoff');
                         setShowDrcGlossary(false);
                       }}
-                      className={`py-1.5 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1.5 transition ${
+                      className={`py-1.5 px-2 rounded-md text-[11px] font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer ${
                         drcSubTab === 'signoff' && !showDrcGlossary
-                          ? 'bg-amber-600 text-white shadow'
-                          : 'text-slate-400 hover:text-slate-200'
+                          ? 'bg-slate-800 text-white border border-slate-600'
+                          : 'text-slate-400 hover:text-slate-200 border border-transparent'
                       }`}
                     >
-                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                      <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-slate-400" />
                       <span>{lang === 'en' ? 'Sign-Off' : 'Sign-Off'}</span>
                       {signoffReport.issues.length > 0 && (
                         <span
@@ -9051,10 +9282,10 @@ export function App() {
                     type="button"
                     onClick={() => setShowDrcGlossary((v) => !v)}
                     data-testid="drc-glossary-btn"
-                    className={`p-2 rounded-xl border transition shrink-0 ${
+                    className={`p-2 rounded-md border transition shrink-0 cursor-pointer ${
                       showDrcGlossary
                         ? 'bg-sky-600 border-sky-400 text-white shadow'
-                        : 'bg-slate-950 border-slate-800 text-sky-300 hover:border-sky-400 hover:text-white'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-600 hover:text-white'
                     }`}
                     title={
                       lang === 'en'
@@ -9154,11 +9385,11 @@ export function App() {
                                 : `Dökümhane Latch-Up / Sign-Off HATASI (${signoffHardErrorCount} Hata)`}
                             </span>
                           </div>
-                          <p className="text-[11px] text-slate-200 leading-relaxed">
+                          <div className="text-[11px] font-mono text-slate-400">
                             {lang === 'en'
-                              ? 'Mask geometry width/spacing DRC is 0, but hard foundry Latch-Up / Floating Well / Antenna rules failed. Click (?) on any error to learn why.'
-                              : 'Maske geometri (genişlik/boşluk) DRC 0 ancak zorunlu dökümhane Latch-Up / Yüzen Kuyu / Anten kuralları ihlal edildi! Nedenini görmek için (?) simgesine tıklayın.'}
-                          </p>
+                              ? 'Geometry DRC: 0 · Latch-Up / Well / Antenna failed'
+                              : 'Geometri DRC: 0 · Latch-Up / Kuyu / Anten ihlali'}
+                          </div>
                           <div className="space-y-1.5">
                             {signoffReport.issues
                               .filter((i) => i.severity === 'error')
@@ -9255,11 +9486,11 @@ export function App() {
                                 : `Geometri DRC Temiz — ${signoffWarnCount} ERC / Sign-Off Uyarısı`}
                             </span>
                           </div>
-                          <p className="text-[11px] text-slate-300 leading-relaxed">
+                          <div className="text-[11px] font-mono text-slate-400">
                             {lang === 'en'
-                              ? 'Mask width, spacing, overhang, and enclosure rules pass (0), with foundry ERC / CMP density warnings. Click (?) to learn what each warning means:'
-                              : 'Maske genişlik, boşluk ve kuşatma kuralları temiz (0), ancak ERC / CMP yoğunluk uyarıları var. Anlamını görmek için (?) simgesine tıklayın:'}
-                          </p>
+                              ? 'Geometry DRC: 0 · Foundry ERC / CMP warnings below'
+                              : 'Geometri DRC: 0 · Aşağıda ERC / CMP uyarıları var'}
+                          </div>
                           <div className="space-y-1.5">
                             {signoffReport.issues.slice(0, 4).map((iss) => {
                               const hKey = `drc-so-warn-${iss.id}`;
@@ -9361,11 +9592,11 @@ export function App() {
                               ? 'DRC & Foundry Sign-Off Clean (0 Violations)'
                               : 'DRC ve Dökümhane Sign-Off Temiz (0 İhlal)'}
                           </div>
-                          <p className="text-xs text-slate-300">
+                          <div className="text-xs font-mono text-slate-400">
                             {lang === 'en'
-                              ? 'All mask geometry, Latch-Up well-tap distance, CMP density, Antenna, and Layout ERC rules are satisfied.'
-                              : 'Tüm maske geometri, Latch-Up kuyu-tap mesafesi, CMP yoğunluk, Anten ve Layout ERC kuralları sağlanıyor.'}
-                          </p>
+                              ? 'Geometry · Latch-Up · CMP Density · Antenna · ERC'
+                              : 'Geometri · Latch-Up · CMP Yoğunluk · Anten · ERC'}
+                          </div>
                         </div>
                       )}
                     </div>
@@ -9502,8 +9733,9 @@ export function App() {
             </div>
           )}
 
-          {/* TAB 5: BUILT-IN ANALOG SPICE SIMULATOR (.TRAN, .DC, .OP) */}
-          {rightTab === 'sim' && (
+          {/* TAB 5: BUILT-IN ANALOG SPICE SIMULATOR (.TRAN, .DC, .OP) — kept mounted once opened so Period/T_stop/DC stimuli survive tab switches! */}
+          {hasMountedSimTab && (
+            <div className={rightTab === 'sim' ? 'flex-1 min-h-0 flex flex-col overflow-hidden' : 'hidden'}>
             <ChunkErrorBoundary lang={lang} variant="inline" onDismiss={() => setRightTab('spice')}>
             <React.Suspense
               fallback={
@@ -9547,6 +9779,7 @@ export function App() {
               />
             </React.Suspense>
             </ChunkErrorBoundary>
+            </div>
           )}
           </div>
         </aside>
@@ -10015,6 +10248,7 @@ export function App() {
           setIsFabProcessOpen(false);
           setIsFullChipModalOpen(false);
           setIsSettingsOpen(false);
+          setIsSchematicEditorOpen(false);
           setIsTextbookOpen(false);
         }}
       >
@@ -10065,21 +10299,36 @@ export function App() {
 
       {/* ==================== 3D SILICON STACK VISUALIZER MODAL ==================== */}
       {isSiliconWalkOpen && (
-        <SiliconWalkFpvOverlay
-          lang={lang}
-          cellName={cellName}
-          boxes={flattened.boxes}
-          labels={flattened.labels}
-          mosfets={extraction.mosfets}
-          nets={extraction.nets}
-          flylines={flylines}
-          drcViolations={extraction.drcViolations}
-          tech={tech}
-          simResult={simResult}
-          simInputMap={effectiveSimInputMap}
-          onToggleSimInput={handleToggleSimInput}
-          onExit={() => setIsSiliconWalkOpen(false)}
-        />
+        <React.Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/90 backdrop-blur-sm text-slate-200 text-xs">
+              <div className="px-5 py-3.5 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl flex items-center gap-3 font-mono">
+                <span className="w-3.5 h-3.5 rounded-full border-2 border-sky-400 border-t-transparent animate-spin" />
+                <span>
+                  {lang === 'en'
+                    ? 'Loading 3D Silicon Explorer…'
+                    : '3B Silikon Gezgini Yükleniyor…'}
+                </span>
+              </div>
+            </div>
+          }
+        >
+          <SiliconWalkFpvOverlay
+            lang={lang}
+            cellName={cellName}
+            boxes={flattened.boxes}
+            labels={flattened.labels}
+            mosfets={extraction.mosfets}
+            nets={extraction.nets}
+            flylines={flylines}
+            drcViolations={extraction.drcViolations}
+            tech={tech}
+            simResult={simResult}
+            simInputMap={effectiveSimInputMap}
+            onToggleSimInput={handleToggleSimInput}
+            onExit={handleExitSiliconWalk}
+          />
+        </React.Suspense>
       )}
 
       {/* ==================== CLAUDE SHANNON (1937) STORY & LIVE SWITCHING ALGEBRA ==================== */}
@@ -10133,25 +10382,40 @@ export function App() {
       )}
 
       {is3DModalOpen && (
-        <Layout3DModal
-          lang={lang}
-          boxes={flattened.boxes}
-          labels={flattened.labels}
-          tech={tech}
-          mosfets={extraction.mosfets}
-          nets={extraction.nets}
-          initialVisibleLayers={visibleLayers}
-          simResult={simResult}
-          simInputMap={simInputMap}
-          onToggleSimInput={(netName: string) =>
-            setSimInputMap((prev) => ({
-              ...prev,
-              [netName]: !prev[netName],
-            }))
+        <React.Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-sm text-slate-200 text-xs">
+              <div className="px-5 py-3.5 rounded-xl bg-slate-900 border border-slate-700 shadow-2xl flex items-center gap-3 font-mono">
+                <span className="w-3.5 h-3.5 rounded-full border-2 border-sky-400 border-t-transparent animate-spin" />
+                <span>
+                  {lang === 'en'
+                    ? 'Building 3D Silicon Stack…'
+                    : '3B Silikon Yığını Hazırlanıyor…'}
+                </span>
+              </div>
+            </div>
           }
-          vddVoltage={spiceOptions.vddVoltage}
-          onClose={() => setIs3DModalOpen(false)}
-        />
+        >
+          <Layout3DModal
+            lang={lang}
+            boxes={flattened.boxes}
+            labels={flattened.labels}
+            tech={tech}
+            mosfets={extraction.mosfets}
+            nets={extraction.nets}
+            initialVisibleLayers={visibleLayers}
+            simResult={simResult}
+            simInputMap={simInputMap}
+            onToggleSimInput={(netName: string) =>
+              setSimInputMap((prev) => ({
+                ...prev,
+                [netName]: !prev[netName],
+              }))
+            }
+            vddVoltage={spiceOptions.vddVoltage}
+            onClose={() => setIs3DModalOpen(false)}
+          />
+        </React.Suspense>
       )}
 
       {/* ==================== FULL CHIP PADFRAME, ESD & WIREBOND PACKAGE MODAL ==================== */}
@@ -10344,11 +10608,60 @@ export function App() {
         );
       })()}
 
+      {/* ==================== FLOATING STEP-BY-STEP WORKFLOW GUIDE ==================== */}
+      {isWorkflowGuideOpen && !isSchematicEditorOpen && (!isZenMode || isMobileViewport) && (
+        <WorkflowGuidePanel
+          lang={lang}
+          activeGuideId={activeWorkflowGuideId}
+          onChangeGuideId={setActiveWorkflowGuideId}
+          mosfetCount={extraction.mosfets.length}
+          hasReplayReady={Boolean(isTranPayloadFresh && latestTranPayload)}
+          isAnyModalOpen={
+            isAnyModalOpen ||
+            (isMobileViewport && (isMobileInspectorOpen || isMobileMenuOpen || isMobileLayersOpen))
+          }
+          isMobileViewport={isMobileViewport}
+          onAction={(actionId) => {
+            if (actionId === 'open_rtl') {
+              setIsRtlSynthModalOpen(true);
+            } else if (actionId === 'open_sim') {
+              setIsRightPanelOpen(true);
+              if (isMobileViewport) setIsMobileInspectorOpen(true);
+              setRightTab('sim');
+            } else if (actionId === 'start_replay') {
+              handleLaunchSiliconReplayFromMenu();
+            } else if (actionId === 'open_3d_walk') {
+              setIsSiliconWalkOpen(true);
+            } else if (actionId === 'open_schematic') {
+              setIsSchematicEditorOpen(true);
+            } else if (actionId === 'open_lvs') {
+              setIsRightPanelOpen(true);
+              if (isMobileViewport) setIsMobileInspectorOpen(true);
+              setRightTab('lvs');
+            } else if (actionId === 'open_drc') {
+              setIsRightPanelOpen(true);
+              if (isMobileViewport) setIsMobileInspectorOpen(true);
+              setRightTab('drc');
+            } else if (actionId === 'open_litho') {
+              setIsLithoSimOpen(true);
+            } else if (actionId === 'open_microscope') {
+              setIsMicroscopeOpen(true);
+            }
+          }}
+          onClose={() => setIsWorkflowGuideOpen(false)}
+        />
+      )}
+
       {/* ==================== CONCISE STARTUP WELCOME SCREEN ==================== */}
       {isWelcomeOpen && (
         <WelcomeModal
           lang={lang}
           onStartLayout={(dontShow) => dismissWelcome(dontShow)}
+          onStartGuidedFlow={(dontShow) => {
+            dismissWelcome(dontShow);
+            setActiveWorkflowGuideId('cpu_asm');
+            setIsWorkflowGuideOpen(true);
+          }}
           onEnterZenMode={(dontShow) => {
             dismissWelcome(dontShow);
             enterZenMode();
@@ -10509,8 +10822,15 @@ export function App() {
         <RtlSynthModal
           lang={lang}
           tech={tech}
+          hasExistingCanvasContent={activeBoxes.length > 0 || activeInstances.length > 0}
+          editMacroTarget={activeRtlMacroTarget}
           onApplySynthesizedLayout={handleApplySynthesizedLayout}
-          onClose={() => setIsRtlSynthModalOpen(false)}
+          onInsertSynthesizedMacro={handleInsertSynthesizedMacro}
+          onUpdateMacroInPlace={handleUpdateSynthesizedMacroInPlace}
+          onClose={() => {
+            setIsRtlSynthModalOpen(false);
+            setRtlEditTargetCellId(null);
+          }}
         />
       )}
 
