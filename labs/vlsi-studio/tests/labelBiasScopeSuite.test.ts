@@ -62,6 +62,13 @@ import {
   analyzeHierarchicalSchematic,
   buildHierarchicalSchematicFromLayoutSrefs,
 } from '../src/engine/schematicHierarchy';
+import {
+  buildBatchedSchematicWires,
+  computeSchematicLodTier,
+  computeSchematicWireBounds,
+  computeSchematicWorldViewport,
+  schematicRectsOverlap,
+} from '../src/engine/schematicLod';
 import { generateDummyMetalFill, runSignoffSuite } from '../src/engine/signoffEngine';
 import {
   getGuideText,
@@ -2244,6 +2251,47 @@ function runSuite10_LodRenderCacheAndDummyFillOptimization(): void {
     (denseShortExt.shortedLabels?.length ?? 0) > 0 &&
       (spatialShortExt.shortedLabels?.length ?? 0) > 0,
     `denseShorts=${denseShortExt.shortedLabels?.length ?? 0} spatialShorts=${spatialShortExt.shortedLabels?.length ?? 0}`
+  );
+
+  // 10.6 Schematic Composer 3-Tier LOD, Viewport Frustum Culling & 3-Path Wire Batching (1,088-MOS CPU!)
+  check(
+    'S10.6:SchematicLodTierThresholdsAndExportOverride',
+    computeSchematicLodTier(0.1, 20, 40) === 0 &&
+      computeSchematicLodTier(0.12, 294, 2720) === 2 &&
+      computeSchematicLodTier(0.45, 294, 2720) === 1 &&
+      computeSchematicLodTier(0.85, 294, 2720) === 0 &&
+      computeSchematicLodTier(0.12, 294, 2720, true) === 0
+  );
+  const bigWires = Array.from({ length: 2720 }, (_, i) => ({
+    id: `w-${i}`,
+    points: [
+      { x: (i % 40) * 120, y: Math.floor(i / 40) * 80 },
+      { x: (i % 40) * 120 + 60, y: Math.floor(i / 40) * 80 },
+    ],
+  }));
+  const wireNetMap = new Map<string, string>();
+  bigWires.forEach((w, i) => wireNetMap.set(w.id, i % 10 === 0 ? 'VDD' : i % 10 === 1 ? 'GND' : `N${i}`));
+  const tSch0 = performance.now();
+  const schVp = computeSchematicWorldViewport({ x: 40, y: 25 }, 0.85, 1100, 760);
+  const culledWires = bigWires.filter((w) => schematicRectsOverlap(computeSchematicWireBounds(w), schVp));
+  const batchedAll = buildBatchedSchematicWires(
+    bigWires,
+    wireNetMap,
+    new Set(['w-5']),
+    'N12',
+    true
+  );
+  const schLodMs = performance.now() - tSch0;
+  check(
+    'S10.6:SchematicFrustumCullingAnd3PathWireBatchingFast',
+    culledWires.length < 400 &&
+      batchedAll.batchedCount === 2718 &&
+      batchedAll.interactiveWires.length === 2 &&
+      batchedAll.signalD.length > 0 &&
+      batchedAll.vddD.length > 0 &&
+      batchedAll.gndD.length > 0 &&
+      schLodMs < 40,
+    `culled=${culledWires.length}/2720 batched=${batchedAll.batchedCount} interactive=${batchedAll.interactiveWires.length} time=${schLodMs.toFixed(2)}ms`
   );
 }
 

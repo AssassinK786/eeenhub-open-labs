@@ -10609,7 +10609,7 @@ export function App() {
       })()}
 
       {/* ==================== FLOATING STEP-BY-STEP WORKFLOW GUIDE ==================== */}
-      {isWorkflowGuideOpen && (!isZenMode || isMobileViewport) && (
+      {isWorkflowGuideOpen && !isSchematicEditorOpen && (!isZenMode || isMobileViewport) && (
         <WorkflowGuidePanel
           lang={lang}
           activeGuideId={activeWorkflowGuideId}

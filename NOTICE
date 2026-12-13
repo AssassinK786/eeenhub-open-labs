@@ -52,3 +52,21 @@ EDUCATIONAL PURPOSE, AI-ASSISTED DEVELOPMENT & NON-AFFILIATION NOTICE
    files, and may not use the names "EEENHUB", "Istanbul Bilgi University",
    "Santralİstanbul", or "Baykal Sarıoğlu" to imply endorsement of modified
    forks or derivative works.
+
+7. Third-Party Open-Source Simulation & Synthesis Engines:
+   VLSI Studio integrates and redistributes the following permissive open-source
+   WebAssembly runtimes under their respective upstream licenses (all compatible
+   with Apache-2.0):
+
+   - Yosys Open SYnthesis Suite + ABC via YoWASP (@yowasp/yosys)
+     License: ISC License
+     Upstream: https://yosyshq.net/yosys/ · https://yowasp.org/
+     Source: https://github.com/YoWASP/yosys
+
+   - ngspice Mixed-Level / Mixed-Signal Circuit Simulator via @o.z/ngspice-wasm
+     License: BSD-3-Clause License
+     Upstream: https://ngspice.sourceforge.io/
+     Source: https://github.com/z-wasm/ngspice-wasm
+
+   All upstream copyright notices, license conditions, and disclaimers are
+   preserved with the respective packages.

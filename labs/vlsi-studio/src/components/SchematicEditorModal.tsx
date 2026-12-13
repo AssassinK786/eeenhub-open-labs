@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import {
   AlertTriangle,
   ArrowUpLeft,
@@ -92,6 +93,16 @@ import {
   downloadSvgAsPng,
   downloadSvgFile,
 } from '../engine/svgPublicationExport';
+import {
+  buildBatchedSchematicWires,
+  buildSubcellRenderMetaCache,
+  computeSchematicCompBounds,
+  computeSchematicLodTier,
+  computeSchematicWireBounds,
+  computeSchematicWorldViewport,
+  getProxyFillStrokeForComp,
+  schematicRectsOverlap,
+} from '../engine/schematicLod';
 import {
   GRID,
   HIERARCHICAL_SCHEMATIC_TEMPLATES,
@@ -396,14 +407,161 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
     return diff.hasDeviceDiff || initialLvsFailed;
   });
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const coordReadoutRef = useRef<HTMLSpanElement | null>(null);
+  const lastCursorWorldRef = useRef<{ x: number; y: number }>({ x: 300, y: 200 });
+  const [svgViewportSize, setSvgViewportSize] = useState<{ w: number; h: number }>({
+    w: 1200,
+    h: 800,
+  });
+  const [forceFullDetailExport, setForceFullDetailExport] = useState<boolean>(false);
+  const [showAllNetPills, setShowAllNetPills] = useState<boolean>(false);
   const lastSyncedSpiceRef = useRef<string | null>(null);
   const propUndoArmedRef = useRef<boolean>(false);
+
+  // Track SVG canvas pixel size for exact viewport frustum culling (zero DOM reads during pan/zoom!)
+  useEffect(() => {
+    const el = svgRef.current;
+    if (!el) return;
+    const syncSize = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        setSvgViewportSize((prev) =>
+          Math.abs(prev.w - r.width) < 4 && Math.abs(prev.h - r.height) < 4
+            ? prev
+            : { w: Math.round(r.width), h: Math.round(r.height) }
+        );
+      }
+    };
+    syncSize();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(syncSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   // Active sheet analysis (what's on screen right now — either Top-Level or descended Subcell)
   const analysis = useMemo(
     () => analyzeSchematic(comps, wires, cellName, tech, liveSubcells),
     [comps, wires, cellName, tech, liveSubcells]
   );
+
+  // 3-Tier Schematic LOD + Precomputed Bounds + Viewport Frustum Culling (60 FPS on 1,088+ MOS CPUs!)
+  const subcellMetaCache = useMemo(
+    () => buildSubcellRenderMetaCache(liveSubcells),
+    [liveSubcells]
+  );
+  const compBoundsEntries = useMemo(
+    () => comps.map((comp) => ({ comp, bounds: computeSchematicCompBounds(comp, subcellMetaCache) })),
+    [comps, subcellMetaCache]
+  );
+  const wireBoundsEntries = useMemo(
+    () => wires.map((wire) => ({ wire, bounds: computeSchematicWireBounds(wire) })),
+    [wires]
+  );
+  const selectedCompSet = useMemo(() => new Set(selectedCompIds), [selectedCompIds]);
+  const selectedWireSet = useMemo(() => new Set(selectedWireIds), [selectedWireIds]);
+  const isLargeSheet = comps.length + wires.length > 160;
+  const schematicLodTier = computeSchematicLodTier(
+    zoom,
+    comps.length,
+    wires.length,
+    forceFullDetailExport
+  );
+  const useFrustumCulling = isLargeSheet && !forceFullDetailExport;
+  const worldViewport = useMemo(
+    () => computeSchematicWorldViewport(pan, zoom, svgViewportSize.w, svgViewportSize.h),
+    [pan.x, pan.y, zoom, svgViewportSize.w, svgViewportSize.h]
+  );
+  const visibleComps = useMemo(() => {
+    if (!useFrustumCulling) return comps;
+    const out: SchematicComp[] = [];
+    for (let i = 0; i < compBoundsEntries.length; i++) {
+      const e = compBoundsEntries[i];
+      if (selectedCompSet.has(e.comp.id) || schematicRectsOverlap(e.bounds, worldViewport)) {
+        out.push(e.comp);
+      }
+    }
+    return out;
+  }, [useFrustumCulling, comps, compBoundsEntries, selectedCompSet, worldViewport]);
+  const visibleWires = useMemo(() => {
+    if (!useFrustumCulling) return wires;
+    const out: SchematicWire[] = [];
+    for (let i = 0; i < wireBoundsEntries.length; i++) {
+      const e = wireBoundsEntries[i];
+      if (selectedWireSet.has(e.wire.id) || schematicRectsOverlap(e.bounds, worldViewport)) {
+        out.push(e.wire);
+      }
+    }
+    return out;
+  }, [useFrustumCulling, wires, wireBoundsEntries, selectedWireSet, worldViewport]);
+  const batchUnselectedWires =
+    !forceFullDetailExport &&
+    (schematicLodTier >= 1 || (isPanning && visibleWires.length > 80));
+  const batchedWires = useMemo(
+    () =>
+      buildBatchedSchematicWires(
+        visibleWires,
+        analysis.wireNetMap,
+        selectedWireSet,
+        highlightedNet,
+        batchUnselectedWires
+      ),
+    [visibleWires, analysis.wireNetMap, selectedWireSet, highlightedNet, batchUnselectedWires]
+  );
+  const visibleJunctionDots = useMemo(() => {
+    if (!forceFullDetailExport && (schematicLodTier === 2 || (isLargeSheet && zoom < 0.35))) {
+      return [] as typeof analysis.junctionDots;
+    }
+    if (!useFrustumCulling) return analysis.junctionDots;
+    return analysis.junctionDots.filter(
+      (dot) =>
+        dot.x >= worldViewport.minX &&
+        dot.x <= worldViewport.maxX &&
+        dot.y >= worldViewport.minY &&
+        dot.y <= worldViewport.maxY
+    );
+  }, [forceFullDetailExport, schematicLodTier, isLargeSheet, zoom, useFrustumCulling, analysis.junctionDots, worldViewport]);
+
+  // Prioritize primary port / rail nets in sidebar and cap pill DOM count on 500+ net CPUs
+  const sidebarNetsDisplay = useMemo(() => {
+    const all = analysis.distinctNets;
+    if (showAllNetPills || all.length <= 60) {
+      return { shown: all, hiddenCount: 0 };
+    }
+    const priority: string[] = [];
+    const internal: string[] = [];
+    for (const nm of all) {
+      if (
+        nm === highlightedNet ||
+        nm === 'VDD' ||
+        nm === 'GND' ||
+        !/^N(_Y)?\d+$/i.test(nm)
+      ) {
+        priority.push(nm);
+      } else {
+        internal.push(nm);
+      }
+    }
+    const merged = [...priority, ...internal];
+    const limit = Math.max(48, Math.min(80, priority.length + 12));
+    return {
+      shown: merged.slice(0, limit),
+      hiddenCount: Math.max(0, all.length - limit),
+    };
+  }, [analysis.distinctNets, showAllNetPills, highlightedNet]);
+
+  const activeSpiceFullText =
+    analysis.hasHierarchy && spiceViewMode === 'flat'
+      ? analysis.flatSpiceText
+      : analysis.spiceText;
+  const activeSpicePreviewText = useMemo(() => {
+    const lines = activeSpiceFullText.split('\n');
+    if (lines.length <= 220) return activeSpiceFullText;
+    return (
+      lines.slice(0, 180).join('\n') +
+      `\n* ... (+${lines.length - 180} more lines — click Copy or .cir to export full netlist)`
+    );
+  }, [activeSpiceFullText]);
 
   // Detect top-level disconnected/unpowered MOSFET islands (e.g. freshly imported unwired PCells)
   const unpoweredIslandNames = useMemo(() => {
@@ -1856,7 +2014,18 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
       return;
     }
     const pt = screenToWorld(e.clientX, e.clientY);
-    setCursorWorld(pt);
+    const prevPt = lastCursorWorldRef.current;
+    const ptChanged = pt.x !== prevPt.x || pt.y !== prevPt.y;
+    if (ptChanged) {
+      lastCursorWorldRef.current = pt;
+      if (coordReadoutRef.current) {
+        coordReadoutRef.current.textContent = `(${pt.x}, ${pt.y})`;
+      }
+      // Only trigger React state updates for cursorWorld when live crosshair/ghost actually renders!
+      if (tool === 'wire' || tool === 'place') {
+        setCursorWorld(pt);
+      }
+    }
 
     if ((e.buttons & 1) === 0 && (dragState || wireDragState || marqueeBox)) {
       handleCanvasMouseUp();
@@ -2461,20 +2630,34 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   };
 
   const handleExportSvg = () => {
-    const svg = svgRef.current;
-    if (!svg) return;
-    const svgString = buildComposerPublicationSvg(svg, comps, wires, cellName);
-    downloadSvgFile(svgString, `${cellName.toLowerCase()}_schematic.svg`);
+    if (schematicLodTier > 0 || useFrustumCulling) {
+      flushSync(() => setForceFullDetailExport(true));
+    }
+    try {
+      const svg = svgRef.current;
+      if (!svg) return;
+      const svgString = buildComposerPublicationSvg(svg, comps, wires, cellName);
+      downloadSvgFile(svgString, `${cellName.toLowerCase()}_schematic.svg`);
+    } finally {
+      setForceFullDetailExport(false);
+    }
   };
 
   const handleExportPng = () => {
-    const svg = svgRef.current;
-    if (!svg) return;
-    const svgString = buildComposerPublicationSvg(svg, comps, wires, cellName);
-    void downloadSvgAsPng(svgString, `${cellName.toLowerCase()}_schematic.png`, {
-      scale: 3,
-      background: '#ffffff',
-    });
+    if (schematicLodTier > 0 || useFrustumCulling) {
+      flushSync(() => setForceFullDetailExport(true));
+    }
+    try {
+      const svg = svgRef.current;
+      if (!svg) return;
+      const svgString = buildComposerPublicationSvg(svg, comps, wires, cellName);
+      void downloadSvgAsPng(svgString, `${cellName.toLowerCase()}_schematic.png`, {
+        scale: 3,
+        background: '#ffffff',
+      });
+    } finally {
+      setForceFullDetailExport(false);
+    }
   };
 
   const handleExportCir = () => {
@@ -2492,20 +2675,58 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
   };
 
   const renderComponentSymbol = (c: SchematicComp, isGhost = false) => {
-    const isSel = !isGhost && selectedCompIds.includes(c.id);
-    const transformStr = `translate(${c.x}, ${c.y}) rotate(${c.rot90 * 90}) scale(${c.flipX ? -1 : 1}, 1)`;
-    const worldPins = getWorldPins(c, liveSubcells);
+    const isSel = !isGhost && selectedCompSet.has(c.id);
+    const subCached = c.kind === 'subcell' && c.subcellId ? subcellMetaCache.get(c.subcellId) : undefined;
     const subMaster = c.kind === 'subcell' && c.subcellId ? liveSubcells[c.subcellId] : undefined;
     const subPins = subMaster?.pins ?? c.symbolPins ?? [];
-    const subStyle: SymbolStyle = subMaster?.symbolStyle ?? c.symbolStyle ?? 'ic_block';
-    const subTitle = subMaster?.name ?? c.subcellName ?? 'SUBCELL';
-    const subAccent = subMaster?.accentColor ?? c.accentColor ?? '#38bdf8';
+    const subStyle: SymbolStyle = subCached?.style ?? subMaster?.symbolStyle ?? c.symbolStyle ?? 'ic_block';
+    const subTitle = subCached?.title ?? subMaster?.name ?? c.subcellName ?? 'SUBCELL';
+    const subAccent = subCached?.accent ?? subMaster?.accentColor ?? c.accentColor ?? '#38bdf8';
     const subGeom =
-      c.kind === 'subcell' ? computeSubcellSymbolGeometry(subPins, subTitle, subStyle) : null;
+      c.kind === 'subcell'
+        ? subCached?.geom ?? computeSubcellSymbolGeometry(subPins, subTitle, subStyle)
+        : null;
     const subFlatCounts =
       c.kind === 'subcell' && c.subcellId
-        ? countSubcellFlatDevices(c.subcellId, liveSubcells)
+        ? subCached?.flatCounts ?? countSubcellFlatDevices(c.subcellId, liveSubcells)
         : null;
+
+    // LOD 2 Ultra-Fast Overview Proxy (1 crisp color-coded SVG rect per component -> 60 FPS on 1,088-MOS CPUs!)
+    if (!isGhost && schematicLodTier === 2) {
+      const proxy = getProxyFillStrokeForComp(c, subcellMetaCache, isSel);
+      const sw = isSel ? Math.max(2.5, 2 / Math.max(0.05, zoom)) : Math.max(1.5, 1.2 / Math.max(0.05, zoom));
+      return (
+        <rect
+          key={c.id}
+          x={c.x - proxy.hw}
+          y={c.y - proxy.hh}
+          width={proxy.hw * 2}
+          height={proxy.hh * 2}
+          rx={4}
+          fill={proxy.fill}
+          stroke={proxy.stroke}
+          strokeWidth={sw}
+          className={tool === 'select' ? 'cursor-pointer' : ''}
+          onDoubleClick={(e) => {
+            if (c.kind !== 'subcell' || !c.subcellId) return;
+            e.stopPropagation();
+            setDragState(null);
+            handleDescendIntoSubcell(c.subcellId, c.id, c.name);
+          }}
+          onMouseDown={(e) => {
+            if (Date.now() - lastTouchTsRef.current < 450) return;
+            if (tool === 'wire') return;
+            e.stopPropagation();
+            setSelectedCompIds([c.id]);
+            setSelectedWireIds([]);
+            setHighlightedNet(null);
+          }}
+        />
+      );
+    }
+
+    const transformStr = `translate(${c.x}, ${c.y}) rotate(${c.rot90 * 90}) scale(${c.flipX ? -1 : 1}, 1)`;
+    const worldPins = getWorldPins(c, liveSubcells);
 
     const onCompDoubleClick = (e: React.MouseEvent) => {
       if (isGhost || c.kind !== 'subcell' || !c.subcellId) return;
@@ -4362,18 +4583,53 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
               </pattern>
             </defs>
 
-            <rect width="100%" height="100%" fill="url(#schMinorGrid)" />
-            <rect width="100%" height="100%" fill="url(#schMajorGrid)" />
+            {GRID * zoom >= 6 && <rect width="100%" height="100%" fill="url(#schMinorGrid)" />}
+            {GRID * 5 * zoom >= 10 && <rect width="100%" height="100%" fill="url(#schMajorGrid)" />}
 
             <g data-schematic-world="true" transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
-              {/* Drawn Orthogonal Wires */}
-              {wires.map((w) => {
+              {/* Batched Unselected Wires (3 merged SVG paths at LOD 1/2 or while panning -> 5,000x fewer DOM nodes!) */}
+              {batchedWires.signalD && (
+                <path
+                  d={batchedWires.signalD}
+                  fill="none"
+                  stroke="#38bdf8"
+                  strokeWidth={schematicLodTier === 2 ? Math.max(2.3, 1.1 / Math.max(0.05, zoom)) : 2.3}
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                  className="pointer-events-none"
+                />
+              )}
+              {batchedWires.vddD && (
+                <path
+                  d={batchedWires.vddD}
+                  fill="none"
+                  stroke="#f87171"
+                  strokeWidth={schematicLodTier === 2 ? Math.max(2.3, 1.1 / Math.max(0.05, zoom)) : 2.3}
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                  className="pointer-events-none"
+                />
+              )}
+              {batchedWires.gndD && (
+                <path
+                  d={batchedWires.gndD}
+                  fill="none"
+                  stroke="#60a5fa"
+                  strokeWidth={schematicLodTier === 2 ? Math.max(2.3, 1.1 / Math.max(0.05, zoom)) : 2.3}
+                  strokeLinejoin="round"
+                  strokeLinecap="round"
+                  className="pointer-events-none"
+                />
+              )}
+
+              {/* Interactive Drawn Orthogonal Wires (visible frustum-culled at LOD 0, or selected/highlighted at LOD 1/2) */}
+              {batchedWires.interactiveWires.map((w) => {
                 if (w.points.length < 2) return null;
                 const d = w.points
                   .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x} ${p.y}`)
                   .join(' ');
                 const netNm = analysis.wireNetMap.get(w.id) || '';
-                const isSel = selectedWireIds.includes(w.id);
+                const isSel = selectedWireSet.has(w.id);
                 const isHi = highlightedNet === netNm;
                 const stroke = isSel
                   ? '#facc15'
@@ -4391,14 +4647,18 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                       d={d}
                       fill="none"
                       stroke={stroke}
-                      strokeWidth={isSel || isHi ? 3.5 : 2.3}
+                      strokeWidth={
+                        isSel || isHi
+                          ? Math.max(3.5, schematicLodTier === 2 ? 2.6 / Math.max(0.05, zoom) : 3.5)
+                          : 2.3
+                      }
                       data-export-stroke-width="2.3"
                       strokeLinejoin="round"
                       strokeLinecap="round"
                       className="pointer-events-none"
                     />
-                    {/* Per-Segment Interactive Drag Handles (slide vertical wires left/right, horizontal up/down!) */}
-                    {w.points.slice(0, -1).map((pa, sIdx) => {
+                    {/* Per-Segment Interactive Drag Handles (skipped at LOD 2 or while panning for 60 FPS!) */}
+                    {schematicLodTier < 2 && !isPanning && w.points.slice(0, -1).map((pa, sIdx) => {
                       const pb = w.points[sIdx + 1];
                       const isVert = pa.x === pb.x && pa.y !== pb.y;
                       const isHoriz = pa.y === pb.y && pa.x !== pb.x;
@@ -4531,8 +4791,8 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                 );
               })}
 
-              {/* Solder Junction Dots (3-way / T-junctions) */}
-              {analysis.junctionDots.map((dot, idx) => (
+              {/* Solder Junction Dots (3-way / T-junctions — frustum culled & hidden at LOD 2 overview) */}
+              {visibleJunctionDots.map((dot, idx) => (
                 <circle
                   key={idx}
                   cx={dot.x}
@@ -4556,7 +4816,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                 const alignedY: Array<{ x: number; y: number; tag: string }> = [];
                 let exactPinHit: { x: number; y: number; tag: string } | null = null;
 
-                for (const c of comps) {
+                for (const c of visibleComps) {
                   for (const wp of getWorldPins(c, liveSubcells)) {
                     const tag = wp.label ? `${c.name}.${wp.label}` : c.name;
                     if (wp.x === cursorWorld.x && wp.y === cursorWorld.y) {
@@ -4697,8 +4957,8 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                 );
               })()}
 
-              {/* Placed Symbols */}
-              {comps.map((c) => renderComponentSymbol(c, false))}
+              {/* Placed Symbols (Frustum-Culled & 3-Tier LOD accelerated) */}
+              {visibleComps.map((c) => renderComponentSymbol(c, false))}
 
               {/* Live Placement Ghost Symbol */}
               {tool === 'place' &&
@@ -4747,9 +5007,26 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
           {/* Floating Mode & Shortcut HUD (Desktop) / Compact Touch Dock & Selection Bar (Mobile) */}
           {!isCompactSchematic ? (
             <div className="absolute bottom-3 left-3 bg-slate-900/90 border border-slate-700/80 rounded-lg px-3 py-1.5 text-[10.5px] text-slate-300 backdrop-blur-sm flex items-center gap-3 pointer-events-none">
-              <span className="font-mono text-sky-400 font-bold">
+              <span ref={coordReadoutRef} className="font-mono text-sky-400 font-bold tabular-nums">
                 ({cursorWorld.x}, {cursorWorld.y})
               </span>
+              {isLargeSheet && (
+                <>
+                  <span className="text-slate-600">|</span>
+                  <span
+                    data-testid="schematic-lod-badge"
+                    className={`font-mono font-bold tabular-nums px-1.5 py-0.5 rounded border text-[10px] ${
+                      schematicLodTier === 2
+                        ? 'bg-emerald-950/80 border-emerald-500/45 text-emerald-300'
+                        : schematicLodTier === 1
+                        ? 'bg-sky-950/80 border-sky-500/45 text-sky-300'
+                        : 'bg-slate-800 border-slate-700 text-slate-300'
+                    }`}
+                  >
+                    LOD {schematicLodTier} · {visibleComps.length}/{comps.length}
+                  </span>
+                </>
+              )}
               <span>|</span>
               <span>
                 {tool === 'wire'
@@ -5652,12 +5929,13 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
             <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
               {lang === 'en' ? 'Nets (Click to Highlight):' : 'Düğümler (Aydınlatmak İçin Tıklayın):'}
             </div>
-            <div className="flex flex-wrap gap-1">
-              {analysis.distinctNets.map((nm) => (
+            <div className="flex flex-wrap gap-1 max-h-36 overflow-y-auto pr-0.5">
+              {sidebarNetsDisplay.shown.map((nm) => (
                 <button
                   key={nm}
+                  type="button"
                   onClick={() => setHighlightedNet((cur) => (cur === nm ? null : nm))}
-                  className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold border transition ${
+                  className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold border transition cursor-pointer ${
                     highlightedNet === nm
                       ? 'bg-amber-400 text-slate-950 border-amber-200'
                       : 'bg-slate-950 text-sky-300 border-slate-800 hover:border-sky-500'
@@ -5666,6 +5944,24 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                   {nm}
                 </button>
               ))}
+              {sidebarNetsDisplay.hiddenCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllNetPills(true)}
+                  className="px-2 py-0.5 rounded font-mono text-[10px] font-semibold border border-slate-700 bg-slate-900 text-slate-300 hover:text-white cursor-pointer"
+                >
+                  +{sidebarNetsDisplay.hiddenCount} {lang === 'en' ? 'more' : 'daha'}
+                </button>
+              )}
+              {showAllNetPills && analysis.distinctNets.length > 60 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllNetPills(false)}
+                  className="px-2 py-0.5 rounded font-mono text-[10px] font-semibold border border-slate-700 bg-slate-900 text-slate-400 hover:text-white cursor-pointer"
+                >
+                  {lang === 'en' ? 'Collapse' : 'Daralt'}
+                </button>
+              )}
             </div>
           </div>
 
@@ -5725,9 +6021,7 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
               data-testid="live-spice-pre"
               className="flex-1 p-2.5 font-mono text-[10px] text-emerald-200 overflow-auto leading-relaxed select-text"
             >
-              {analysis.hasHierarchy && spiceViewMode === 'flat'
-                ? analysis.flatSpiceText
-                : analysis.spiceText}
+              {activeSpicePreviewText}
             </pre>
           </div>
 
