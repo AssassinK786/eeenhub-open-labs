@@ -68,6 +68,16 @@ function yowaspYosysAssetsPlugin(): Plugin {
           fs.copyFileSync(from, path.join(targetDir, f));
         }
       }
+      // Emit Apache/cPanel .htaccess so .wasm is served as application/wasm + gzipped (~10.8 MB)
+      const htaccess = [
+        '# VLSI Studio — WebAssembly MIME & Compression (Apache / cPanel)',
+        'AddType application/wasm .wasm',
+        '<IfModule mod_deflate.c>',
+        '  AddOutputFilterByType DEFLATE application/wasm application/javascript text/javascript text/css text/html',
+        '</IfModule>',
+        '',
+      ].join('\n');
+      fs.writeFileSync(path.join(outDir, '.htaccess'), htaccess, 'utf8');
     },
   };
 }

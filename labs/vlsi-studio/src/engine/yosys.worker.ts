@@ -20,8 +20,57 @@ type WorkerRequest =
 let cachedRunYosys: RunYosysFn | null = null;
 let loadingPromise: Promise<RunYosysFn> | null = null;
 
+/**
+ * Ensures WebAssembly.compileStreaming / instantiateStreaming gracefully fall back
+ * to ArrayBuffer compilation whenever a static web host (e.g. shared cPanel/Apache)
+ * serves .wasm binaries with Content-Type: application/octet-stream instead of application/wasm.
+ */
+function installWasmMimeSafeStreaming(): void {
+  const wa = globalThis.WebAssembly;
+  if (!wa) return;
+  const g = wa as unknown as { __vlsiMimeSafePatched?: boolean };
+  if (g.__vlsiMimeSafePatched) return;
+  g.__vlsiMimeSafePatched = true;
+
+  if (typeof wa.compileStreaming === 'function') {
+    const origCompileStreaming = wa.compileStreaming.bind(wa);
+    wa.compileStreaming = async (source: Response | PromiseLike<Response>) => {
+      const resp = await source;
+      if (!resp.ok) {
+        throw new Error(`Failed to fetch WebAssembly module (HTTP ${resp.status})`);
+      }
+      const ct = (resp.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('application/wasm')) {
+        return origCompileStreaming(resp);
+      }
+      const buf = await resp.arrayBuffer();
+      return wa.compile(buf);
+    };
+  }
+
+  if (typeof wa.instantiateStreaming === 'function') {
+    const origInstantiateStreaming = wa.instantiateStreaming.bind(wa);
+    wa.instantiateStreaming = async (
+      source: Response | PromiseLike<Response>,
+      importObject?: WebAssembly.Imports
+    ) => {
+      const resp = await source;
+      if (!resp.ok) {
+        throw new Error(`Failed to fetch WebAssembly module (HTTP ${resp.status})`);
+      }
+      const ct = (resp.headers.get('content-type') || '').toLowerCase();
+      if (ct.includes('application/wasm')) {
+        return origInstantiateStreaming(resp, importObject);
+      }
+      const buf = await resp.arrayBuffer();
+      return wa.instantiate(buf, importObject);
+    };
+  }
+}
+
 async function ensureYosysRuntime(assetBaseUrl: string): Promise<RunYosysFn> {
   if (cachedRunYosys) return cachedRunYosys;
+  installWasmMimeSafeStreaming();
   if (!loadingPromise) {
     const bundleUrl = new URL('yowasp-yosys/bundle.js', assetBaseUrl).href;
     self.postMessage({

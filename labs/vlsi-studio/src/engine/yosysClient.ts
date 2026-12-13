@@ -97,8 +97,16 @@ class YosysWorkerClient {
         const p = this.pending.get(msg.id);
         if (!p) return;
         this.pending.delete(msg.id);
-        if (msg.ok) p.resolve(msg.data);
-        else p.reject(new Error(msg.error || 'Yosys WASM synthesis error'));
+        if (msg.ok) {
+          p.resolve(msg.data);
+        } else {
+          // If WASM runtime failed before becoming ready, reset worker so user retries cleanly
+          if (!this.hasLoadedOnce && this.worker) {
+            this.worker.terminate();
+            this.worker = null;
+          }
+          p.reject(new Error(msg.error || 'Yosys WASM synthesis error'));
+        }
       }
     };
     w.onerror = (err) => {
