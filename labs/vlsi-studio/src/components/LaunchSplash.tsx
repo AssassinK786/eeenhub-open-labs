@@ -23,22 +23,21 @@ export const LaunchSplash: React.FC<LaunchSplashProps> = ({
   const [progress, setProgress] = useState(8);
   const finishedRef = useRef(false);
   const exitingRef = useRef(false);
+  const onFinishRef = useRef(onFinish);
+  onFinishRef.current = onFinish;
 
-  const triggerExit = useCallback(
-    (fast = false) => {
-      if (exitingRef.current) return;
-      exitingRef.current = true;
-      setProgress(100);
-      setPhase(fast ? 'fast-exit' : 'exit');
-      window.setTimeout(() => {
-        if (!finishedRef.current) {
-          finishedRef.current = true;
-          onFinish();
-        }
-      }, fast ? 320 : 960);
-    },
-    [onFinish]
-  );
+  const triggerExit = useCallback((fast = false) => {
+    if (exitingRef.current) return;
+    exitingRef.current = true;
+    setProgress(100);
+    setPhase(fast ? 'fast-exit' : 'exit');
+    window.setTimeout(() => {
+      if (!finishedRef.current) {
+        finishedRef.current = true;
+        onFinishRef.current();
+      }
+    }, fast ? 340 : 980);
+  }, []);
 
   useEffect(() => {
     const motionOff =
@@ -46,13 +45,12 @@ export const LaunchSplash: React.FC<LaunchSplashProps> = ({
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
     if (motionOff) {
-      const quickTimer = window.setTimeout(() => {
-        if (!finishedRef.current) {
-          finishedRef.current = true;
-          onFinish();
-        }
-      }, 550);
-      return () => window.clearTimeout(quickTimer);
+      const tProg = window.setTimeout(() => setProgress(100), 120);
+      const tQuickExit = window.setTimeout(() => triggerExit(true), 460);
+      return () => {
+        window.clearTimeout(tProg);
+        window.clearTimeout(tQuickExit);
+      };
     }
 
     const t1 = window.setTimeout(() => setProgress(44), 100);
@@ -75,7 +73,7 @@ export const LaunchSplash: React.FC<LaunchSplashProps> = ({
       window.clearTimeout(tExit);
       window.removeEventListener('keydown', onKey);
     };
-  }, [onFinish, triggerExit]);
+  }, [triggerExit]);
 
   const isExiting = phase !== 'enter';
   const isFast = phase === 'fast-exit';
