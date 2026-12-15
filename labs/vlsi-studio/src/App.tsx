@@ -2493,7 +2493,23 @@ export function App() {
   const [isStormMode, setIsStormMode] = useState(false);
   /** Experimental Silicon Walk 3D First-Person Die Explorer (local test prototype) */
   const [isSiliconWalkOpen, setIsSiliconWalkOpen] = useState(false);
-  const handleExitSiliconWalk = useCallback(() => setIsSiliconWalkOpen(false), []);
+  const [siliconWalkStartReplay, setSiliconWalkStartReplay] = useState(false);
+  const siliconWalkStartReplayRef = useRef(false);
+  siliconWalkStartReplayRef.current = siliconWalkStartReplay;
+  const handleOpenSiliconWalk = useCallback((startWithReplay?: boolean) => {
+    const shouldReplay = startWithReplay ?? isSpiceReplayActiveRef.current;
+    siliconWalkStartReplayRef.current = shouldReplay;
+    setSiliconWalkStartReplay(shouldReplay);
+    setIsSiliconWalkOpen(true);
+  }, []);
+  const handleExitSiliconWalk = useCallback(() => {
+    setIsSiliconWalkOpen(false);
+    if (siliconWalkStartReplayRef.current) {
+      siliconWalkStartReplayRef.current = false;
+      setSiliconWalkStartReplay(false);
+      setIsSpiceReplayActive(true);
+    }
+  }, []);
   /** Claude E. Shannon (1937) Story & Live Switching Algebra Modal */
   const [isShannonStoryOpen, setIsShannonStoryOpen] = useState(false);
   /** 2D FFT 193nm DUV / EUV Photolithography & Auto-OPC Simulator Modal */
@@ -3381,7 +3397,7 @@ export function App() {
       e.preventDefault();
       dismissModesTip();
       setIsModesMenuOpen(false);
-      setIsSiliconWalkOpen(true);
+      handleOpenSiliconWalk();
       return;
     }
     if (k === 'l' && e.shiftKey) {
@@ -5824,7 +5840,7 @@ export function App() {
                   data-testid="menu-3d-explorer-btn"
                   onClick={() => {
                     setIs3DMenuOpen(false);
-                    setIsSiliconWalkOpen(true);
+                    handleOpenSiliconWalk();
                   }}
                   className="w-full flex items-center justify-between gap-2.5 p-2 rounded-md border border-transparent hover:border-slate-700 hover:bg-slate-800/80 text-left transition cursor-pointer"
                 >
@@ -7705,6 +7721,7 @@ export function App() {
               onChangeOptions={(patch) =>
                 setSpiceReplayOptions((prev) => ({ ...prev, ...patch }))
               }
+              onOpen3DWalk={() => handleOpenSiliconWalk(true)}
               onClose={handleStopSiliconReplay}
             />
           )}
@@ -9477,7 +9494,7 @@ export function App() {
                       data-testid="mobile-menu-explorer-3d-btn"
                       onClick={() => {
                         setIsMobileMenuOpen(false);
-                        setIsSiliconWalkOpen(true);
+                        handleOpenSiliconWalk();
                       }}
                       className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-cyan-950/65 border border-cyan-500/45 text-cyan-200 font-semibold text-left"
                     >
@@ -11259,7 +11276,12 @@ export function App() {
                 requestedModeSignal={requestedSpiceModeSignal}
                 importedSpiceSourcesSignal={importedSpiceSourcesSignal}
                 circuitSignature={liveCircuitSignature}
-                suspendSimulations={isHeavyFullscreenViewOpen}
+                suspendSimulations={
+                  isHeavyFullscreenViewOpen ||
+                  (!annotateOpOnLayout &&
+                    (rightTab !== 'sim' ||
+                      (isMobileViewport ? !isMobileInspectorOpen : !isRightPanelOpen)))
+                }
                 annotateOpOnLayout={annotateOpOnLayout}
                 onToggleAnnotateOpOnLayout={() => setAnnotateOpOnLayout((v) => !v)}
                 onLatestOpResult={setLatestOpResult}
@@ -11867,6 +11889,40 @@ export function App() {
             simResult={simResult}
             simInputMap={effectiveSimInputMap}
             onToggleSimInput={handleToggleSimInput}
+            tranReplay={
+              isTranPayloadFresh && latestTranPayload && spiceReplaySummary
+                ? {
+                    tran: latestTranPayload.tran,
+                    vdd: latestTranPayload.vdd,
+                    engineLabel: latestTranPayload.engineLabel,
+                    summary: spiceReplaySummary,
+                    programCycles: latestTranPayload.programCycles,
+                    initialActive: siliconWalkStartReplay,
+                    initialPlaying: siliconWalkStartReplay ? true : isSpiceReplayPlaying,
+                    initialFrac: spiceReplayFrac,
+                    initialSpeed: spiceReplaySpeed,
+                    initialLoop: spiceReplayLoop,
+                    initialElectronFlow: spiceReplayOptions.electronFlow,
+                    initialBoostAnalogContrast: spiceReplayOptions.boostAnalogContrast,
+                    onSyncFrac: (frac: number) => setSpiceReplayFrac(frac),
+                  }
+                : null
+            }
+            onOpenSpiceSim={() => {
+              setSiliconWalkStartReplay(false);
+              setIsSiliconWalkOpen(false);
+              setRightTab('sim');
+              if (isMobileViewport) {
+                setIsMobileInspectorOpen(true);
+              } else {
+                setIsRightPanelOpen(true);
+              }
+              setRequestedSpiceModeSignal((prev) => ({
+                mode: 'tran',
+                nonce: (prev?.nonce ?? 0) + 1,
+                autoSync: false,
+              }));
+            }}
             onExit={handleExitSiliconWalk}
           />
         </React.Suspense>
@@ -12222,7 +12278,7 @@ export function App() {
             } else if (actionId === 'start_replay') {
               handleLaunchSiliconReplayFromMenu();
             } else if (actionId === 'open_3d_walk') {
-              setIsSiliconWalkOpen(true);
+              handleOpenSiliconWalk();
             } else if (actionId === 'open_schematic') {
               setIsSchematicEditorOpen(true);
             } else if (actionId === 'open_lvs') {

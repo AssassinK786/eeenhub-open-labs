@@ -49,12 +49,25 @@ export type VerilogLintKind =
   | 'timescale'
   | 'non_synth_keyword';
 
+export interface VerilogSourceFile {
+  name: string;
+  content: string;
+}
+
+export interface VerilogIncludeRef {
+  includePath: string;
+  normalizedPath: string;
+  fromFile: string;
+  line: number;
+}
+
 export interface VerilogLintNotice {
   id: string;
   kind: VerilogLintKind;
   severity: 'info' | 'warning';
   action: 'ignored' | 'warning';
   line: number;
+  file?: string;
   snippet: string;
   messageEn: string;
   messageTr: string;
@@ -69,6 +82,21 @@ export interface VerilogSanitizeReport {
   strippedTestbenches: string[];
 }
 
+export interface MultiFileVerilogAnalysis {
+  files: VerilogSourceFile[];
+  entryFiles: string[];
+  includedFiles: string[];
+  headerFiles: string[];
+  skippedTestbenchFiles: string[];
+  includeDirs: string[];
+  allIncludes: VerilogIncludeRef[];
+  missingIncludes: VerilogIncludeRef[];
+  yosysTree: YosysTree;
+  combinedReport: VerilogSanitizeReport;
+  detectedTopModule?: string;
+  autoWrapped: boolean;
+}
+
 export interface YosysSynthesisOutput extends SynthNetlist {
   yosysVersion: string;
   gateLevelVerilog: string;
@@ -77,6 +105,8 @@ export interface YosysSynthesisOutput extends SynthNetlist {
   elapsedMs: number;
   autoWrappedModule: boolean;
   sanitizeReport?: VerilogSanitizeReport;
+  sourceFilesCount?: number;
+  entryFiles?: string[];
 }
 
 /**
@@ -267,6 +297,573 @@ const NON_SYNTH_SYSTEM_TASKS = new Set([
   '$stime',
 ]);
 
+/** Masks // and /* comments *\/ while preserving newlines and string literals (for `include parsing). */
+function maskVerilogCommentsOnly(src: string): string {
+  const out = src.split('');
+  const n = src.length;
+  let i = 0;
+  while (i < n) {
+    const ch = src[i];
+    const next = i + 1 < n ? src[i + 1] : '';
+    if (ch === '/' && next === '/') {
+      out[i] = ' ';
+      out[i + 1] = ' ';
+      i += 2;
+      while (i < n && src[i] !== '\n') {
+        out[i] = ' ';
+        i++;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out[i] = ' ';
+      out[i + 1] = ' ';
+      i += 2;
+      while (i < n) {
+        if (src[i] === '*' && i + 1 < n && src[i + 1] === '/') {
+          out[i] = ' ';
+          out[i + 1] = ' ';
+          i += 2;
+          break;
+        }
+        if (src[i] !== '\n') out[i] = ' ';
+        i++;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      i++;
+      while (i < n) {
+        if (src[i] === '\\' && i + 1 < n) {
+          i += 2;
+          continue;
+        }
+        const isEnd = src[i] === '"';
+        i++;
+        if (isEnd) break;
+      }
+      continue;
+    }
+    i++;
+  }
+  return out.join('');
+}
+
+const RESERVED_YOSYS_FILES = new Set([
+  'vlsi_seq_map.v',
+  'pre_seq.json',
+  'synth_gates.v',
+  'synth_flat.json',
+]);
+
+/** Sanitizes a user-supplied filename or relative include path into a safe POSIX virtual path. */
+export function normalizeVerilogVirtualPath(rawName: string): string {
+  const unified = rawName.trim().replace(/\\/g, '/');
+  const rawSegments = unified.split('/');
+  const resolved: string[] = [];
+  for (const rawSeg of rawSegments) {
+    const trimmed = rawSeg.trim();
+    if (!trimmed || trimmed === '.') continue;
+    if (trimmed === '..') {
+      if (resolved.length > 0) resolved.pop();
+      continue;
+    }
+    const safeSeg = trimmed.replace(/[^A-Za-z0-9._-]/g, '_');
+    if (safeSeg && safeSeg !== '.' && safeSeg !== '..') {
+      resolved.push(safeSeg);
+    }
+  }
+  let joined = resolved.join('/');
+  if (!joined) joined = 'design.v';
+  if (RESERVED_YOSYS_FILES.has(joined.toLowerCase())) {
+    joined = `user_${joined}`;
+  }
+  return joined;
+}
+
+export function isVerilogHeaderPath(path: string): boolean {
+  return /\.(vh|svh|h|inc)$/i.test(path);
+}
+
+function getPathDir(path: string): string {
+  const idx = path.lastIndexOf('/');
+  return idx > 0 ? path.slice(0, idx) : '';
+}
+
+function getPathBase(path: string): string {
+  const idx = path.lastIndexOf('/');
+  return idx >= 0 ? path.slice(idx + 1) : path;
+}
+
+function resolveRelativeIncludePath(fromFile: string, includePath: string): string {
+  const fromDir = getPathDir(fromFile);
+  const cleanInc = includePath.trim().replace(/\\/g, '/');
+  if (!fromDir || cleanInc.startsWith('/')) {
+    return normalizeVerilogVirtualPath(cleanInc);
+  }
+  return normalizeVerilogVirtualPath(`${fromDir}/${cleanInc}`);
+}
+
+/** Comment-aware `include "..." / <...> extractor (ignores // and /* *\/ comments). */
+export function extractVerilogIncludes(code: string, fromFile = 'top.v'): VerilogIncludeRef[] {
+  if (!code) return [];
+  const masked = maskVerilogCommentsOnly(code);
+  const incRe = /^[ \t]*`include[ \t]+(?:"([^"\r\n]+)"|<([^>\r\n]+)>)/gm;
+  const refs: VerilogIncludeRef[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = incRe.exec(masked)) !== null) {
+    const rawTarget = (m[1] ?? m[2] ?? '').trim();
+    if (!rawTarget) continue;
+    refs.push({
+      includePath: rawTarget,
+      normalizedPath: normalizeVerilogVirtualPath(rawTarget),
+      fromFile,
+      line: offsetToLine(code, m.index),
+    });
+  }
+  return refs;
+}
+
+/** Extracts the missing filename from a Yosys "Can't open include file `foo.v'!" error. */
+export function extractMissingIncludeFromYosysError(errorMsg: string): string | null {
+  const m = errorMsg.match(/Can't open include file\s+[`'"]([^`'"\r\n]+)['"`]/i);
+  return m ? m[1].trim() : null;
+}
+
+function mountFileInYosysTree(tree: YosysTree, relPath: string, content: string): void {
+  const parts = normalizeVerilogVirtualPath(relPath).split('/').filter(Boolean);
+  if (parts.length === 0) return;
+  let cur: YosysTree = tree;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const seg = parts[i];
+    const existing = cur[seg];
+    if (!existing || typeof existing === 'string' || existing instanceof Uint8Array) {
+      const dir: YosysTree = {};
+      cur[seg] = dir;
+      cur = dir;
+    } else {
+      cur = existing;
+    }
+  }
+  cur[parts[parts.length - 1]] = content;
+}
+
+/** Serializes single or multi-file Verilog tabs into a clean portable bundle string. */
+export function serializeVerilogBundle(files: VerilogSourceFile[]): string {
+  if (files.length === 0) return '';
+  if (files.length === 1) return files[0].content;
+  return files
+    .map((f) => `// === FILE: ${normalizeVerilogVirtualPath(f.name)} ===\n${f.content}`)
+    .join('\n\n');
+}
+
+/** Restores single or multi-file Verilog tabs from a serialized bundle string. */
+export function parseVerilogBundle(raw: string, fallbackName = 'top.v'): VerilogSourceFile[] {
+  const headerRe = /^\/\/ === FILE:\s*([^\r\n]+?)\s*===\r?$/gm;
+  const matches: Array<{ name: string; contentStart: number; matchStart: number }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = headerRe.exec(raw)) !== null) {
+    matches.push({
+      name: normalizeVerilogVirtualPath(m[1]),
+      matchStart: m.index,
+      contentStart: headerRe.lastIndex + (raw[headerRe.lastIndex] === '\n' ? 1 : 0),
+    });
+  }
+  if (matches.length === 0) {
+    return [{ name: normalizeVerilogVirtualPath(fallbackName), content: raw }];
+  }
+  const files: VerilogSourceFile[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < matches.length; i++) {
+    const start = matches[i].contentStart;
+    const end = i + 1 < matches.length ? matches[i + 1].matchStart : raw.length;
+    const content = raw.slice(start, end).replace(/\n+$/, '');
+    let name = matches[i].name;
+    if (seen.has(name)) {
+      const extIdx = name.lastIndexOf('.');
+      const stem = extIdx > 0 ? name.slice(0, extIdx) : name;
+      const ext = extIdx > 0 ? name.slice(extIdx) : '.v';
+      let k = 2;
+      while (seen.has(`${stem}_${k}${ext}`)) k++;
+      name = `${stem}_${k}${ext}`;
+    }
+    seen.add(name);
+    files.push({ name, content });
+  }
+  return files.length > 0 ? files : [{ name: normalizeVerilogVirtualPath(fallbackName), content: raw }];
+}
+
+interface ScannedModuleInfo {
+  name: string;
+  hasPorts: boolean;
+  looksLikeTb: boolean;
+  bodyMasked: string;
+}
+
+/**
+ * Determines whether a Verilog/SystemVerilog module actually declares module-level ports
+ * (ignores `input`/`output` inside `task ... endtask` or `function ... endfunction`, and
+ * recognizes `module tb;` / `module tb();` as 0-port modules immediately).
+ */
+function moduleBodyHasPorts(bodyMasked: string): boolean {
+  let s = bodyMasked.trimStart();
+  if (s.startsWith('#')) {
+    const openIdx = s.indexOf('(');
+    if (openIdx >= 0) {
+      let depth = 0;
+      let i = openIdx;
+      for (; i < s.length; i++) {
+        if (s[i] === '(') depth++;
+        else if (s[i] === ')') {
+          depth--;
+          if (depth === 0) {
+            i++;
+            break;
+          }
+        }
+      }
+      s = s.slice(i).trimStart();
+    }
+  }
+  if (s.startsWith(';')) return false;
+  if (/^\(\s*\)\s*;/.test(s)) return false;
+  const withoutRoutines = s
+    .replace(/\btask\b[\s\S]*?\bendtask\b/g, ' ')
+    .replace(/\bfunction\b[\s\S]*?\bendfunction\b/g, ' ');
+  return /\b(input|output|inout)\b/.test(withoutRoutines);
+}
+
+function scanModulesInVerilog(code: string): {
+  modules: ScannedModuleInfo[];
+  hasPackage: boolean;
+  hasTopLevelDefine: boolean;
+} {
+  const masked = maskVerilogCommentsAndStrings(code);
+  const commentsOnly = maskVerilogCommentsOnly(code);
+  const hasPackage = /\bpackage\s+[A-Za-z_][A-Za-z0-9_]*\b/.test(masked);
+  const hasTopLevelDefine = /^[ \t]*`define\b/m.test(commentsOnly);
+  const modRe = /\bmodule\s+([A-Za-z_][A-Za-z0-9_]*)\b([\s\S]*?)\bendmodule\b/g;
+  const modules: ScannedModuleInfo[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = modRe.exec(masked)) !== null) {
+    const name = m[1];
+    const bodyMasked = m[2];
+    const hasPorts = moduleBodyHasPorts(bodyMasked);
+    const looksLikeTb =
+      !hasPorts || /^(tb_|test_|sim_)/i.test(name) || /(_tb|_test|_testbench)$/i.test(name);
+    modules.push({ name, hasPorts, looksLikeTb, bodyMasked });
+  }
+  return { modules, hasPackage, hasTopLevelDefine };
+}
+
+/**
+ * Analyzes a single- or multi-file Verilog/SystemVerilog project:
+ * - Sanitizes simulation-only constructs per file & skips standalone 0-port testbench files,
+ * - Resolves `` `include `` directives (exact, relative, or unambiguous basename match),
+ * - Prevents Yosys module re-definition errors by excluding `` `include ``d files & headers from CLI args,
+ * - Supports separate multi-module files with NO `` `include `` via `hierarchy -check -auto-top`,
+ * - Reports missing `` `include `` files for instant UI quick-add before or after synthesis.
+ */
+export function analyzeMultiFileVerilogProject(
+  rawFiles: VerilogSourceFile[],
+  options?: { autoStrip?: boolean; customTopName?: string }
+): MultiFileVerilogAnalysis {
+  const autoStrip = options?.autoStrip ?? true;
+  const inputFiles =
+    rawFiles.length > 0 ? rawFiles : [{ name: 'design.v', content: '' }];
+
+  // 1. Normalize virtual filenames (preserve unique names in tab order)
+  const deduped: VerilogSourceFile[] = [];
+  const usedNames = new Set<string>();
+  for (const f of inputFiles) {
+    let name = normalizeVerilogVirtualPath(f.name || 'design.v');
+    if (usedNames.has(name.toLowerCase())) {
+      const dot = name.lastIndexOf('.');
+      const stem = dot > 0 ? name.slice(0, dot) : name;
+      const ext = dot > 0 ? name.slice(dot) : '.v';
+      let k = 2;
+      while (usedNames.has(`${stem}_${k}${ext}`.toLowerCase())) k++;
+      name = `${stem}_${k}${ext}`;
+    }
+    usedNames.add(name.toLowerCase());
+    deduped.push({ name, content: f.content ?? '' });
+  }
+
+  const isMulti = deduped.length > 1;
+  const headerFiles: string[] = [];
+
+  // 2. Sanitize every file and inspect declared modules
+  const processed = deduped.map((f) => {
+    const isHeader = isVerilogHeaderPath(f.name);
+    if (isHeader) headerFiles.push(f.name);
+    const report = sanitizeVerilogForSynthesis(f.content, { autoStrip });
+    const scan = scanModulesInVerilog(report.sanitizedVerilog);
+    return {
+      name: f.name,
+      original: f.content,
+      sanitized: report.sanitizedVerilog,
+      isHeader,
+      report,
+      modules: scan.modules,
+      hasPackage: scan.hasPackage,
+      hasTopLevelDefine: scan.hasTopLevelDefine,
+      skippedTb: false,
+    };
+  });
+
+  // 3. Detect & skip standalone 0-port testbench files when at least one real DUT file exists
+  const hasAnyDutFile = processed.some(
+    (p) => !p.isHeader && p.modules.some((m) => m.hasPorts)
+  );
+  const skippedTestbenchFiles: string[] = [];
+  const allNotices: VerilogLintNotice[] = [];
+  const allStrippedTbs: string[] = [];
+
+  for (const p of processed) {
+    const isPureZeroPortTb =
+      isMulti &&
+      hasAnyDutFile &&
+      !p.isHeader &&
+      p.modules.length > 0 &&
+      p.modules.every((m) => !m.hasPorts);
+
+    if (isPureZeroPortTb) {
+      const tbNames = p.modules.map((m) => m.name).join(', ');
+      if (autoStrip) {
+        p.skippedTb = true;
+        skippedTestbenchFiles.push(p.name);
+        allStrippedTbs.push(...p.modules.map((m) => m.name));
+      }
+      allNotices.push({
+        id: `tbfile-${p.name}`,
+        kind: 'testbench_module',
+        severity: 'info',
+        action: autoStrip ? 'ignored' : 'warning',
+        line: 1,
+        file: p.name,
+        snippet: `${p.name} (${tbNames})`,
+        messageEn: autoStrip
+          ? `Ignored standalone 0-port testbench file "${p.name}" (${tbNames}) during multi-file synthesis.`
+          : `Standalone 0-port testbench file "${p.name}" (${tbNames}) detected — enable Auto-Ignore Sim to exclude it.`,
+        messageTr: autoStrip
+          ? `Çoklu dosya sentezinde 0-portlu "${p.name}" (${tbNames}) testbench dosyası otomatik yoksayıldı.`
+          : `0-portlu "${p.name}" (${tbNames}) testbench dosyası tespit edildi — dışlamak için Sim Bloklarını Yoksay’ı açın.`,
+      });
+      continue;
+    }
+
+    for (const n of p.report.notices) {
+      allNotices.push({
+        ...n,
+        id: isMulti ? `${p.name}:${n.id}` : n.id,
+        file: isMulti ? p.name : undefined,
+      });
+    }
+    allStrippedTbs.push(...p.report.strippedTestbenches);
+  }
+
+  // 4. Build lookup tables over active (non-skipped) files
+  const activeFiles = processed.filter((p) => !p.skippedTb);
+  const byExactPath = new Map<string, (typeof processed)[number]>();
+  const byLowerPath = new Map<string, (typeof processed)[number]>();
+  const byExactBase = new Map<string, Array<(typeof processed)[number]>>();
+  const byLowerBase = new Map<string, Array<(typeof processed)[number]>>();
+
+  for (const f of activeFiles) {
+    byExactPath.set(f.name, f);
+    byLowerPath.set(f.name.toLowerCase(), f);
+    const base = getPathBase(f.name);
+    const baseList = byExactBase.get(base) ?? [];
+    baseList.push(f);
+    byExactBase.set(base, baseList);
+    const lowerBase = base.toLowerCase();
+    const lowerList = byLowerBase.get(lowerBase) ?? [];
+    lowerList.push(f);
+    byLowerBase.set(lowerBase, lowerList);
+  }
+
+  // 5. Resolve `include references across active files & record virtual aliases / missing includes
+  const allIncludes: VerilogIncludeRef[] = [];
+  const missingIncludes: VerilogIncludeRef[] = [];
+  const missingSeen = new Set<string>();
+  const includedSet = new Set<string>();
+  const mountAliases = new Map<string, string>(); // aliasPath -> targetContent
+
+  const resolveIncludeTarget = (
+    fromFile: string,
+    inc: VerilogIncludeRef
+  ): (typeof processed)[number] | null => {
+    const relCandidate = resolveRelativeIncludePath(fromFile, inc.includePath);
+    const hitExactRel = byExactPath.get(relCandidate) ?? byLowerPath.get(relCandidate.toLowerCase());
+    if (hitExactRel) return hitExactRel;
+
+    const hitExactRoot =
+      byExactPath.get(inc.normalizedPath) ?? byLowerPath.get(inc.normalizedPath.toLowerCase());
+    if (hitExactRoot) return hitExactRoot;
+
+    const base = getPathBase(inc.normalizedPath);
+    const exactBaseHits = byExactBase.get(base);
+    if (exactBaseHits && exactBaseHits.length === 1) return exactBaseHits[0];
+
+    const lowerBaseHits = byLowerBase.get(base.toLowerCase());
+    if (lowerBaseHits && lowerBaseHits.length === 1) return lowerBaseHits[0];
+
+    return null;
+  };
+
+  for (const f of activeFiles) {
+    const refs = extractVerilogIncludes(f.sanitized, f.name);
+    for (const ref of refs) {
+      allIncludes.push(ref);
+      const target = resolveIncludeTarget(f.name, ref);
+      if (target) {
+        if (target.name !== f.name) {
+          includedSet.add(target.name);
+        }
+        // Mount virtual aliases whenever the `include path differs from the file's canonical tab name
+        const relPath = resolveRelativeIncludePath(f.name, ref.includePath);
+        if (relPath !== target.name) {
+          mountAliases.set(relPath, target.sanitized);
+        }
+        if (ref.normalizedPath !== target.name) {
+          mountAliases.set(ref.normalizedPath, target.sanitized);
+        }
+        const base = getPathBase(ref.normalizedPath);
+        if (base && base !== target.name && !byExactPath.has(base)) {
+          mountAliases.set(base, target.sanitized);
+        }
+      } else {
+        const key = `${ref.normalizedPath.toLowerCase()}@${ref.fromFile}:${ref.line}`;
+        if (!missingSeen.has(key)) {
+          missingSeen.add(key);
+          missingIncludes.push(ref);
+        }
+      }
+    }
+  }
+
+  // 6. Single-file bare Boolean auto-wrap (keeps 1-line `assign Y = A ^ B;` working seamlessly)
+  let autoWrapped = false;
+  if (
+    activeFiles.length === 1 &&
+    !activeFiles[0].isHeader &&
+    allIncludes.length === 0 &&
+    activeFiles[0].modules.length === 0
+  ) {
+    const wrapped = normalizeVerilogForYosys(
+      activeFiles[0].sanitized,
+      options?.customTopName
+    );
+    activeFiles[0].sanitized = wrapped.verilog;
+    autoWrapped = wrapped.autoWrapped;
+    if (autoWrapped) {
+      activeFiles[0].modules = scanModulesInVerilog(wrapped.verilog).modules;
+    }
+  }
+
+  // 7. Determine CLI entry files for `read_verilog` (exclude headers & `include-d files so Yosys never hits module re-definition)
+  let entryFileObjs = activeFiles.filter(
+    (f) => !f.isHeader && !includedSet.has(f.name) && f.sanitized.trim().length > 0
+  );
+  if (entryFileObjs.length === 0) {
+    const nonHeader = activeFiles.filter((f) => !f.isHeader && f.sanitized.trim().length > 0);
+    entryFileObjs = nonHeader.length > 0 ? [nonHeader[0]] : activeFiles.slice(0, 1);
+  }
+  // Hoist SystemVerilog packages and files declaring global `define macros before consumer files
+  const priorityOf = (f: (typeof entryFileObjs)[number]): number => {
+    if (f.hasPackage) return 0;
+    if (f.hasTopLevelDefine) return 1;
+    return 2;
+  };
+  entryFileObjs = [...entryFileObjs].sort((a, b) => priorityOf(a) - priorityOf(b));
+  const entryFiles = entryFileObjs.map((f) => f.name);
+
+  // 8. Mount all active files + resolved include aliases into virtual YosysTree & collect -I dirs
+  const yosysTree: YosysTree = {};
+  const includeDirSet = new Set<string>(['.']);
+  for (const f of activeFiles) {
+    mountFileInYosysTree(yosysTree, f.name, f.sanitized);
+    const dir = getPathDir(f.name);
+    if (dir) includeDirSet.add(dir);
+  }
+  for (const [aliasPath, aliasContent] of mountAliases.entries()) {
+    mountFileInYosysTree(yosysTree, aliasPath, aliasContent);
+    const dir = getPathDir(aliasPath);
+    if (dir) includeDirSet.add(dir);
+  }
+
+  // 9. Detect top DUT module across the project (prefer a DUT module that is NOT instantiated by another module)
+  const allDutModules: Array<{ name: string; file: string; isEntry: boolean; looksLikeTb: boolean }> = [];
+  const entryNameSet = new Set(entryFiles);
+  for (const f of activeFiles) {
+    for (const m of f.modules) {
+      if (m.hasPorts) {
+        allDutModules.push({
+          name: m.name,
+          file: f.name,
+          isEntry: entryNameSet.has(f.name),
+          looksLikeTb: m.looksLikeTb,
+        });
+      }
+    }
+  }
+  let detectedTopModule: string | undefined;
+  if (allDutModules.length === 1) {
+    detectedTopModule = allDutModules[0].name;
+  } else if (allDutModules.length > 1) {
+    const instantiatedNames = new Set<string>();
+    for (const f of activeFiles) {
+      for (const m of f.modules) {
+        for (const cand of allDutModules) {
+          if (cand.name === m.name) continue;
+          // Match module instantiation: `cand_name [#(...)] inst_name (`
+          const instRe = new RegExp(
+            `\\b${cand.name}\\s*(?:#\\s*\\([\\s\\S]*?\\)\\s*)?[A-Za-z_][A-Za-z0-9_]*\\s*\\(`
+          );
+          if (instRe.test(m.bodyMasked)) {
+            instantiatedNames.add(cand.name);
+          }
+        }
+      }
+    }
+    const uninstantiated = allDutModules.filter(
+      (m) => !instantiatedNames.has(m.name) && !m.looksLikeTb
+    );
+    const entryTop = uninstantiated.find((m) => m.isEntry) ?? uninstantiated[0];
+    detectedTopModule =
+      entryTop?.name ??
+      allDutModules.find((m) => m.isEntry && !m.looksLikeTb)?.name ??
+      allDutModules[0]?.name;
+  }
+
+  const ignoredCount = allNotices.filter((n) => n.action === 'ignored').length;
+  const warningCount = allNotices.filter((n) => n.action === 'warning').length;
+  const primarySanitized =
+    entryFileObjs[0]?.sanitized ?? activeFiles[0]?.sanitized ?? '';
+
+  return {
+    files: activeFiles.map((f) => ({ name: f.name, content: f.sanitized })),
+    entryFiles,
+    includedFiles: Array.from(includedSet),
+    headerFiles,
+    skippedTestbenchFiles,
+    includeDirs: Array.from(includeDirSet),
+    allIncludes,
+    missingIncludes,
+    yosysTree,
+    combinedReport: {
+      sanitizedVerilog: primarySanitized,
+      notices: allNotices,
+      ignoredCount,
+      warningCount,
+      detectedDutModule: detectedTopModule,
+      strippedTestbenches: Array.from(new Set(allStrippedTbs)),
+    },
+    detectedTopModule,
+    autoWrapped,
+  };
+}
+
 /** Masks // comments, /* comments *\/, and "..." strings with spaces while preserving exact offsets & newlines. */
 function maskVerilogCommentsAndStrings(src: string): string {
   const out = src.split('');
@@ -438,7 +1035,7 @@ export function sanitizeVerilogForSynthesis(
     while ((m = modRe.exec(masked)) !== null) {
       const name = m[1];
       const body = m[2];
-      const hasPorts = /\b(input|output|inout)\b/.test(body);
+      const hasPorts = moduleBodyHasPorts(body);
       const looksLikeTb =
         !hasPorts || /^(tb_|test_|sim_)/i.test(name) || /(_tb|_test|_testbench)$/i.test(name);
       mods.push({
@@ -1099,7 +1696,9 @@ function extractReadableYosysError(log: string, fallback: string): string {
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
-  const errLines = lines.filter((l) => /^ERROR:/i.test(l) || /syntax error/i.test(l));
+  const errLines = lines.filter(
+    (l) => /(?:^|:\s*)ERROR:/i.test(l) || /syntax error/i.test(l)
+  );
   if (errLines.length > 0) {
     return errLines.slice(0, 3).join(' | ');
   }
@@ -1117,24 +1716,32 @@ export async function runYosysSynthesis(
   options?: {
     customTopName?: string;
     autoSanitize?: boolean;
+    files?: VerilogSourceFile[];
     onProgress?: (pct: number, stage: string) => void;
     fetchProgress?: YosysRunOptions['fetchProgress'];
   }
 ): Promise<YosysSynthesisOutput> {
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const autoSanitize = options?.autoSanitize ?? true;
-  const sanitizeReport = sanitizeVerilogForSynthesis(rawCode, { autoStrip: autoSanitize });
-  const { verilog, autoWrapped } = normalizeVerilogForYosys(
-    sanitizeReport.sanitizedVerilog,
-    options?.customTopName
-  );
+  const sourceFiles: VerilogSourceFile[] =
+    options?.files && options.files.length > 0
+      ? options.files
+      : [{ name: 'design.v', content: rawCode }];
+
+  const analysis = analyzeMultiFileVerilogProject(sourceFiles, {
+    autoStrip: autoSanitize,
+    customTopName: options?.customTopName,
+  });
 
   const dec = new TextDecoder();
   let stdoutBuf = '';
   let stderrBuf = '';
 
+  const includeFlags = analysis.includeDirs.map((dir) => `-I${dir}`).join(' ');
+  const readVerilogCmd = `read_verilog -sv ${includeFlags} ${analysis.entryFiles.join(' ')}`;
+
   const yosysScript = [
-    'read_verilog -sv design.v',
+    readVerilogCmd,
     'hierarchy -check -auto-top',
     'flatten',
     'proc; opt; fsm; opt; memory; opt',
@@ -1158,7 +1765,7 @@ export async function runYosysSynthesis(
     outFiles = await runYosysFn(
       ['-p', yosysScript],
       {
-        'design.v': verilog,
+        ...analysis.yosysTree,
         'vlsi_seq_map.v': VLSI_SEQ_AND_FALLBACK_TECHMAP,
       },
       {
@@ -1218,7 +1825,9 @@ export async function runYosysSynthesis(
     yosysLog: combinedLog,
     statSummary,
     elapsedMs,
-    autoWrappedModule: autoWrapped,
-    sanitizeReport,
+    autoWrappedModule: analysis.autoWrapped,
+    sanitizeReport: analysis.combinedReport,
+    sourceFilesCount: analysis.files.length,
+    entryFiles: analysis.entryFiles,
   };
 }

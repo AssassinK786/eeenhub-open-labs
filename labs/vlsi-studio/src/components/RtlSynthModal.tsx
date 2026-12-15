@@ -19,12 +19,14 @@ import {
   Loader2,
   PackagePlus,
   Play,
+  Plus,
   Printer,
   RefreshCw,
   ShieldCheck,
   SlidersHorizontal,
   Terminal,
   Upload,
+  X,
   Zap,
 } from 'lucide-react';
 import { Language, RtlMacroMeta, RtlPlaceAndRouteOptions, TechFile } from '../types/vlsi';
@@ -46,10 +48,17 @@ import {
   type YosysStatusEvent,
 } from '../engine/yosysClient';
 import {
+  analyzeMultiFileVerilogProject,
+  extractMissingIncludeFromYosysError,
+  isVerilogHeaderPath,
   MAX_PHYSICAL_LAYOUT_GATES,
-  sanitizeVerilogForSynthesis,
+  normalizeVerilogVirtualPath,
+  parseVerilogBundle,
+  serializeVerilogBundle,
   YOSYS_WASM_DOWNLOAD_INFO,
+  type MultiFileVerilogAnalysis,
   type VerilogSanitizeReport,
+  type VerilogSourceFile,
   type YosysSynthesisOutput,
 } from '../engine/yosysCore';
 import {
@@ -89,6 +98,34 @@ function formatMb(bytes: number): string {
   return (bytes / (1024 * 1024)).toFixed(1);
 }
 
+function createStarterVerilogForFile(fileName: string): string {
+  const safeName = normalizeVerilogVirtualPath(fileName);
+  if (isVerilogHeaderPath(safeName)) {
+    return `// Header file: ${safeName}\n// Define shared macros or parameters here\n`;
+  }
+  const base = safeName.split('/').pop() ?? safeName;
+  const stem =
+    base
+      .replace(/\.(sv|v|txt)$/i, '')
+      .replace(/[^A-Za-z0-9_]/g, '_')
+      .replace(/^([0-9])/, '_$1') || 'submod';
+  return `// Verilog module: ${safeName}\nmodule ${stem} (\n  input  wire a,\n  output wire y\n);\n  assign y = a;\nendmodule\n`;
+}
+
+function buildInitialVerilogFiles(editMacroTarget: RtlMacroEditTarget | null): VerilogSourceFile[] {
+  if (editMacroTarget?.rtlMeta.sourceVerilog) {
+    return parseVerilogBundle(
+      editMacroTarget.rtlMeta.sourceVerilog,
+      `${editMacroTarget.cellName.toLowerCase()}.v`
+    );
+  }
+  const p0 = RTL_PRESETS[0];
+  if (p0.files && p0.files.length > 0) {
+    return p0.files.map((f) => ({ ...f }));
+  }
+  return [{ name: `${p0.cellName.toLowerCase()}.v`, content: p0.code }];
+}
+
 export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
   lang,
   tech,
@@ -104,9 +141,15 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
   const [engineMode, setEngineMode] = useState<SynthEngineMode>(
     () => editMacroTarget?.rtlMeta.engine ?? 'yosys'
   );
-  const [code, setCode] = useState<string>(
-    () => editMacroTarget?.rtlMeta.sourceVerilog ?? RTL_PRESETS[0].code
+  const [verilogFiles, setVerilogFiles] = useState<VerilogSourceFile[]>(() =>
+    buildInitialVerilogFiles(editMacroTarget)
   );
+  const [activeFileName, setActiveFileName] = useState<string>(
+    () => buildInitialVerilogFiles(editMacroTarget)[0]?.name ?? 'top.v'
+  );
+  const [isAddingFile, setIsAddingFile] = useState(false);
+  const [newFileNameDraft, setNewFileNameDraft] = useState('');
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [customCellName, setCustomCellName] = useState<string>(
     () => editMacroTarget?.cellName ?? RTL_PRESETS[0].cellName
   );
@@ -139,6 +182,36 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const editorRef = useRef<HTMLTextAreaElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
+  const newFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const activeFile = useMemo<VerilogSourceFile>(
+    () => verilogFiles.find((f) => f.name === activeFileName) ?? verilogFiles[0],
+    [verilogFiles, activeFileName]
+  );
+  const code = activeFile?.content ?? '';
+
+  const setCode = useCallback(
+    (nextContent: string) => {
+      const targetName = activeFile?.name ?? activeFileName;
+      setVerilogFiles((prev) =>
+        prev.map((f) => (f.name === targetName ? { ...f, content: nextContent } : f))
+      );
+    },
+    [activeFile?.name, activeFileName]
+  );
+
+  const serializedSource = useMemo(
+    () => serializeVerilogBundle(verilogFiles),
+    [verilogFiles]
+  );
+
+  const projectSourceKey = useMemo(
+    () =>
+      `${autoSanitize ? '1' : '0'}|${verilogFiles
+        .map((f) => `${f.name}:${f.content.trim()}`)
+        .join('\u0000')}`,
+    [autoSanitize, verilogFiles]
+  );
 
   const requestAnimatedClose = useCallback(() => {
     const motionOff =
@@ -165,6 +238,12 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
     });
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (isAddingFile) {
+          e.preventDefault();
+          setIsAddingFile(false);
+          setNewFileNameDraft('');
+          return;
+        }
         e.preventDefault();
         requestAnimatedClose();
       }
@@ -175,24 +254,59 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
       unsub();
       window.removeEventListener('keydown', onKey);
     };
-  }, [requestAnimatedClose]);
+  }, [requestAnimatedClose, isAddingFile]);
 
-  // Live pre-flight Verilog sanitizer & non-synthesizable linter (< 1 ms on every edit!)
-  const liveSanitize = useMemo<VerilogSanitizeReport>(
-    () => sanitizeVerilogForSynthesis(code, { autoStrip: autoSanitize }),
-    [code, autoSanitize]
+  // Live pre-flight multi-file Verilog analyzer, `include resolver & sanitizer (< 1 ms on every edit!)
+  const projectAnalysis = useMemo<MultiFileVerilogAnalysis>(
+    () =>
+      analyzeMultiFileVerilogProject(verilogFiles, {
+        autoStrip: autoSanitize,
+        customTopName: customCellName,
+      }),
+    [verilogFiles, autoSanitize, customCellName]
+  );
+
+  const liveSanitize: VerilogSanitizeReport = projectAnalysis.combinedReport;
+
+  const uniqueMissingIncludes = useMemo(() => {
+    const seen = new Set<string>();
+    const out: Array<{ display: string; normalized: string }> = [];
+    for (const m of projectAnalysis.missingIncludes) {
+      const key = m.normalizedPath.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ display: m.includePath, normalized: m.normalizedPath });
+    }
+    return out;
+  }, [projectAnalysis.missingIncludes]);
+
+  const includedFileSet = useMemo(
+    () => new Set(projectAnalysis.includedFiles),
+    [projectAnalysis.includedFiles]
+  );
+
+  const skippedTbFileSet = useMemo(
+    () => new Set(projectAnalysis.skippedTestbenchFiles),
+    [projectAnalysis.skippedTestbenchFiles]
   );
 
   const lintLinesMap = useMemo(() => {
     const map = new Map<number, 'ignored' | 'warning'>();
+    const curName = activeFile?.name;
     for (const n of liveSanitize.notices) {
+      if (n.file && curName && n.file !== curName) continue;
       const prev = map.get(n.line);
       if (n.action === 'warning' || !prev) {
         map.set(n.line, n.action);
       }
     }
+    for (const inc of projectAnalysis.missingIncludes) {
+      if (curName && inc.fromFile === curName) {
+        map.set(inc.line, 'warning');
+      }
+    }
     return map;
-  }, [liveSanitize.notices]);
+  }, [liveSanitize.notices, projectAnalysis.missingIncludes, activeFile?.name]);
 
   const editorLineCount = useMemo(() => Math.max(20, code.split('\n').length), [code]);
 
@@ -293,20 +407,31 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
 
   const activeError: string | null =
     engineMode === 'yosys' ? yosysError : builtinPreview.error;
+  const missingIncludeInError = useMemo(
+    () => (activeError ? extractMissingIncludeFromYosysError(activeError) : null),
+    [activeError]
+  );
   const isYosysStale =
     engineMode === 'yosys' &&
     yosysOutput !== null &&
-    yosysSourceSnapshot.trim() !== `${autoSanitize ? '1' : '0'}:${code.trim()}`;
+    yosysSourceSnapshot !== projectSourceKey;
+  const hasAnyCode = useMemo(
+    () => verilogFiles.some((f) => f.content.trim().length > 0),
+    [verilogFiles]
+  );
 
   const handleRunYosys = useCallback(async () => {
-    if (isSynthesizing) return;
+    if (isSynthesizing || !hasAnyCode) return;
     setIsSynthesizing(true);
     setYosysError(null);
     try {
-      const out = await yosysClient.synthesize(code, customCellName, { autoSanitize });
+      const out = await yosysClient.synthesize(code, customCellName, {
+        autoSanitize,
+        files: verilogFiles,
+      });
       if (!mountedRef.current) return;
       setYosysOutput(out);
-      setYosysSourceSnapshot(`${autoSanitize ? '1' : '0'}:${code.trim()}`);
+      setYosysSourceSnapshot(projectSourceKey);
       setWasmReady(true);
       if (out.gates.length > MAX_PHYSICAL_LAYOUT_GATES) {
         setActiveTab('verilog');
@@ -327,27 +452,150 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
         setIsSynthesizing(false);
       }
     }
-  }, [code, customCellName, autoSanitize, isSynthesizing, activeTab]);
+  }, [
+    code,
+    verilogFiles,
+    projectSourceKey,
+    hasAnyCode,
+    customCellName,
+    autoSanitize,
+    isSynthesizing,
+    activeTab,
+  ]);
 
   const handleCancelYosys = useCallback(() => {
     yosysClient.abort();
     setIsSynthesizing(false);
   }, []);
 
-  const handleLoadVerilogFile = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
-    const f = files[0];
-    try {
-      const text = await f.text();
-      setCode(text);
+  const handleCreateOrFocusFile = useCallback(
+    (rawName: string, starterContent?: string) => {
+      const trimmed = rawName.trim();
+      if (!trimmed) return;
+      const withExt = /\.[A-Za-z0-9]+$/.test(trimmed) ? trimmed : `${trimmed}.v`;
+      const normName = normalizeVerilogVirtualPath(withExt);
+      const existing = verilogFiles.find(
+        (f) => f.name.toLowerCase() === normName.toLowerCase()
+      );
+      if (existing) {
+        setActiveFileName(existing.name);
+        setMobilePane('editor');
+        window.requestAnimationFrame(() => editorRef.current?.focus());
+        return;
+      }
+      const nextFile: VerilogSourceFile = {
+        name: normName,
+        content: starterContent ?? createStarterVerilogForFile(normName),
+      };
+      setVerilogFiles((prev) => [...prev, nextFile]);
+      setActiveFileName(normName);
       setEngineMode('yosys');
       setYosysError(null);
-      const rep = sanitizeVerilogForSynthesis(text, { autoStrip: true });
-      if (rep.detectedDutModule && !editMacroTarget) {
-        setCustomCellName(rep.detectedDutModule.toUpperCase());
-      } else if (!editMacroTarget) {
-        const base = f.name.replace(/\.(sv|v|txt)$/i, '').replace(/[^A-Za-z0-9_]/g, '_');
-        if (base) setCustomCellName(base.toUpperCase());
+      setMobilePane('editor');
+      window.requestAnimationFrame(() => editorRef.current?.focus());
+    },
+    [verilogFiles]
+  );
+
+  const handleCloseFile = useCallback(
+    (fileName: string) => {
+      setVerilogFiles((prev) => {
+        if (prev.length <= 1) return prev;
+        const idx = prev.findIndex((f) => f.name === fileName);
+        if (idx < 0) return prev;
+        const next = prev.filter((f) => f.name !== fileName);
+        if (activeFileName === fileName) {
+          const fallback = next[Math.max(0, idx - 1)] ?? next[0];
+          if (fallback) setActiveFileName(fallback.name);
+        }
+        return next;
+      });
+      setYosysError(null);
+    },
+    [activeFileName]
+  );
+
+  const handleCommitNewFile = useCallback(() => {
+    const trimmed = newFileNameDraft.trim();
+    if (trimmed) {
+      handleCreateOrFocusFile(trimmed);
+    }
+    setIsAddingFile(false);
+    setNewFileNameDraft('');
+  }, [newFileNameDraft, handleCreateOrFocusFile]);
+
+  const handleLoadVerilogFiles = async (files: FileList | File[] | null) => {
+    if (!files || files.length === 0) return;
+    const list = Array.from(files);
+    try {
+      const loaded: VerilogSourceFile[] = await Promise.all(
+        list.map(async (f) => ({
+          name: normalizeVerilogVirtualPath(
+            (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name
+          ),
+          content: await f.text(),
+        }))
+      );
+      if (loaded.length === 0) return;
+
+      let nextFiles: VerilogSourceFile[];
+      let focusName = loaded[0].name;
+
+      if (loaded.length > 1) {
+        // Multi-file selection or multi-file drop replaces current tabs with the uploaded project
+        nextFiles = loaded;
+      } else {
+        // Single file upload: smart-merge if it satisfies a missing `include OR project already has multiple tabs
+        const incoming = loaded[0];
+        const incBase = (incoming.name.split('/').pop() ?? incoming.name).toLowerCase();
+        const matchesMissing = projectAnalysis.missingIncludes.some((m) => {
+          const mBase = (m.normalizedPath.split('/').pop() ?? m.normalizedPath).toLowerCase();
+          return (
+            m.normalizedPath.toLowerCase() === incoming.name.toLowerCase() ||
+            mBase === incBase
+          );
+        });
+        const existingIdx = verilogFiles.findIndex(
+          (f) => f.name.toLowerCase() === incoming.name.toLowerCase()
+        );
+        if (matchesMissing || verilogFiles.length > 1) {
+          if (existingIdx >= 0) {
+            nextFiles = verilogFiles.map((f, i) =>
+              i === existingIdx ? { ...f, content: incoming.content } : f
+            );
+            focusName = verilogFiles[existingIdx].name;
+          } else {
+            nextFiles = [...verilogFiles, incoming];
+            focusName = incoming.name;
+          }
+        } else {
+          nextFiles = [incoming];
+          focusName = incoming.name;
+        }
+      }
+
+      const nextAnalysis = analyzeMultiFileVerilogProject(nextFiles, { autoStrip: true });
+      if (loaded.length > 1 && nextAnalysis.entryFiles.length > 0) {
+        focusName = nextAnalysis.entryFiles[0];
+      }
+
+      setVerilogFiles(nextFiles);
+      setActiveFileName(focusName);
+      setEngineMode('yosys');
+      setYosysError(null);
+      setMobilePane('editor');
+
+      if (!editMacroTarget) {
+        if (nextAnalysis.detectedTopModule) {
+          setCustomCellName(nextAnalysis.detectedTopModule.toUpperCase());
+        } else {
+          const base = focusName
+            .split('/')
+            .pop()
+            ?.replace(/\.(sv|v|vh|svh|txt)$/i, '')
+            .replace(/[^A-Za-z0-9_]/g, '_');
+          if (base) setCustomCellName(base.toUpperCase());
+        }
       }
     } catch {
       // ignore read failure
@@ -405,7 +653,7 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
     const html = buildRtlDesignReportHtml({
       result: activeResult,
       tech,
-      sourceVerilog: code,
+      sourceVerilog: serializedSource,
       lang,
       elapsedMs: activeResult.engine === 'yosys' ? yosysOutput?.elapsedMs : null,
       hpwlDeltaPct,
@@ -432,7 +680,7 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
     const md = buildRtlDesignReportMarkdown({
       result: activeResult,
       tech,
-      sourceVerilog: code,
+      sourceVerilog: serializedSource,
       lang,
       elapsedMs: activeResult.engine === 'yosys' ? yosysOutput?.elapsedMs : null,
       hpwlDeltaPct,
@@ -749,13 +997,44 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
 
       {/* ==================== MAIN FULL-HEIGHT SPLIT IDE WORKSPACE ==================== */}
       <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
-        {/* LEFT PANE: Presets + Pre-Flight Sanitizer + Full-Height Line-Numbered Verilog Editor */}
+        {/* LEFT PANE: Presets + File Tabs + Pre-Flight Sanitizer + Full-Height Line-Numbered Verilog Editor */}
         <section
           aria-label={lang === 'en' ? 'Verilog RTL Editor' : 'Verilog RTL Editörü'}
+          onDragOver={(e) => {
+            if (e.dataTransfer?.types?.includes('Files')) {
+              e.preventDefault();
+              if (!isDraggingFiles) setIsDraggingFiles(true);
+            }
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setIsDraggingFiles(false);
+            }
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDraggingFiles(false);
+            if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+              void handleLoadVerilogFiles(e.dataTransfer.files);
+            }
+          }}
           className={`${
             mobilePane === 'editor' ? 'flex flex-1' : 'hidden'
-          } lg:flex lg:flex-none lg:w-[52%] min-h-0 flex-col border-b lg:border-b-0 lg:border-r border-slate-800 bg-slate-950 overflow-hidden`}
+          } lg:flex lg:flex-none lg:w-[52%] min-h-0 flex-col border-b lg:border-b-0 lg:border-r border-slate-800 bg-slate-950 overflow-hidden relative`}
         >
+          {isDraggingFiles && (
+            <div className="absolute inset-0 z-20 bg-slate-950/90 border-2 border-dashed border-sky-400 flex items-center justify-center pointer-events-none">
+              <div className="px-4 py-2.5 rounded-lg bg-slate-900 border border-slate-700 text-xs font-semibold text-slate-100 flex items-center gap-2">
+                <Upload className="w-4 h-4 text-slate-300" />
+                <span>
+                  {lang === 'en'
+                    ? 'Drop .v / .sv / .vh files to add to RTL workspace'
+                    : 'RTL çalışma alanına eklemek için .v / .sv / .vh dosyalarını bırakın'}
+                </span>
+              </div>
+            </div>
+          )}
+
           {/* Presets & File Toolbar */}
           <div className="px-3.5 py-2 bg-slate-900/75 border-b border-slate-800 space-y-2 shrink-0">
             <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -764,7 +1043,7 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                 onClick={() => setShowPresetsBar((v) => !v)}
                 className="flex items-center gap-1.5 text-xs font-semibold text-slate-200 hover:text-white cursor-pointer"
               >
-                <FileCode2 className="w-3.5 h-3.5 text-emerald-400" />
+                <FileCode2 className="w-3.5 h-3.5 text-slate-400" />
                 <span>{lang === 'en' ? 'Verilog / RTL Source & Presets' : 'Verilog / RTL Kaynak & Örnekler'}</span>
                 {showPresetsBar ? (
                   <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
@@ -777,20 +1056,27 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept=".v,.sv,.txt"
+                  multiple
+                  accept=".v,.sv,.vh,.svh,.txt"
                   className="hidden"
                   onChange={(e) => {
-                    void handleLoadVerilogFile(e.target.files);
+                    void handleLoadVerilogFiles(e.target.files);
                     e.target.value = '';
                   }}
                 />
                 <button
                   type="button"
+                  data-testid="rtl-open-verilog-btn"
                   onClick={() => fileInputRef.current?.click()}
+                  title={
+                    lang === 'en'
+                      ? 'Open one or more Verilog / header files (.v, .sv, .vh)'
+                      : 'Bir veya daha fazla Verilog / başlık dosyası aç (.v, .sv, .vh)'
+                  }
                   className="px-2 py-1 rounded-md bg-slate-800/85 hover:bg-slate-700 border border-slate-700/85 text-[11px] font-semibold text-slate-200 flex items-center gap-1 transition cursor-pointer"
                 >
-                  <Upload className="w-3 h-3 text-sky-400" />
-                  <span>{lang === 'en' ? 'Open .v' : '.v Aç'}</span>
+                  <Upload className="w-3 h-3 text-slate-400" />
+                  <span>{lang === 'en' ? 'Open .v (Multi)' : '.v Aç (Çoklu)'}</span>
                 </button>
 
                 <button
@@ -824,13 +1110,25 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                 <div className="flex flex-wrap items-center gap-1">
                   <span className="text-[11px] font-semibold text-slate-400 mr-1">Verilog:</span>
                   {verilogPresets.map((p) => {
-                    const isAct = code.trim() === p.code.trim();
+                    const isAct = p.files
+                      ? verilogFiles.length === p.files.length &&
+                        p.files.every(
+                          (pf, i) =>
+                            verilogFiles[i]?.name === pf.name &&
+                            verilogFiles[i]?.content.trim() === pf.content.trim()
+                        )
+                      : verilogFiles.length === 1 && code.trim() === p.code.trim();
                     return (
                       <button
                         type="button"
                         key={p.id}
+                        data-testid={`rtl-preset-${p.id}`}
                         onClick={() => {
-                          setCode(p.code);
+                          const nextFiles: VerilogSourceFile[] = p.files
+                            ? p.files.map((f) => ({ ...f }))
+                            : [{ name: `${p.cellName.toLowerCase()}.v`, content: p.code }];
+                          setVerilogFiles(nextFiles);
+                          setActiveFileName(nextFiles[0].name);
                           setCustomCellName(p.cellName);
                           setEngineMode('yosys');
                           setYosysError(null);
@@ -851,13 +1149,15 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                     {lang === 'en' ? 'Boolean:' : 'Boolean:'}
                   </span>
                   {booleanPresets.map((p) => {
-                    const isAct = code.trim() === p.code.trim();
+                    const isAct = verilogFiles.length === 1 && code.trim() === p.code.trim();
                     return (
                       <button
                         type="button"
                         key={p.id}
                         onClick={() => {
-                          setCode(p.code);
+                          const fName = `${p.cellName.toLowerCase()}.v`;
+                          setVerilogFiles([{ name: fName, content: p.code }]);
+                          setActiveFileName(fName);
                           setCustomCellName(p.cellName);
                           setYosysError(null);
                         }}
@@ -875,6 +1175,164 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
               </div>
             )}
           </div>
+
+          {/* Monochrome CAD Multi-File Tab Strip (`top.v | alu.v | defs.vh | +`) */}
+          <div
+            role="tablist"
+            aria-label={lang === 'en' ? 'Verilog Project Files' : 'Verilog Proje Dosyaları'}
+            data-testid="rtl-file-tabs"
+            className="bg-slate-900/90 border-b border-slate-800 flex items-stretch overflow-x-auto vlsi-no-scrollbar shrink-0"
+          >
+            {verilogFiles.map((f) => {
+              const isAct = f.name === activeFile?.name;
+              const isInc = includedFileSet.has(f.name);
+              const isSkippedTb = skippedTbFileSet.has(f.name);
+              const hasMissingInTab = projectAnalysis.missingIncludes.some(
+                (m) => m.fromFile === f.name
+              );
+              return (
+                <div
+                  key={f.name}
+                  className={`flex items-center border-r border-slate-800/90 border-b-2 -mb-px shrink-0 transition ${
+                    isAct
+                      ? 'bg-slate-950 border-b-emerald-400 text-white'
+                      : 'bg-transparent border-b-transparent text-slate-400 hover:text-slate-200 hover:bg-slate-800/45'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={isAct}
+                    data-testid={`rtl-file-tab-${f.name}`}
+                    onClick={() => setActiveFileName(f.name)}
+                    className="pl-2.5 pr-2 py-1.5 font-mono text-[11px] font-medium flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <span>{f.name}</span>
+                    {verilogFiles.length > 1 && isSkippedTb && (
+                      <span className="text-[11px] text-slate-500">tb</span>
+                    )}
+                    {verilogFiles.length > 1 && !isSkippedTb && isInc && (
+                      <span className="text-[11px] text-slate-500">inc</span>
+                    )}
+                    {hasMissingInTab && (
+                      <span
+                        className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                        title={lang === 'en' ? 'Unresolved `include' : 'Eksik `include'}
+                      />
+                    )}
+                  </button>
+                  {verilogFiles.length > 1 && (
+                    <button
+                      type="button"
+                      aria-label={lang === 'en' ? `Close ${f.name}` : `${f.name} dosyasını kapat`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleCloseFile(f.name);
+                      }}
+                      className="pr-2 pl-0.5 py-1.5 text-slate-500 hover:text-slate-200 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+
+            {isAddingFile ? (
+              <div className="flex items-center px-2 py-1 gap-1 shrink-0 bg-slate-950 border-r border-slate-800">
+                <input
+                  ref={newFileInputRef}
+                  type="text"
+                  data-testid="rtl-new-file-input"
+                  value={newFileNameDraft}
+                  onChange={(e) => setNewFileNameDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleCommitNewFile();
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setIsAddingFile(false);
+                      setNewFileNameDraft('');
+                    }
+                  }}
+                  onBlur={handleCommitNewFile}
+                  placeholder="alu.v"
+                  aria-label={lang === 'en' ? 'New Verilog filename' : 'Yeni Verilog dosya adı'}
+                  className="w-28 bg-slate-900 border border-slate-700 focus:border-sky-500 rounded px-1.5 py-0.5 font-mono text-[11px] text-slate-100 focus:outline-none"
+                />
+              </div>
+            ) : (
+              <button
+                type="button"
+                data-testid="rtl-add-file-btn"
+                onClick={() => {
+                  setIsAddingFile(true);
+                  setNewFileNameDraft('');
+                  window.requestAnimationFrame(() => newFileInputRef.current?.focus());
+                }}
+                title={
+                  lang === 'en'
+                    ? 'Add another Verilog / header file (`include or submodule)'
+                    : 'Yeni Verilog / başlık dosyası ekle (`include veya alt modül)'
+                }
+                className="px-2.5 py-1.5 text-[11px] font-mono text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 flex items-center gap-1 shrink-0 cursor-pointer transition"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">
+                  {lang === 'en' ? 'Add file' : 'Dosya ekle'}
+                </span>
+              </button>
+            )}
+
+            {verilogFiles.length === 1 && !isAddingFile && (
+              <span className="hidden sm:inline-flex items-center ml-auto pr-3 text-[11px] font-mono text-slate-500 whitespace-nowrap select-none">
+                {lang === 'en'
+                  ? 'Multi-file & `include · Drop .v/.vh'
+                  : 'Çoklu .v & `include · Sürükle-bırak'}
+              </span>
+            )}
+          </div>
+
+          {/* Live Missing `include Quick-Add Strip */}
+          {uniqueMissingIncludes.length > 0 && (
+            <div
+              data-testid="rtl-missing-include-banner"
+              className="px-3.5 py-1.5 bg-amber-950/35 border-b border-amber-500/40 flex items-center justify-between gap-2 flex-wrap shrink-0"
+            >
+              <div className="flex items-center gap-2 min-w-0 text-[11px] text-amber-200">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span className="truncate">
+                  {lang === 'en' ? 'Missing `include:' : 'Eksik `include:'}{' '}
+                  <span className="font-mono font-semibold">
+                    {uniqueMissingIncludes.map((m) => m.display).join(', ')}
+                  </span>
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap shrink-0">
+                {uniqueMissingIncludes.slice(0, 3).map((m) => (
+                  <button
+                    key={m.normalized}
+                    type="button"
+                    data-testid={`rtl-quick-add-include-${m.normalized}`}
+                    onClick={() => handleCreateOrFocusFile(m.normalized)}
+                    className="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 font-mono text-[11px] font-semibold text-slate-100 flex items-center gap-1 cursor-pointer transition"
+                  >
+                    <Plus className="w-3 h-3 text-slate-300" />
+                    <span>{m.display}</span>
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-slate-200 cursor-pointer transition"
+                >
+                  {lang === 'en' ? 'Load .v' : '.v Yükle'}
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Live Pre-Flight Non-Synthesizable Sanitizer Strip */}
           {liveSanitize.notices.length > 0 && (
@@ -962,10 +1420,14 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                 const next = e.target.value;
                 setCode(next);
                 if (!editMacroTarget) {
-                  const rep = sanitizeVerilogForSynthesis(next, { autoStrip: true });
-                  if (rep.detectedDutModule) {
-                    setCustomCellName(rep.detectedDutModule.toUpperCase());
-                  } else {
+                  const targetName = activeFile?.name ?? activeFileName;
+                  const nextFiles = verilogFiles.map((f) =>
+                    f.name === targetName ? { ...f, content: next } : f
+                  );
+                  const rep = analyzeMultiFileVerilogProject(nextFiles, { autoStrip: true });
+                  if (rep.detectedTopModule) {
+                    setCustomCellName(rep.detectedTopModule.toUpperCase());
+                  } else if (verilogFiles.length === 1) {
                     const m = next.match(/^\s*module\s+([A-Za-z_][A-Za-z0-9_]*)\b/m);
                     if (m) setCustomCellName(m[1].toUpperCase());
                   }
@@ -998,14 +1460,19 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
             <span className="truncate">
               {engineMode === 'yosys'
                 ? lang === 'en'
-                  ? 'Verilog-2005/SV: buses [N:0], always @(*), case, if/else, +, always @(posedge clk) · Ctrl+Enter to synthesize'
-                  : 'Verilog-2005/SV: veri yolu [N:0], always @(*), case, if/else, +, always @(posedge clk) · Sentez: Ctrl+Enter'
+                  ? `${verilogFiles.length} file${verilogFiles.length > 1 ? 's' : ''} · \`include & multi-module · Drop .v/.vh files · Ctrl+Enter`
+                  : `${verilogFiles.length} dosya · \`include & çoklu modül · .v/.vh sürükle-bırak · Ctrl+Enter`
                 : lang === 'en'
                   ? 'Offline Boolean: ~ (NOT), & (AND), | (OR), ^ (XOR), ~& (NAND), ~| (NOR)'
                   : 'Çevrimdışı Boolean: ~ (NOT), & (AND), | (OR), ^ (XOR), ~& (NAND), ~| (NOR)'}
             </span>
             <span className="font-mono tabular-nums shrink-0 text-slate-300">
-              {liveSanitize.notices.length === 0 ? (
+              {uniqueMissingIncludes.length > 0 ? (
+                <span className="text-amber-300">
+                  {uniqueMissingIncludes.length}{' '}
+                  {lang === 'en' ? 'missing `include' : 'eksik `include'}
+                </span>
+              ) : liveSanitize.notices.length === 0 ? (
                 <span className="inline-flex items-center gap-1 text-emerald-400">
                   <ShieldCheck className="w-3.5 h-3.5" />
                   <span>{lang === 'en' ? 'Synth Clean' : 'Senteze Uygun'}</span>
@@ -1272,15 +1739,15 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
               >
                 <Filter className="w-3.5 h-3.5 hidden sm:inline" />
                 <span>{lang === 'en' ? 'Lint' : 'Denetim'}</span>
-                {liveSanitize.notices.length > 0 && (
+                {(liveSanitize.notices.length > 0 || uniqueMissingIncludes.length > 0) && (
                   <span
-                    className={`px-1 rounded font-mono tabular-nums text-[10.5px] font-bold ${
-                      liveSanitize.warningCount > 0
+                    className={`px-1 rounded font-mono tabular-nums text-[11px] font-bold ${
+                      liveSanitize.warningCount > 0 || uniqueMissingIncludes.length > 0
                         ? 'bg-amber-500/20 text-amber-300'
                         : 'bg-sky-500/20 text-sky-300'
                     }`}
                   >
-                    {liveSanitize.notices.length}
+                    {liveSanitize.notices.length + uniqueMissingIncludes.length}
                   </span>
                 )}
               </button>
@@ -1367,7 +1834,42 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                   )}
                 </div>
 
-                {liveSanitize.notices.length === 0 ? (
+                {projectAnalysis.missingIncludes.length > 0 && (
+                  <div className="space-y-2">
+                    {projectAnalysis.missingIncludes.map((m) => (
+                      <div
+                        key={`miss-${m.fromFile}-${m.line}-${m.normalizedPath}`}
+                        className="rounded-lg border border-amber-500/45 bg-amber-950/30 p-2.5 flex items-center justify-between gap-2 flex-wrap"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 font-mono tabular-nums text-[11px] font-bold text-slate-200 shrink-0">
+                              {verilogFiles.length > 1 ? `${m.fromFile}:L${m.line}` : `L${m.line}`}
+                            </span>
+                            <code className="font-mono text-[11px] text-amber-200 truncate">
+                              `include &quot;{m.includePath}&quot;
+                            </code>
+                          </div>
+                          <p className="text-xs text-slate-300">
+                            {lang === 'en'
+                              ? `Included file "${m.includePath}" is not in the workspace yet. Add a tab or load it from disk.`
+                              : `Dahil edilen "${m.includePath}" dosyası henüz çalışma alanında yok. Sekme ekleyin veya diskten yükleyin.`}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleCreateOrFocusFile(m.normalizedPath)}
+                          className="px-2 py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-700 font-mono text-[11px] font-semibold text-slate-100 flex items-center gap-1 shrink-0 cursor-pointer"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>{m.includePath}</span>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {liveSanitize.notices.length === 0 && projectAnalysis.missingIncludes.length === 0 ? (
                   <div className="rounded-xl bg-slate-950 border border-emerald-500/35 p-4 flex items-center gap-3">
                     <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
                     <div>
@@ -1383,7 +1885,7 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                       </p>
                     </div>
                   </div>
-                ) : (
+                ) : liveSanitize.notices.length > 0 ? (
                   <div className="space-y-2">
                     {liveSanitize.notices.map((n) => (
                       <div
@@ -1397,7 +1899,7 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                         <div className="flex items-center justify-between gap-2 flex-wrap">
                           <div className="flex items-center gap-2 min-w-0">
                             <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 font-mono tabular-nums text-[11px] font-bold text-slate-200 shrink-0">
-                              L{n.line}
+                              {n.file ? `${n.file}:L${n.line}` : `L${n.line}`}
                             </span>
                             <code className="font-mono text-[11px] text-cyan-300 truncate">
                               {n.snippet}
@@ -1425,7 +1927,7 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                       </div>
                     ))}
                   </div>
-                )}
+                ) : null}
 
                 {showSanitizedPreview && liveSanitize.ignoredCount > 0 && (
                   <div className="space-y-1.5 pt-2 border-t border-slate-800">
@@ -1435,7 +1937,7 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                         : 'Yosys WASM’e iletilen temizlenmiş Verilog:'}
                     </div>
                     <pre className="max-h-72 overflow-auto rounded-lg bg-slate-950 border border-slate-800 p-3 font-mono text-[11px] text-emerald-300 leading-relaxed">
-                      {liveSanitize.sanitizedVerilog}
+                      {serializeVerilogBundle(projectAnalysis.files)}
                     </pre>
                   </div>
                 )}
@@ -1443,13 +1945,39 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
             ) : activeError ? (
               <div className="p-3.5 rounded-xl bg-rose-950/50 border border-rose-500/50 text-rose-200 flex items-start gap-2.5">
                 <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-                <div className="min-w-0">
-                  <div className="font-semibold text-xs">
-                    {lang === 'en' ? 'Synthesis Error' : 'Sentez Hatası'}
+                <div className="min-w-0 space-y-2">
+                  <div>
+                    <div className="font-semibold text-xs">
+                      {lang === 'en' ? 'Synthesis Error' : 'Sentez Hatası'}
+                    </div>
+                    <div className="font-mono text-[11px] mt-1 break-words whitespace-pre-wrap">
+                      {activeError}
+                    </div>
                   </div>
-                  <div className="font-mono text-[11px] mt-1 break-words whitespace-pre-wrap">
-                    {activeError}
-                  </div>
+                  {missingIncludeInError && (
+                    <div className="flex items-center gap-2 flex-wrap pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleCreateOrFocusFile(missingIncludeInError)}
+                        className="px-2.5 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 font-mono text-[11px] font-semibold text-slate-100 flex items-center gap-1 cursor-pointer transition"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>
+                          {lang === 'en'
+                            ? `Add ${missingIncludeInError} tab`
+                            : `${missingIncludeInError} sekmesi ekle`}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="px-2.5 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-slate-200 flex items-center gap-1 cursor-pointer transition"
+                      >
+                        <Upload className="w-3 h-3" />
+                        <span>{lang === 'en' ? 'Load .v from disk' : 'Diskten .v yükle'}</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
               </div>
             ) : !activeResult ? (
@@ -1462,8 +1990,8 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                 </div>
                 <p className="text-xs text-slate-400 max-w-md leading-relaxed">
                   {lang === 'en'
-                    ? 'Write or paste any Verilog module on the left (simulation $display / initial / #delay blocks are handled automatically), then click Synthesize below or press Ctrl+Enter.'
-                    : 'Soldaki tam boy editöre herhangi bir Verilog modülü yazın veya yapıştırın ($display / initial / #gecikme blokları otomatik yönetilir), ardından aşağıda Sentezle butonuna veya Ctrl+Enter’a basın.'}
+                    ? 'Write, open, or drop one or multiple .v / .sv / .vh files on the left (`include headers, multi-module hierarchies, and simulation blocks like $display / initial / testbenches are handled automatically), then click Synthesize or press Ctrl+Enter.'
+                    : 'Soldaki editöre tek veya birden fazla .v / .sv / .vh dosyası yazın, açın ya da sürükleyip bırakın (`include başlıkları, çoklu modül hiyerarşisi ve $display / initial / testbench blokları otomatik yönetilir); ardından Sentezle’ye veya Ctrl+Enter’a basın.'}
                 </p>
               </div>
             ) : activeTab === 'report' ? (
@@ -1793,7 +2321,7 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
               type="button"
               data-testid="rtl-synthesize-btn"
               onClick={() => void handleRunYosys()}
-              disabled={isSynthesizing || !code.trim()}
+              disabled={isSynthesizing || !hasAnyCode}
               className={
                 needsYosysRun
                   ? 'col-span-2 sm:col-span-1 px-3 sm:px-4 py-1.5 sm:py-2 rounded-lg bg-sky-700 hover:bg-sky-600 disabled:opacity-45 border border-sky-500/45 text-white text-[11.5px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 shadow-sm transition cursor-pointer'
@@ -1828,7 +2356,7 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                   type="button"
                   onClick={() => {
                     if (!activeResult || !canPlaceLayout) return;
-                    onInsertSynthesizedMacro(activeResult, code);
+                    onInsertSynthesizedMacro(activeResult, serializedSource);
                   }}
                   disabled={!canPlaceLayout}
                   className="px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-lg bg-slate-800/85 hover:bg-slate-700 disabled:opacity-40 border border-slate-700/85 text-slate-100 text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
@@ -1841,7 +2369,7 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                 type="button"
                 onClick={() => {
                   if (!activeResult || !canPlaceLayout) return;
-                  onUpdateMacroInPlace(editMacroTarget.cellId, activeResult, code);
+                  onUpdateMacroInPlace(editMacroTarget.cellId, activeResult, serializedSource);
                 }}
                 disabled={!canPlaceLayout}
                 className={
@@ -1879,7 +2407,7 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                 type="button"
                 onClick={() => {
                   if (!activeResult || !canPlaceLayout) return;
-                  onInsertSynthesizedMacro(activeResult, code);
+                  onInsertSynthesizedMacro(activeResult, serializedSource);
                 }}
                 disabled={!canPlaceLayout}
                 className={
@@ -1906,7 +2434,7 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                   type="button"
                   onClick={() => {
                     if (!activeResult || !canPlaceLayout) return;
-                    onInsertSynthesizedMacro(activeResult, code);
+                    onInsertSynthesizedMacro(activeResult, serializedSource);
                   }}
                   disabled={!canPlaceLayout}
                   className="px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-lg bg-slate-800/85 hover:bg-slate-700 disabled:opacity-40 border border-slate-700/85 text-slate-100 text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"

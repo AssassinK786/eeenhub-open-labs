@@ -321,21 +321,35 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   suspendSimulationsRef.current = suspendSimulations;
   const activeFastTranSignalRef = useRef<{ cancelled: boolean } | null>(null);
   const simAbortGenRef = useRef<number>(0);
+  const ngRunningRef = useRef(false);
+  const isSimulatingTranRef = useRef(false);
+  const wasInterruptedBySuspendRef = useRef(false);
+  ngRunningRef.current = ngRunning;
 
   useEffect(() => ngspiceClient.subscribeStatus(setNgWorkerStatus), []);
 
-  // Immediately stop/cancel any running JS or ngspice-46 Web Worker simulation when entering 3D Explorer or heavy full-screen modals
+  // Immediately stop/cancel any running JS or ngspice-46 Web Worker simulation when hidden or entering 3D / full-screen modals.
+  // If a simulation was interrupted mid-flight by hiding the tab, resume it cleanly when returning to Sim!
   useEffect(() => {
-    if (!suspendSimulations) return;
-    simAbortGenRef.current += 1;
-    if (activeFastTranSignalRef.current) {
-      activeFastTranSignalRef.current.cancelled = true;
-      activeFastTranSignalRef.current = null;
+    if (suspendSimulations) {
+      if (ngRunningRef.current || isSimulatingTranRef.current) {
+        wasInterruptedBySuspendRef.current = true;
+      }
+      simAbortGenRef.current += 1;
+      if (activeFastTranSignalRef.current) {
+        activeFastTranSignalRef.current.cancelled = true;
+        activeFastTranSignalRef.current = null;
+      }
+      ngspiceClient.abortPendingRuns('Background SPICE simulation paused while Sim tab is hidden or in 3D view');
+      setNgRunning(false);
+      setIsSimulatingTran(false);
+      setTranProgress(null);
+      return;
     }
-    ngspiceClient.abortPendingRuns('Background SPICE simulation paused for 3D / full-screen view');
-    setNgRunning(false);
-    setIsSimulatingTran(false);
-    setTranProgress(null);
+    if (wasInterruptedBySuspendRef.current) {
+      wasInterruptedBySuspendRef.current = false;
+      setTranRunNonce((n) => n + 1);
+    }
   }, [suspendSimulations]);
 
   // Warm up ngspice-46 WASM worker as soon as SPICE tab mounts in default BSIM4 mode
@@ -443,6 +457,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   const [integrationMethod, setIntegrationMethod] = useState<TranIntegrationMethod>('trapezoidal');
   const [tranRunNonce, setTranRunNonce] = useState<number>(0);
   const [isSimulatingTran, setIsSimulatingTran] = useState<boolean>(false);
+  isSimulatingTranRef.current = isSimulatingTran;
   const [tranProgress, setTranProgress] = useState<TranProgressInfo | null>(null);
   const [plotDisplayMode, setPlotDisplayMode] = useState<'stacked' | 'overlay'>(
     'stacked'
@@ -544,13 +559,15 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     setTranRunNonce((n) => n + 1);
   }, []);
 
-  // Auto-sync snapshot ONLY when loading a completely different cell, explicit autoSync signal, or new imported SPICE deck!
+  // Auto-sync snapshot ONLY when Sim tab is active and loading a different cell, explicit autoSync signal, or new imported SPICE deck!
+  // Never run hidden background SPICE simulations while the user is working in Layout / RTL / DRC / 3D tabs.
   const prevAutoSyncRef = useRef({
     cellName,
     reqNonce: requestedModeSignal?.nonce ?? 0,
     impNonce: importedSpiceSourcesSignal?.nonce ?? 0,
   });
   useEffect(() => {
+    if (suspendSimulations) return;
     const reqNonce = requestedModeSignal?.nonce ?? 0;
     const impNonce = importedSpiceSourcesSignal?.nonce ?? 0;
     const cellChanged = cellName !== prevAutoSyncRef.current.cellName;
@@ -561,6 +578,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       if (!cellChanged && !impChanged && requestedModeSignal?.autoSync === false) {
         return;
       }
+      wasInterruptedBySuspendRef.current = false;
       const cur = latestLiveRef.current;
       setSimSnapshot((prev) => ({
         mosfets: cur.mosfets,
@@ -575,7 +593,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         rev: prev.rev + 1,
       }));
     }
-  }, [cellName, requestedModeSignal?.nonce, requestedModeSignal?.autoSync, importedSpiceSourcesSignal?.nonce]);
+  }, [suspendSimulations, cellName, requestedModeSignal?.nonce, requestedModeSignal?.autoSync, importedSpiceSourcesSignal?.nonce]);
 
   // Interactive logic input toggle inside .OP / .DC updates both parent and current snapshot immediately
   const handleToggleSimInput = useCallback(
@@ -1160,8 +1178,9 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     tranResultCircuitSig === circuitSignature;
 
   // Publish latest .TRAN waveform snapshot upward ONLY when it freshly matches the exact live circuit!
+  // While suspended (e.g. inside 3D Silicon Explorer), preserve the already-published fresh .TRAN payload!
   useEffect(() => {
-    if (!onLatestTranResult) return;
+    if (!onLatestTranResult || suspendSimulations) return;
     if (hasValidFreshTran) {
       onLatestTranResult({
         tran: tranResult,
@@ -1174,6 +1193,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       onLatestTranResult(null);
     }
   }, [
+    suspendSimulations,
     hasValidFreshTran,
     tranResult,
     activeTranEngineLabel,

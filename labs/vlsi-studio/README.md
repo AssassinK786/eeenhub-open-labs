@@ -1,4 +1,4 @@
-# VLSI Studio (`v1.9.5`)
+# VLSI Studio (`v1.9.6`)
 
 Part of **[EEENHUB Open Web Labs](https://github.com/baykalsarioglu/eeenhub-open-labs)** — developed at the **Department of Electrical & Electronics Engineering, Istanbul Bilgi University** ([eeenhub.com/vlsi](https://eeenhub.com/vlsi/)).
 
@@ -13,7 +13,12 @@ npm run verify:all  # Run 10,200+ workflow, chaos, tapeout, hierarchy, PCell, re
 npm run build       # Typecheck & build static bundle into dist/
 ```
 
-## Key Highlights (`v1.9.5`)
+## Key Highlights (`v1.9.6`)
+
+- **Live 3D SPICE Replay inside 3D Silicon Explorer & Multi-File Verilog / `` `include `` RTL Support (`v1.9.6`):**
+  - **60 FPS Live 3D SPICE Replay (`3D Walk` / `P`):** Walk directly inside live BSIM4.8 `.TRAN` waveforms on your 3D CMOS die! A zero-rebuild WebGL2 `2048×8` GPU palette texture colors every M1–M6 metal bridge, poly gate, diffusion, and tungsten via at 60 FPS while chunky 3D glowing carrier capsules stream along conducting MOSFET channels, camera-local active metal traces, and vertical via shafts — complete with an `I_DD(t)` sparkline dock, `⚡ Peak I` jump, live standing-wire `V(t)` / CPU Assembly cycle HUD, a no-simulation `Open Sim (.TRAN)` hint, and zero-overlap desktop & mobile (`390×844`) replay controls.
+  - **Multi-File Verilog / SystemVerilog & `` `include `` RTL → GDSII Support:** Open or drag-and-drop multiple `.v`/`.sv`/`.vh` files into RTL Studio with monochrome CAD file tabs, comment-aware missing `` `include `` detection & 1-click quick-add, cross-file `` `define `` / SV `package` ordering, task-aware 0-port testbench auto-skipping, and a built-in **Multi-File ALU (`` `include ``)** preset verified across all 7 Open PDKs (`183/183` Yosys tests PASS).
+  - **Large-Chip 3D & SPICE Performance Overhaul:** `12λ` `O(1)` spatial-hash collision/shadow queries, zero-allocation `Float32Array` GPU palette packing, `WeakMap` model-card caching, camera-proximity 3D carrier prioritization, and strict hidden-tab SPICE suspension (zero background `ngspice` CPU usage when switching circuits outside the `Sim` tab).
 
 - **Projects Workspace, IndexedDB Auto-Save, `Ctrl+S` Disk Sync & Browser-Native Cloud Sync (`v1.9.5`):**
   - **Multi-Project Workspace & Session Recovery:** Every edit auto-saves locally to IndexedDB (Layout + Schematic + Subcells/RTL + LVS Golden Reference + SPICE options) with real vector silicon thumbnails, instant project switching, rename/duplicate/delete, `.vlsi-workspace.json` full-workspace backup, drag-and-drop import, and zero-loss `F5` session recovery.

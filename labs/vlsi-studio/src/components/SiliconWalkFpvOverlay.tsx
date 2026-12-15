@@ -18,7 +18,9 @@
 
 import React, { useEffect, useRef, useState, useMemo, useCallback } from 'react';
 import {
+  Activity,
   ArrowDown,
+  ArrowRightLeft,
   ArrowUp,
   Camera,
   ChevronDown,
@@ -30,8 +32,13 @@ import {
   Loader2,
   LogOut,
   Navigation,
+  Pause,
+  Play,
+  Repeat,
   RotateCcw,
   Sparkles,
+  Terminal,
+  X,
   Zap,
 } from 'lucide-react';
 import {
@@ -48,6 +55,18 @@ import { getLayerDefSafe } from '../data/defaultTech';
 import { resolvePhysicalLayer } from '../engine/pdkStackResolver';
 import { RatsnestFlyline } from '../engine/lvsEngine';
 import { SimResult } from '../engine/quickSim';
+import { TranSimResult } from '../engine/spiceSimulator';
+import {
+  formatReplayTime,
+  sampleSpiceReplayFrame,
+  SpiceReplayFrame,
+  SpiceReplaySummary,
+} from '../engine/spiceReplayEngine';
+import {
+  CompiledVectorCycle,
+  decodeBusValuesFromVoltages,
+  findActiveVectorCycle,
+} from '../engine/digitalVectorEngine';
 import {
   computeConductorShading,
   computeSafePlazaSpawn,
@@ -56,6 +75,32 @@ import {
   SiliconWalkColorMode,
   voltageNormToHex,
 } from '../engine/siliconWalkShading';
+import {
+  buildMosfetChannel3DGeos,
+  computeLiveNetCurrentMap,
+  layerToReplayStyleBucket,
+  packLiveSlot,
+  packReplayTexturePixels,
+  REPLAY_EMISSIVE_SCALE,
+  REPLAY_STYLE_BUCKETS,
+  REPLAY_TEX_MAX_NETS,
+} from '../engine/siliconWalkReplay';
+
+export interface SiliconWalkTranReplayBundle {
+  tran: TranSimResult;
+  vdd: number;
+  engineLabel: string;
+  summary: SpiceReplaySummary;
+  programCycles?: CompiledVectorCycle[];
+  initialActive: boolean;
+  initialPlaying: boolean;
+  initialFrac: number;
+  initialSpeed: 0.15 | 0.5 | 1 | 2;
+  initialLoop: boolean;
+  initialElectronFlow: boolean;
+  initialBoostAnalogContrast: boolean;
+  onSyncFrac?: (frac: number) => void;
+}
 
 export interface SiliconWalkFpvOverlayProps {
   lang: Language;
@@ -70,6 +115,8 @@ export interface SiliconWalkFpvOverlayProps {
   simResult?: SimResult;
   simInputMap?: Record<string, boolean>;
   onToggleSimInput?: (netName: string) => void;
+  tranReplay?: SiliconWalkTranReplayBundle | null;
+  onOpenSpiceSim?: () => void;
   onExit: () => void;
 }
 
@@ -129,6 +176,7 @@ interface ViaElevator {
   landY: number;
   layer: LayerId;
   targetLayer: string;
+  netName?: string;
 }
 
 interface GrappleHit {
@@ -432,9 +480,12 @@ layout(location = 1) in vec3 aNorm;
 layout(location = 2) in vec3 aColor;
 layout(location = 3) in vec2 aUv;
 layout(location = 4) in float aEmissive;
+layout(location = 5) in float aLiveSlot;
 
 uniform mat4 uVP;
 uniform float uExtrude;
+uniform sampler2D uReplayTex;
+uniform float uReplayActive;
 
 out vec3 vWorldPos;
 out vec3 vNorm;
@@ -443,12 +494,31 @@ out vec2 vUv;
 out float vEmissive;
 
 void main() {
+  // Static DC channel strips carry aLiveSlot = -2.0; clip them off-screen instantaneously during live Replay!
+  if (uReplayActive > 0.5 && aLiveSlot < -1.5) {
+    vWorldPos = vec3(0.0);
+    vNorm = vec3(0.0, 1.0, 0.0);
+    vColor = vec3(0.0);
+    vUv = vec2(0.0);
+    vEmissive = 0.0;
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
   vec3 pos = vec3(aPos.x, aPos.y * uExtrude, aPos.z);
   vWorldPos = pos;
   vNorm = aNorm;
-  vColor = aColor;
   vUv = aUv;
-  vEmissive = aEmissive;
+  if (uReplayActive > 0.5 && aLiveSlot >= 0.0) {
+    int slot = int(aLiveSlot + 0.5);
+    int nx = slot >> 3;
+    int sy = slot & 7;
+    vec4 liveRgba = texelFetch(uReplayTex, ivec2(nx, sy), 0);
+    vColor = liveRgba.rgb;
+    vEmissive = liveRgba.a * ${REPLAY_EMISSIVE_SCALE.toFixed(2)};
+  } else {
+    vColor = aColor;
+    vEmissive = aEmissive;
+  }
   gl_Position = uVP * vec4(pos, 1.0);
 }`;
 
@@ -593,7 +663,8 @@ function pushBoxPrism(
   x1: number, y1: number, z1: number,
   x2: number, y2: number, z2: number,
   col: [number, number, number],
-  emissive: number
+  emissive: number,
+  liveSlot = -1
 ): void {
   const faces: Array<{ n: [number, number, number]; v: Array<[number, number, number, number, number]> }> = [
     { n: [0, 1, 0], v: [[x1, y2, z2, 0, 0], [x2, y2, z2, 1, 0], [x2, y2, z1, 1, 1], [x1, y2, z1, 0, 1]] },
@@ -607,7 +678,7 @@ function pushBoxPrism(
   for (const f of faces) {
     for (const k of idx) {
       const vt = f.v[k];
-      out.push(vt[0], vt[1], vt[2], f.n[0], f.n[1], f.n[2], col[0], col[1], col[2], vt[3], vt[4], emissive);
+      out.push(vt[0], vt[1], vt[2], f.n[0], f.n[1], f.n[2], col[0], col[1], col[2], vt[3], vt[4], emissive, liveSlot);
     }
   }
 }
@@ -679,7 +750,7 @@ function pushArticulatedBox(
     for (const k of idx) {
       const vt = f.v[k];
       const rp = xfPt(vt[0], vt[1], vt[2]);
-      out.push(rp[0], rp[1], rp[2], rn[0], rn[1], rn[2], col[0], col[1], col[2], vt[3], vt[4], emissive);
+      out.push(rp[0], rp[1], rp[2], rn[0], rn[1], rn[2], col[0], col[1], col[2], vt[3], vt[4], emissive, -1);
     }
   }
 }
@@ -758,7 +829,7 @@ function buildCleanroomEngineerMesh(
   ];
   for (const k of [0, 1, 2, 0, 2, 3]) {
     const vt = sQuad[k];
-    out.push(vt[0], vt[1], vt[2], 0, 1, 0, 0.01, 0.02, 0.06, vt[3], vt[4], -1.0);
+    out.push(vt[0], vt[1], vt[2], 0, 1, 0, 0.01, 0.02, 0.06, vt[3], vt[4], -1.0, -1);
   }
 
   // 2. Left & Right Articulated Legs + Anti-Static Boots
@@ -989,6 +1060,8 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
   simResult,
   simInputMap = {},
   onToggleSimInput,
+  tranReplay = null,
+  onOpenSpiceSim,
   onExit,
 }) => {
   const glCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -997,6 +1070,46 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
   const [camMode, setCamMode] = useState<CameraMode>('3rd');
   const [xrayMode, setXrayMode] = useState<XRayStackMode>('all');
   const [colorMode, setColorMode] = useState<SiliconWalkColorMode>('voltage');
+  // Live 3D SPICE Transient Replay state (60 FPS GPU palette + 3D current streams)
+  const [replayActive, setReplayActive] = useState<boolean>(() =>
+    Boolean(tranReplay?.initialActive)
+  );
+  const [replayPlaying, setReplayPlaying] = useState<boolean>(() =>
+    Boolean(tranReplay ? tranReplay.initialPlaying : true)
+  );
+  const [replaySpeed, setReplaySpeed] = useState<0.15 | 0.5 | 1 | 2>(
+    () => tranReplay?.initialSpeed ?? 0.5
+  );
+  const [replayLoop, setReplayLoop] = useState<boolean>(
+    () => tranReplay?.initialLoop ?? true
+  );
+  const [replayShowCurrents, setReplayShowCurrents] = useState<boolean>(true);
+  const [replayElectronFlow, setReplayElectronFlow] = useState<boolean>(
+    () => tranReplay?.initialElectronFlow ?? true
+  );
+  const [noSimHintDismissed, setNoSimHintDismissed] = useState<boolean>(false);
+  const peakSpikeCursorRef = useRef<number>(0);
+  const netCarrierPhaseRef = useRef<Map<string, number>>(new Map());
+  const mosCarrierPhaseRef = useRef<Map<string, number>>(new Map());
+  const [replayHudSnap, setReplayHudSnap] = useState<{
+    frac: number;
+    timeNs: number;
+    iddUa: number;
+    powerUw: number;
+    activeMosCount: number;
+    standingNetV?: number;
+    cycleLabel?: string;
+    busSummary?: string;
+  }>(() => ({
+    frac: tranReplay?.initialFrac ?? 0,
+    timeNs: tranReplay ? tranReplay.summary.tStartNs + (tranReplay.initialFrac ?? 0) * tranReplay.summary.durationNs : 0,
+    iddUa: 0,
+    powerUw: 0,
+    activeMosCount: 0,
+  }));
+  const replayFracRef = useRef<number>(tranReplay?.initialFrac ?? 0);
+  const replayNetOrderRef = useRef<string[]>([]);
+  const replayTexBufRef = useRef<Uint8Array | null>(null);
   const [pinnedTarget, setPinnedTarget] = useState<TargetInfo | null>(null);
   const [tourIdx, setTourIdx] = useState(0);
   const [missionToast, setMissionToast] = useState<string | null>(null);
@@ -1389,10 +1502,16 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
   });
   const lastVpRef = useRef<Float32Array | null>(null);
 
+  const mosChannelGeos = useMemo(
+    () => buildMosfetChannel3DGeos(mosfets, boxes, chipBounds.cx, chipBounds.cy),
+    [mosfets, boxes, chipBounds.cx, chipBounds.cy]
+  );
+
   const liveRef = useRef({
     boxes,
     labels,
     mosfets,
+    mosChannelGeos,
     nets,
     flylines,
     drcViolations,
@@ -1401,15 +1520,24 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
     tech,
     simResult,
     xrayMode,
+    colorMode,
     pinnedTarget,
     lang,
     cellName,
     chipBounds,
+    tranReplay,
+    replayActive,
+    replayPlaying,
+    replaySpeed,
+    replayLoop,
+    replayShowCurrents,
+    replayElectronFlow,
   });
   liveRef.current = {
     boxes,
     labels,
     mosfets,
+    mosChannelGeos,
     nets,
     flylines,
     drcViolations,
@@ -1418,10 +1546,18 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
     tech,
     simResult,
     xrayMode,
+    colorMode,
     pinnedTarget,
     lang,
     cellName,
     chipBounds,
+    tranReplay,
+    replayActive,
+    replayPlaying,
+    replaySpeed,
+    replayLoop,
+    replayShowCurrents,
+    replayElectronFlow,
   };
 
   // Switch Camera Mode cleanly (3RD <-> ISO <-> 1ST)
@@ -1513,6 +1649,7 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
 
   // Trigger smooth cinematic reverse-ascension exit (instant only if still loading or on 2nd Exit/Esc press)
   const triggerCinematicExit = useCallback(() => {
+    liveRef.current.tranReplay?.onSyncFrac?.(replayFracRef.current);
     if (document.pointerLockElement) {
       document.exitPointerLock?.();
     }
@@ -1543,6 +1680,11 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
     version: 0,
   });
   const collidersRef = useRef<ColliderBox[]>([]);
+  const colliderGridRef = useRef<{ cellSize: number; map: Map<string, ColliderBox[]> }>({
+    cellSize: 12,
+    map: new Map(),
+  });
+  const replayTracesRef = useRef<ColliderBox[]>([]);
   const viasRef = useRef<ViaElevator[]>([]);
 
   useEffect(() => {
@@ -1594,6 +1736,18 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
     const viaColliders: ColliderBox[] = [];
     const METAL_BUCKET_SIZE = 16;
     const metalBuckets = new Map<string, Array<{ box: ColliderBox; pdkLabel: string }>>();
+    const netOrder: string[] = [];
+    const netIdxMap = new Map<string, number>();
+    const getOrAddNetIdx = (netName: string | undefined): number => {
+      if (!netName) return -1;
+      const existing = netIdxMap.get(netName);
+      if (existing !== undefined) return existing;
+      if (netOrder.length >= REPLAY_TEX_MAX_NETS) return -1;
+      const idx = netOrder.length;
+      netOrder.push(netName);
+      netIdxMap.set(netName, idx);
+      return idx;
+    };
 
     // 1. Massive dark obsidian wafer foundation slab beneath the chip (scales to any chip size!)
     const slabHalf = Math.max(110, chipBounds.span * 2.6);
@@ -1615,7 +1769,8 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
           const mz2 = -(Math.min(m.channelBbox.y1, m.channelBbox.y2) - cy);
           if (mx2 - mx1 < 0.05 || mz2 - mz1 < 0.05) continue;
           const chCol: [number, number, number] = m.type === 'nmos' ? [0.18, 0.98, 0.72] : [1.0, 0.68, 0.16];
-          pushBoxPrism(verts, mx1 - 0.06, 0.45, mz1 - 0.06, mx2 + 0.06, 0.55, mz2 + 0.06, chCol, 0.96);
+          // aLiveSlot = -2 marks static DC channels so GPU hides them instantaneously during live 3D SPICE Replay!
+          pushBoxPrism(verts, mx1 - 0.06, 0.45, mz1 - 0.06, mx2 + 0.06, 0.55, mz2 + 0.06, chCol, 0.96, -2);
         }
       }
 
@@ -1656,6 +1811,7 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
           landY: topLandY,
           layer: cBox.layer,
           targetLayer,
+          netName: cBox.netName,
         });
       }
 
@@ -1668,8 +1824,9 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
             t.nodeVoltage !== undefined ? Math.max(0, Math.min(1, t.nodeVoltage / Math.max(0.2, vddNominal))) : 0.65;
           const beaconEm = 0.18 + vRatio * 1.02;
           const stalkEm = 0.10 + vRatio * 0.68;
-          pushBoxPrism(verts, t.wx - s, t.wy - s, t.wz - s, t.wx + s, t.wy + s, t.wz + s, col, beaconEm);
-          pushBoxPrism(verts, t.wx - 0.1, 0.1, t.wz - 0.1, t.wx + 0.1, t.wy - s, t.wz + 0.1, col, stalkEm);
+          const beaconSlot = packLiveSlot(getOrAddNetIdx(t.netName), 7);
+          pushBoxPrism(verts, t.wx - s, t.wy - s, t.wz - s, t.wx + s, t.wy + s, t.wz + s, col, beaconEm, beaconSlot);
+          pushBoxPrism(verts, t.wx - 0.1, 0.1, t.wz - 0.1, t.wx + 0.1, t.wy - s, t.wz + 0.1, col, stalkEm, beaconSlot);
         } else if (t.kind === 'drc') {
           const s = 0.60;
           pushBoxPrism(verts, t.wx - s, t.wy - s, t.wz - s, t.wx + s, t.wy + s, t.wz + s, [1.0, 0.18, 0.30], 1.15);
@@ -1709,11 +1866,50 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
         };
       }
 
+      // 5. Build O(1) 12λ spatial hash grid for player physics + shadowY AND pre-sorted trace index for 60 FPS large chips!
+      const GRID_CELL = 12;
+      const gridMap = new Map<string, ColliderBox[]>();
+      const traceList: ColliderBox[] = [];
+      for (let i = 0; i < colliders.length; i++) {
+        const cb = colliders[i];
+        const gx0 = Math.floor(cb.x1 / GRID_CELL);
+        const gx1 = Math.floor(cb.x2 / GRID_CELL);
+        const gz0 = Math.floor(cb.z1 / GRID_CELL);
+        const gz1 = Math.floor(cb.z2 / GRID_CELL);
+        for (let gx = gx0; gx <= gx1; gx++) {
+          for (let gz = gz0; gz <= gz1; gz++) {
+            const key = `${gx},${gz}`;
+            let bucket = gridMap.get(key);
+            if (!bucket) {
+              bucket = [];
+              gridMap.set(key, bucket);
+            }
+            bucket.push(cb);
+          }
+        }
+        if (
+          cb.netName &&
+          (cb.layer.startsWith('metal') || cb.layer === 'poly') &&
+          Math.max(cb.x2 - cb.x1, cb.z2 - cb.z1) >= 1.0
+        ) {
+          traceList.push(cb);
+        }
+      }
+      if (traceList.length > 1) {
+        traceList.sort(
+          (a, b) =>
+            Math.max(b.x2 - b.x1, b.z2 - b.z1) - Math.max(a.x2 - a.x1, a.z2 - a.z1)
+        );
+      }
+
       collidersRef.current = colliders;
+      colliderGridRef.current = { cellSize: GRID_CELL, map: gridMap };
+      replayTracesRef.current = traceList;
       viasRef.current = vias;
+      replayNetOrderRef.current = netOrder;
       solidMeshRef.current = {
         data: new Float32Array(verts),
-        vertCount: verts.length / 12,
+        vertCount: verts.length / 13,
         version: solidMeshRef.current.version + 1,
       };
       if (isBuildingRef.current) {
@@ -1798,7 +1994,14 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
           colorMode,
         });
 
-        pushBoxPrism(verts, x1, band.y1, z1, x2, band.y2, z2, shaded.color, shaded.emissive);
+        const liveSlot =
+          isConductive && !isSubstrateOrWell && hitNetName
+            ? packLiveSlot(
+                getOrAddNetIdx(hitNetName),
+                layerToReplayStyleBucket(b.layer, resolved.isViaOrContact)
+              )
+            : -1;
+        pushBoxPrism(verts, x1, band.y1, z1, x2, band.y2, z2, shaded.color, shaded.emissive, liveSlot);
 
         if (useChunked && (boxCursor & 127) === 0 && performance.now() - tStart >= budgetMs) {
           const pct = Math.min(92, Math.max(8, Math.round(10 + (boxCursor / Math.max(1, totalBoxes)) * 82)));
@@ -2026,6 +2229,22 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
         e.preventDefault();
         resetExplorerPosition();
       }
+      if (k === 'p' && liveRef.current.tranReplay) {
+        e.preventDefault();
+        setReplayActive((wasActive) => {
+          if (!wasActive) {
+            setReplayPlaying(true);
+            return true;
+          }
+          setReplayPlaying((p) => {
+            if (!p && replayFracRef.current >= 0.995) {
+              replayFracRef.current = 0;
+            }
+            return !p;
+          });
+          return true;
+        });
+      }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       keysRef.current.delete(e.key.toLowerCase());
@@ -2112,7 +2331,7 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
       const vbo = gl.createBuffer();
       gl.bindVertexArray(vao);
       gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-      const STRIDE = 12 * 4;
+      const STRIDE = 13 * 4;
       gl.enableVertexAttribArray(0);
       gl.vertexAttribPointer(0, 3, gl.FLOAT, false, STRIDE, 0);
       gl.enableVertexAttribArray(1);
@@ -2123,11 +2342,34 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
       gl.vertexAttribPointer(3, 2, gl.FLOAT, false, STRIDE, 9 * 4);
       gl.enableVertexAttribArray(4);
       gl.vertexAttribPointer(4, 1, gl.FLOAT, false, STRIDE, 11 * 4);
+      gl.enableVertexAttribArray(5);
+      gl.vertexAttribPointer(5, 1, gl.FLOAT, false, STRIDE, 12 * 4);
       return { vao, vbo };
     };
 
     const { vao: solidVao, vbo: solidVbo } = setupSolidVao();
     const { vao: charVao, vbo: charVbo } = setupSolidVao();
+
+    // Compact 2048 x 8 RGBA8 GPU lookup texture for zero-rebuild 60 FPS Live 3D SPICE Replay!
+    const replayTex = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, replayTex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA8,
+      REPLAY_TEX_MAX_NETS,
+      REPLAY_STYLE_BUCKETS,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      null
+    );
 
     // Static infinite wafer laser-grid lines VAO
     const gridVerts: number[] = [];
@@ -2167,6 +2409,8 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
     const uSolidExtrude = gl.getUniformLocation(solidProg, 'uExtrude');
     const uSolidCam = gl.getUniformLocation(solidProg, 'uCamPos');
     const uSolidTime = gl.getUniformLocation(solidProg, 'uTime');
+    const uSolidReplayTex = gl.getUniformLocation(solidProg, 'uReplayTex');
+    const uSolidReplayActive = gl.getUniformLocation(solidProg, 'uReplayActive');
 
     const uLineVP = gl.getUniformLocation(lineProg, 'uVP');
     const uLineCam = gl.getUniformLocation(lineProg, 'uCamPos');
@@ -2178,6 +2422,37 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
     let lastNow = performance.now();
     let elapsed = 0;
     let lastHudSync = 0;
+    let lastReplayHudSync = 0;
+    let lastRaycastAt = 0;
+    let cachedHoverAimed: TargetInfo | null = null;
+    let cachedHoverGrapple: GrappleHit | null = null;
+    let cachedReplayFrame: SpiceReplayFrame | null = null;
+    let cachedReplayNetCur: Record<string, number> = {};
+    let cachedReplayKey = '';
+    let lastReplaySampleAt = 0;
+
+    // Zero-allocation O(1) spatial query helper (avoids scanning 14,000+ colliders per frame on large CPUs!)
+    const localColBuf: ColliderBox[] = [];
+    const getLocalColliders = (px: number, pz: number, rad: number): ColliderBox[] => {
+      const grid = colliderGridRef.current;
+      if (grid.map.size === 0) return collidersRef.current;
+      localColBuf.length = 0;
+      const cs = grid.cellSize;
+      const gx0 = Math.floor((px - rad) / cs);
+      const gx1 = Math.floor((px + rad) / cs);
+      const gz0 = Math.floor((pz - rad) / cs);
+      const gz1 = Math.floor((pz + rad) / cs);
+      for (let gx = gx0; gx <= gx1; gx++) {
+        for (let gz = gz0; gz <= gz1; gz++) {
+          const bucket = grid.map.get(`${gx},${gz}`);
+          if (!bucket) continue;
+          for (let i = 0; i < bucket.length; i++) {
+            localColBuf.push(bucket[i]);
+          }
+        }
+      }
+      return localColBuf;
+    };
 
     const easeInOutCubic = (t: number) =>
       t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
@@ -2427,8 +2702,9 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
           // Anti-stuck horizontal wall check: if the player is ALREADY overlapping a collider (e.g.
           // landed inside a tight pillar), allow escaping out of it instead of freezing in place!
           const hitsHorizontalWall = (tx: number, tz: number): boolean => {
-            for (let i = 0; i < colliders.length; i++) {
-              const b = colliders[i];
+            const nearby = getLocalColliders(tx, tz, PLAYER_RADIUS + 0.2);
+            for (let i = 0; i < nearby.length; i++) {
+              const b = nearby[i];
               if (b.y2 <= prevFeetY + STEP_HEIGHT || b.y1 >= headY) continue;
               const nextInside =
                 tx + PLAYER_RADIUS > b.x1 &&
@@ -2492,11 +2768,12 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
           const prevVy = c.vy;
           let nextFeetY = prevFeetY + c.vy * dt;
 
-          // 1. Ceiling bump check underneath solid Metal bridges
+          // 1. Ceiling bump check underneath solid Metal bridges (O(1) spatial hash!)
+          const feetColliders = getLocalColliders(c.x, c.z, PLAYER_RADIUS + 0.25);
           if (c.vy > 0) {
             const nextHeadY = nextFeetY + EYE_HEIGHT + 0.18;
-            for (let i = 0; i < colliders.length; i++) {
-              const b = colliders[i];
+            for (let i = 0; i < feetColliders.length; i++) {
+              const b = feetColliders[i];
               if (
                 c.x + PLAYER_RADIUS > b.x1 &&
                 c.x - PLAYER_RADIUS < b.x2 &&
@@ -2512,12 +2789,12 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
             }
           }
 
-          // 2. Highest solid support surface directly beneath boots (Metals, Poly, Diff, or Wafer y=0!)
+          // 2. Highest solid support surface directly beneath boots (O(1) spatial hash!)
           let supportY = 0;
           let supportLayer = 'WAFER';
           let supportNet: string | null = null;
-          for (let i = 0; i < colliders.length; i++) {
-            const b = colliders[i];
+          for (let i = 0; i < feetColliders.length; i++) {
+            const b = feetColliders[i];
             if (
               c.x + PLAYER_RADIUS > b.x1 &&
               c.x - PLAYER_RADIUS < b.x2 &&
@@ -2558,10 +2835,15 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
         const curFeetY = c.y - EYE_HEIGHT;
         let bestVia: ViaElevator | null = null;
         let bestViaD = 2.05;
-        for (const v of viasRef.current) {
+        for (let vi = 0; vi < viasRef.current.length; vi++) {
+          const v = viasRef.current[vi];
+          const dxV = Math.abs(v.cx - c.x);
+          if (dxV >= bestViaD) continue;
+          const dzV = Math.abs(v.cz - c.z);
+          if (dzV >= bestViaD) continue;
           if (v.landY <= curFeetY + 0.45) continue; // Already at or above this via's destination!
           if (v.y1 > curFeetY + 1.5) continue; // Too high to board from here
-          const d = Math.hypot(v.cx - c.x, v.cz - c.z);
+          const d = Math.hypot(dxV, dzV);
           if (d < bestViaD) {
             bestViaD = d;
             bestVia = v;
@@ -2621,11 +2903,12 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
       const view = mat4LookAt(camX, camY, camZ, lookTx, lookTy, lookTz, upX, upY, upZ);
       const vp = mat4Mul(proj, view);
 
-      // Compute exact downward raycast for Mario/Astro grounded Drop-Shadow & Landing Ring!
+      // Compute exact downward raycast for Mario/Astro grounded Drop-Shadow & Landing Ring (O(1) spatial hash!)
       const playerFeetY = c.y - EYE_HEIGHT;
       let shadowY = 0;
-      for (let i = 0; i < collidersRef.current.length; i++) {
-        const b = collidersRef.current[i];
+      const shadowCols = getLocalColliders(c.x, c.z, 0.25);
+      for (let i = 0; i < shadowCols.length; i++) {
+        const b = shadowCols[i];
         if (c.x >= b.x1 - 0.18 && c.x <= b.x2 + 0.18 && c.z >= b.z1 - 0.18 && c.z <= b.z2 + 0.18) {
           if (b.y2 <= playerFeetY + 0.25 && b.y2 > shadowY) {
             shadowY = b.y2;
@@ -2658,6 +2941,343 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
       }
 
       // ================================================================
+      // 1B. LIVE 60 FPS SPICE TRANSIENT REPLAY FRAME SAMPLING & GPU PALETTE UPDATE
+      //     Zero-allocation LUT packing + frame caching (0 ms when paused, 30Hz physics on 1,000+ MOS!)
+      // ================================================================
+      let activeReplayFrame: SpiceReplayFrame | null = null;
+      const trBundle = live.tranReplay;
+      if (live.replayActive && trBundle && c.phase !== 'exiting') {
+        if (live.replayPlaying) {
+          let nextFrac = replayFracRef.current + dt * (live.replaySpeed / 6.0);
+          if (nextFrac >= 1) {
+            if (live.replayLoop) {
+              nextFrac = nextFrac % 1;
+            } else {
+              nextFrac = 1;
+              setReplayPlaying(false);
+            }
+          }
+          replayFracRef.current = nextFrac;
+        }
+        const quantFrac = Math.round(replayFracRef.current * 2000);
+        const replayKey = `${quantFrac}|${live.colorMode}|${replayNetOrderRef.current.length}`;
+        const minSampleIntervalMs = live.mosfets.length > 120 ? 32 : 0;
+        const needsResample =
+          !cachedReplayFrame ||
+          (replayKey !== cachedReplayKey &&
+            (!live.replayPlaying || now - lastReplaySampleAt >= minSampleIntervalMs));
+
+        if (needsResample) {
+          lastReplaySampleAt = now;
+          cachedReplayKey = replayKey;
+          cachedReplayFrame = sampleSpiceReplayFrame(
+            trBundle.tran,
+            live.mosfets,
+            live.tech,
+            trBundle.vdd,
+            replayFracRef.current,
+            trBundle.summary
+          );
+          if (cachedReplayFrame) {
+            cachedReplayNetCur = computeLiveNetCurrentMap(live.mosfets, cachedReplayFrame);
+            const netOrder = replayNetOrderRef.current;
+            if (netOrder.length > 0) {
+              const packed = packReplayTexturePixels({
+                netNames: netOrder,
+                nodeVoltages: cachedReplayFrame.nodeVoltages,
+                vdd: cachedReplayFrame.vdd,
+                colorMode: live.colorMode,
+                boostAnalogContrast: trBundle.initialBoostAnalogContrast,
+                summary: trBundle.summary,
+                out: replayTexBufRef.current ?? undefined,
+              });
+              replayTexBufRef.current = packed.data;
+              if (packed.width > 0) {
+                gl.activeTexture(gl.TEXTURE0);
+                gl.bindTexture(gl.TEXTURE_2D, replayTex);
+                gl.texSubImage2D(
+                  gl.TEXTURE_2D,
+                  0,
+                  0,
+                  0,
+                  packed.width,
+                  packed.height,
+                  gl.RGBA,
+                  gl.UNSIGNED_BYTE,
+                  packed.data.subarray(0, packed.width * packed.height * 4)
+                );
+              }
+            }
+          }
+        }
+        activeReplayFrame = cachedReplayFrame;
+      } else {
+        cachedReplayFrame = null;
+        cachedReplayKey = '';
+      }
+
+      // Throttled HUD telemetry sync (~12 Hz) when Live 3D Replay is active (works even during dive-in!)
+      if (activeReplayFrame && trBundle && now - lastReplayHudSync > 80) {
+        lastReplayHudSync = now;
+        const standV =
+          c.standingNet && activeReplayFrame.nodeVoltages[c.standingNet] !== undefined
+            ? activeReplayFrame.nodeVoltages[c.standingNet]
+            : undefined;
+        const cyc = findActiveVectorCycle(trBundle.programCycles, activeReplayFrame.timeNs);
+        const outBuses = trBundle.programCycles
+          ? decodeBusValuesFromVoltages(
+              activeReplayFrame.nodeVoltages,
+              activeReplayFrame.vdd,
+              trBundle.tran.inputNets,
+              trBundle.tran.outputNets
+            )
+              .filter((b) => !b.isInput && b.width >= 2)
+              .slice(0, 3)
+          : [];
+        const busSummary =
+          outBuses.length > 0
+            ? outBuses.map((b) => `${b.name}=${b.value}`).join(' · ')
+            : undefined;
+        const cycleLabel = cyc ? `C${cyc.index}: ${cyc.label}`.trim() : undefined;
+        setReplayHudSnap({
+          frac: replayFracRef.current,
+          timeNs: activeReplayFrame.timeNs,
+          iddUa: activeReplayFrame.iddUa,
+          powerUw: activeReplayFrame.powerUw,
+          activeMosCount: activeReplayFrame.activeMosCount,
+          standingNetV: standV,
+          cycleLabel,
+          busSummary,
+        });
+      }
+
+      // Dynamic 3D Conducting MOSFET Inversion Channels + Chunky 3D Solid Current Carrier Capsules!
+      if (activeReplayFrame) {
+        const liveNetCur = cachedReplayNetCur;
+        const isElectron = live.replayElectronFlow;
+        const isLargeChip = live.mosfets.length > 200;
+        const camFocusDist = Math.hypot(camX - lookTx, camY - lookTy, camZ - lookTz);
+        const nearRadius = Math.max(42, camFocusDist * 2.2);
+        const nearRadSq = nearRadius * nearRadius;
+
+        // A. Glowing 3D Conducting MOSFET Inversion Channels + Multi-Lane 3D Carrier Bars
+        if (live.xrayMode !== 'beol') {
+          let chBudget = isLargeChip ? 90 : 150;
+          let mosCarrierBudget = isLargeChip ? 55 : 90;
+          const geos = live.mosChannelGeos;
+          const mosPhaseMap = mosCarrierPhaseRef.current;
+          for (let i = 0; i < geos.length && chBudget > 0; i++) {
+            const g = geos[i];
+            if (isLargeChip) {
+              const mdx = (g.x1 + g.x2) * 0.5 - lookTx;
+              const mdz = (g.z1 + g.z2) * 0.5 - lookTz;
+              if (mdx * mdx + mdz * mdz > nearRadSq) continue;
+            }
+            const ms = activeReplayFrame.mosfetStates[g.id];
+            if (!ms || ms.region === 'OFF' || ms.conductionIntensity < 0.04) continue;
+            chBudget--;
+            const intens = Math.min(1, ms.conductionIntensity);
+            const hot = Math.min(1, ms.powerIntensity);
+            const baseCh: [number, number, number] =
+              g.type === 'nmos'
+                ? [0.10 + hot * 0.85, 0.96 - hot * 0.16, 0.78 - hot * 0.42]
+                : [1.0, 0.68 + hot * 0.24, 0.16 + hot * 0.50];
+            const em = 0.58 + intens * 0.52 + hot * 0.25;
+            pushBoxPrism(
+              charVerts,
+              g.x1 - 0.06,
+              0.46 * extrudeScale,
+              g.z1 - 0.06,
+              g.x2 + 0.06,
+              0.57 * extrudeScale,
+              g.z2 + 0.06,
+              baseCh,
+              em,
+              -1
+            );
+
+            // Chunky 3D Solid Carrier Capsules flying across active MOSFET silicon channel!
+            if (live.replayShowCurrents && mosCarrierBudget > 0 && ms.idUa >= 0.08 && ms.currentSign !== 0) {
+              mosCarrierBudget--;
+              const dir = (isElectron ? -1 : 1) * ms.currentSign * g.drainToSourceSign;
+              const speed = 0.75 + Math.min(2.6, Math.log10(1 + ms.idUa) * 0.85);
+              const prevPh = mosPhaseMap.get(g.id) ?? ((i * 0.23) % 1);
+              const nextPh = (prevPh + dt * speed * (live.replayPlaying ? 1.0 : 0.65)) % 1;
+              mosPhaseMap.set(g.id, nextPh);
+
+              const capCol: [number, number, number] = isElectron ? [0.55, 1.0, 1.0] : [1.0, 0.95, 0.42];
+              const lanes = g.flowAxis === 'x' ? (g.z2 - g.z1 > 2.2 ? 3 : 2) : g.x2 - g.x1 > 2.2 ? 3 : 2;
+              const yBot = 0.60 * extrudeScale;
+              const yTop = 0.86 * extrudeScale;
+              for (let ln = 0; ln < lanes; ln++) {
+                const laneFrac = (ln + 0.5) / lanes;
+                const rawP = (nextPh + ln * 0.47) % 1;
+                const p = dir > 0 ? rawP : 1 - rawP;
+                if (g.flowAxis === 'x') {
+                  const span = Math.max(0.3, g.x2 - g.x1);
+                  const halfL = Math.min(0.36, span * 0.26);
+                  const cxP = g.x1 + p * span;
+                  const czP = g.z1 + laneFrac * (g.z2 - g.z1);
+                  pushBoxPrism(charVerts, cxP - halfL, yBot, czP - 0.14, cxP + halfL, yTop, czP + 0.14, capCol, 1.35, -1);
+                } else {
+                  const span = Math.max(0.3, g.z2 - g.z1);
+                  const halfL = Math.min(0.36, span * 0.26);
+                  const cxP = g.x1 + laneFrac * (g.x2 - g.x1);
+                  const czP = g.z1 + p * span;
+                  pushBoxPrism(charVerts, cxP - 0.14, yBot, czP - halfL, cxP + 0.14, yTop, czP + halfL, capCol, 1.35, -1);
+                }
+              }
+
+              // Bold 3D thermal switching halo cube over the hottest switching transistor!
+              if (g.id === activeReplayFrame.hottestMosId && ms.powerIntensity > 0.30) {
+                const hcx = (g.x1 + g.x2) * 0.5;
+                const hcz = (g.z1 + g.z2) * 0.5;
+                const pulseH = (0.35 + Math.sin(elapsed * 12) * 0.12) * extrudeScale;
+                pushBoxPrism(
+                  charVerts,
+                  hcx - 0.28,
+                  0.92 * extrudeScale,
+                  hcz - 0.28,
+                  hcx + 0.28,
+                  0.92 * extrudeScale + pulseH,
+                  hcz + 0.28,
+                  [1.0, 0.42, 0.18],
+                  1.35,
+                  -1
+                );
+              }
+            }
+          }
+        }
+
+        // B. Real 3D Solid Carrier Orbs (Resting) -> Blazing 3D Energy Slugs (Flowing!) on Metal & Poly Bridges!
+        if (live.replayShowCurrents) {
+          const netPhaseMap = netCarrierPhaseRef.current;
+          // Integrate carrier phases smoothly per net (zero backward teleport when current drops!)
+          for (const [nName, curUa] of Object.entries(liveNetCur)) {
+            if (curUa >= 0.25) {
+              const spd = 0.45 + Math.min(2.6, Math.log10(1 + curUa) * 0.85);
+              const prev = netPhaseMap.get(nName) ?? 0;
+              netPhaseMap.set(nName, (prev + dt * spd * (live.replayPlaying ? 1.0 : 0.60)) % 1);
+            }
+          }
+
+          const restCol: [number, number, number] = isElectron ? [0.16, 0.86, 1.0] : [1.0, 0.78, 0.26];
+          const flowCol: [number, number, number] = isElectron ? [0.42, 1.0, 1.0] : [1.0, 0.94, 0.38];
+          const tipCol: [number, number, number] = [0.98, 1.0, 1.0];
+          const baseHalo: [number, number, number] = [0.04, 0.08, 0.16];
+          const dir = isElectron ? -1 : 1;
+
+          // Prioritize Metal/Poly traces right around the camera focus so huge chips always show dense visible carriers in view!
+          const flowTraces: ColliderBox[] = [];
+          const restTraces: ColliderBox[] = [];
+          const traces = replayTracesRef.current;
+          const maxFlow = isLargeChip ? 75 : 140;
+          const maxRest = isLargeChip ? 35 : 85;
+          for (let i = 0; i < traces.length; i++) {
+            const b = traces[i];
+            if (isLargeChip) {
+              const nx = Math.max(b.x1, Math.min(lookTx, b.x2));
+              const nz = Math.max(b.z1, Math.min(lookTz, b.z2));
+              const tdx = nx - lookTx;
+              const tdz = nz - lookTz;
+              if (tdx * tdx + tdz * tdz > nearRadSq) continue;
+            }
+            if (b.netName && (liveNetCur[b.netName] ?? 0) >= 0.25) {
+              if (flowTraces.length < maxFlow) flowTraces.push(b);
+            } else if (restTraces.length < maxRest) {
+              restTraces.push(b);
+            }
+            if (flowTraces.length >= maxFlow && restTraces.length >= maxRest) break;
+          }
+
+          let solidBeadBudget = isLargeChip ? 90 : 140;
+          const emitTraceBeads = (list: ColliderBox[], flowing: boolean) => {
+            for (let i = 0; i < list.length && solidBeadBudget > 0; i++) {
+              const b = list[i];
+              const curUa = b.netName ? (liveNetCur[b.netName] ?? 0) : 0;
+              const flowNorm = flowing ? Math.min(1, Math.log10(1 + curUa) / 2.3) : 0;
+              const lenX = b.x2 - b.x1;
+              const lenZ = b.z2 - b.z1;
+              const major = Math.max(lenX, lenZ);
+              const count = major > 12 ? 3 : major > 5 ? 2 : 1;
+              const netPh = b.netName ? (netPhaseMap.get(b.netName) ?? ((i * 0.19) % 1)) : 0;
+              const yBase = (b.y2 + 0.03) * extrudeScale;
+              const yOrb1 = (b.y2 + 0.10) * extrudeScale;
+              const yOrb2 = (b.y2 + (flowing ? 0.42 + flowNorm * 0.10 : 0.32)) * extrudeScale;
+              const halfThick = flowing ? 0.20 + flowNorm * 0.06 : 0.17;
+              const halfLen = flowing ? Math.min(major * 0.28, 0.34 + flowNorm * 0.52) : 0.17;
+              const col = flowing ? flowCol : restCol;
+              const em = flowing ? 1.35 : 0.68;
+
+              for (let s = 0; s < count && solidBeadBudget > 0; s++) {
+                solidBeadBudget--;
+                const rawF = (netPh + (s + 0.5) / count) % 1;
+                const f = dir > 0 ? rawF : 1 - rawF;
+                if (lenX >= lenZ) {
+                  const cxP = b.x1 + halfLen + f * Math.max(0.05, lenX - halfLen * 2);
+                  const czP = (b.z1 + b.z2) * 0.5;
+                  // Crisp dark contrast rim plate under orb so it pops even on bright yellow 1.8V VDD metal!
+                  pushBoxPrism(charVerts, cxP - halfLen - 0.05, yBase, czP - halfThick - 0.05, cxP + halfLen + 0.05, yOrb1, czP + halfThick + 0.05, baseHalo, 0.05, -1);
+                  pushBoxPrism(charVerts, cxP - halfLen, yOrb1, czP - halfThick, cxP + halfLen, yOrb2, czP + halfThick, col, em, -1);
+                  if (flowing) {
+                    const tipX = cxP + dir * (halfLen - 0.08);
+                    pushBoxPrism(charVerts, tipX - 0.11, yOrb1 + 0.03, czP - halfThick * 0.8, tipX + 0.11, yOrb2 + 0.05, czP + halfThick * 0.8, tipCol, 1.35, -1);
+                  }
+                } else {
+                  const cxP = (b.x1 + b.x2) * 0.5;
+                  const czP = b.z1 + halfLen + f * Math.max(0.05, lenZ - halfLen * 2);
+                  pushBoxPrism(charVerts, cxP - halfThick - 0.05, yBase, czP - halfLen - 0.05, cxP + halfThick + 0.05, yOrb1, czP + halfLen + 0.05, baseHalo, 0.05, -1);
+                  pushBoxPrism(charVerts, cxP - halfThick, yOrb1, czP - halfLen, cxP + halfThick, yOrb2, czP + halfLen, col, em, -1);
+                  if (flowing) {
+                    const tipZ = czP + dir * (halfLen - 0.08);
+                    pushBoxPrism(charVerts, cxP - halfThick * 0.8, yOrb1 + 0.03, tipZ - 0.11, cxP + halfThick * 0.8, yOrb2 + 0.05, tipZ + 0.11, tipCol, 1.35, -1);
+                  }
+                }
+              }
+            }
+          };
+
+          emitTraceBeads(flowTraces, true);
+          emitTraceBeads(restTraces, false);
+
+          // C. Chunky 3D Glowing Collar Slugs Climbing / Descending Active Vertical Via Pillars!
+          let viaSolidBudget = isLargeChip ? 28 : 42;
+          const viasArr = viasRef.current;
+          for (let i = 0; i < viasArr.length && viaSolidBudget > 0; i++) {
+            const v = viasArr[i];
+            if (!v.netName) continue;
+            if (isLargeChip) {
+              const vdx = v.cx - lookTx;
+              const vdz = v.cz - lookTz;
+              if (vdx * vdx + vdz * vdz > nearRadSq) continue;
+            }
+            const curUa = liveNetCur[v.netName] ?? 0;
+            if (curUa < 0.25) continue;
+            viaSolidBudget--;
+            const spanY = Math.max(0.4, v.landY - v.y1);
+            const netPh = netPhaseMap.get(v.netName) ?? ((i * 0.29) % 1);
+            const vDir = isElectron ? 1 : -1;
+            const p = vDir > 0 ? netPh : 1 - netPh;
+            const cyP = (v.y1 + p * spanY) * extrudeScale;
+            const halfH = Math.min(0.24, spanY * 0.18) * extrudeScale;
+            pushBoxPrism(
+              charVerts,
+              v.cx - 0.44,
+              Math.max(v.y1 * extrudeScale, cyP - halfH),
+              v.cz - 0.44,
+              v.cx + 0.44,
+              Math.min(v.landY * extrudeScale, cyP + halfH),
+              v.cz + 0.44,
+              flowCol,
+              1.35,
+              -1
+            );
+          }
+        }
+      }
+
+      // ================================================================
       // 2. WEBGL2 HARDWARE RENDER PASS
       // ================================================================
       gl.viewport(0, 0, pixW, pixH);
@@ -2672,20 +3292,25 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
       gl.uniform1f(uSolidExtrude, extrudeScale);
       gl.uniform3f(uSolidCam, camX, camY, camZ);
       gl.uniform1f(uSolidTime, elapsed);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, replayTex);
+      gl.uniform1i(uSolidReplayTex, 0);
+      gl.uniform1f(uSolidReplayActive, activeReplayFrame ? 1.0 : 0.0);
       gl.bindVertexArray(solidVao);
       if (uploadedVertCount > 0) {
         gl.drawArrays(gl.TRIANGLES, 0, uploadedVertCount);
       }
 
-      // 2B. Articulated 3D Mini Cleanroom Engineer + Jetpack + Circular Drop-Shadow (uExtrude=1, alpha blend for soft shadow!)
+      // 2B. Articulated 3D Mini Cleanroom Engineer + Jetpack + Live Replay Channels (uExtrude=1, uReplayActive=0)
       if (charVerts.length > 0) {
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
         gl.uniform1f(uSolidExtrude, 1.0);
+        gl.uniform1f(uSolidReplayActive, 0.0);
         gl.bindVertexArray(charVao);
         gl.bindBuffer(gl.ARRAY_BUFFER, charVbo);
         gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(charVerts), gl.DYNAMIC_DRAW);
-        gl.drawArrays(gl.TRIANGLES, 0, charVerts.length / 12);
+        gl.drawArrays(gl.TRIANGLES, 0, charVerts.length / 13);
         gl.disable(gl.BLEND);
       }
 
@@ -2784,38 +3409,61 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
         }
       }
 
-      // Cute Live Moving Golden Electric Sparks gliding across energized HIGH Metal & Poly traces!
-      const liveNodeV = live.simResult?.nodeVoltages;
-      if (liveNodeV) {
-        const vddThresh = (live.tech.defaultVdd ?? 1.8) * 0.5;
-        let sparkBudget = 90;
-        for (let i = 0; i < collidersRef.current.length && sparkBudget > 0; i++) {
-          const b = collidersRef.current[i];
-          if (!b.netName) continue;
-          const nv = liveNodeV[b.netName];
-          if (nv === undefined || nv < vddThresh) continue;
-          const isTrace = b.layer.startsWith('metal') || b.layer === 'poly';
-          if (!isTrace) continue;
-          const lenX = b.x2 - b.x1;
-          const lenZ = b.z2 - b.z1;
-          const major = Math.max(lenX, lenZ);
-          if (major < 1.2) continue;
-          const sy = b.y2 + 0.08;
-          const sparkCount = major > 12 ? 2 : 1;
-          for (let s = 0; s < sparkCount && sparkBudget > 0; s++) {
-            sparkBudget--;
-            const frac = (elapsed * 0.42 + i * 0.23 + s * 0.5) % 1;
-            const segLen = Math.min(1.8, major * 0.24);
-            if (lenX >= lenZ) {
-              const midZ = (b.z1 + b.z2) * 0.5;
-              const x0 = b.x1 + frac * Math.max(0.1, lenX - segLen);
-              const x1 = Math.min(b.x2, x0 + segLen);
-              dynLines.push(x0, sy, midZ, 1.0, 0.72, 0.18, 0.25, x1, sy, midZ, 1.0, 0.98, 0.72, 0.95);
-            } else {
-              const midX = (b.x1 + b.x2) * 0.5;
-              const z0 = b.z1 + frac * Math.max(0.1, lenZ - segLen);
-              const z1 = Math.min(b.z2, z0 + segLen);
-              dynLines.push(midX, sy, z0, 1.0, 0.72, 0.18, 0.25, midX, sy, z1, 1.0, 0.98, 0.72, 0.95);
+      // Thermal switching pulse ring over hottest active transistor during Replay (3D solid carriers drawn above in charVerts!)
+      if (activeReplayFrame && live.replayShowCurrents) {
+        if (live.xrayMode !== 'beol' && activeReplayFrame.hottestMosId) {
+          const hotGeo = live.mosChannelGeos.find((g) => g.id === activeReplayFrame.hottestMosId);
+          const hotMs = activeReplayFrame.mosfetStates[activeReplayFrame.hottestMosId];
+          if (hotGeo && hotMs && hotMs.powerIntensity > 0.30) {
+            const hcx = (hotGeo.x1 + hotGeo.x2) * 0.5;
+            const hcz = (hotGeo.z1 + hotGeo.z2) * 0.5;
+            const ringFrac = (elapsed * 1.9) % 1;
+            const rad = 0.65 + ringFrac * 1.55;
+            const ry = (0.85 + ringFrac * 1.25) * extrudeScale;
+            const rAlpha = (1 - ringFrac) * 0.90;
+            for (let s = 0; s < 16; s++) {
+              const a0 = (s / 16) * Math.PI * 2;
+              const a1 = ((s + 1) / 16) * Math.PI * 2;
+              dynLines.push(
+                hcx + Math.cos(a0) * rad, ry, hcz + Math.sin(a0) * rad, 1.0, 0.45, 0.16, rAlpha,
+                hcx + Math.cos(a1) * rad, ry, hcz + Math.sin(a1) * rad, 1.0, 0.78, 0.25, rAlpha
+              );
+            }
+          }
+        }
+      } else {
+        // Static DC Mode: Cute Live Moving Golden Electric Sparks gliding across energized HIGH Metal & Poly traces!
+        const liveNodeV = live.simResult?.nodeVoltages;
+        if (liveNodeV) {
+          const vddThresh = (live.tech.defaultVdd ?? 1.8) * 0.5;
+          let sparkBudget = 80;
+          const traces = replayTracesRef.current;
+          for (let i = 0; i < traces.length && sparkBudget > 0; i++) {
+            const b = traces[i];
+            if (!b.netName) continue;
+            const nv = liveNodeV[b.netName];
+            if (nv === undefined || nv < vddThresh) continue;
+            const lenX = b.x2 - b.x1;
+            const lenZ = b.z2 - b.z1;
+            const major = Math.max(lenX, lenZ);
+            if (major < 1.2) continue;
+            const sy = b.y2 + 0.08;
+            const sparkCount = major > 12 ? 2 : 1;
+            for (let s = 0; s < sparkCount && sparkBudget > 0; s++) {
+              sparkBudget--;
+              const frac = (elapsed * 0.42 + i * 0.23 + s * 0.5) % 1;
+              const segLen = Math.min(1.8, major * 0.24);
+              if (lenX >= lenZ) {
+                const midZ = (b.z1 + b.z2) * 0.5;
+                const x0 = b.x1 + frac * Math.max(0.1, lenX - segLen);
+                const x1 = Math.min(b.x2, x0 + segLen);
+                dynLines.push(x0, sy, midZ, 1.0, 0.72, 0.18, 0.25, x1, sy, midZ, 1.0, 0.98, 0.72, 0.95);
+              } else {
+                const midX = (b.x1 + b.x2) * 0.5;
+                const z0 = b.z1 + frac * Math.max(0.1, lenZ - segLen);
+                const z1 = Math.min(b.z2, z0 + segLen);
+                dynLines.push(midX, sy, z0, 1.0, 0.72, 0.18, 0.25, midX, sy, z1, 1.0, 0.98, 0.72, 0.95);
+              }
             }
           }
         }
@@ -2881,39 +3529,48 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
       let grappleHit: GrappleHit | null = null;
 
       if (c.phase === 'active') {
-        const useCursor = c.camMode !== '1st' && document.pointerLockElement !== hudCanvasRef.current && mouseRef.current.inside;
-        const aimSx = useCursor ? mouseRef.current.x : cssW * 0.5;
-        const aimSy = useCursor ? mouseRef.current.y : cssH * 0.5;
+        const rayIntervalMs = collidersRef.current.length > 600 ? 65 : 0;
+        if (rayIntervalMs === 0 || now - lastRaycastAt >= rayIntervalMs) {
+          lastRaycastAt = now;
+          const useCursor = c.camMode !== '1st' && document.pointerLockElement !== hudCanvasRef.current && mouseRef.current.inside;
+          const aimSx = useCursor ? mouseRef.current.x : cssW * 0.5;
+          const aimSy = useCursor ? mouseRef.current.y : cssH * 0.5;
 
-        let bestScreenD = useCursor ? 38 : 54;
-        for (const t of live.targets) {
-          const sp = projectWorldToScreen(vp, t.wx, t.wy, t.wz, cssW, cssH);
-          if (!sp.visible || sp.w > 110) continue;
-          const sd = Math.hypot(sp.sx - aimSx, sp.sy - aimSy);
-          if (sd < bestScreenD) {
-            bestScreenD = sd;
-            aimedTarget = t;
+          let bestScreenD = useCursor ? 38 : 54;
+          for (const t of live.targets) {
+            const sp = projectWorldToScreen(vp, t.wx, t.wy, t.wz, cssW, cssH);
+            if (!sp.visible || sp.w > 110) continue;
+            const sd = Math.hypot(sp.sx - aimSx, sp.sy - aimSy);
+            if (sd < bestScreenD) {
+              bestScreenD = sd;
+              aimedTarget = t;
+            }
           }
-        }
 
-        const invVP = mat4Invert(vp);
-        if (invVP) {
-          const ray = unprojectScreenRay(invVP, aimSx, aimSy, cssW, cssH);
-          grappleHit = raycastColliders(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, collidersRef.current, 95);
-        }
-        if (!grappleHit && aimedTarget) {
-          const band = getLayerBand(aimedTarget.layer, live.tech);
-          grappleHit = {
-            hx: aimedTarget.wx,
-            hy: aimedTarget.wy,
-            hz: aimedTarget.wz,
-            landX: aimedTarget.wx,
-            landY: Math.max(EYE_HEIGHT, band.y2 + EYE_HEIGHT),
-            landZ: aimedTarget.wz,
-            dist: Math.hypot(aimedTarget.wx - c.x, aimedTarget.wy - c.y, aimedTarget.wz - c.z),
-            layer: aimedTarget.layer,
-            label: aimedTarget.title,
-          };
+          const invVP = mat4Invert(vp);
+          if (invVP) {
+            const ray = unprojectScreenRay(invVP, aimSx, aimSy, cssW, cssH);
+            grappleHit = raycastColliders(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, collidersRef.current, 95);
+          }
+          if (!grappleHit && aimedTarget) {
+            const band = getLayerBand(aimedTarget.layer, live.tech);
+            grappleHit = {
+              hx: aimedTarget.wx,
+              hy: aimedTarget.wy,
+              hz: aimedTarget.wz,
+              landX: aimedTarget.wx,
+              landY: Math.max(EYE_HEIGHT, band.y2 + EYE_HEIGHT),
+              landZ: aimedTarget.wz,
+              dist: Math.hypot(aimedTarget.wx - c.x, aimedTarget.wy - c.y, aimedTarget.wz - c.z),
+              layer: aimedTarget.layer,
+              label: aimedTarget.title,
+            };
+          }
+          cachedHoverAimed = aimedTarget;
+          cachedHoverGrapple = grappleHit;
+        } else {
+          aimedTarget = cachedHoverAimed;
+          grappleHit = cachedHoverGrapple;
         }
 
         // 3D Glowing Electrostatic Grapple Tether Cable from Engineer's Hand to Hooked Ledge!
@@ -2984,16 +3641,27 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
             const isToured = Boolean(lm && t.id === lm.id);
             if (t.kind === 'mosfet' && t !== aimedTarget && !isToured) continue;
             const sp = projectWorldToScreen(vp, t.wx, t.wy + (isToured ? 1.65 : 0.95), t.wz, cssW, cssH);
-            if (!sp.visible || sp.w > 110) continue;
+            const topHudSafeY = cssW < 1024 ? (activeReplayFrame || !trBundle ? 134 : 96) : 68;
+            if (!sp.visible || sp.w > 110 || sp.sy < topHudSafeY) continue;
             const isLocked = t === aimedTarget;
-            const vddRef = live.tech.defaultVdd ?? 1.8;
-            const hasV = t.kind === 'port' && t.nodeVoltage !== undefined;
-            const isHighPort = hasV && (t.nodeVoltage as number) >= vddRef * 0.5;
-            const vTag = hasV ? ` ${(t.nodeVoltage as number).toFixed(1)}V${isHighPort ? ' ⚡' : ''}` : '';
+            const vddRef = activeReplayFrame ? activeReplayFrame.vdd : (live.tech.defaultVdd ?? 1.8);
+            const livePortV =
+              activeReplayFrame && t.netName && activeReplayFrame.nodeVoltages[t.netName] !== undefined
+                ? activeReplayFrame.nodeVoltages[t.netName]
+                : t.nodeVoltage;
+            const hasV = t.kind === 'port' && livePortV !== undefined;
+            const isHighPort = hasV && (livePortV as number) >= vddRef * 0.5;
+            const vTag = hasV ? ` ${(livePortV as number).toFixed(2)}V${isHighPort ? ' ⚡' : ''}` : '';
             const tag = `${isToured ? '◆ ' : ''}${t.title}${vTag}`;
             const tw = hctx.measureText(tag).width;
             const pxS = sp.sx - tw * 0.5 - 7;
             const pyS = sp.sy - 11;
+            const strokeCol =
+              isLocked
+                ? '#34d399'
+                : activeReplayFrame && hasV
+                ? voltageNormToHex((livePortV as number) / Math.max(0.2, vddRef))
+                : t.color;
             hctx.fillStyle = isToured || isLocked
               ? 'rgba(2, 34, 38, 0.94)'
               : hasV
@@ -3001,7 +3669,7 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
                 ? 'rgba(84, 18, 12, 0.90)'
                 : 'rgba(8, 22, 46, 0.88)'
               : 'rgba(4, 14, 30, 0.78)';
-            hctx.strokeStyle = isLocked ? '#34d399' : t.color;
+            hctx.strokeStyle = strokeCol;
             hctx.lineWidth = isToured || isLocked || isHighPort ? 1.8 : 1.1;
             hctx.beginPath();
             hctx.roundRect(pxS, pyS, tw + 14, 20, 6);
@@ -3175,6 +3843,7 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
       gl.deleteBuffer(charVbo);
       gl.deleteBuffer(gridVbo);
       gl.deleteBuffer(dynVbo);
+      gl.deleteTexture(replayTex);
       gl.deleteVertexArray(solidVao);
       gl.deleteVertexArray(charVao);
       gl.deleteVertexArray(gridVao);
@@ -3649,7 +4318,29 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
                   {lang === 'en' ? 'Tour' : 'Tur'}
                 </button>
 
-                {toggleableInputs.length > 0 && onToggleSimInput &&
+                {tranReplay && (
+                  <button
+                    type="button"
+                    data-testid="silicon-walk-replay-toggle"
+                    onClick={() => {
+                      setReplayActive((v) => {
+                        const next = !v;
+                        if (next) setReplayPlaying(true);
+                        return next;
+                      });
+                    }}
+                    className={`px-2 py-1.5 rounded-xl text-[11px] font-mono font-semibold border flex items-center gap-1 shrink-0 whitespace-nowrap backdrop-blur-md cursor-pointer ${
+                      replayActive
+                        ? 'bg-amber-500/20 border-amber-400/75 text-amber-200'
+                        : 'bg-slate-950/85 border-slate-700 text-slate-200'
+                    }`}
+                  >
+                    <Activity className={`w-3 h-3 shrink-0 ${replayActive ? 'text-amber-300' : 'text-slate-400'}`} />
+                    <span>{lang === 'en' ? 'SPICE' : 'SPICE'}</span>
+                  </button>
+                )}
+
+                {!replayActive && toggleableInputs.length > 0 && onToggleSimInput &&
                   toggleableInputs.slice(0, 3).map((inp, idx) => {
                     const vddVal = tech.defaultVdd ?? 1.8;
                     const curV = inp.nodeVoltage ?? 0;
@@ -3683,9 +4374,11 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
                     <span className="text-slate-300">
                       {hudStatus.netName
                         ? `${hudStatus.surface} · ${hudStatus.netName}${
-                            simResult?.nodeVoltages?.[hudStatus.netName] !== undefined
-                              ? ` (${simResult.nodeVoltages[hudStatus.netName].toFixed(2)}V)`
-                              : ''
+                            replayActive && replayHudSnap.standingNetV !== undefined
+                              ? ` (${replayHudSnap.standingNetV.toFixed(2)}V)`
+                              : simResult?.nodeVoltages?.[hudStatus.netName] !== undefined
+                                ? ` (${simResult.nodeVoltages[hudStatus.netName].toFixed(2)}V)`
+                                : ''
                           }`
                         : `${hudStatus.surface} · +${hudStatus.altUm} µm`}
                     </span>
@@ -3747,6 +4440,133 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
                   </div>
                 </div>
               )}
+
+              {/* Compact Mobile 3D SPICE Replay Mini-Bar (sits cleanly under Row 2 — zero overlap with bottom touch controls!) */}
+              {replayActive && tranReplay && (
+                <div
+                  data-testid="silicon-walk-replay-dock"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  className="pointer-events-auto flex items-center gap-1.5 px-2 py-1 rounded-xl bg-slate-950/90 border border-slate-700/90 backdrop-blur-md text-slate-100"
+                >
+                  <button
+                    type="button"
+                    data-testid="silicon-walk-replay-play"
+                    onClick={() => {
+                      if (!replayPlaying && replayFracRef.current >= 0.995) {
+                        replayFracRef.current = 0;
+                      }
+                      setReplayPlaying((p) => !p);
+                    }}
+                    aria-label={replayPlaying ? 'Pause' : 'Play'}
+                    className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 shrink-0 cursor-pointer"
+                  >
+                    {replayPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                  </button>
+                  <input
+                    type="range"
+                    data-testid="silicon-walk-replay-scrubber"
+                    aria-label={lang === 'en' ? 'SPICE Replay Time' : 'SPICE Tekrar Zamanı'}
+                    min={0}
+                    max={1000}
+                    value={Math.round(replayHudSnap.frac * 1000)}
+                    onChange={(e) => {
+                      const f = Number(e.target.value) / 1000;
+                      replayFracRef.current = f;
+                      setReplayPlaying(false);
+                      setReplayHudSnap((prev) => ({
+                        ...prev,
+                        frac: f,
+                        timeNs: tranReplay.summary.tStartNs + f * tranReplay.summary.durationNs,
+                      }));
+                    }}
+                    className="flex-1 min-w-[60px] h-1.5 accent-amber-400 cursor-pointer"
+                  />
+                  <span
+                    data-testid="silicon-walk-replay-time"
+                    className="font-mono tabular-nums text-[11px] font-semibold text-white whitespace-nowrap shrink-0"
+                  >
+                    {formatReplayTime(replayHudSnap.timeNs)}
+                  </span>
+                  <span className="font-mono tabular-nums text-[11px] text-amber-300 whitespace-nowrap shrink-0">
+                    {replayHudSnap.iddUa >= 1000
+                      ? `${(replayHudSnap.iddUa / 1000).toFixed(1)}mA`
+                      : `${replayHudSnap.iddUa.toFixed(0)}µA`}
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="silicon-walk-replay-currents-btn"
+                    onClick={() => setReplayShowCurrents((v) => !v)}
+                    className={`px-1.5 py-0.5 rounded-md border font-mono text-[11px] font-semibold shrink-0 cursor-pointer ${
+                      replayShowCurrents
+                        ? 'bg-sky-500/20 border-sky-400/60 text-sky-200'
+                        : 'bg-slate-900 border-slate-700 text-slate-400'
+                    }`}
+                  >
+                    I(t)
+                  </button>
+                  {tranReplay.summary.spikeFracs.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="silicon-walk-replay-peak-btn"
+                      onClick={() => {
+                        const spikes = tranReplay.summary.spikeFracs;
+                        const idx = peakSpikeCursorRef.current % spikes.length;
+                        peakSpikeCursorRef.current = idx + 1;
+                        const targetF = spikes[idx];
+                        replayFracRef.current = targetF;
+                        setReplayPlaying(false);
+                        setReplayHudSnap((prev) => ({
+                          ...prev,
+                          frac: targetF,
+                          timeNs: tranReplay.summary.tStartNs + targetF * tranReplay.summary.durationNs,
+                        }));
+                      }}
+                      title={lang === 'en' ? 'Jump directly to peak switching current' : 'Doğrudan tepe anahtarlama akımına atla'}
+                      className="px-1.5 py-0.5 rounded-md bg-slate-900 hover:bg-slate-800 border border-amber-500/50 font-mono text-[11px] font-semibold text-amber-300 shrink-0 cursor-pointer"
+                    >
+                      ⚡
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Mobile Non-Blocking Tip when entering 3D Explorer without running SPICE .TRAN yet */}
+              {!tranReplay && !noSimHintDismissed && (
+                <div
+                  data-testid="silicon-walk-nosim-hint"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  className="pointer-events-auto flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-950/90 border border-slate-700/90 backdrop-blur-md text-[11px] text-slate-200"
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <Activity className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span className="truncate">
+                      {lang === 'en'
+                        ? 'Run SPICE .TRAN for live 3D currents'
+                        : 'Canlı 3B akım için .TRAN çalıştırın'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {onOpenSpiceSim && (
+                      <button
+                        type="button"
+                        data-testid="silicon-walk-open-sim-btn"
+                        onClick={onOpenSpiceSim}
+                        className="px-2 py-0.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[11px] font-semibold text-white cursor-pointer"
+                      >
+                        {lang === 'en' ? 'Sim' : 'Sim'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={lang === 'en' ? 'Dismiss tip' : 'İpucunu kapat'}
+                      onClick={() => setNoSimHintDismissed(true)}
+                      className="p-0.5 text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             <>
@@ -3783,9 +4603,11 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
                     <span className="font-bold truncate">
                       {hudStatus.surface}
                       {hudStatus.netName ? ` · ${hudStatus.netName}` : ''}
-                      {hudStatus.netName && simResult?.nodeVoltages?.[hudStatus.netName] !== undefined
-                        ? ` · ${simResult.nodeVoltages[hudStatus.netName].toFixed(2)}V`
-                        : ''}
+                      {hudStatus.netName && replayActive && replayHudSnap.standingNetV !== undefined
+                        ? ` · ${replayHudSnap.standingNetV.toFixed(2)}V`
+                        : hudStatus.netName && simResult?.nodeVoltages?.[hudStatus.netName] !== undefined
+                          ? ` · ${simResult.nodeVoltages[hudStatus.netName].toFixed(2)}V`
+                          : ''}
                     </span>
                     <span className="text-[10px] opacity-80 shrink-0">+{hudStatus.altUm} µm</span>
                   </div>
@@ -3923,9 +4745,36 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
                   {lang === 'en' ? 'Tour (Q)' : 'Tur (Q)'}
                 </button>
 
-                {toggleableInputs.length > 0 && onToggleSimInput && (
+                {tranReplay && (
+                  <button
+                    type="button"
+                    data-testid="silicon-walk-replay-toggle"
+                    onClick={() => {
+                      setReplayActive((v) => {
+                        const next = !v;
+                        if (next) setReplayPlaying(true);
+                        return next;
+                      });
+                    }}
+                    className={`px-2.5 py-1.5 rounded-xl text-[11px] font-mono font-semibold border transition cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                      replayActive
+                        ? 'bg-amber-500/20 border-amber-400/75 text-amber-200'
+                        : 'bg-slate-900/80 hover:bg-slate-800 border-slate-700 text-slate-200'
+                    }`}
+                    title={
+                      lang === 'en'
+                        ? 'Toggle Live 3D SPICE Transient Replay (Voltages + 3D Current Streams) [P]'
+                        : 'Canlı 3B SPICE Geçici Rejim Tekrarını Aç/Kapat (Gerilim + 3B Akım Akışları) [P]'
+                    }
+                  >
+                    <Activity className={`w-3.5 h-3.5 shrink-0 ${replayActive ? 'text-amber-300' : 'text-slate-400'}`} />
+                    <span>{lang === 'en' ? 'SPICE Live' : 'Canlı SPICE'}</span>
+                  </button>
+                )}
+
+                {!replayActive && toggleableInputs.length > 0 && onToggleSimInput && (
                   <div className="flex items-center gap-1 shrink-0">
-                    {toggleableInputs.slice(0, 3).map((inp, idx) => {
+                    {toggleableInputs.slice(0, tranReplay ? 2 : 3).map((inp, idx) => {
                       const vddVal = tech.defaultVdd ?? 1.8;
                       const curV = inp.nodeVoltage ?? 0;
                       const isHi = curV >= vddVal * 0.5;
@@ -3937,7 +4786,7 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
                           onClick={() => flipInputTarget(inp)}
                           className={`px-2 py-1.5 rounded-xl text-[10px] font-mono font-bold border transition cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0 ${
                             isHi
-                              ? 'bg-orange-500/30 hover:bg-orange-500/45 border-orange-400 text-orange-100 shadow-[0_0_14px_rgba(255,77,46,0.45)]'
+                              ? 'bg-orange-500/30 hover:bg-orange-500/45 border-orange-400 text-orange-100'
                               : 'bg-sky-950/85 hover:bg-sky-900/80 border-sky-400/60 text-sky-200'
                           }`}
                           title={
@@ -3985,7 +4834,7 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
           {missionToast && (
             <div
               className={`pointer-events-none absolute left-1/2 -translate-x-1/2 z-20 max-w-[92vw] px-3.5 py-1.5 rounded-xl bg-slate-950/92 border border-cyan-400/65 text-cyan-100 text-[11px] sm:text-xs font-bold shadow-[0_0_24px_rgba(0,240,255,0.3)] flex items-center gap-1.5 ${
-                isCompactHud ? 'top-[94px]' : 'top-16'
+                isCompactHud ? (replayActive && tranReplay ? 'top-[134px]' : 'top-[94px]') : 'top-16'
               }`}
             >
               <Sparkles className="w-3.5 h-3.5 text-cyan-300 shrink-0" />
@@ -4162,6 +5011,250 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
             </div>
           )}
 
+          {/* Desktop Live 3D SPICE Replay Transport Dock (cleanly above keyboard hint bar) */}
+          {!showTouchControls && replayActive && tranReplay && (
+            <div
+              data-testid="silicon-walk-replay-dock"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              className="absolute bottom-12 left-1/2 -translate-x-1/2 z-20 w-[min(680px,calc(100%-32px))] rounded-xl bg-slate-950/92 border border-slate-700/90 backdrop-blur-md px-3 py-2 text-slate-100 shadow-2xl space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 min-w-0">
+                  <button
+                    type="button"
+                    data-testid="silicon-walk-replay-play"
+                    onClick={() => {
+                      if (!replayPlaying && replayFracRef.current >= 0.995) {
+                        replayFracRef.current = 0;
+                      }
+                      setReplayPlaying((p) => !p);
+                    }}
+                    className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-300 text-[11px] font-mono font-semibold flex items-center gap-1 cursor-pointer transition"
+                    title={lang === 'en' ? 'Play / Pause 3D SPICE Replay (P)' : '3B SPICE Tekrarını Oynat / Duraklat (P)'}
+                  >
+                    {replayPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                    <span>{replayPlaying ? (lang === 'en' ? 'Pause' : 'Duraklat') : (lang === 'en' ? 'Play' : 'Oynat')}</span>
+                  </button>
+
+                  <span
+                    data-testid="silicon-walk-replay-time"
+                    className="font-mono tabular-nums text-[11px] font-semibold text-white whitespace-nowrap"
+                  >
+                    {formatReplayTime(replayHudSnap.timeNs)}{' '}
+                    <span className="text-slate-400 font-normal">
+                      / {formatReplayTime(tranReplay.summary.tStartNs + tranReplay.summary.durationNs)}
+                    </span>
+                  </span>
+
+                  <span className="font-mono tabular-nums text-[11px] text-amber-300 px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 whitespace-nowrap">
+                    I<sub>DD</sub>=
+                    {replayHudSnap.iddUa >= 1000
+                      ? `${(replayHudSnap.iddUa / 1000).toFixed(2)} mA`
+                      : `${replayHudSnap.iddUa.toFixed(1)} µA`}
+                  </span>
+
+                  <span className="hidden xl:inline font-mono tabular-nums text-[11px] text-slate-400 whitespace-nowrap">
+                    {replayHudSnap.activeMosCount} ON
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {replayHudSnap.cycleLabel && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 border border-slate-700 font-mono text-[11px] text-emerald-300 max-w-[200px] truncate">
+                      <Terminal className="w-3 h-3 shrink-0 text-slate-400" />
+                      <span className="truncate">
+                        {replayHudSnap.cycleLabel}
+                        {replayHudSnap.busSummary ? ` · ${replayHudSnap.busSummary}` : ''}
+                      </span>
+                    </span>
+                  )}
+
+                  <button
+                    type="button"
+                    data-testid="silicon-walk-replay-speed-btn"
+                    onClick={() => {
+                      const speeds: Array<0.15 | 0.5 | 1 | 2> = [0.15, 0.5, 1, 2];
+                      const idx = speeds.indexOf(replaySpeed);
+                      setReplaySpeed(speeds[(idx + 1) % speeds.length]);
+                    }}
+                    className="px-2 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 font-mono tabular-nums text-[11px] text-slate-200 cursor-pointer"
+                    title={lang === 'en' ? 'Cycle playback speed' : 'Oynatma hızını değiştir'}
+                  >
+                    {replaySpeed}×
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setReplayLoop((v) => !v)}
+                    className={`p-1 rounded-md border cursor-pointer transition ${
+                      replayLoop
+                        ? 'bg-slate-800 border-slate-600 text-slate-100'
+                        : 'bg-slate-900 border-slate-800 text-slate-500 hover:text-slate-300'
+                    }`}
+                    title={lang === 'en' ? 'Toggle loop' : 'Döngüyü aç/kapat'}
+                  >
+                    <Repeat className="w-3.5 h-3.5" />
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="silicon-walk-replay-currents-btn"
+                    onClick={() => setReplayShowCurrents((v) => !v)}
+                    className={`px-2 py-1 rounded-md border font-mono text-[11px] font-semibold cursor-pointer transition ${
+                      replayShowCurrents
+                        ? 'bg-sky-500/20 border-sky-400/60 text-sky-200'
+                        : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+                    }`}
+                    title={lang === 'en' ? 'Toggle 3D current carrier streams' : '3B akım parçacık akışlarını aç/kapat'}
+                  >
+                    I(t)
+                  </button>
+
+                  {replayShowCurrents && (
+                    <button
+                      type="button"
+                      data-testid="silicon-walk-replay-flowdir-btn"
+                      onClick={() => setReplayElectronFlow((v) => !v)}
+                      className="px-2 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 font-mono text-[11px] text-slate-200 flex items-center gap-1 cursor-pointer transition"
+                      title={
+                        replayElectronFlow
+                          ? lang === 'en'
+                            ? 'Electron flow (e⁻) — click for Conventional I⁺'
+                            : 'Elektron akışı (e⁻) — Geleneksel I⁺ için tıkla'
+                          : lang === 'en'
+                            ? 'Conventional current (I⁺) — click for Electron flow e⁻'
+                            : 'Geleneksel akım (I⁺) — Elektron e⁻ için tıkla'
+                      }
+                    >
+                      <ArrowRightLeft className="w-3 h-3 text-slate-400" />
+                      <span>{replayElectronFlow ? 'e⁻' : 'I⁺'}</span>
+                    </button>
+                  )}
+
+                  {tranReplay.summary.spikeFracs.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="silicon-walk-replay-peak-btn"
+                      onClick={() => {
+                        const spikes = tranReplay.summary.spikeFracs;
+                        const idx = peakSpikeCursorRef.current % spikes.length;
+                        peakSpikeCursorRef.current = idx + 1;
+                        const targetF = spikes[idx];
+                        replayFracRef.current = targetF;
+                        setReplayPlaying(false);
+                        setReplayHudSnap((prev) => ({
+                          ...prev,
+                          frac: targetF,
+                          timeNs: tranReplay.summary.tStartNs + targetF * tranReplay.summary.durationNs,
+                        }));
+                      }}
+                      className="px-2 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-amber-500/50 font-mono text-[11px] font-semibold text-amber-300 flex items-center gap-1 cursor-pointer transition"
+                      title={
+                        lang === 'en'
+                          ? 'Jump straight to peak switching current spike to inspect live 3D current capsules'
+                          : 'Canlı 3B akım kapsüllerini incelemek için doğrudan tepe akım anına atla'
+                      }
+                    >
+                      <Zap className="w-3 h-3 text-amber-300 shrink-0" />
+                      <span>{lang === 'en' ? 'Peak I' : 'Tepe I'}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Time Scrubber with I_DD(t) activity sparkline & peak spike ticks */}
+              <div className="relative h-5 flex items-center">
+                {tranReplay.summary.iddSparkline.length > 1 && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-x-0 bottom-0.5 h-3.5 flex items-end gap-[1px] opacity-45"
+                  >
+                    {tranReplay.summary.iddSparkline.map((v, i) => (
+                      <div
+                        key={i}
+                        className="flex-1 bg-amber-400/80 rounded-t-[1px]"
+                        style={{ height: `${Math.max(10, Math.round(v * 100))}%` }}
+                      />
+                    ))}
+                  </div>
+                )}
+                {tranReplay.summary.spikeFracs.map((sf, idx) => (
+                  <button
+                    key={`spk-${idx}`}
+                    type="button"
+                    onClick={() => {
+                      replayFracRef.current = sf;
+                      setReplayPlaying(false);
+                      setReplayHudSnap((prev) => ({
+                        ...prev,
+                        frac: sf,
+                        timeNs: tranReplay.summary.tStartNs + sf * tranReplay.summary.durationNs,
+                      }));
+                    }}
+                    title={lang === 'en' ? 'Jump to switching current peak' : 'Anahtarlama akım tepesine atla'}
+                    className="absolute top-0 -translate-x-1/2 z-20 w-2 h-2 rounded-full bg-rose-400 border border-slate-950 cursor-pointer"
+                    style={{ left: `${(sf * 100).toFixed(2)}%` }}
+                  />
+                ))}
+                <input
+                  type="range"
+                  data-testid="silicon-walk-replay-scrubber"
+                  aria-label={lang === 'en' ? 'SPICE Replay Time Scrubber' : 'SPICE Tekrar Zaman Çubuğu'}
+                  min={0}
+                  max={1000}
+                  value={Math.round(replayHudSnap.frac * 1000)}
+                  onChange={(e) => {
+                    const f = Number(e.target.value) / 1000;
+                    replayFracRef.current = f;
+                    setReplayPlaying(false);
+                    setReplayHudSnap((prev) => ({
+                      ...prev,
+                      frac: f,
+                      timeNs: tranReplay.summary.tStartNs + f * tranReplay.summary.durationNs,
+                    }));
+                  }}
+                  className="relative z-10 w-full h-1.5 accent-amber-400 cursor-pointer"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Desktop Non-Blocking Tip when entering 3D Explorer before running SPICE .TRAN */}
+          {!showTouchControls && !tranReplay && !noSimHintDismissed && (
+            <div
+              data-testid="silicon-walk-nosim-hint"
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={(e) => e.stopPropagation()}
+              className="absolute bottom-12 left-1/2 -translate-x-1/2 z-20 max-w-[min(640px,calc(100%-32px))] px-3.5 py-2 rounded-xl bg-slate-950/90 border border-slate-700/90 backdrop-blur-md text-xs text-slate-200 shadow-2xl flex items-center gap-3"
+            >
+              <Activity className="w-4 h-4 text-amber-400 shrink-0" />
+              <span className="leading-snug">
+                {lang === 'en'
+                  ? 'Run SPICE .TRAN (Sim tab) to see live changing 3D voltages and flowing current streams inside this chip.'
+                  : 'Bu çipin içinde canlı değişen 3B gerilimleri ve akan akımları görmek için Sim sekmesinde SPICE .TRAN çalıştırın.'}
+              </span>
+              {onOpenSpiceSim && (
+                <button
+                  type="button"
+                  data-testid="silicon-walk-open-sim-btn"
+                  onClick={onOpenSpiceSim}
+                  className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-600 text-[11px] font-semibold text-white whitespace-nowrap shrink-0 cursor-pointer transition"
+                >
+                  {lang === 'en' ? 'Open Sim (.TRAN)' : 'Sim (.TRAN) Aç'}
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label={lang === 'en' ? 'Dismiss tip' : 'İpucunu kapat'}
+                onClick={() => setNoSimHintDismissed(true)}
+                className="p-1 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 shrink-0 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Bottom-Center Desktop Keyboard Hint Pill (strictly desktop >= 1024px without touch controls!) */}
           {!showTouchControls && (
             <div className="pointer-events-none absolute bottom-3.5 left-1/2 -translate-x-1/2 z-10 px-4 py-1.5 rounded-full bg-slate-950/76 border border-cyan-400/25 backdrop-blur-md text-[10.5px] font-mono text-slate-300 whitespace-nowrap shadow-xl flex items-center gap-2.5">
@@ -4178,6 +5271,12 @@ export const SiliconWalkFpvOverlay: React.FC<SiliconWalkFpvOverlayProps> = ({
               <span><b className="text-cyan-300">V</b> {lang === 'en' ? '3RD/ISO/1ST' : 'Kamera'}</span>
               <span className="opacity-35">·</span>
               <span><b className="text-orange-300">H</b> {lang === 'en' ? 'Volt/Layers' : 'Gerilim/Katman'}</span>
+              {tranReplay && (
+                <>
+                  <span className="opacity-35">·</span>
+                  <span><b className="text-amber-300">P</b> {lang === 'en' ? 'SPICE Play' : 'SPICE Oynat'}</span>
+                </>
+              )}
             </div>
           )}
         </>

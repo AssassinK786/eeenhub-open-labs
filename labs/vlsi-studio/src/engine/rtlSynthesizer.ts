@@ -79,6 +79,8 @@ export interface RtlPreset {
   trTitle: string;
   cellName: string;
   code: string;
+  /** Optional multi-file Verilog project (e.g., top.v + `include "alu.v" + defs.vh). */
+  files?: Array<{ name: string; content: string }>;
 }
 
 export const RTL_PRESETS: RtlPreset[] = [
@@ -215,6 +217,84 @@ module bilgi_cpu4 (
     end
   end
 endmodule`,
+  },
+  {
+    id: 'multifile_alu2',
+    category: 'verilog',
+    requiresYosys: true,
+    enTitle: 'Multi-File ALU (`include)',
+    trTitle: 'Çoklu Dosya ALU (`include)',
+    cellName: 'ALU2_TOP',
+    code: `// Multi-File Verilog Project — top.v includes defs.vh & alu.v
+\`include "defs.vh"
+\`include "alu.v"
+
+module alu2_top (
+  input  wire [1:0] a,
+  input  wire [1:0] b,
+  input  wire [1:0] op,
+  output wire [1:0] y,
+  output wire       zf
+);
+  alu2_core u_alu (
+    .a  (a),
+    .b  (b),
+    .op (op),
+    .y  (y)
+  );
+  assign zf = (y == 2'b00);
+endmodule`,
+    files: [
+      {
+        name: 'top.v',
+        content: `// Multi-File Verilog Project — top.v includes defs.vh & alu.v
+\`include "defs.vh"
+\`include "alu.v"
+
+module alu2_top (
+  input  wire [1:0] a,
+  input  wire [1:0] b,
+  input  wire [1:0] op,
+  output wire [1:0] y,
+  output wire       zf
+);
+  alu2_core u_alu (
+    .a  (a),
+    .b  (b),
+    .op (op),
+    .y  (y)
+  );
+  assign zf = (y == 2'b00);
+endmodule`,
+      },
+      {
+        name: 'alu.v',
+        content: `// 2-Bit 4-Op ALU Submodule (included by top.v)
+module alu2_core (
+  input  wire [1:0] a,
+  input  wire [1:0] b,
+  input  wire [1:0] op,
+  output reg  [1:0] y
+);
+  always @(*) begin
+    case (op)
+      \`OP_ADD: y = a + b;
+      \`OP_AND: y = a & b;
+      \`OP_OR:  y = a | b;
+      default: y = a ^ b;
+    endcase
+  end
+endmodule`,
+      },
+      {
+        name: 'defs.vh',
+        content: `// Shared ALU Opcode Definitions Header
+\`define OP_ADD 2'b00
+\`define OP_AND 2'b01
+\`define OP_OR  2'b10
+\`define OP_XOR 2'b11`,
+      },
+    ],
   },
   {
     id: 'aoi21',

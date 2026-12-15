@@ -28,9 +28,40 @@ export interface ReleaseEntry {
 
 export const RELEASE_NOTES: ReleaseEntry[] = [
   {
-    version: '1.9.5',
+    version: '1.9.6',
     dateEn: 'Latest Release',
     dateTr: 'Son Sürüm',
+    headlineEn:
+      'Live 3D SPICE Replay inside 3D Silicon Explorer (60 FPS GPU Voltage Texture + 3D Channel, Metal & Vertical Via Current Streams) and Multi-File Verilog & `include RTL → GDSII Support',
+    headlineTr:
+      '3B Silikon Gezgini İçinde Canlı SPICE Tekrarı (60 FPS GPU Gerilim Dokusu + 3B Kanal, Metal & Dikey Via Akım Akışları) ve Çoklu Dosya Verilog & `include RTL → GDSII Desteği',
+    highlights: [
+      {
+        tagEn: '3D SPICE Replay',
+        tagTr: '3B SPICE Tekrarı',
+        titleEn: 'Walk Inside Live BSIM4.8 .TRAN Waveforms & 3D Current Streams at 60 FPS',
+        titleTr: 'Canlı BSIM4.8 .TRAN Dalgaları ve 3B Akım Akışları İçinde 60 FPS Gezin',
+        detailEn:
+          'Launch 3D Walk directly from Replay SPICE on Silicon (or press P / click SPICE Live inside 3D Silicon Explorer). A zero-rebuild WebGL2 GPU texture updates every M1–M6 metal bridge, poly gate, diffusion, and tungsten via at 60 FPS while glowing 3D carrier streams flow across conducting MOSFET channels, active traces, and vertical via shafts—with live standing-wire V(t), I_DD(t), and Assembly CPU cycle telemetry.',
+        detailTr:
+          'Silikonda SPICE Tekrarı çubuğundan tek tıkla 3B Gez’e geçin (veya 3B Silikon Gezgini içinde P / Canlı SPICE’a basın). Sıfır geometri yeniden kurulumlu WebGL2 GPU dokusu tüm M1–M6 köprülerini, poly kapıları ve viaları 60 FPS renklendirirken iletimdeki MOSFET kanallarında, metal yollarda ve dikey via sütunlarında 3B akım parçacıkları akar; bastığınız hattın anlık V(t) gerilimi, I_DD(t) ve CPU Assembly komutu canlı izlenir.',
+      },
+      {
+        tagEn: 'Multi-File RTL',
+        tagTr: 'Çoklu Dosya RTL',
+        titleEn: 'Multi-File Verilog / SystemVerilog Projects, `include Resolution & Auto Testbench Filtering',
+        titleTr: 'Çoklu Dosya Verilog / SystemVerilog Projeleri, `include Çözümleyici & Otomatik Testbench Eleme',
+        detailEn:
+          'Open or drag-and-drop multiple .v, .sv, and .vh files directly into RTL → GDSII Studio with monochrome CAD file tabs, comment-aware missing `include pre-flight detection with 1-click quick-add, cross-file `define macro ordering, automatic standalone testbench skipping (including task-bearing testbenches), and a built-in Multi-File ALU (`include) preset verified across all 7 PDKs.',
+        detailTr:
+          'RTL → GDSII Stüdyosu’nda birden fazla .v, .sv ve .vh dosyasını çoklu seçin veya sürükle-bırak açın: sade CAD dosya sekmeleri, eksik `include dosyaları için tek tık hızlı ekleme, çapraz dosya `define makro sıralaması, 0-portlu testbench’lerin otomatik elenmesi ve 7 PDK’nın tamamında 0 DRC + LVS Clean doğrulanan hazır Çoklu Dosya ALU (`include) örneği.',
+      },
+    ],
+  },
+  {
+    version: '1.9.5',
+    dateEn: 'v1.9.5',
+    dateTr: 'v1.9.5',
     headlineEn:
       'Projects Workspace (IndexedDB Auto-Save, Ctrl+S Local Disk Sync & Browser-Native Dropbox / Google Drive OAuth2), Full-Screen RTL → GDSII Studio with Verilog Auto-Sanitizer, Analog Sense Live X-Ray & Zero-Flash CAD Polish',
     headlineTr:
