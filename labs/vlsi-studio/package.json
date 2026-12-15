@@ -1,7 +1,7 @@
 {
   "name": "vlsi-studio",
   "private": true,
-  "version": "1.9.0",
+  "version": "1.9.6",
   "author": "Assoc. Prof. Baykal Sarıoğlu <baykal.sarioglu@bilgi.edu.tr>",
   "description": "VLSI Studio — Web-based CMOS IC Layout, DRC & SPICE Extraction Environment",
   "type": "module",
@@ -21,7 +21,8 @@
     "verify:pdk": "esbuild tests/pdkStackResolver.test.ts --bundle --platform=node --format=esm --outfile=node_modules/.cache/pdkStackResolver.test.mjs && node node_modules/.cache/pdkStackResolver.test.mjs",
     "verify:ux-pro": "esbuild tests/labelBiasScopeSuite.test.ts --bundle --platform=node --format=esm --packages=external --outfile=node_modules/.cache/labelBiasScopeSuite.test.mjs && node node_modules/.cache/labelBiasScopeSuite.test.mjs",
     "verify:yosys": "esbuild tests/yosysRtlSynth.test.ts --bundle --platform=node --format=esm --packages=external --outfile=node_modules/.cache/yosysRtlSynth.test.mjs && node node_modules/.cache/yosysRtlSynth.test.mjs",
-    "verify:all": "npm run verify:workflows && npm run verify:chaos && npm run verify:tapeout && npm run verify:hierarchy && npm run verify:pcells && npm run verify:replay && npm run verify:pdk && npm run verify:ux-pro && npm run verify:yosys && npm run verify:ngspice && npm run verify:spice-torture"
+    "verify:workspace": "esbuild tests/projectWorkspace.test.ts --bundle --platform=node --format=esm --packages=external --outfile=node_modules/.cache/projectWorkspace.test.mjs && node node_modules/.cache/projectWorkspace.test.mjs",
+    "verify:all": "npm run verify:workflows && npm run verify:chaos && npm run verify:tapeout && npm run verify:hierarchy && npm run verify:pcells && npm run verify:replay && npm run verify:pdk && npm run verify:ux-pro && npm run verify:yosys && npm run verify:workspace && npm run verify:ngspice && npm run verify:spice-torture"
   },
   "dependencies": {
     "@o.z/ngspice-wasm": "^0.0.0",

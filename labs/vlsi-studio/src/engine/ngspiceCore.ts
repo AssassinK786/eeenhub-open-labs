@@ -890,6 +890,25 @@ function buildNgspiceCircuitBody(params: {
         }
       }
     }
+
+    // Optional real 2D/3D inter-net capacitive coupling (Analog Sense C_c PEX injection)
+    if (mnaOpts?.couplingCaps && mnaOpts.couplingCaps.length > 0) {
+      let ccIdx = 1;
+      const vddLo = vddSpiceNode.toLowerCase();
+      for (const cc of mnaOpts.couplingCaps) {
+        if (!Number.isFinite(cc.capFf) || cc.capFf < 0.01) continue;
+        const snA = mapNode(cc.netA);
+        const snB = mapNode(cc.netB);
+        if (snA === snB) continue;
+        const loA = snA.toLowerCase();
+        const loB = snB.toLowerCase();
+        const okA = loA === '0' || loA === vddLo || activeCircuitSpiceNodes.has(loA);
+        const okB = loB === '0' || loB === vddLo || activeCircuitSpiceNodes.has(loB);
+        if (okA && okB) {
+          lines.push(`C_CC_${ccIdx++} ${snA} ${snB} ${cc.capFf.toFixed(3)}f`);
+        }
+      }
+    }
   }
 
   // Ultra-high-Z (1 TΩ) DC bleed ONLY for active capacitive/floating-gate nodes with no DC path (keeps KLU non-singular!)

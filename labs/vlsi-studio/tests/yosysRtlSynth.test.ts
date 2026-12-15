@@ -45,8 +45,14 @@ import {
   buildRtlDesignReportMarkdown,
 } from '../src/engine/rtlDesignReport';
 import {
+  analyzeMultiFileVerilogProject,
+  extractMissingIncludeFromYosysError,
+  extractVerilogIncludes,
   normalizeVerilogForYosys,
+  parseVerilogBundle,
   runYosysSynthesis,
+  sanitizeVerilogForSynthesis,
+  serializeVerilogBundle,
   YOSYS_WASM_DOWNLOAD_INFO,
 } from '../src/engine/yosysCore';
 
@@ -1141,6 +1147,330 @@ async function main() {
           otcBus(6, 'ACC') === 6
       );
     }
+  }
+
+  // ---- PRE-SYNTHESIS NON-SYNTHESIZABLE VERILOG SANITIZER & REAL YOSYS TEST ----
+  {
+    const sky130 = TECH_PRESETS[0];
+    const messyVerilog = `
+\`timescale 1ns/1ps
+module adder_with_prints #(parameter W = 2) (
+  input wire [W-1:0] a,
+  input wire [W-1:0] b,
+  output reg [W:0] sum
+);
+  // Comment mentioning $display and initial must NOT trigger false positives
+  initial begin
+    $display("Booting simulation with #5 and end inside string");
+  end
+
+  always @(*) begin
+    sum = #5 a + b;
+    if (a == 2'b11)
+      $display("a is max: %d", a);
+  end
+endmodule
+
+module tb_adder;
+  reg [1:0] a;
+  reg [1:0] b;
+  wire [2:0] sum;
+  always #5 a = ~a;
+  initial begin
+    a = 0; b = 1;
+    $monitor("sum=%d", sum);
+    #20 $finish;
+  end
+endmodule
+`;
+    const san = sanitizeVerilogForSynthesis(messyVerilog, { autoStrip: true });
+    check(
+      'Sanitizer detects DUT module & strips 0-port testbench, $display, initial, #delay, timescale while keeping #(parameter W = 2)',
+      san.detectedDutModule === 'adder_with_prints' &&
+        san.strippedTestbenches.includes('tb_adder') &&
+        san.ignoredCount >= 4 &&
+        san.sanitizedVerilog.includes('#(parameter W = 2)') &&
+        !san.sanitizedVerilog.includes('tb_adder')
+    );
+
+    const synthMessy = await runYosysSynthesis(runYosys, messyVerilog, { autoSanitize: true });
+    const prMessy = placeAndRouteSynthNetlist(synthMessy, sky130, 'ADDER_WITH_PRINTS', {
+      engine: 'yosys',
+      yosysVersion: synthMessy.yosysVersion,
+    });
+    const flatMessy = flattenHierarchy(prMessy.boxes, prMessy.labels, prMessy.instances, prMessy.cellLibrary);
+    const extMessy = extractLayout(flatMessy.boxes, flatMessy.labels, sky130, 'en');
+    const lvsMessy = runLvsVerification(
+      parseSpiceReferenceNetlist(prMessy.goldenSpiceNetlist, sky130),
+      extMessy,
+      'en',
+      15,
+      [],
+      flatMessy.boxes,
+      flatMessy.labels
+    );
+    check(
+      'Real Yosys WASM synthesizes messy Verilog ($display + initial + #5 + tb_adder) into 0 DRC & LVS Clean CMOS silicon!',
+      synthMessy.gates.length >= 6 &&
+        extMessy.drcViolations.length === 0 &&
+        lvsMessy.status === 'pass'
+    );
+
+    const hardWarnVerilog = `
+module bad_hw(input clk, output reg y);
+  real gain;
+  always @(posedge clk) begin
+    while (clk) y <= ~y;
+  end
+endmodule
+`;
+    const hardSan = sanitizeVerilogForSynthesis(hardWarnVerilog, { autoStrip: true });
+    check(
+      'Sanitizer emits explicit warnings for non-synthesizable real & while keywords',
+      hardSan.warningCount >= 2 &&
+        hardSan.notices.some((n) => n.snippet === 'real') &&
+        hardSan.notices.some((n) => n.snippet === 'while')
+    );
+  }
+
+  // ---- MULTI-FILE VERILOG & `include SYNTHESIS TESTS (REAL YOSYS WASM) ----
+  {
+    const sky130 = TECH_PRESETS[0];
+
+    // 1. Comment-aware `include extraction & missing-include detection
+    const commentedInc = `
+// \`include "commented_out.v"
+/* \`include "block_commented.v" */
+\`include "defs.vh"
+\`include "rtl/alu.v"
+module top(input a, output y);
+  assign y = a;
+endmodule
+`;
+    const refs = extractVerilogIncludes(commentedInc, 'top.v');
+    check(
+      'extractVerilogIncludes ignores // and /* */ comments and extracts active `include directives with line numbers',
+      refs.length === 2 &&
+        refs[0].includePath === 'defs.vh' &&
+        refs[0].line === 4 &&
+        refs[1].includePath === 'rtl/alu.v' &&
+        refs[1].line === 5,
+      JSON.stringify(refs)
+    );
+    check(
+      'extractMissingIncludeFromYosysError parses Yosys include error filenames',
+      extractMissingIncludeFromYosysError("ERROR: Can't open include file `alu.v'!") === 'alu.v'
+    );
+
+    const missingAnalysis = analyzeMultiFileVerilogProject([
+      { name: 'top.v', content: commentedInc },
+    ]);
+    check(
+      'analyzeMultiFileVerilogProject reports missing `include files (defs.vh, rtl/alu.v)',
+      missingAnalysis.missingIncludes.length === 2 &&
+        missingAnalysis.missingIncludes[0].normalizedPath === 'defs.vh' &&
+        missingAnalysis.missingIncludes[1].normalizedPath === 'rtl/alu.v'
+    );
+
+    // 2. Built-in Multi-File ALU preset (top.v + `include "defs.vh" + `include "alu.v")
+    const mfPreset = RTL_PRESETS.find((p) => p.id === 'multifile_alu2');
+    check('RTL_PRESETS includes multifile_alu2 preset with 3 files', Boolean(mfPreset?.files?.length === 3));
+    if (mfPreset?.files) {
+      const mfAnalysis = analyzeMultiFileVerilogProject(mfPreset.files, { autoStrip: true });
+      check(
+        'Multi-File ALU excludes `include-d alu.v & defs.vh from read_verilog entryFiles (prevents re-definition)',
+        mfAnalysis.missingIncludes.length === 0 &&
+          mfAnalysis.entryFiles.length === 1 &&
+          mfAnalysis.entryFiles[0] === 'top.v' &&
+          mfAnalysis.includedFiles.includes('alu.v') &&
+          mfAnalysis.includedFiles.includes('defs.vh') &&
+          mfAnalysis.detectedTopModule === 'alu2_top',
+        `entry=${mfAnalysis.entryFiles.join(',')}, inc=${mfAnalysis.includedFiles.join(',')}, top=${mfAnalysis.detectedTopModule}`
+      );
+
+      const mfSynth = await runYosysSynthesis(runYosys, mfPreset.code, {
+        files: mfPreset.files,
+        autoSanitize: true,
+        fetchProgress: () => {},
+      });
+      check(
+        'Real Yosys WASM synthesizes Multi-File ALU (`include defs.vh + alu.v) with expected I/O ports',
+        mfSynth.gates.length >= 12 &&
+          mfSynth.primaryInputs.includes('A_0') &&
+          mfSynth.primaryInputs.includes('OP_1') &&
+          mfSynth.primaryOutputs.includes('Y_0') &&
+          mfSynth.primaryOutputs.includes('ZF'),
+        `gates=${mfSynth.gates.length}, in=${mfSynth.primaryInputs.join(',')}, out=${mfSynth.primaryOutputs.join(',')}`
+      );
+      const mfLayout = placeAndRouteSynthNetlist(mfSynth, sky130, 'ALU2_TOP', {
+        engine: 'yosys',
+        yosysVersion: mfSynth.yosysVersion,
+      });
+      verifyPhysicalDrcLvsGds('Multi-File ALU (`include)', mfLayout, sky130);
+
+      // Bundle round-trip for Macro Re-Spin persistence
+      const bundled = serializeVerilogBundle(mfPreset.files);
+      const restored = parseVerilogBundle(bundled);
+      check(
+        'serializeVerilogBundle / parseVerilogBundle round-trips all 3 Verilog files losslessly',
+        restored.length === 3 &&
+          restored.every(
+            (r, idx) =>
+              r.name === mfPreset.files![idx].name &&
+              r.content.trim() === mfPreset.files![idx].content.trim()
+          )
+      );
+    }
+
+    // 3. Subdirectory `include "rtl/sub_xor.v" resolved against flat uploaded "sub_xor.v" via basename alias
+    const aliasFiles = [
+      {
+        name: 'top_alias.v',
+        content: `
+\`include "rtl/sub_xor.v"
+module top_alias(input wire [1:0] x, input wire [1:0] y, output wire [1:0] z);
+  sub_xor u0(.a(x[0]), .b(y[0]), .q(z[0]));
+  sub_xor u1(.a(x[1]), .b(y[1]), .q(z[1]));
+endmodule
+`,
+      },
+      {
+        name: 'sub_xor.v',
+        content: `
+module sub_xor(input wire a, input wire b, output wire q);
+  assign q = a ^ b;
+endmodule
+`,
+      },
+    ];
+    const aliasSynth = await runYosysSynthesis(runYosys, aliasFiles[0].content, {
+      files: aliasFiles,
+      autoSanitize: true,
+      fetchProgress: () => {},
+    });
+    check(
+      'Real Yosys WASM resolves `include "rtl/sub_xor.v" against flat uploaded sub_xor.v via virtual path alias',
+      aliasSynth.gates.length >= 6 &&
+        aliasSynth.primaryOutputs.includes('Z_0') &&
+        aliasSynth.primaryOutputs.includes('Z_1')
+    );
+
+    // 4. Separate-file multi-module synthesis WITHOUT `include + standalone 0-port testbench auto-skipped
+    const sepFiles = [
+      {
+        name: 'tb_top.v',
+        content: `
+\`include "add2_sub.v"
+module tb_top;
+  reg [1:0] a, b;
+  wire [2:0] s;
+  initial begin
+    $display("running testbench");
+    #10 $finish;
+  end
+endmodule
+`,
+      },
+      {
+        name: 'add2_sub.v',
+        content: `
+module add2_sub(input wire [1:0] a, input wire [1:0] b, output wire [2:0] s);
+  assign s = a + b;
+endmodule
+`,
+      },
+      {
+        name: 'chip_top.v',
+        content: `
+module chip_top(input wire [1:0] in_a, input wire [1:0] in_b, output wire [2:0] out_s, output wire nz);
+  add2_sub u_add(.a(in_a), .b(in_b), .s(out_s));
+  assign nz = |out_s;
+endmodule
+`,
+      },
+    ];
+    const sepAnalysis = analyzeMultiFileVerilogProject(sepFiles, { autoStrip: true });
+    check(
+      'Separate multi-file project skips standalone tb_top.v without hiding add2_sub.v and detects chip_top',
+      sepAnalysis.skippedTestbenchFiles.includes('tb_top.v') &&
+        sepAnalysis.entryFiles.includes('add2_sub.v') &&
+        sepAnalysis.entryFiles.includes('chip_top.v') &&
+        !sepAnalysis.entryFiles.includes('tb_top.v') &&
+        sepAnalysis.detectedTopModule === 'chip_top',
+      `skipped=${sepAnalysis.skippedTestbenchFiles.join(',')}, entry=${sepAnalysis.entryFiles.join(',')}, top=${sepAnalysis.detectedTopModule}`
+    );
+    const sepSynth = await runYosysSynthesis(runYosys, sepFiles[2].content, {
+      files: sepFiles,
+      autoSanitize: true,
+      fetchProgress: () => {},
+    });
+    const sepLayout = placeAndRouteSynthNetlist(sepSynth, sky130, 'CHIP_TOP', {
+      engine: 'yosys',
+      yosysVersion: sepSynth.yosysVersion,
+    });
+    verifyPhysicalDrcLvsGds('Multi-File Separate Modules + Auto-Skipped TB', sepLayout, sky130);
+
+    // 5. Real-world GitHub quirks:
+    //    (a) 0-port testbench with `task check; input ...; endtask` is still recognized & skipped!
+    //    (b) Separate file with global `define opcodes sorted alphabetically AFTER consumer is auto-hoisted!
+    const realWorldFiles = [
+      {
+        name: 'alu_consumer.v',
+        content: `
+module alu_consumer(input wire [1:0] a, input wire [1:0] b, input wire op, output wire [1:0] y);
+  assign y = (op == \`MY_OP_ADD) ? (a + b) : (a ^ b);
+endmodule
+`,
+      },
+      {
+        name: 'alu_tb.v',
+        content: `
+module alu_tb;
+  reg [1:0] a, b;
+  reg op;
+  wire [1:0] y;
+  alu_consumer dut(.a(a), .b(b), .op(op), .y(y));
+  task check_res;
+    input [1:0] expected;
+    begin
+      if (y !== expected) $display("mismatch");
+    end
+  endtask
+  initial begin
+    a = 2'd1; b = 2'd2; op = 1'b0;
+    #5 check_res(2'd3);
+    $finish;
+  end
+endmodule
+`,
+      },
+      {
+        name: 'z_opcodes.v',
+        content: `
+\`define MY_OP_ADD 1'b0
+module dummy_unused_helper(input wire x, output wire z);
+  assign z = ~x;
+endmodule
+`,
+      },
+    ];
+    const rwAn = analyzeMultiFileVerilogProject(realWorldFiles, { autoStrip: true });
+    check(
+      'Skips 0-port testbench even when it contains `task ... input ...` and hoists `define provider z_opcodes.v first',
+      rwAn.skippedTestbenchFiles.includes('alu_tb.v') &&
+        rwAn.entryFiles[0] === 'z_opcodes.v' &&
+        rwAn.entryFiles.includes('alu_consumer.v'),
+      `skipped=${rwAn.skippedTestbenchFiles.join(',')}, entry=${rwAn.entryFiles.join(',')}`
+    );
+    const rwSynth = await runYosysSynthesis(runYosys, realWorldFiles[0].content, {
+      files: realWorldFiles,
+      autoSanitize: true,
+      fetchProgress: () => {},
+    });
+    check(
+      'Real Yosys WASM synthesizes cross-file `define project while ignoring task-bearing alu_tb.v',
+      rwSynth.gates.length >= 4 && rwSynth.primaryOutputs.includes('Y_0')
+    );
   }
 
   console.log(`\nYosys RTL Synthesis Suite: ${passed} passed, ${failed} failed.`);

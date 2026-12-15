@@ -19,6 +19,15 @@ import {
   buildSiliconFlowNetwork,
   solveSiliconFlowCurrents,
 } from '../src/engine/siliconCurrentFlow';
+import {
+  buildMosfetChannel3DGeos,
+  computeLiveNetCurrentMap,
+  layerToReplayStyleBucket,
+  packLiveSlot,
+  packReplayTexturePixels,
+  REPLAY_STYLE_BUCKETS,
+  REPLAY_TEX_MAX_NETS,
+} from '../src/engine/siliconWalkReplay';
 
 let passed = 0;
 function check(name: string, fn: () => void) {
@@ -364,6 +373,57 @@ async function runRealBsim4BranchTests() {
     );
   }
   console.log('✅ Digital CMOS NAND2 Zero-Phantom-Current Guard PASS! (All switched MOSFETs I_Q = 0.00 µA)');
+
+  // 3D Silicon Explorer Live SPICE Replay GPU Palette & 3D Channel/Net Current Tests
+  const invSum = buildSpiceReplaySummary(invTran, 1.8, invExt.mosfets);
+  const fLow = sampleSpiceReplayFrame(invTran, invExt.mosfets, sky130, 1.8, 0.05, invSum)!;
+  const fSwitch = sampleSpiceReplayFrame(invTran, invExt.mosfets, sky130, 1.8, 0.165, invSum)!;
+  const fHigh = sampleSpiceReplayFrame(invTran, invExt.mosfets, sky130, 1.8, 0.85, invSum)!;
+
+  assert.equal(layerToReplayStyleBucket('metal1', false), 0);
+  assert.equal(layerToReplayStyleBucket('metal2', false), 1);
+  assert.equal(layerToReplayStyleBucket('poly', false), 4);
+  assert.equal(layerToReplayStyleBucket('via1', true), 7);
+  assert.equal(packLiveSlot(12, 4), 12 * REPLAY_STYLE_BUCKETS + 4);
+  assert.equal(packLiveSlot(REPLAY_TEX_MAX_NETS, 0), -1, 'Out-of-range net index must return -1');
+
+  const netOrder = ['VDD', 'GND', 'IN', 'OUT'];
+  const texLow = packReplayTexturePixels({
+    netNames: netOrder,
+    nodeVoltages: fLow.nodeVoltages,
+    vdd: 1.8,
+    colorMode: 'voltage',
+    summary: invSum,
+  });
+  const texHigh = packReplayTexturePixels({
+    netNames: netOrder,
+    nodeVoltages: fHigh.nodeVoltages,
+    vdd: 1.8,
+    colorMode: 'voltage',
+    summary: invSum,
+  });
+  assert.equal(texLow.width, 4);
+  assert.equal(texLow.height, REPLAY_STYLE_BUCKETS);
+  // Metal1 row (y=0), OUT column (x=3): transitions from HIGH (~1.8V radiant gold) to LOW (~0V cool sky-blue)!
+  const outOff = (0 * 4 + 3) * 4;
+  assert.ok(
+    texLow.data[outOff] > texHigh.data[outOff] + 80,
+    `Expected OUT M1 red channel to drop sharply from HIGH (${texLow.data[outOff]}) to LOW (${texHigh.data[outOff]})`
+  );
+  assert.ok(
+    texLow.data[outOff + 3] > texHigh.data[outOff + 3] + 60,
+    `Expected OUT M1 emissive alpha to drop sharply from HIGH (${texLow.data[outOff + 3]}) to LOW (${texHigh.data[outOff + 3]})`
+  );
+
+  // MOSFET 3D channel orientation & live switching net current map
+  const geos = buildMosfetChannel3DGeos(invExt.mosfets, invCell.boxes, 0, 0);
+  assert.equal(geos.length, invExt.mosfets.length, 'Every extracted MOSFET must yield a valid 3D channel box');
+  const netCurSwitch = computeLiveNetCurrentMap(invExt.mosfets, fSwitch);
+  assert.ok(
+    (netCurSwitch['OUT'] ?? 0) > 1.0,
+    `Expected non-zero live current/switching activity on OUT during edge, got ${netCurSwitch['OUT']}`
+  );
+  console.log('✅ 3D Silicon Explorer Live SPICE Replay GPU Palette & Current Streams PASS!');
 }
 
 await runRealBsim4BranchTests();

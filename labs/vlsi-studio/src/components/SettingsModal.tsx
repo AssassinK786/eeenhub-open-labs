@@ -32,6 +32,7 @@ interface SettingsModalProps {
   uiAnimationsEnabled: boolean;
   onToggleUiAnimations: (val: boolean) => void;
   onOpenWhatsNew: () => void;
+  onReplaySplash?: () => void;
   onClose: () => void;
 }
 
@@ -60,6 +61,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   uiAnimationsEnabled,
   onToggleUiAnimations,
   onOpenWhatsNew,
+  onReplaySplash,
   onClose,
 }) => {
   const activeCanvas = resolveCanvasColors(themeId, canvasMode);
@@ -394,25 +396,40 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         {/* Footer */}
         <div className="px-5 py-3 bg-slate-950 border-t border-slate-800 flex items-center justify-between gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => {
-              onClose();
-              onOpenWhatsNew();
-            }}
-            className="text-[11px] text-fuchsia-300 hover:text-fuchsia-200 font-semibold inline-flex items-center gap-1.5 transition"
-          >
-            <Sparkles className="w-3.5 h-3.5" />
-            <span>
-              {lang === 'en'
-                ? `What's New in v${APP_VERSION}`
-                : `v${APP_VERSION} Yeniliklerini Gör`}
-            </span>
-          </button>
+          <div className="flex items-center gap-3 flex-wrap">
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenWhatsNew();
+              }}
+              className="text-[11px] text-fuchsia-300 hover:text-fuchsia-200 font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>
+                {lang === 'en'
+                  ? `What's New in v${APP_VERSION}`
+                  : `v${APP_VERSION} Yeniliklerini Gör`}
+              </span>
+            </button>
+            {onReplaySplash && (
+              <button
+                type="button"
+                data-testid="settings-replay-splash-btn"
+                onClick={onReplaySplash}
+                className="text-[11px] text-sky-300 hover:text-sky-200 font-semibold inline-flex items-center gap-1.5 transition cursor-pointer"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>
+                  {lang === 'en' ? 'Preview Launch Splash' : 'Açılış Ekranını İzle'}
+                </span>
+              </button>
+            )}
+          </div>
           <button
             type="button"
             onClick={onClose}
-            className="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold transition"
+            className="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold transition cursor-pointer"
           >
             {lang === 'en' ? 'Done' : 'Tamam'}
           </button>

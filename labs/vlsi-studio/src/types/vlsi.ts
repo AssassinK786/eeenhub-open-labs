@@ -604,4 +604,13 @@ export interface LayoutProject {
   /** Optional true hierarchical instances & cell definitions (v1.5.0+) */
   instances?: CellInstance[];
   cellLibrary?: Record<string, CellDefinition>;
+  /** Full-project workspace metadata & state (v1.9.1+, backward-compatible optional fields) */
+  projectId?: string;
+  projectName?: string;
+  updatedAt?: number;
+  currentExampleId?: string;
+  refNetlistText?: string;
+  spiceOptions?: SpiceExportOptions;
+  /** Optional persisted Schematic Composer sheet + subcell library */
+  schematicDraft?: unknown;
 }

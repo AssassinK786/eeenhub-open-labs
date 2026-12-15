@@ -2,6 +2,7 @@
 import {
   runYosysSynthesis,
   type RunYosysFn,
+  type VerilogSourceFile,
   type YosysSynthesisOutput,
 } from './yosysCore';
 
@@ -13,7 +14,9 @@ type WorkerRequest =
       payload: {
         assetBaseUrl: string;
         code: string;
+        files?: VerilogSourceFile[];
         customTopName?: string;
+        autoSanitize?: boolean;
       };
     };
 
@@ -131,6 +134,8 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
     if (req.cmd === 'synthesize') {
       const data: YosysSynthesisOutput = await runYosysSynthesis(runYosysFn, req.payload.code, {
         customTopName: req.payload.customTopName,
+        autoSanitize: req.payload.autoSanitize ?? true,
+        files: req.payload.files,
         fetchProgress: handleFetchProgress,
         onProgress: (pct, stage) => {
           self.postMessage({ type: 'status', state: 'running', pct, stage });

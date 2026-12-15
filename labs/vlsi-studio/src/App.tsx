@@ -57,6 +57,29 @@ import {
   sampleSpiceReplayFrame,
 } from './engine/spiceReplayEngine';
 import { SpiceReplayHud, SpiceReplayOptions } from './components/SpiceReplayHud';
+import { AnalogSenseHud } from './components/AnalogSenseHud';
+import { ArenaHudBar } from './components/ArenaHudBar';
+import { analyzeAnalogSense } from './engine/analogSenseEngine';
+import {
+  ArenaChallengeDef,
+  ArenaCraftMode,
+  ArenaProgressStore,
+  ArenaSubmissionFile,
+  ArenaVerificationResult,
+  buildChallengeSubmission,
+  computeSiliconElo,
+  evaluateChallengeLocal,
+  evaluateChallengeWithBsim4,
+  getArenaChallenge,
+  loadArenaProgress,
+  recordArenaResult,
+  saveArenaProgress,
+} from './engine/challengeArenaEngine';
+import {
+  browserArenaBsim4Runner,
+  downloadArenaTrophyCardPng,
+  downloadChallengeSubmissionJson,
+} from './engine/arenaTrophyCard';
 import { CompiledVectorCycle } from './engine/digitalVectorEngine';
 import {
   ArcadeFxSettings,
@@ -113,8 +136,12 @@ const loadLabReportModal = () =>
   import('./components/LabReportModal').then((m) => ({ default: m.LabReportModal }));
 const loadSettingsModal = () =>
   import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }));
+const loadSiliconArenaModal = () =>
+  import('./components/SiliconArenaModal').then((m) => ({ default: m.SiliconArenaModal }));
 const loadSchematicEditorModal = () =>
   import('./components/SchematicEditorModal').then((m) => ({ default: m.SchematicEditorModal }));
+const loadProjectsModal = () =>
+  import('./components/ProjectsModal').then((m) => ({ default: m.ProjectsModal }));
 
 // Silent 1-time hover prefetch so frequently used tabs/modals open in ~0ms on click
 const prefetchedLoaders = new WeakSet<() => Promise<unknown>>();
@@ -142,7 +169,9 @@ const PCellModal = React.lazy(loadPCellModal);
 const RtlSynthModal = React.lazy(loadRtlSynthModal);
 const LabReportModal = React.lazy(loadLabReportModal);
 const SettingsModal = React.lazy(loadSettingsModal);
+const SiliconArenaModal = React.lazy(loadSiliconArenaModal);
 const SchematicEditorModal = React.lazy(loadSchematicEditorModal);
+const ProjectsModal = React.lazy(loadProjectsModal);
 import { APP_VERSION, SEEN_VERSION_STORAGE_KEY } from './data/releaseNotes';
 import {
   APP_THEMES,
@@ -155,12 +184,51 @@ import {
   THEME_STORAGE_KEY,
 } from './data/themes';
 import {
+  getPersistedSchematicDraft,
   getPersistedSchematicPinNames,
   invalidatePersistedSchematicSync,
   markPersistedSchematicSyncedWithLayout,
+  setPersistedSchematicDraft,
   syncPersistedSchematicDraft,
+  type PersistedSchematicDraft,
 } from './engine/schematicDraftStore';
+import {
+  buildStoredWorkspaceProject,
+  deleteWorkspaceProject,
+  duplicateWorkspaceProject,
+  exportAllProjectsBundleJson,
+  generateProjectId,
+  getActiveWorkspaceProjectId,
+  getWorkspaceProject,
+  importProjectsBundleJson,
+  isFileSystemAccessSupported,
+  listWorkspaceProjects,
+  openLocalDiskProjectFile,
+  parseProjectJsonText,
+  renameWorkspaceProject,
+  sanitizeFileSlug,
+  saveProjectAsNewDiskFile,
+  saveProjectToDiskHandle,
+  saveWorkspaceProject,
+  setActiveWorkspaceProjectId,
+  type LocalDiskFileHandle,
+  type ProjectSaveStatus,
+  type StoredWorkspaceProject,
+} from './engine/projectWorkspaceStore';
+import {
+  clearCloudSession,
+  connectDropboxOAuth,
+  connectGoogleDriveOAuth,
+  getCloudAdapter,
+  loadCloudSession,
+  syncWorkspaceWithCloud,
+  type CloudProviderId,
+  type CloudSession,
+  type CloudSyncSummary,
+} from './engine/cloudSyncEngine';
 import { WelcomeModal } from './components/WelcomeModal';
+import { LaunchSplash } from './components/LaunchSplash';
+import { SmoothPresence } from './components/SmoothPresence';
 import { WorkflowGuideId, WorkflowGuidePanel } from './components/WorkflowGuidePanel';
 import {
   buildRtlMacroCellDefinition,
@@ -215,7 +283,10 @@ import {
   CloudLightning,
   Compass,
   Copy,
+  Database,
   Download,
+  HardDrive,
+  Save,
   Upload,
   Check,
   AlertTriangle,
@@ -452,6 +523,8 @@ export function App() {
     altEcoTr?: string;
     onAltEco?: () => void;
   } | null>(null);
+  const [isLaunchSplashOpen, setIsLaunchSplashOpen] = useState<boolean>(true);
+  const [isLaunchSplashReplay, setIsLaunchSplashReplay] = useState<boolean>(false);
   const [isWelcomeOpen, setIsWelcomeOpen] = useState<boolean>(() => {
     try {
       if (typeof window !== 'undefined' && window.location.hash.includes('vlsi=')) {
@@ -655,6 +728,8 @@ export function App() {
   const dismissWelcome = useCallback((dontShowAgain: boolean) => {
     setIsWelcomeOpen(false);
     setShowWhatsNewToast(false);
+    // Never stack a second promo card right after the user just acknowledged Welcome on this visit
+    setShowEmStudioPromo(false);
     setShowWelcomeOnStartup(!dontShowAgain);
     try {
       localStorage.setItem(SEEN_VERSION_STORAGE_KEY, APP_VERSION);
@@ -760,6 +835,42 @@ export function App() {
   const [signoffHeatmapMode, setSignoffHeatmapMode] = useState<
     'none' | 'latchup' | 'density'
   >('none');
+  const [isAnalogSenseMode, setIsAnalogSenseMode] = useState<boolean>(false);
+  const [includeCouplingCaps, setIncludeCouplingCaps] = useState<boolean>(false);
+  const [isArenaModalOpen, setIsArenaModalOpen] = useState<boolean>(false);
+  const [isProjectsModalOpen, setIsProjectsModalOpen] = useState<boolean>(false);
+  const [workspaceProjects, setWorkspaceProjects] = useState<StoredWorkspaceProject[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string>(() => generateProjectId());
+  const [activeProjectName, setActiveProjectName] = useState<string>(EXAMPLE_CELLS[0].name);
+  const [activeProjectCreatedAt, setActiveProjectCreatedAt] = useState<number>(() => Date.now());
+  const [projectSaveStatus, setProjectSaveStatus] = useState<ProjectSaveStatus>('idle');
+  const [lastProjectSavedAt, setLastProjectSavedAt] = useState<number | null>(null);
+  const [linkedDiskFileName, setLinkedDiskFileName] = useState<string | null>(null);
+  const linkedDiskFileHandleRef = useRef<LocalDiskFileHandle | null>(null);
+  const [cloudSessions, setCloudSessions] = useState<Record<CloudProviderId, CloudSession | null>>(
+    () => ({
+      dropbox: loadCloudSession('dropbox'),
+      google_drive: loadCloudSession('google_drive'),
+    })
+  );
+  const [cloudBusyProvider, setCloudBusyProvider] = useState<CloudProviderId | null>(null);
+  const [cloudLastSummary, setCloudLastSummary] = useState<CloudSyncSummary | null>(null);
+  const [cloudError, setCloudError] = useState<string | null>(null);
+  const workspaceHydratedRef = useRef<boolean>(false);
+  const skipNextAutoSaveRef = useRef<boolean>(true);
+  const [schematicSaveTick, setSchematicSaveTick] = useState<number>(0);
+  const [isDragOverFile, setIsDragOverFile] = useState<boolean>(false);
+  const dragDepthRef = useRef<number>(0);
+  const [arenaProgress, setArenaProgress] = useState<ArenaProgressStore>(() =>
+    loadArenaProgress()
+  );
+  const [activeArenaChallengeId, setActiveArenaChallengeId] = useState<string | null>(null);
+  const [arenaCraftMode, setArenaCraftMode] = useState<ArenaCraftMode>('pure_manual');
+  const [arenaLastVerified, setArenaLastVerified] = useState<ArenaVerificationResult | null>(null);
+  const [arenaVerifying, setArenaVerifying] = useState<boolean>(false);
+  const [arenaVerifyError, setArenaVerifyError] = useState<string | null>(null);
+  const [arenaRunNonce, setArenaRunNonce] = useState<number>(0);
+  const arenaElapsedSecRef = useRef<number>(0);
   const [crossSectionCut, setCrossSectionCut] = useState<CrossSectionCut | null>(null);
   const [focusRectRequest, setFocusRectRequest] = useState<{
     rect: Rect;
@@ -1124,6 +1235,38 @@ export function App() {
     () => extractLayout(flattened.boxes, flattened.labels, tech, lang),
     [flattened.boxes, flattened.labels, tech, lang]
   );
+
+  // Live Analog Sense X-Ray Analysis (0 ms cost when both overlay and C_c PEX injection are OFF)
+  const analogSenseReport = useMemo(
+    () =>
+      isAnalogSenseMode || includeCouplingCaps
+        ? analyzeAnalogSense(flattened.boxes, extraction.mosfets, extraction.nets, tech)
+        : null,
+    [isAnalogSenseMode, includeCouplingCaps, flattened.boxes, extraction.mosfets, extraction.nets, tech]
+  );
+
+  // Silicon Arena Active Level Live Pre-Check (0 ms cost when not inside an Arena challenge)
+  const activeArenaChallenge = useMemo(
+    () => (activeArenaChallengeId ? getArenaChallenge(activeArenaChallengeId) ?? null : null),
+    [activeArenaChallengeId]
+  );
+  const arenaLocalEval = useMemo(
+    () =>
+      activeArenaChallenge
+        ? evaluateChallengeLocal({
+            challenge: activeArenaChallenge,
+            boxes,
+            labels,
+            instances,
+            cellLibrary,
+            tech,
+            lang,
+            craftMode: arenaCraftMode,
+          })
+        : null,
+    [activeArenaChallenge, boxes, labels, instances, cellLibrary, tech, lang, arenaCraftMode]
+  );
+  const arenaRating = useMemo(() => computeSiliconElo(arenaProgress), [arenaProgress]);
 
   // Run Foundry-Grade Sign-Off Suite (Latch-Up, CMP Metal Density, Process Antenna!)
   const signoffReport = useMemo(
@@ -1607,6 +1750,7 @@ export function App() {
         const blockTagEn = `${hierSdl.instanceCount} SREF subcell(s) (${hierSdl.placedCount} MOS${pasTxt})`;
         const blockTagTr = `${hierSdl.instanceCount} SREF alt devre (${hierSdl.placedCount} MOS${pasTxt})`;
         if (autoRoute) {
+        if (activeArenaChallengeId) setArenaCraftMode('assisted');
           const verdictEn =
             drcCount === 0 && sdlLvs.status === 'pass'
               ? '0 DRC & LVS CLEAN!'
@@ -1656,6 +1800,7 @@ export function App() {
       const drcCount = sdlExt.drcViolations.length;
       const pasTxt = sdl.passiveCount > 0 ? ` + ${sdl.passiveCount} R/C` : '';
       if (autoRoute) {
+        if (activeArenaChallengeId) setArenaCraftMode('assisted');
         const devDesc =
           sdl.placedCount > 0
             ? `${sdl.placedCount} MOSFET${pasTxt}`
@@ -1691,7 +1836,11 @@ export function App() {
   // ---- v2.0.0 PRO HANDLERS: RTL→GDS, SCHEMATIC→LAYOUT, 1-CLICK DRC AUTO-FIX & SHARE URL LOADER ----
   const executeApplySynthesizedLayout = useCallback(
     (result: RtlSynthResult) => {
+      if (activeArenaChallengeId) setArenaCraftMode('assisted');
       setCellName(result.topCellName);
+      setActiveProjectName((cur) =>
+        EXAMPLE_CELLS.some((c) => c.name === cur) ? result.topCellName : cur
+      );
       setCurrentExampleId('custom');
       setEditStack([]);
       setSelectedInstanceId(null);
@@ -2344,7 +2493,23 @@ export function App() {
   const [isStormMode, setIsStormMode] = useState(false);
   /** Experimental Silicon Walk 3D First-Person Die Explorer (local test prototype) */
   const [isSiliconWalkOpen, setIsSiliconWalkOpen] = useState(false);
-  const handleExitSiliconWalk = useCallback(() => setIsSiliconWalkOpen(false), []);
+  const [siliconWalkStartReplay, setSiliconWalkStartReplay] = useState(false);
+  const siliconWalkStartReplayRef = useRef(false);
+  siliconWalkStartReplayRef.current = siliconWalkStartReplay;
+  const handleOpenSiliconWalk = useCallback((startWithReplay?: boolean) => {
+    const shouldReplay = startWithReplay ?? isSpiceReplayActiveRef.current;
+    siliconWalkStartReplayRef.current = shouldReplay;
+    setSiliconWalkStartReplay(shouldReplay);
+    setIsSiliconWalkOpen(true);
+  }, []);
+  const handleExitSiliconWalk = useCallback(() => {
+    setIsSiliconWalkOpen(false);
+    if (siliconWalkStartReplayRef.current) {
+      siliconWalkStartReplayRef.current = false;
+      setSiliconWalkStartReplay(false);
+      setIsSpiceReplayActive(true);
+    }
+  }, []);
   /** Claude E. Shannon (1937) Story & Live Switching Algebra Modal */
   const [isShannonStoryOpen, setIsShannonStoryOpen] = useState(false);
   /** 2D FFT 193nm DUV / EUV Photolithography & Auto-OPC Simulator Modal */
@@ -2369,7 +2534,8 @@ export function App() {
     isFabProcessOpen ||
     isLithoSimOpen ||
     isMicroscopeOpen ||
-    isSchematicEditorOpen;
+    isSchematicEditorOpen ||
+    isRtlSynthModalOpen;
 
   /** Exact live circuit signature (all geometry, labels, subcells, Edit-in-Place defs, PDK & VDD).
    *  Any edit immediately invalidates stale SPICE Replay waveforms and .OP layout annotations! */
@@ -2452,6 +2618,7 @@ export function App() {
   const clearConflictingModesForReplay = useCallback(() => {
     setIsShannonMode(false);
     setShannonAutoPlay(false);
+    setIsAnalogSenseMode(false);
     setSignoffHeatmapMode('none');
     setAnnotateOpOnLayout(false);
     setIsDaVinciMode(false);
@@ -3077,7 +3244,10 @@ export function App() {
 
   // True whenever ANY blocking modal or confirmation dialog is open (prevents Layout shortcuts from bleeding through!)
   const isAnyModalOpen =
+    isLaunchSplashOpen ||
     isSchematicEditorOpen ||
+    isArenaModalOpen ||
+    isProjectsModalOpen ||
     isPCellModalOpen ||
     isRtlSynthModalOpen ||
     isSubcircuitModalOpen ||
@@ -3100,11 +3270,37 @@ export function App() {
     Boolean(pendingLabelCoord) ||
     Boolean(pendingTextbookAction);
 
-  // Global keyboard shortcuts (Tools + Layer 0..9 + Undo/Redo)
+  // Global keyboard shortcuts (Tools + Layer 0..9 + Undo/Redo + Ctrl+S Save)
   // Mounted once in bubble phase via ref so LayoutCanvas's capture-phase editing shortcuts (R/H/V/O/I/M)
   // always run first and prevent layer-hotkey collisions (e.g., Via 3 = 'r', Metal 3 = 'w').
+  const workspaceShortcutRef = useRef<{
+    saveNow: () => void;
+    saveAsDisk: () => void;
+    openProjects: () => void;
+  }>({
+    saveNow: () => {},
+    saveAsDisk: () => {},
+    openProjects: () => {},
+  });
+
   const appKeyDownRef = useRef<(e: KeyboardEvent) => void>(() => {});
   appKeyDownRef.current = (e: KeyboardEvent) => {
+    // Ctrl/Cmd+S works across the workspace (and inside Projects modal) to save instead of browser "Save Page"
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      (e.key.toLowerCase() === 's' || e.code === 'KeyS') &&
+      !isRtlSynthModalOpen &&
+      !isLaunchSplashOpen
+    ) {
+      e.preventDefault();
+      if (e.shiftKey) {
+        workspaceShortcutRef.current.saveAsDisk();
+      } else {
+        workspaceShortcutRef.current.saveNow();
+      }
+      return;
+    }
+
     if (e.defaultPrevented || isAnyModalOpen) {
       return;
     }
@@ -3112,6 +3308,16 @@ export function App() {
       document.activeElement &&
       ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)
     ) {
+      return;
+    }
+
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      e.shiftKey &&
+      (e.key.toLowerCase() === 'p' || e.code === 'KeyP')
+    ) {
+      e.preventDefault();
+      workspaceShortcutRef.current.openProjects();
       return;
     }
 
@@ -3147,7 +3353,20 @@ export function App() {
     if (k === 's' && e.shiftKey) {
       e.preventDefault();
       dismissModesTip();
-      setIsShannonMode((v) => !v);
+      setIsShannonMode((v) => {
+        if (!v) setIsAnalogSenseMode(false);
+        return !v;
+      });
+      return;
+    }
+    if (k === 'a' && e.shiftKey) {
+      e.preventDefault();
+      dismissModesTip();
+      setIsModesMenuOpen(false);
+      setIsAnalogSenseMode((v) => {
+        if (!v) setIsShannonMode(false);
+        return !v;
+      });
       return;
     }
     if (k === 'd' && e.shiftKey) {
@@ -3178,7 +3397,7 @@ export function App() {
       e.preventDefault();
       dismissModesTip();
       setIsModesMenuOpen(false);
-      setIsSiliconWalkOpen(true);
+      handleOpenSiliconWalk();
       return;
     }
     if (k === 'l' && e.shiftKey) {
@@ -3557,6 +3776,15 @@ export function App() {
     if (!ex) return;
     setCurrentExampleId(ex.id);
     setCellName(ex.name);
+    // Keep project name aligned when user is on an auto-named example or switching to blank workspace
+    if (
+      EXAMPLE_CELLS.some((c) => c.name === activeProjectName) ||
+      activeProjectName === cellName
+    ) {
+      setActiveProjectName(ex.name);
+    }
+    linkedDiskFileHandleRef.current = null;
+    setLinkedDiskFileName(null);
     setEditStack([]);
     setSelectedInstanceId(null);
     setCrossSectionCut(null);
@@ -3633,6 +3861,180 @@ export function App() {
         : `"${ex.trTitle}" yüklendi — Layout, Şema ve LVS senkronize edildi!`
     );
   };
+
+  const handleStartArenaChallenge = useCallback(
+    (ch: ArenaChallengeDef) => {
+      const starter = ch.buildStarter();
+      const refTech = TECH_PRESETS[0];
+      setTech(refTech);
+      setSpiceOptions((prev) => ({ ...prev, vddVoltage: refTech.defaultVdd || 1.8 }));
+      setCellName(ch.cellName);
+      setCurrentExampleId('custom');
+      setEditStack([]);
+      setSelectedInstanceId(null);
+      setCrossSectionCut(null);
+      setRefNetlistText(starter.goldenSpiceNetlist);
+      pushHistory(starter.boxes, starter.labels, [], {});
+      setActiveArenaChallengeId(ch.id);
+      setArenaCraftMode('pure_manual');
+      setArenaLastVerified(null);
+      setArenaVerifyError(null);
+      arenaElapsedSecRef.current = 0;
+      setArenaRunNonce((n) => n + 1);
+      setIsArenaModalOpen(false);
+      setIsWorkflowGuideOpen(false);
+      setIsRightPanelOpen(false);
+      if (ch.autoAnalogSense) {
+        setIsAnalogSenseMode(true);
+        setIncludeCouplingCaps(true);
+      }
+      setFitRequestKey((k) => k + 1);
+      showStatusBanner(
+        lang === 'en'
+          ? `Silicon Arena Lv ${ch.level}: ${ch.titleEn} — edit layout & click "Verify with BSIM4"!`
+          : `Silikon Arenası Sv ${ch.level}: ${ch.titleTr} — serimi düzenleyip "BSIM4 ile Doğrula"ya tıklayın!`
+      );
+    },
+    [pushHistory, lang, showStatusBanner]
+  );
+
+  const handleVerifyActiveArenaChallenge = useCallback(async () => {
+    if (!activeArenaChallenge || arenaVerifying) return;
+    setArenaVerifying(true);
+    setArenaVerifyError(null);
+    try {
+      const res = await evaluateChallengeWithBsim4({
+        challenge: activeArenaChallenge,
+        boxes,
+        labels,
+        instances,
+        cellLibrary,
+        tech,
+        runner: browserArenaBsim4Runner,
+        lang,
+        craftMode: arenaCraftMode,
+        elapsedSec: Number(arenaElapsedSecRef.current.toFixed(1)),
+      });
+      setArenaLastVerified(res);
+      if (res.passed) {
+        setArenaProgress((prev) => recordArenaResult(prev, res));
+        showStatusBanner(
+          lang === 'en'
+            ? `Lv ${activeArenaChallenge.level} VERIFIED! ${res.medal.toUpperCase()} · ${res.score}/1000 pts (${res.dieAreaUm2} µm²)`
+            : `Sv ${activeArenaChallenge.level} ONAYLANDI! ${res.medal.toUpperCase()} · ${res.score}/1000 puan (${res.dieAreaUm2} µm²)`
+        );
+      }
+    } catch (err) {
+      setArenaVerifyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setArenaVerifying(false);
+    }
+  }, [
+    activeArenaChallenge,
+    arenaVerifying,
+    boxes,
+    labels,
+    instances,
+    cellLibrary,
+    tech,
+    lang,
+    arenaCraftMode,
+    showStatusBanner,
+  ]);
+
+  const handleDownloadArenaTrophy = useCallback(() => {
+    if (!activeArenaChallenge || !arenaLastVerified) return;
+    downloadArenaTrophyCardPng({
+      challenge: activeArenaChallenge,
+      result: arenaLastVerified,
+      playerName: arenaProgress.playerName,
+      affiliation: arenaProgress.affiliation,
+      elo: arenaRating.elo,
+      boxes: flattened.boxes,
+      tech,
+    });
+  }, [
+    activeArenaChallenge,
+    arenaLastVerified,
+    arenaProgress.playerName,
+    arenaProgress.affiliation,
+    arenaRating.elo,
+    flattened.boxes,
+    tech,
+  ]);
+
+  const handleExportArenaSubmission = useCallback(() => {
+    if (!activeArenaChallenge || !arenaLastVerified) return;
+    const sub = buildChallengeSubmission({
+      challengeId: activeArenaChallenge.id,
+      playerName: arenaProgress.playerName,
+      affiliation: arenaProgress.affiliation,
+      techId: tech.id,
+      craftMode: arenaCraftMode,
+      boxes,
+      labels,
+      instances,
+      cellLibrary,
+      result: arenaLastVerified,
+    });
+    const slug = (arenaProgress.playerName.trim() || 'designer')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 24);
+    downloadChallengeSubmissionJson(
+      JSON.stringify(sub, null, 2),
+      `vlsi-arena-lv${activeArenaChallenge.level}-${slug || 'entry'}.vlsichallenge.json`
+    );
+  }, [
+    activeArenaChallenge,
+    arenaLastVerified,
+    arenaProgress.playerName,
+    arenaProgress.affiliation,
+    tech.id,
+    arenaCraftMode,
+    boxes,
+    labels,
+    instances,
+    cellLibrary,
+  ]);
+
+  const handleInspectJudgeSubmission = useCallback(
+    (sub: ArenaSubmissionFile) => {
+      const ch = getArenaChallenge(sub.challengeId);
+      const subTech = TECH_PRESETS.find((t) => t.id === sub.techId) ?? TECH_PRESETS[0];
+      setTech(subTech);
+      setCellName(`${sub.playerName.replace(/\s+/g, '_').toUpperCase()}_LV${ch?.level ?? 0}`);
+      setCurrentExampleId('custom');
+      setEditStack([]);
+      setSelectedInstanceId(null);
+      setCrossSectionCut(null);
+      if (ch) {
+        setRefNetlistText(ch.buildStarter().goldenSpiceNetlist);
+        setActiveArenaChallengeId(ch.id);
+        setArenaCraftMode(sub.craftMode);
+        if (ch.autoAnalogSense) {
+          setIsAnalogSenseMode(true);
+          setIncludeCouplingCaps(true);
+        }
+      }
+      pushHistory(sub.boxes, sub.labels, sub.instances, sub.cellLibrary);
+      setArenaLastVerified(null);
+      setIsArenaModalOpen(false);
+      setFitRequestKey((k) => k + 1);
+      showStatusBanner(
+        lang === 'en'
+          ? `Loaded ${sub.playerName}'s submission for inspection — click "Verify with BSIM4" to re-check live.`
+          : `${sub.playerName} teslimi inceleme için yüklendi — canlı tekrar kontrol için "BSIM4 ile Doğrula"ya tıklayın.`
+      );
+    },
+    [pushHistory, lang, showStatusBanner]
+  );
+
+  // Clear stale Arena BSIM4 verification banner immediately whenever geometry or PDK changes
+  useEffect(() => {
+    setArenaLastVerified(null);
+  }, [liveCircuitSignature]);
 
   const handleLoadExample = (exampleId: string) => {
     if (exampleId === currentExampleId) return;
@@ -3738,18 +4140,809 @@ export function App() {
     );
   };
 
-  const handleExportProjectJson = () => {
-    const proj: LayoutProject = {
-      version: APP_VERSION,
+  const buildCurrentWorkspaceSnapshot = useCallback(
+    (overrides?: {
+      id?: string;
+      name?: string;
+      createdAt?: number;
+      linkedFileName?: string | null;
+    }): StoredWorkspaceProject => {
+      const targetId = overrides?.id ?? activeProjectId;
+      const targetName = overrides?.name ?? (activeProjectName.trim() || cellName || 'UNTITLED');
+      const targetCreated = overrides?.createdAt ?? activeProjectCreatedAt;
+      const targetLinked =
+        overrides && 'linkedFileName' in overrides
+          ? overrides.linkedFileName ?? undefined
+          : linkedDiskFileName ?? undefined;
+      const existingCloudSync = workspaceProjects.find((p) => p.id === targetId)?.cloudSync;
+      return buildStoredWorkspaceProject({
+        id: targetId,
+        name: targetName,
+        version: APP_VERSION,
+        cellName,
+        tech,
+        boxes,
+        labels,
+        instances,
+        cellLibrary,
+        mosfetCount: extraction.mosfets.length,
+        currentExampleId,
+        refNetlistText,
+        spiceOptions,
+        schematicDraft: getPersistedSchematicDraft(),
+        createdAt: targetCreated,
+        updatedAt: Date.now(),
+        linkedFileName: targetLinked,
+        cloudSync: existingCloudSync,
+      });
+    },
+    [
+      activeProjectId,
+      activeProjectName,
+      activeProjectCreatedAt,
+      linkedDiskFileName,
+      workspaceProjects,
       cellName,
-      techId: tech.id,
+      tech,
       boxes,
       labels,
       instances,
       cellLibrary,
-      customTech: tech,
+      extraction.mosfets.length,
+      currentExampleId,
+      refNetlistText,
+      spiceOptions,
+    ]
+  );
+
+  const upsertWorkspaceProjectState = useCallback((record: StoredWorkspaceProject) => {
+    setWorkspaceProjects((prev) => {
+      const next = [record, ...prev.filter((p) => p.id !== record.id)];
+      next.sort((a, b) => b.updatedAt - a.updatedAt);
+      return next;
+    });
+  }, []);
+
+  const restoreLayoutProjectPayload = useCallback(
+    (
+      proj: LayoutProject,
+      opts?: {
+        projectId?: string;
+        projectName?: string;
+        createdAt?: number;
+        updatedAt?: number;
+        preserveUndo?: boolean;
+        diskHandle?: LocalDiskFileHandle | null;
+        diskFileName?: string | null;
+        silent?: boolean;
+      }
+    ) => {
+      const nextCellName = proj.cellName || 'IMPORTED_CELL';
+      const nextProjId = opts?.projectId || proj.projectId || generateProjectId();
+      const nextProjName =
+        opts?.projectName || proj.projectName || nextCellName;
+      const resolvedTech =
+        proj.customTech
+          ? normalizeTechFile(proj.customTech)
+          : TECH_PRESETS.find((t) => t.id === proj.techId) ?? tech;
+
+      skipNextAutoSaveRef.current = true;
+      setActiveProjectId(nextProjId);
+      setActiveProjectName(nextProjName);
+      setActiveProjectCreatedAt(opts?.createdAt ?? proj.updatedAt ?? Date.now());
+      setLastProjectSavedAt(opts?.updatedAt ?? proj.updatedAt ?? Date.now());
+      setProjectSaveStatus(opts?.diskHandle ? 'synced' : 'saved');
+      linkedDiskFileHandleRef.current = opts?.diskHandle ?? null;
+      setLinkedDiskFileName(opts?.diskFileName ?? null);
+
+      setCellName(nextCellName);
+      setCurrentExampleId(proj.currentExampleId || 'custom');
+      setTech(resolvedTech);
+      if (proj.spiceOptions) {
+        setSpiceOptions(proj.spiceOptions);
+      } else if (resolvedTech.defaultVdd) {
+        setSpiceOptions((prev) => ({ ...prev, vddVoltage: resolvedTech.defaultVdd! }));
+      }
+      setEditStack([]);
+      setSelectedInstanceId(null);
+      setCrossSectionCut(null);
+      setHighlightedNetId(null);
+      setHighlightedMosfetId(null);
+      setHighlightedDrcId(null);
+
+      const nextBoxes = (proj.boxes || []).map((b) => ({ ...b }));
+      const nextLabels = (proj.labels || []).map((l) => ({ ...l }));
+      const nextInsts = (proj.instances || []).map((i) => ({ ...i }));
+      const nextLib = proj.cellLibrary ? cloneLibrary(proj.cellLibrary) : {};
+
+      if (opts?.preserveUndo) {
+        pushHistory(nextBoxes, nextLabels, nextInsts, nextLib, true);
+      } else {
+        setPast([]);
+        setFuture([]);
+        setBoxes(nextBoxes);
+        setLabels(nextLabels);
+        setInstances(nextInsts);
+        setCellLibrary(nextLib);
+      }
+
+      if (nextInsts.length > 0) {
+        setLeftHierOpen(true);
+      }
+
+      const flatImp = flattenHierarchy(nextBoxes, nextLabels, nextInsts, nextLib);
+      const extImp = extractLayout(flatImp.boxes, flatImp.labels, resolvedTech, lang);
+
+      const savedDraft = proj.schematicDraft as PersistedSchematicDraft | undefined;
+      if (
+        savedDraft &&
+        Array.isArray(savedDraft.comps) &&
+        Array.isArray(savedDraft.wires)
+      ) {
+        setPersistedSchematicDraft(savedDraft);
+        if (proj.refNetlistText) {
+          setRefNetlistText(proj.refNetlistText);
+        } else if (extImp.mosfets.length > 0 || (extImp.passives?.length ?? 0) > 0) {
+          setRefNetlistText(buildReferenceNetlistFromExtraction(extImp, nextCellName));
+        }
+      } else if (extImp.mosfets.length > 0 || (extImp.passives?.length ?? 0) > 0) {
+        const syncedProj = syncPersistedSchematicDraft(
+          null,
+          nextCellName,
+          extImp.mosfets,
+          extImp.passives ?? [],
+          nextInsts.length > 0
+            ? {
+                topBoxes: nextBoxes,
+                topLabels: nextLabels,
+                instances: nextInsts,
+                cellLibrary: nextLib,
+                extraction: extImp,
+                tech: resolvedTech,
+              }
+            : undefined
+        );
+        setRefNetlistText(
+          proj.refNetlistText ||
+            syncedProj.hierarchicalSpice ||
+            buildReferenceNetlistFromExtraction(extImp, nextCellName)
+        );
+      } else {
+        setPersistedSchematicDraft({
+          cellName: nextCellName,
+          comps: [],
+          wires: [],
+          lastSyncedLayoutSignature: '',
+        });
+        setRefNetlistText(
+          proj.refNetlistText || '* Empty cell — add devices in Schematic or Layout\n'
+        );
+      }
+
+      setFitRequestKey((k) => k + 1);
+      void setActiveWorkspaceProjectId(nextProjId);
+
+      if (!opts?.silent) {
+        showStatusBanner(
+          lang === 'en'
+            ? `Opened project "${nextProjName}" (${extImp.mosfets.length} MOS, ${nextBoxes.length} shapes)`
+            : `"${nextProjName}" projesi açıldı (${extImp.mosfets.length} MOS, ${nextBoxes.length} şekil)`
+        );
+      }
+    },
+    [tech, lang, pushHistory, showStatusBanner]
+  );
+
+  // Startup Hydration: Restore last active project from browser IndexedDB (unless opening a #vlsi= share link)
+  useEffect(() => {
+    let cancelled = false;
+    const hasShareHash =
+      typeof window !== 'undefined' && window.location.hash.includes('vlsi=');
+
+    Promise.all([listWorkspaceProjects(), getActiveWorkspaceProjectId()]).then(
+      ([storedList, storedActiveId]) => {
+        if (cancelled) return;
+        setWorkspaceProjects(storedList);
+        if (!hasShareHash && storedList.length > 0) {
+          const target =
+            (storedActiveId
+              ? storedList.find((p) => p.id === storedActiveId)
+              : null) ?? storedList[0];
+          if (target) {
+            restoreLayoutProjectPayload(target.payload, {
+              projectId: target.id,
+              projectName: target.name,
+              createdAt: target.createdAt,
+              updatedAt: target.updatedAt,
+              preserveUndo: false,
+              diskHandle: null,
+              diskFileName: null,
+              silent: true,
+            });
+          }
+        }
+        workspaceHydratedRef.current = true;
+      }
+    );
+
+    return () => {
+      cancelled = true;
     };
-    downloadTextFile(`${cellName.toLowerCase()}.vlsi.json`, JSON.stringify(proj, null, 2));
+    // Run once on initial mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Debounced IndexedDB Auto-Save whenever the active design changes (never blocks 60 FPS editing!)
+  useEffect(() => {
+    if (!workspaceHydratedRef.current) return;
+    if (activeArenaChallengeId) return;
+    if (skipNextAutoSaveRef.current) {
+      skipNextAutoSaveRef.current = false;
+      return;
+    }
+
+    setProjectSaveStatus('saving');
+    const timer = window.setTimeout(() => {
+      const record = buildCurrentWorkspaceSnapshot();
+      void saveWorkspaceProject(record).then((ok) => {
+        if (!ok) {
+          setProjectSaveStatus('error');
+          return;
+        }
+        void setActiveWorkspaceProjectId(record.id);
+        upsertWorkspaceProjectState(record);
+        setLastProjectSavedAt(record.updatedAt);
+        setProjectSaveStatus('saved');
+      });
+    }, 650);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    boxes,
+    labels,
+    instances,
+    cellLibrary,
+    cellName,
+    tech,
+    refNetlistText,
+    spiceOptions,
+    activeProjectName,
+    currentExampleId,
+    schematicSaveTick,
+    activeArenaChallengeId,
+    buildCurrentWorkspaceSnapshot,
+    upsertWorkspaceProjectState,
+  ]);
+
+  const handleSyncCloud = useCallback(
+    async (provider: CloudProviderId, sessionOverride?: CloudSession) => {
+      const session = sessionOverride ?? cloudSessions[provider];
+      if (!session) return;
+      setCloudBusyProvider(provider);
+      setCloudError(null);
+      try {
+        // Flush active workspace to IndexedDB first if tracked or edited
+        let currentList = await listWorkspaceProjects();
+        const isTracked = currentList.some((p) => p.id === activeProjectId);
+        if (isTracked || past.length > 0) {
+          const curRec = buildCurrentWorkspaceSnapshot();
+          await saveWorkspaceProject(curRec);
+          currentList = [curRec, ...currentList.filter((p) => p.id !== curRec.id)];
+        }
+        const prevActiveUpdated =
+          currentList.find((p) => p.id === activeProjectId)?.updatedAt ?? 0;
+
+        const summary = await syncWorkspaceWithCloud(session, currentList, tech);
+        setWorkspaceProjects(summary.updatedProjects);
+        setCloudLastSummary(summary);
+
+        // If the currently open project received a newer cloud revision, refresh the canvas
+        const updatedActive = summary.updatedProjects.find((p) => p.id === activeProjectId);
+        if (updatedActive && updatedActive.updatedAt > prevActiveUpdated + 1000) {
+          restoreLayoutProjectPayload(updatedActive.payload, {
+            projectId: updatedActive.id,
+            projectName: updatedActive.name,
+            createdAt: updatedActive.createdAt,
+            updatedAt: updatedActive.updatedAt,
+            preserveUndo: false,
+            silent: true,
+          });
+        }
+
+        const provLabel = provider === 'dropbox' ? 'Dropbox' : 'Google Drive';
+        showStatusBanner(
+          lang === 'en'
+            ? `Synced ${provLabel}: ${summary.pushed} pushed, ${summary.pulled} pulled`
+            : `${provLabel} senkronlandı: ${summary.pushed} yüklendi, ${summary.pulled} indirildi`
+        );
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        if (rawMsg.includes('(401)')) {
+          clearCloudSession(provider);
+          setCloudSessions((prev) => ({ ...prev, [provider]: null }));
+          setCloudError(
+            lang === 'en'
+              ? 'Session expired — please reconnect.'
+              : 'Oturum süresi doldu — lütfen yeniden bağlanın.'
+          );
+        } else {
+          setCloudError(rawMsg);
+        }
+      } finally {
+        setCloudBusyProvider(null);
+      }
+    },
+    [
+      cloudSessions,
+      activeProjectId,
+      past.length,
+      buildCurrentWorkspaceSnapshot,
+      tech,
+      restoreLayoutProjectPayload,
+      lang,
+      showStatusBanner,
+    ]
+  );
+
+  const handleConnectCloud = useCallback(
+    async (provider: CloudProviderId) => {
+      setCloudBusyProvider(provider);
+      setCloudError(null);
+      try {
+        const session =
+          provider === 'dropbox'
+            ? await connectDropboxOAuth()
+            : await connectGoogleDriveOAuth();
+        setCloudSessions((prev) => ({ ...prev, [provider]: session }));
+        await handleSyncCloud(provider, session);
+      } catch (err) {
+        const code = err instanceof Error ? err.message : String(err);
+        if (code === 'AUTH_CANCELLED') {
+          setCloudError(null);
+        } else if (code === 'POPUP_BLOCKED') {
+          setCloudError(
+            lang === 'en'
+              ? 'Sign-in popup was blocked by your browser. Please allow popups for this site and retry.'
+              : 'Giriş penceresi tarayıcı tarafından engellendi. Bu site için açılır pencerelere izin verip tekrar deneyin.'
+          );
+        } else if (code === 'MISSING_CLIENT_ID') {
+          setCloudError(
+            lang === 'en'
+              ? 'Configure an OAuth Client ID first.'
+              : 'Önce bir OAuth Client ID yapılandırın.'
+          );
+        } else {
+          setCloudError(code);
+        }
+        setCloudBusyProvider(null);
+      }
+    },
+    [handleSyncCloud, lang]
+  );
+
+  const handleDisconnectCloud = useCallback(
+    (provider: CloudProviderId) => {
+      clearCloudSession(provider);
+      setCloudSessions((prev) => ({ ...prev, [provider]: null }));
+      setCloudError(null);
+      const provLabel = provider === 'dropbox' ? 'Dropbox' : 'Google Drive';
+      showStatusBanner(
+        lang === 'en'
+          ? `Disconnected ${provLabel} (local projects remain safely in IndexedDB).`
+          : `${provLabel} bağlantısı kesildi (yerel projeleriniz IndexedDB’de güvenle kalır).`
+      );
+    },
+    [lang, showStatusBanner]
+  );
+
+  const handleSaveWorkspaceNow = useCallback(async () => {
+    setProjectSaveStatus('saving');
+    let record = buildCurrentWorkspaceSnapshot();
+    const okIdb = await saveWorkspaceProject(record);
+    if (okIdb) {
+      await setActiveWorkspaceProjectId(record.id);
+      upsertWorkspaceProjectState(record);
+      setLastProjectSavedAt(record.updatedAt);
+    }
+
+    const diskHandle = linkedDiskFileHandleRef.current;
+    let diskSynced = false;
+    if (diskHandle) {
+      diskSynced = await saveProjectToDiskHandle(diskHandle, record.payload);
+    }
+
+    // If a cloud provider is connected, automatically push this project on Ctrl+S
+    const activeCloudSession = cloudSessions.dropbox ?? cloudSessions.google_drive;
+    let cloudSyncedLabel: string | null = null;
+    if (activeCloudSession) {
+      try {
+        const adapter = getCloudAdapter(activeCloudSession.provider);
+        const uploaded = await adapter.uploadProject(activeCloudSession, record);
+        record = {
+          ...record,
+          cloudSync: {
+            provider: activeCloudSession.provider,
+            remoteId: uploaded.remoteId,
+            remotePath: uploaded.remotePath,
+            lastSyncedAt: Date.now(),
+          },
+        };
+        await saveWorkspaceProject(record);
+        upsertWorkspaceProjectState(record);
+        cloudSyncedLabel =
+          activeCloudSession.provider === 'dropbox' ? 'Dropbox' : 'Google Drive';
+      } catch {
+        // Non-fatal: local IndexedDB save already succeeded
+      }
+    }
+
+    if (diskHandle && diskSynced) {
+      setProjectSaveStatus('synced');
+      showStatusBanner(
+        lang === 'en'
+          ? `Saved "${record.name}" → ${diskHandle.name}${cloudSyncedLabel ? ` + ${cloudSyncedLabel}` : ''}`
+          : `"${record.name}" kaydedildi → ${diskHandle.name}${cloudSyncedLabel ? ` + ${cloudSyncedLabel}` : ''}`
+      );
+      return;
+    }
+
+    if (cloudSyncedLabel) {
+      setProjectSaveStatus('synced');
+      showStatusBanner(
+        lang === 'en'
+          ? `Saved "${record.name}" → ${cloudSyncedLabel}`
+          : `"${record.name}" kaydedildi → ${cloudSyncedLabel}`
+      );
+      return;
+    }
+
+    if (diskHandle && !diskSynced) {
+      setProjectSaveStatus(okIdb ? 'saved' : 'error');
+      showStatusBanner(
+        lang === 'en'
+          ? `Saved locally in browser, but could not write "${diskHandle.name}" — re-link file in Projects.`
+          : `Tarayıcıya kaydedildi ancak "${diskHandle.name}" dosyasına yazılamadı — Projeler’den tekrar bağlayın.`
+      );
+      return;
+    }
+
+    setProjectSaveStatus(okIdb ? 'saved' : 'error');
+    showStatusBanner(
+      lang === 'en'
+        ? `Saved "${record.name}" to browser workspace`
+        : `"${record.name}" tarayıcı çalışma alanına kaydedildi`
+    );
+  }, [
+    buildCurrentWorkspaceSnapshot,
+    upsertWorkspaceProjectState,
+    cloudSessions,
+    lang,
+    showStatusBanner,
+  ]);
+
+  const handleSaveAsDiskFile = useCallback(async () => {
+    const record = buildCurrentWorkspaceSnapshot();
+    if (!isFileSystemAccessSupported()) {
+      downloadTextFile(
+        `${sanitizeFileSlug(record.name)}.vlsi.json`,
+        JSON.stringify(record.payload, null, 2)
+      );
+      showStatusBanner(
+        lang === 'en'
+          ? `Downloaded ${sanitizeFileSlug(record.name)}.vlsi.json`
+          : `${sanitizeFileSlug(record.name)}.vlsi.json indirildi`
+      );
+      return;
+    }
+    try {
+      const res = await saveProjectAsNewDiskFile(record.name, record.payload);
+      if (!res) return;
+      linkedDiskFileHandleRef.current = res.handle;
+      setLinkedDiskFileName(res.fileName);
+      const updatedRecord: StoredWorkspaceProject = {
+        ...record,
+        linkedFileName: res.fileName,
+      };
+      await saveWorkspaceProject(updatedRecord);
+      await setActiveWorkspaceProjectId(updatedRecord.id);
+      upsertWorkspaceProjectState(updatedRecord);
+      setLastProjectSavedAt(updatedRecord.updatedAt);
+      setProjectSaveStatus('synced');
+      showStatusBanner(
+        lang === 'en'
+          ? `Linked "${res.fileName}" — Ctrl+S now saves directly to this file!`
+          : `"${res.fileName}" bağlandı — artık Ctrl+S doğrudan bu dosyanın üzerine yazar!`
+      );
+    } catch {
+      showStatusBanner(
+        lang === 'en'
+          ? 'Could not link local disk file. Export .vlsi.json instead.'
+          : 'Yerel disk dosyası bağlanamadı. Bunun yerine .vlsi.json indirebilirsiniz.'
+      );
+    }
+  }, [buildCurrentWorkspaceSnapshot, upsertWorkspaceProjectState, lang, showStatusBanner]);
+
+  const handleUnlinkDiskFile = useCallback(() => {
+    linkedDiskFileHandleRef.current = null;
+    setLinkedDiskFileName(null);
+    setProjectSaveStatus('saved');
+    showStatusBanner(
+      lang === 'en'
+        ? 'Unlinked local disk file (browser IndexedDB auto-save remains active).'
+        : 'Yerel disk bağlantısı kaldırıldı (tarayıcı IndexedDB otomatik kayıt aktif kalır).'
+    );
+  }, [lang, showStatusBanner]);
+
+  const handleCreateNewProject = useCallback(
+    async (rawName: string) => {
+      // Flush current workspace if already tracked or edited so nothing is ever lost
+      if (
+        workspaceProjects.some((p) => p.id === activeProjectId) ||
+        past.length > 0 ||
+        boxes.length > 0
+      ) {
+        const curRecord = buildCurrentWorkspaceSnapshot();
+        await saveWorkspaceProject(curRecord);
+        upsertWorkspaceProjectState(curRecord);
+      }
+
+      const cleanName = rawName.trim() || (lang === 'en' ? 'Untitled_Chip' : 'Yeni_Cip');
+      const nextCell =
+        cleanName.replace(/[^A-Za-z0-9_]/g, '_').toUpperCase() || 'CUSTOM_CELL';
+      const nextId = generateProjectId();
+      const now = Date.now();
+      const blankPayload: LayoutProject = {
+        version: APP_VERSION,
+        projectId: nextId,
+        projectName: cleanName,
+        updatedAt: now,
+        cellName: nextCell,
+        techId: tech.id,
+        customTech: tech,
+        boxes: [],
+        labels: [],
+        instances: [],
+        cellLibrary: {},
+        currentExampleId: 'empty_cell',
+        refNetlistText: '* Empty cell — add devices in Schematic or Layout\n',
+        spiceOptions,
+        schematicDraft: {
+          cellName: nextCell,
+          comps: [],
+          wires: [],
+          lastSyncedLayoutSignature: '',
+        },
+      };
+
+      const newRecord = buildStoredWorkspaceProject({
+        id: nextId,
+        name: cleanName,
+        version: APP_VERSION,
+        cellName: nextCell,
+        tech,
+        boxes: [],
+        labels: [],
+        instances: [],
+        cellLibrary: {},
+        mosfetCount: 0,
+        currentExampleId: 'empty_cell',
+        refNetlistText: blankPayload.refNetlistText,
+        spiceOptions,
+        schematicDraft: blankPayload.schematicDraft as PersistedSchematicDraft,
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      await saveWorkspaceProject(newRecord);
+      await setActiveWorkspaceProjectId(nextId);
+      upsertWorkspaceProjectState(newRecord);
+
+      restoreLayoutProjectPayload(blankPayload, {
+        projectId: nextId,
+        projectName: cleanName,
+        createdAt: now,
+        updatedAt: now,
+        preserveUndo: false,
+        silent: true,
+      });
+      setIsProjectsModalOpen(false);
+      showStatusBanner(
+        lang === 'en'
+          ? `Created new project "${cleanName}" (Auto-Save enabled)`
+          : `"${cleanName}" yeni projesi oluşturuldu (Otomatik Kayıt aktif)`
+      );
+    },
+    [
+      workspaceProjects,
+      activeProjectId,
+      past.length,
+      boxes.length,
+      buildCurrentWorkspaceSnapshot,
+      upsertWorkspaceProjectState,
+      lang,
+      tech,
+      spiceOptions,
+      restoreLayoutProjectPayload,
+      showStatusBanner,
+    ]
+  );
+
+  const handleOpenWorkspaceProject = useCallback(
+    async (targetId: string) => {
+      if (targetId === activeProjectId) {
+        setIsProjectsModalOpen(false);
+        return;
+      }
+      // Save active project cleanly before switching
+      if (workspaceProjects.some((p) => p.id === activeProjectId) || past.length > 0) {
+        const curRecord = buildCurrentWorkspaceSnapshot();
+        await saveWorkspaceProject(curRecord);
+        upsertWorkspaceProjectState(curRecord);
+      }
+      const target = await getWorkspaceProject(targetId);
+      if (!target) return;
+      restoreLayoutProjectPayload(target.payload, {
+        projectId: target.id,
+        projectName: target.name,
+        createdAt: target.createdAt,
+        updatedAt: target.updatedAt,
+        preserveUndo: false,
+      });
+      setIsProjectsModalOpen(false);
+    },
+    [
+      activeProjectId,
+      workspaceProjects,
+      past.length,
+      buildCurrentWorkspaceSnapshot,
+      upsertWorkspaceProjectState,
+      restoreLayoutProjectPayload,
+    ]
+  );
+
+  const handleRenameWorkspaceProject = useCallback(
+    async (projectId: string, newName: string) => {
+      const clean = newName.trim();
+      if (!clean) return;
+      if (projectId === activeProjectId) {
+        setActiveProjectName(clean);
+        const rec = buildCurrentWorkspaceSnapshot({ name: clean });
+        await saveWorkspaceProject(rec);
+        await setActiveWorkspaceProjectId(rec.id);
+        upsertWorkspaceProjectState(rec);
+        setLastProjectSavedAt(rec.updatedAt);
+        setProjectSaveStatus('saved');
+        return;
+      }
+      const renamed = await renameWorkspaceProject(projectId, clean);
+      if (renamed) {
+        upsertWorkspaceProjectState(renamed);
+      }
+    },
+    [activeProjectId, buildCurrentWorkspaceSnapshot, upsertWorkspaceProjectState]
+  );
+
+  const handleDuplicateWorkspaceProject = useCallback(
+    async (projectId: string) => {
+      // Ensure active project is persisted before duplicating it
+      if (projectId === activeProjectId) {
+        const cur = buildCurrentWorkspaceSnapshot();
+        await saveWorkspaceProject(cur);
+        upsertWorkspaceProjectState(cur);
+      }
+      const copy = await duplicateWorkspaceProject(
+        projectId,
+        lang === 'en' ? 'Copy' : 'Kopya'
+      );
+      if (copy) {
+        upsertWorkspaceProjectState(copy);
+        showStatusBanner(
+          lang === 'en'
+            ? `Duplicated project → "${copy.name}"`
+            : `Proje kopyalandı → "${copy.name}"`
+        );
+      }
+    },
+    [activeProjectId, buildCurrentWorkspaceSnapshot, upsertWorkspaceProjectState, lang, showStatusBanner]
+  );
+
+  const handleDeleteWorkspaceProject = useCallback(
+    async (projectId: string) => {
+      await deleteWorkspaceProject(projectId);
+      const remaining = workspaceProjects.filter((p) => p.id !== projectId);
+      setWorkspaceProjects(remaining);
+      if (projectId === activeProjectId) {
+        linkedDiskFileHandleRef.current = null;
+        setLinkedDiskFileName(null);
+        if (remaining.length > 0) {
+          const next = remaining[0];
+          restoreLayoutProjectPayload(next.payload, {
+            projectId: next.id,
+            projectName: next.name,
+            createdAt: next.createdAt,
+            updatedAt: next.updatedAt,
+            preserveUndo: false,
+            silent: true,
+          });
+        } else {
+          const freshId = generateProjectId();
+          setActiveProjectId(freshId);
+          setLastProjectSavedAt(null);
+          setProjectSaveStatus('idle');
+          await setActiveWorkspaceProjectId(null);
+        }
+      }
+      showStatusBanner(
+        lang === 'en'
+          ? 'Deleted project from local browser workspace.'
+          : 'Proje yerel tarayıcı çalışma alanından silindi.'
+      );
+    },
+    [workspaceProjects, activeProjectId, restoreLayoutProjectPayload, lang, showStatusBanner]
+  );
+
+  const handleExportProjectJson = useCallback(
+    (projectId?: string) => {
+      if (projectId && projectId !== activeProjectId) {
+        const found = workspaceProjects.find((p) => p.id === projectId);
+        if (found) {
+          downloadTextFile(
+            `${sanitizeFileSlug(found.name)}.vlsi.json`,
+            JSON.stringify(found.payload, null, 2)
+          );
+          return;
+        }
+      }
+      const record = buildCurrentWorkspaceSnapshot();
+      downloadTextFile(
+        `${sanitizeFileSlug(record.name)}.vlsi.json`,
+        JSON.stringify(record.payload, null, 2)
+      );
+      showStatusBanner(
+        lang === 'en'
+          ? `Exported ${sanitizeFileSlug(record.name)}.vlsi.json (layout + schematic + SPICE)`
+          : `${sanitizeFileSlug(record.name)}.vlsi.json indirildi (layout + şema + SPICE)`
+      );
+    },
+    [activeProjectId, workspaceProjects, buildCurrentWorkspaceSnapshot, lang, showStatusBanner]
+  );
+
+  const handleExportWorkspaceBundle = useCallback(async () => {
+    // Ensure current project is included in bundle if edited
+    if (workspaceProjects.some((p) => p.id === activeProjectId) || past.length > 0) {
+      const cur = buildCurrentWorkspaceSnapshot();
+      await saveWorkspaceProject(cur);
+      upsertWorkspaceProjectState(cur);
+    }
+    const json = await exportAllProjectsBundleJson(APP_VERSION);
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    downloadTextFile(`vlsi-studio-workspace-${dateStamp}.vlsi-workspace.json`, json);
+    showStatusBanner(
+      lang === 'en'
+        ? 'Downloaded full workspace backup (.vlsi-workspace.json)'
+        : 'Tüm projelerin yedeği indirildi (.vlsi-workspace.json)'
+    );
+  }, [
+    workspaceProjects,
+    activeProjectId,
+    past.length,
+    buildCurrentWorkspaceSnapshot,
+    upsertWorkspaceProjectState,
+    lang,
+    showStatusBanner,
+  ]);
+
+  // Keep global Ctrl+S / Ctrl+Shift+S / Ctrl+Shift+P shortcut refs synced
+  workspaceShortcutRef.current = {
+    saveNow: () => {
+      void handleSaveWorkspaceNow();
+    },
+    saveAsDisk: () => {
+      void handleSaveAsDiskFile();
+    },
+    openProjects: () => {
+      setIsProjectsModalOpen(true);
+    },
   };
 
   const handleExportLayoutSvg = () => {
@@ -3903,39 +5096,22 @@ export function App() {
     });
   };
 
-  const handleImportProjectOrMag = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const lowerName = file.name.toLowerCase();
-
-    if (lowerName.endsWith('.gds') || lowerName.endsWith('.gds2') || lowerName.endsWith('.gdsii')) {
-      const reader = new FileReader();
-      reader.onload = () => {
-        try {
-          const buf = reader.result as ArrayBuffer;
-          setPendingGdsImport({ buffer: buf, fileName: file.name });
-        } catch {
-          alert(
-            lang === 'en'
-              ? 'Could not read binary GDSII file.'
-              : 'İkili GDSII (.gds) dosyası okunamadı.'
-          );
-        }
-      };
-      reader.readAsArrayBuffer(file);
-      e.target.value = '';
-      return;
-    }
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      const text = String(reader.result || '');
+  const processImportedTextFile = useCallback(
+    async (
+      fileName: string,
+      text: string,
+      diskHandle?: LocalDiskFileHandle | null
+    ) => {
+      const lowerName = fileName.toLowerCase();
       if (lowerName.endsWith('.mag') || text.trim().startsWith('magic')) {
         const imported = importMagicMagFile(text, tech);
-        const baseName = file.name.replace(/\.mag$/i, '').toUpperCase() || 'MAGIC_CELL';
+        const baseName = fileName.replace(/\.mag$/i, '').toUpperCase() || 'MAGIC_CELL';
         const commitMag = () => {
           setCellName(baseName);
+          setActiveProjectName(baseName);
           setCurrentExampleId('custom');
+          linkedDiskFileHandleRef.current = null;
+          setLinkedDiskFileName(null);
           setEditStack([]);
           setSelectedInstanceId(null);
           pushHistory(imported.boxes, imported.labels, [], {}, true);
@@ -3952,89 +5128,161 @@ export function App() {
           setPendingProjectReplace({
             titleEn: 'Replace Current Project with Magic (.mag) File?',
             titleTr: 'Mevcut Proje Magic (.mag) Dosyasıyla Değiştirilsin mi?',
-            subtitle: `${file.name} (${imported.boxes.length} shapes)`,
-            bodyEn: `Loading "${file.name}" will replace your current Layout "${cellName}" (${boxes.length} shapes). (You can still undo with Ctrl+Z.)`,
-            bodyTr: `"${file.name}" dosyasını yüklemek mevcut "${cellName}" projenizin (${boxes.length} şekil) üzerine yazacak. (Ctrl+Z ile geri alabilirsiniz.)`,
+            subtitle: `${fileName} (${imported.boxes.length} shapes)`,
+            bodyEn: `Loading "${fileName}" will replace your current Layout "${cellName}" (${boxes.length} shapes). (You can still undo with Ctrl+Z.)`,
+            bodyTr: `"${fileName}" dosyasını yüklemek mevcut "${cellName}" projenizin (${boxes.length} şekil) üzerine yazacak. (Ctrl+Z ile geri alabilirsiniz.)`,
             confirmEn: 'Yes, Replace & Load',
             confirmTr: 'Evet, Değiştir ve Yükle',
             onConfirm: commitMag,
           });
         }
-      } else {
-        try {
-          const proj = JSON.parse(text) as LayoutProject;
-          if (Array.isArray(proj.boxes)) {
-            const nextName = proj.cellName || 'IMPORTED_CELL';
-            const commitProj = () => {
-              setCellName(nextName);
-              setCurrentExampleId('custom');
-              const activeTech = proj.customTech || tech;
-              if (proj.customTech) handleSelectTech(proj.customTech);
-              setEditStack([]);
-              setSelectedInstanceId(null);
-              pushHistory(
-                proj.boxes,
-                proj.labels || [],
-                proj.instances || [],
-                proj.cellLibrary || {},
-                true
-              );
-              const flatImp = flattenHierarchy(
-                proj.boxes,
-                proj.labels || [],
-                proj.instances || [],
-                proj.cellLibrary || {}
-              );
-              const extImp = extractLayout(flatImp.boxes, flatImp.labels, activeTech, lang);
-              if (extImp.mosfets.length > 0 || (extImp.passives?.length ?? 0) > 0) {
-                const syncedProj = syncPersistedSchematicDraft(
-                  null,
-                  nextName,
-                  extImp.mosfets,
-                  extImp.passives ?? [],
-                  (proj.instances?.length ?? 0) > 0
-                    ? {
-                        topBoxes: proj.boxes,
-                        topLabels: proj.labels || [],
-                        instances: proj.instances || [],
-                        cellLibrary: proj.cellLibrary || {},
-                        extraction: extImp,
-                        tech: activeTech,
-                      }
-                    : undefined
-                );
-                setRefNetlistText(
-                  syncedProj.hierarchicalSpice ||
-                    buildReferenceNetlistFromExtraction(extImp, nextName)
-                );
-              }
-              setFitRequestKey((k) => k + 1);
-            };
-            if (boxes.length === 0 && instances.length === 0) {
-              commitProj();
-            } else {
-              setPendingProjectReplace({
-                titleEn: 'Replace Current Project with Imported File?',
-                titleTr: 'Mevcut Proje İçe Aktarılan Dosyayla Değiştirilsin mi?',
-                subtitle: `${file.name} (${proj.boxes.length} shapes)`,
-                bodyEn: `Loading "${file.name}" will replace your current Layout "${cellName}" (${boxes.length} shapes). (You can still undo with Ctrl+Z.)`,
-                bodyTr: `"${file.name}" dosyasını yüklemek mevcut "${cellName}" projenizin (${boxes.length} şekil) üzerine yazacak. (Ctrl+Z ile geri alabilirsiniz.)`,
-                confirmEn: 'Yes, Replace & Load',
-                confirmTr: 'Evet, Değiştir ve Yükle',
-                onConfirm: commitProj,
-              });
-            }
-          }
-        } catch {
-          alert(
+        return;
+      }
+
+      const parsed = parseProjectJsonText(text);
+      if (!parsed) {
+        alert(
+          lang === 'en'
+            ? 'Could not parse file. Please select a valid .gds, .mag, .vlsi.json, or .vlsi-workspace.json file.'
+            : 'Dosya okunamadı. Lütfen geçerli bir .gds, .mag, .vlsi.json veya .vlsi-workspace.json dosyası seçin.'
+        );
+        return;
+      }
+
+      if (parsed.kind === 'bundle') {
+        const res = await importProjectsBundleJson(text);
+        const refreshed = await listWorkspaceProjects();
+        setWorkspaceProjects(refreshed);
+        if (res.importedCount > 0) {
+          setIsProjectsModalOpen(true);
+          showStatusBanner(
             lang === 'en'
-              ? 'Could not parse file. Please select a valid .gds, .mag, or .vlsi.json file.'
-              : 'Dosya okunamadı. Lütfen geçerli bir .gds, .mag veya .vlsi.json dosyası seçin.'
+              ? `Imported ${res.importedCount} project(s) into My Projects`
+              : `${res.importedCount} proje Projelerim’e aktarıldı`
           );
         }
+        return;
       }
-    };
-    reader.readAsText(file);
+
+      const proj = parsed.project;
+      const fallbackName =
+        proj.projectName ||
+        proj.cellName ||
+        fileName.replace(/\.vlsi\.json$/i, '').replace(/\.json$/i, '') ||
+        'IMPORTED_CELL';
+
+      const commitProj = () => {
+        restoreLayoutProjectPayload(proj, {
+          projectId: proj.projectId || generateProjectId(),
+          projectName: fallbackName,
+          preserveUndo: true,
+          diskHandle: diskHandle ?? null,
+          diskFileName: diskHandle ? fileName : null,
+        });
+        setIsProjectsModalOpen(false);
+        // Persist imported project into IndexedDB immediately so it appears in My Projects
+        window.setTimeout(() => {
+          skipNextAutoSaveRef.current = false;
+        }, 0);
+      };
+
+      if (boxes.length === 0 && instances.length === 0) {
+        commitProj();
+      } else if (diskHandle) {
+        // Explicit "Open Local File" from Projects: flush active project to IndexedDB first, then open seamlessly
+        if (workspaceProjects.some((p) => p.id === activeProjectId) || past.length > 0) {
+          const cur = buildCurrentWorkspaceSnapshot();
+          await saveWorkspaceProject(cur);
+          upsertWorkspaceProjectState(cur);
+        }
+        commitProj();
+      } else {
+        setPendingProjectReplace({
+          titleEn: 'Open Imported Project File?',
+          titleTr: 'İçe Aktarılan Proje Dosyası Açılsın mı?',
+          subtitle: `${fileName} (${proj.boxes.length} shapes)`,
+          bodyEn: `Loading "${fileName}" will switch the active canvas from "${cellName}" (${boxes.length} shapes). Your saved projects remain safe in My Projects.`,
+          bodyTr: `"${fileName}" dosyasını açmak aktif tuvali "${cellName}" (${boxes.length} şekil) projesinden değiştirecek. Kayıtlı projeleriniz Projelerim altında güvenle kalır.`,
+          confirmEn: 'Yes, Open Project',
+          confirmTr: 'Evet, Projeyi Aç',
+          onConfirm: commitProj,
+        });
+      }
+    },
+    [
+      tech,
+      lang,
+      boxes.length,
+      instances.length,
+      cellName,
+      pushHistory,
+      showStatusBanner,
+      restoreLayoutProjectPayload,
+      workspaceProjects,
+      activeProjectId,
+      past.length,
+      buildCurrentWorkspaceSnapshot,
+      upsertWorkspaceProjectState,
+    ]
+  );
+
+  const processImportedFile = useCallback(
+    (file: File) => {
+      const lowerName = file.name.toLowerCase();
+      if (
+        lowerName.endsWith('.gds') ||
+        lowerName.endsWith('.gds2') ||
+        lowerName.endsWith('.gdsii')
+      ) {
+        const reader = new FileReader();
+        reader.onload = () => {
+          try {
+            const buf = reader.result as ArrayBuffer;
+            setPendingGdsImport({ buffer: buf, fileName: file.name });
+          } catch {
+            alert(
+              lang === 'en'
+                ? 'Could not read binary GDSII file.'
+                : 'İkili GDSII (.gds) dosyası okunamadı.'
+            );
+          }
+        };
+        reader.readAsArrayBuffer(file);
+        return;
+      }
+
+      const reader = new FileReader();
+      reader.onload = () => {
+        const text = String(reader.result || '');
+        void processImportedTextFile(file.name, text, null);
+      };
+      reader.readAsText(file);
+    },
+    [lang, processImportedTextFile]
+  );
+
+  const handleOpenLocalDiskFile = useCallback(async () => {
+    if (!isFileSystemAccessSupported()) {
+      fileInputRef.current?.click();
+      return;
+    }
+    try {
+      const res = await openLocalDiskProjectFile();
+      if (!res) return;
+      await processImportedTextFile(res.fileName, res.text, res.handle);
+    } catch {
+      showStatusBanner(
+        lang === 'en'
+          ? 'Could not open local disk file. Try Import instead.'
+          : 'Yerel disk dosyası açılamadı. Bunun yerine İçe Aktar’ı deneyin.'
+      );
+    }
+  }, [lang, processImportedTextFile, showStatusBanner]);
+
+  const handleImportProjectOrMag = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    processImportedFile(file);
     e.target.value = '';
   };
 
@@ -4067,7 +5315,56 @@ export function App() {
   }, [isMobileViewport, isZenMode, isWelcomeOpen, isAnyModalOpen, isModesMenuOpen]);
 
   return (
-    <div className="vlsi-app-shell flex flex-col bg-slate-950 text-slate-100 overflow-hidden font-sans">
+    <div
+      className="vlsi-app-shell flex flex-col bg-slate-950 text-slate-100 overflow-hidden font-sans relative"
+      onDragEnter={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+        dragDepthRef.current += 1;
+        setIsDragOverFile(true);
+      }}
+      onDragOver={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+      }}
+      onDragLeave={(e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (dragDepthRef.current === 0) {
+          setIsDragOverFile(false);
+        }
+      }}
+      onDrop={(e) => {
+        if (!e.dataTransfer?.files?.length) return;
+        e.preventDefault();
+        dragDepthRef.current = 0;
+        setIsDragOverFile(false);
+        const droppedFile = e.dataTransfer.files[0];
+        if (droppedFile) {
+          processImportedFile(droppedFile);
+        }
+      }}
+    >
+      {/* Global Drag-and-Drop Overlay (.vlsi.json, .vlsi-workspace.json, .gds, .mag) */}
+      {isDragOverFile && (
+        <div
+          data-testid="global-file-drop-overlay"
+          className="fixed inset-0 z-[90] bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-none"
+        >
+          <div className="px-8 py-6 rounded-2xl bg-slate-900 border-2 border-dashed border-sky-400/80 text-center space-y-2 shadow-2xl max-w-md">
+            <Upload className="w-8 h-8 text-sky-400 mx-auto" />
+            <div className="text-sm font-bold text-white">
+              {lang === 'en'
+                ? 'Drop Project or Mask File to Open'
+                : 'Açmak İçin Proje veya Maske Dosyasını Bırakın'}
+            </div>
+            <div className="text-xs font-mono text-slate-300">
+              .vlsi.json · .vlsi-workspace.json · .gds · .mag
+            </div>
+          </div>
+        </div>
+      )}
       {/* Global Hidden File Input (shared by Clean UI File menu & Studio UI Open button) */}
       <input
         ref={fileInputRef}
@@ -4087,7 +5384,7 @@ export function App() {
         }`}
       >
       <header
-        className="min-h-12 px-2 py-1.5 vlsi-chrome-header border-b border-slate-800/90 flex items-center justify-between gap-1 shrink-0 relative z-30 max-w-full overflow-visible"
+        className="min-h-12 px-1.5 2xl:px-2 py-1.5 vlsi-chrome-header border-b border-slate-800/90 flex items-center justify-between gap-1 shrink-0 relative z-30 max-w-full overflow-visible"
       >
         {/* Left: Brand & Example Selector */}
         <div className="flex items-center gap-1.5 shrink-0">
@@ -4129,7 +5426,7 @@ export function App() {
             <select
               value={currentExampleId}
               onChange={(e) => handleLoadExample(e.target.value)}
-              className="bg-slate-800 border border-slate-700 hover:border-slate-600 rounded-lg px-1.5 py-1 text-[11px] text-slate-100 font-medium focus:outline-none focus:border-sky-500 max-w-[80px] xl:max-w-[82px] 2xl:max-w-[168px] truncate"
+              className="bg-slate-800 border border-slate-700 hover:border-slate-600 rounded-lg px-1.5 py-1 text-[11px] text-slate-100 font-medium focus:outline-none focus:border-sky-500 max-w-[68px] xl:max-w-[68px] 2xl:max-w-[164px] truncate"
             >
               {currentExampleId === 'custom' && (
                 <option value="custom" disabled>
@@ -4408,25 +5705,18 @@ export function App() {
             </button>
 
             {isBuildMenuOpen && (
-              <div className="absolute left-0 top-9 w-72 bg-slate-900 border border-slate-700/90 rounded-lg shadow-2xl py-1.5 text-xs z-50 origin-top-left vlsi-popover-in">
+              <div className="absolute left-0 top-9 w-64 bg-slate-900 border border-slate-700/90 rounded-lg shadow-2xl py-1 text-xs z-50 origin-top-left vlsi-popover-in">
                   <button
                     onClick={() => {
                       setIsBuildMenuOpen(false);
                       setIsPCellModalOpen(true);
                     }}
-                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center gap-2.5"
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center gap-2.5 text-slate-200 hover:text-white transition cursor-pointer"
                   >
-                    <Sparkles className="w-4 h-4 text-fuchsia-400 shrink-0" />
-                    <div>
-                      <div className="font-bold text-slate-100">
-                        {lang === 'en' ? 'Parametric Cells (PCells)' : 'Parametrik Hücreler (PCells)'}
-                      </div>
-                      <div className="text-[10px] text-slate-400">
-                        {lang === 'en'
-                          ? 'Multi-finger MOS, Common-Centroid, Guard Ring, MOM Cap'
-                          : 'Çok parmaklı MOS, Common-Centroid, Koruma Halkası'}
-                      </div>
-                    </div>
+                    <Sparkles className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span className="font-medium">
+                      {lang === 'en' ? 'Parametric Cells (PCells)' : 'Parametrik Hücreler (PCells)'}
+                    </span>
                   </button>
 
                   <button
@@ -4434,22 +5724,13 @@ export function App() {
                       setIsBuildMenuOpen(false);
                       setIsRtlSynthModalOpen(true);
                     }}
-                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center gap-2.5"
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center justify-between gap-2 text-slate-200 hover:text-white transition cursor-pointer"
                   >
-                    <Boxes className="w-4 h-4 text-teal-400 shrink-0" />
-                    <div>
-                      <div className="font-bold text-teal-200 flex items-center gap-1.5">
-                        <span>RTL / Boolean → GDSII</span>
-                        <span className="text-[9px] px-1 rounded bg-teal-500/20 border border-teal-500/35 text-teal-300 font-mono">
-                          SREF
-                        </span>
-                      </div>
-                      <div className="text-[10px] text-slate-400">
-                        {lang === 'en'
-                          ? 'Auto-synthesize Verilog/Boolean to standard-cell rows'
-                          : 'Verilog/Boolean kodundan standart hücre sırası sentezle'}
-                      </div>
-                    </div>
+                    <span className="flex items-center gap-2.5">
+                      <Boxes className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span className="font-medium">RTL / Boolean → GDSII</span>
+                    </span>
+                    <span className="text-[10px] font-mono text-slate-500">SREF</span>
                   </button>
 
                   <button
@@ -4457,19 +5738,12 @@ export function App() {
                       setIsBuildMenuOpen(false);
                       openSpiceToLayout();
                     }}
-                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center gap-2.5"
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center gap-2.5 text-slate-200 hover:text-white transition cursor-pointer"
                   >
-                    <Wand2 className="w-4 h-4 text-emerald-400 shrink-0" />
-                    <div>
-                      <div className="font-bold text-slate-100">
-                        {lang === 'en' ? 'SPICE → Layout Auto-Builder' : 'SPICE → Layout Üretici'}
-                      </div>
-                      <div className="text-[10px] text-slate-400">
-                        {lang === 'en'
-                          ? 'Auto-place & route any SPICE netlist or practice SDL'
-                          : 'SPICE netlistten 1 tıkla otomatik çizim veya SDL pratik'}
-                      </div>
-                    </div>
+                    <Wand2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span className="font-medium">
+                      {lang === 'en' ? 'SPICE → Layout Auto-Builder' : 'SPICE → Layout Üretici'}
+                    </span>
                   </button>
 
                   <div className="my-1 border-t border-slate-800" />
@@ -4479,19 +5753,12 @@ export function App() {
                       setIsBuildMenuOpen(false);
                       setIsSubcircuitModalOpen(true);
                     }}
-                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center gap-2.5"
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center gap-2.5 text-slate-200 hover:text-white transition cursor-pointer"
                   >
-                    <Layers className="w-4 h-4 text-cyan-400 shrink-0" />
-                    <div>
-                      <div className="font-bold text-slate-100">
-                        {lang === 'en' ? 'Subcells & Standard Cells' : 'Alt Devre & Hücre Kütüphanesi'}
-                      </div>
-                      <div className="text-[10px] text-slate-400">
-                        {lang === 'en'
-                          ? 'Place hierarchical SREF/AREF instances or import cells'
-                          : 'Hiyerarşik SREF/AREF alt hücre yerleştir veya içe aktar'}
-                      </div>
-                    </div>
+                    <Layers className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span className="font-medium">
+                      {lang === 'en' ? 'Subcells & Standard Cells' : 'Alt Devre & Hücre Kütüphanesi'}
+                    </span>
                   </button>
                 </div>
               )}
@@ -4573,7 +5840,7 @@ export function App() {
                   data-testid="menu-3d-explorer-btn"
                   onClick={() => {
                     setIs3DMenuOpen(false);
-                    setIsSiliconWalkOpen(true);
+                    handleOpenSiliconWalk();
                   }}
                   className="w-full flex items-center justify-between gap-2.5 p-2 rounded-md border border-transparent hover:border-slate-700 hover:bg-slate-800/80 text-left transition cursor-pointer"
                 >
@@ -4827,19 +6094,52 @@ export function App() {
                 ? 'Step-by-Step Workflow Guides (Verilog CPU → GDS → Assembly, Schematic → LVS, Macro ECO, Sign-Off & 3D)'
                 : 'Adım Adım Çalışma Rehberleri (Verilog CPU → GDS → Assembly, Şema → LVS, Makro ECO, Sign-Off & 3B)'
             }
-            className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
+            className={`flex items-center gap-1 px-1.5 2xl:px-2 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
               isWorkflowGuideOpen
                 ? 'bg-sky-600 text-white border-sky-400 shadow-sm'
                 : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-slate-600'
             }`}
           >
             <Compass className={`w-3.5 h-3.5 shrink-0 ${isWorkflowGuideOpen ? 'text-white' : 'text-slate-400'}`} />
-            <span>{lang === 'en' ? 'Guide' : 'Rehber'}</span>
+            <span className="hidden xl:inline">{lang === 'en' ? 'Guide' : 'Rehber'}</span>
+          </button>
+
+          {/* Dedicated 1-Click Verilog RTL → GDSII Full-Screen Studio Button (Arena temporarily hidden) */}
+          <button
+            type="button"
+            data-testid="toolbar-rtl-btn"
+            aria-pressed={isRtlSynthModalOpen}
+            onClick={() => {
+              setIsFileMenuOpen(false);
+              setIsBuildMenuOpen(false);
+              setIs3DMenuOpen(false);
+              setIsFabMenuOpen(false);
+              setIsModesMenuOpen(false);
+              setRtlEditTargetCellId(null);
+              setIsRtlSynthModalOpen(true);
+            }}
+            title={
+              lang === 'en'
+                ? 'Verilog RTL → Standard-Cell Layout (GDSII) Studio — Full-Screen Yosys WASM IDE'
+                : 'Verilog RTL → Standart Hücre Serimi (GDSII) Stüdyosu — Tam Sayfa Yosys WASM IDE'
+            }
+            className={`flex items-center gap-1 px-1.5 2xl:px-2 py-1 rounded-md text-[11px] font-semibold border whitespace-nowrap transition cursor-pointer ${
+              isRtlSynthModalOpen
+                ? 'bg-sky-600 text-white border-sky-400 shadow-sm'
+                : 'bg-slate-800/80 hover:bg-slate-700/90 text-slate-100 hover:text-white border-slate-700/85 hover:border-slate-600'
+            }`}
+          >
+            <Cpu
+              className={`w-3.5 h-3.5 shrink-0 ${
+                isRtlSynthModalOpen ? 'text-white' : 'text-slate-400'
+              }`}
+            />
+            <span>RTL</span>
           </button>
         </div>
 
         {/* Right: File, Share, Inspector Toggle, Theme, Settings & Language */}
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-0.5 2xl:gap-1 shrink-0">
           {/* Unified File & Tools Dropdown */}
           <div ref={fileMenuRef} className="relative">
             <button
@@ -4859,7 +6159,77 @@ export function App() {
             </button>
 
             {isFileMenuOpen && (
-              <div className="absolute right-0 top-9 w-60 bg-slate-900 border border-slate-700/90 rounded-lg shadow-2xl py-1.5 text-xs z-50 origin-top-right vlsi-popover-in">
+              <div className="absolute right-0 top-9 w-60 bg-slate-900 border border-slate-700/90 rounded-lg shadow-2xl py-1 text-xs z-50 origin-top-right vlsi-popover-in">
+                  <button
+                    type="button"
+                    data-testid="file-projects-btn"
+                    onPointerEnter={() => prefetchChunk(loadProjectsModal)}
+                    onClick={() => {
+                      setIsFileMenuOpen(false);
+                      setIsProjectsModalOpen(true);
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center justify-between gap-2 text-slate-100 hover:text-white transition cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Database className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span className="font-medium truncate">
+                        {lang === 'en' ? 'Projects…' : 'Projeler…'}
+                      </span>
+                    </span>
+                    <span className="flex items-center gap-1.5 font-mono text-[10px] text-slate-500 tabular-nums shrink-0">
+                      {workspaceProjects.length > 0 && (
+                        <span className="px-1 rounded bg-slate-800 text-slate-300">
+                          {workspaceProjects.length}
+                        </span>
+                      )}
+                      <span>⌃⇧P</span>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="file-save-now-btn"
+                    onClick={() => {
+                      setIsFileMenuOpen(false);
+                      void handleSaveWorkspaceNow();
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center justify-between gap-2 text-slate-200 hover:text-white transition cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <Save className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span className="font-medium truncate">
+                        {linkedDiskFileName
+                          ? `${lang === 'en' ? 'Save' : 'Kaydet'} (${linkedDiskFileName})`
+                          : lang === 'en'
+                          ? 'Save'
+                          : 'Kaydet'}
+                      </span>
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-500 shrink-0">⌃S</span>
+                  </button>
+
+                  {isFileSystemAccessSupported() && (
+                    <button
+                      type="button"
+                      data-testid="file-link-disk-btn"
+                      onClick={() => {
+                        setIsFileMenuOpen(false);
+                        void handleSaveAsDiskFile();
+                      }}
+                      className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center justify-between gap-2 text-slate-200 hover:text-white transition cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <HardDrive className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                        <span className="font-medium truncate">
+                          {lang === 'en' ? 'Link Local Disk File…' : 'Yerel Dosya Bağla…'}
+                        </span>
+                      </span>
+                      <span className="font-mono text-[10px] text-slate-500 shrink-0">⌃⇧S</span>
+                    </button>
+                  )}
+
+                  <div className="my-1 border-t border-slate-800" />
+
                   <button
                     type="button"
                     data-testid="file-new-blank-btn"
@@ -4867,59 +6237,49 @@ export function App() {
                       setIsFileMenuOpen(false);
                       handleNewBlankCircuit();
                     }}
-                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center gap-2.5 text-emerald-200"
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center gap-2.5 text-slate-200 hover:text-white transition cursor-pointer"
                   >
-                    <FilePlus2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    <div>
-                      <div className="font-semibold">
-                        {lang === 'en' ? 'New Blank Circuit' : 'Yeni Boş Devre'}
-                      </div>
-                      <div className="text-[10px] text-slate-400">
-                        {lang === 'en'
-                          ? 'Start fresh on an empty canvas'
-                          : 'Boş tuvalden sıfırdan başla'}
-                      </div>
-                    </div>
-                  </button>
-
-                  <div className="my-1 border-t border-slate-800" />
-
-                  <button
-                    onClick={() => {
-                      setIsFileMenuOpen(false);
-                      fileInputRef.current?.click();
-                    }}
-                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center gap-2.5 text-slate-100"
-                  >
-                    <Upload className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    <div>
-                      <div className="font-semibold">
-                        {lang === 'en' ? 'Open .gds / .mag / .json' : 'Aç (.gds / .mag / .json)'}
-                      </div>
-                      <div className="text-[10px] text-slate-400">
-                        {lang === 'en'
-                          ? 'Includes GDSII cell & layer mapper'
-                          : 'GDSII hücre ve katman eşleyici ile'}
-                      </div>
-                    </div>
-                  </button>
-
-                  <div className="my-1 border-t border-slate-800" />
-
-                  <button
-                    onClick={() => {
-                      setIsFileMenuOpen(false);
-                      handleExportGds();
-                    }}
-                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center gap-2.5 text-emerald-300 font-semibold"
-                  >
-                    <Download className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    <span>
-                      {lang === 'en' ? 'Export GDSII (.gds)' : 'GDSII İndir (.gds)'}
+                    <FilePlus2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span className="font-medium">
+                      {lang === 'en' ? 'New Blank Circuit' : 'Yeni Boş Devre'}
                     </span>
                   </button>
 
                   <button
+                    type="button"
+                    onClick={() => {
+                      setIsFileMenuOpen(false);
+                      fileInputRef.current?.click();
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center gap-2.5 text-slate-200 hover:text-white transition cursor-pointer"
+                  >
+                    <Upload className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span className="font-medium">
+                      {lang === 'en' ? 'Open .gds / .mag / .json…' : 'Aç (.gds / .mag / .json)…'}
+                    </span>
+                  </button>
+
+                  <div className="my-1 border-t border-slate-800" />
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsFileMenuOpen(false);
+                      handleExportGds();
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center justify-between gap-2 text-slate-200 hover:text-white transition cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Download className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span className="font-medium">
+                        {lang === 'en' ? 'Export GDSII' : 'GDSII İndir'}
+                      </span>
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-500">.gds</span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => {
                       setIsFileMenuOpen(false);
                       downloadTextFile(
@@ -4927,32 +6287,39 @@ export function App() {
                         exportMagicMagFile(flattened.boxes, flattened.labels, tech)
                       );
                     }}
-                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center gap-2.5 text-slate-200"
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center justify-between gap-2 text-slate-200 hover:text-white transition cursor-pointer"
                   >
-                    <Download className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                    <span>
-                      {lang === 'en' ? 'Export Magic (.mag)' : 'Magic İndir (.mag)'}
+                    <span className="flex items-center gap-2.5">
+                      <Download className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span className="font-medium">
+                        {lang === 'en' ? 'Export Magic' : 'Magic İndir'}
+                      </span>
                     </span>
+                    <span className="font-mono text-[10px] text-slate-500">.mag</span>
                   </button>
 
                   <button
+                    type="button"
                     onClick={() => {
                       setIsFileMenuOpen(false);
                       handleExportProjectJson();
                     }}
-                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center gap-2.5 text-slate-200"
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center justify-between gap-2 text-slate-200 hover:text-white transition cursor-pointer"
                   >
-                    <Download className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                    <span>
-                      {lang === 'en' ? 'Save Project (.vlsi.json)' : 'Proje Kaydet (.vlsi.json)'}
+                    <span className="flex items-center gap-2.5">
+                      <Download className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span className="font-medium">
+                        {lang === 'en' ? 'Export Project' : 'Proje İndir'}
+                      </span>
                     </span>
+                    <span className="font-mono text-[10px] text-slate-500">.json</span>
                   </button>
 
                   <div className="w-full px-3 py-1.5 flex items-center justify-between gap-2 text-slate-200">
-                    <span className="flex items-center gap-2 min-w-0 truncate text-[11.5px]">
-                      <Download className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                      <span className="truncate">
-                        {lang === 'en' ? 'Export Layout Image' : 'Layout Görseli İndir'}
+                    <span className="flex items-center gap-2.5 min-w-0 truncate">
+                      <Download className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span className="truncate font-medium">
+                        {lang === 'en' ? 'Export Image' : 'Görsel İndir'}
                       </span>
                     </span>
                     <span className="flex items-center gap-1 shrink-0">
@@ -4962,7 +6329,7 @@ export function App() {
                           setIsFileMenuOpen(false);
                           handleExportLayoutSvg();
                         }}
-                        className="px-2 py-0.5 rounded-md bg-sky-500/20 hover:bg-sky-500/35 border border-sky-500/40 text-sky-200 text-[10px] font-bold transition"
+                        className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-mono text-[10px] font-medium transition cursor-pointer"
                       >
                         SVG
                       </button>
@@ -4972,7 +6339,7 @@ export function App() {
                           setIsFileMenuOpen(false);
                           handleExportLayoutPng();
                         }}
-                        className="px-2 py-0.5 rounded-md bg-indigo-500/25 hover:bg-indigo-500/40 border border-indigo-400/50 text-indigo-200 text-[10px] font-bold transition"
+                        className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-mono text-[10px] font-medium transition cursor-pointer"
                       >
                         PNG
                       </button>
@@ -4980,100 +6347,93 @@ export function App() {
                   </div>
 
                   <button
+                    type="button"
                     onClick={() => {
                       setIsFileMenuOpen(false);
                       setIsLabReportModalOpen(true);
                     }}
-                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center gap-2.5 text-amber-300 font-semibold"
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center gap-2.5 text-slate-200 hover:text-white transition cursor-pointer"
                   >
-                    <Award className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                    <div>
-                      <div>
-                        {lang === 'en'
-                          ? 'Lab Sign-Off Report & Share Link'
-                          : 'Lab Onay Raporu & Paylaşım Linki'}
-                      </div>
-                      <div className="text-[10px] text-slate-400 font-normal">
-                        {lang === 'en'
-                          ? 'Printable PDF certificate + #vlsi= URL'
-                          : 'Yazdırılabilir PDF sertifika + #vlsi= link'}
-                      </div>
-                    </div>
+                    <Award className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span className="font-medium">
+                      {lang === 'en' ? 'Sign-Off Report & Share…' : 'Onay Raporu & Paylaş…'}
+                    </span>
                   </button>
 
                   <div className="my-1 border-t border-slate-800" />
 
                   <button
+                    type="button"
                     onClick={() => {
                       setIsFileMenuOpen(false);
                       setIsTechModalOpen(true);
                     }}
-                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center gap-2.5 text-slate-200"
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center gap-2.5 text-slate-300 hover:text-white transition cursor-pointer"
                   >
-                    <Sliders className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <Sliders className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     <span>
-                      {lang === 'en'
-                        ? 'Tech File, DRC & SPICE Models'
-                        : 'Teknoloji, DRC ve SPICE Modelleri'}
+                      {lang === 'en' ? 'Tech File & DRC Rules…' : 'Teknoloji ve DRC Kuralları…'}
                     </span>
                   </button>
 
                   <button
-                    onClick={() => {
-                      setIsFileMenuOpen(false);
-                      setIsHelpOpen(true);
-                    }}
-                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center gap-2.5 text-slate-200"
-                  >
-                    <HelpCircle className="w-3.5 h-3.5 text-sky-400 shrink-0" />
-                    <span>
-                      {lang === 'en' ? 'Quick Guide & Shortcuts' : 'Kullanım Kılavuzu'}
-                    </span>
-                  </button>
-
-                  <button
+                    type="button"
                     onClick={() => {
                       setIsFileMenuOpen(false);
                       setIsSettingsOpen(true);
                     }}
-                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center gap-2.5 text-slate-300"
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center gap-2.5 text-slate-300 hover:text-white transition cursor-pointer"
                   >
-                    <Settings className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <Settings className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     <span>
-                      {lang === 'en' ? 'Settings & Color Themes' : 'Ayarlar ve Renk Temaları'}
+                      {lang === 'en' ? 'Settings & Themes…' : 'Ayarlar ve Temalar…'}
                     </span>
                   </button>
 
                   <button
+                    type="button"
+                    onClick={() => {
+                      setIsFileMenuOpen(false);
+                      setIsHelpOpen(true);
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center gap-2.5 text-slate-300 hover:text-white transition cursor-pointer"
+                  >
+                    <HelpCircle className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <span>
+                      {lang === 'en' ? 'Shortcuts & Reference…' : 'Kısayollar ve Kılavuz…'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
                     onClick={() => {
                       setIsFileMenuOpen(false);
                       openWhatsNew();
                     }}
-                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center justify-between gap-2 text-slate-300"
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center justify-between gap-2 text-slate-300 hover:text-white transition cursor-pointer"
                   >
                     <span className="flex items-center gap-2.5">
-                      <Sparkles className="w-3.5 h-3.5 text-fuchsia-400 shrink-0" />
+                      <Sparkles className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                       <span>
-                        {lang === 'en' ? `What's New (v${APP_VERSION})` : `Yenilikler (v${APP_VERSION})`}
+                        {lang === 'en' ? `Release Notes (v${APP_VERSION})` : `Sürüm Notları (v${APP_VERSION})`}
                       </span>
                     </span>
                     {hasUnreadWhatsNew && (
-                      <span className="text-[9px] px-1.5 py-0.2 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold uppercase">
-                        {lang === 'en' ? 'New' : 'Yeni'}
-                      </span>
+                      <span className="w-1.5 h-1.5 rounded-full bg-sky-400 shrink-0" />
                     )}
                   </button>
 
                   <button
+                    type="button"
                     onClick={() => {
                       setIsFileMenuOpen(false);
                       setIsWelcomeOpen(true);
                     }}
-                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center gap-2.5 text-slate-300"
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center gap-2.5 text-slate-300 hover:text-white transition cursor-pointer"
                   >
-                    <Sparkles className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                    <Compass className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                     <span>
-                      {lang === 'en' ? 'Welcome Overview' : 'Hoş Geldiniz Özeti'}
+                      {lang === 'en' ? 'Welcome Screen' : 'Hoş Geldiniz Ekranı'}
                     </span>
                   </button>
 
@@ -5084,34 +6444,30 @@ export function App() {
                     target="_blank"
                     rel="noopener noreferrer"
                     onClick={() => setIsFileMenuOpen(false)}
-                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center justify-between gap-2 text-rose-300 font-semibold"
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center justify-between gap-2 text-slate-300 hover:text-white transition"
                   >
-                    <span className="whitespace-nowrap">
-                      {lang === 'en' ? 'EM Studio (FDTD / RF)' : 'EM Studio (FDTD / RF)'}
-                    </span>
-                    <span className="text-[10px] font-mono opacity-80">↗</span>
+                    <span className="whitespace-nowrap">EM Studio (FDTD / RF)</span>
+                    <span className="text-[10px] font-mono text-slate-500">↗</span>
                   </a>
                   <a
                     href="../fem/"
                     target="_blank"
                     rel="noopener noreferrer"
                     onClick={() => setIsFileMenuOpen(false)}
-                    className="w-full px-3 py-2 text-left hover:bg-slate-800 flex items-center justify-between gap-2 text-emerald-300 font-semibold"
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center justify-between gap-2 text-slate-300 hover:text-white transition"
                   >
-                    <span className="whitespace-nowrap">
-                      {lang === 'en' ? 'FEM Studio (2D/3D Multiphysics)' : 'FEM Studio (2B/3B Çoklu Fizik)'}
-                    </span>
-                    <span className="text-[10px] font-mono opacity-80">↗</span>
+                    <span className="whitespace-nowrap">FEM Studio (Multiphysics)</span>
+                    <span className="text-[10px] font-mono text-slate-500">↗</span>
                   </a>
                   <a
                     href="../"
                     target="_blank"
                     rel="noopener noreferrer"
                     onClick={() => setIsFileMenuOpen(false)}
-                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center justify-between gap-2 text-slate-400 hover:text-slate-200"
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center justify-between gap-2 text-slate-400 hover:text-slate-200 transition"
                   >
-                    <span>{lang === 'en' ? 'EEENHUB Department Portal' : 'EEENHUB Bölüm Portalı'}</span>
-                    <span className="text-[10px] font-mono opacity-80">↗</span>
+                    <span>{lang === 'en' ? 'EEENHUB Portal' : 'EEENHUB Portalı'}</span>
+                    <span className="text-[10px] font-mono text-slate-500">↗</span>
                   </a>
                 </div>
               )}
@@ -5156,9 +6512,10 @@ export function App() {
             )}
           </button>
 
-          {/* Studio Modes Menu (Zen · Shannon · Replay · Da Vinci · Neon · Storm · Arcade) */}
+          {/* Studio Modes Menu (Zen · Analog Sense · Shannon · Replay · Da Vinci · Neon · Storm · Arcade) */}
           {(() => {
             const hasActiveMode =
+              isAnalogSenseMode ||
               isShannonMode ||
               isSpiceReplayActive ||
               isDaVinciMode ||
@@ -5244,14 +6601,14 @@ export function App() {
           {/* Language Switcher EN / TR */}
           <button
             onClick={() => setLang((prev) => (prev === 'en' ? 'tr' : 'en'))}
-            className="flex items-center gap-1 px-2 py-1 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700/85 hover:border-slate-600 text-[11px] font-semibold text-slate-200 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
+            className="flex items-center gap-1 px-1.5 2xl:px-2 py-1 rounded-md bg-slate-800/80 hover:bg-slate-700 border border-slate-700/85 hover:border-slate-600 text-[11px] font-semibold text-slate-200 hover:text-white whitespace-nowrap shrink-0 cursor-pointer"
             title={
               lang === 'en'
                 ? 'Switch Language (English → Türkçe)'
                 : 'Dili Değiştir (Türkçe → English)'
             }
           >
-            <Globe className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            <Globe className="w-3.5 h-3.5 text-slate-400 shrink-0 hidden 2xl:inline" />
             <span className="text-slate-200">{lang === 'en' ? 'EN' : 'TR'}</span>
           </button>
         </div>
@@ -6317,6 +7674,8 @@ export function App() {
             daVinciSubtitle={daVinciSubtitle}
             showDcOpOverlay={annotateOpOnLayout}
             dcOpOverlay={latestOpResult}
+            analogSenseMode={isAnalogSenseMode}
+            analogSenseReport={analogSenseReport}
             spiceReplayFrame={spiceReplayFrame}
             spiceReplaySummary={spiceReplaySummary}
             spiceReplayOptions={spiceReplayOptions}
@@ -6362,7 +7721,63 @@ export function App() {
               onChangeOptions={(patch) =>
                 setSpiceReplayOptions((prev) => ({ ...prev, ...patch }))
               }
+              onOpen3DWalk={() => handleOpenSiliconWalk(true)}
               onClose={handleStopSiliconReplay}
+            />
+          )}
+
+          {/* ==================== FLOATING ACTIVE SILICON ARENA REFEREE HUD ==================== */}
+          {activeArenaChallenge && arenaLocalEval && !isSpiceReplayActive && (
+            <ArenaHudBar
+              lang={lang}
+              challenge={activeArenaChallenge}
+              runNonce={arenaRunNonce}
+              elapsedSecRef={arenaElapsedSecRef}
+              isExternallyPaused={isArenaModalOpen || isAnyModalOpen}
+              localGates={arenaLocalEval.localGates}
+              dieAreaUm2={arenaLocalEval.dieAreaUm2}
+              dieAreaLambda2={arenaLocalEval.dieAreaLambda2}
+              craftMode={arenaCraftMode}
+              lastVerified={arenaLastVerified}
+              verifying={arenaVerifying}
+              verifyError={arenaVerifyError}
+              elo={arenaRating.elo}
+              onVerifyWithBsim4={() => void handleVerifyActiveArenaChallenge()}
+              onRestartLevel={() => handleStartArenaChallenge(activeArenaChallenge)}
+              onDownloadTrophyPng={handleDownloadArenaTrophy}
+              onExportSubmissionJson={handleExportArenaSubmission}
+              onOpenArenaModal={() => setIsArenaModalOpen(true)}
+              onStartNextLevel={handleStartArenaChallenge}
+              onExitChallenge={() => {
+                setActiveArenaChallengeId(null);
+                setArenaLastVerified(null);
+                setArenaVerifyError(null);
+              }}
+              isCompactMobile={isMobileViewport}
+            />
+          )}
+
+          {/* ==================== FLOATING ANALOG SENSE X-RAY TELEMETRY HUD ==================== */}
+          {isAnalogSenseMode && analogSenseReport && !isSpiceReplayActive && !isShannonMode && (
+            <AnalogSenseHud
+              lang={lang}
+              report={analogSenseReport}
+              includeCouplingCaps={includeCouplingCaps}
+              onToggleIncludeCouplingCaps={() => setIncludeCouplingCaps((v) => !v)}
+              onFocusRect={triggerFocusRect}
+              onSelectNetByName={(netName) => {
+                const hit = extraction.nets.find(
+                  (n) => n.name.toUpperCase() === netName.toUpperCase()
+                );
+                if (hit) setHighlightedNetId(hit.id);
+              }}
+              onLoadExample={(exampleId) => handleLoadExample(exampleId)}
+              onOpenSpiceSim={() => {
+                setIsRightPanelOpen(true);
+                setRightTab('sim');
+              }}
+              onClose={() => setIsAnalogSenseMode(false)}
+              isCompactMobile={isMobileViewport}
             />
           )}
 
@@ -6370,6 +7785,7 @@ export function App() {
           {isModesMenuOpen && (() => {
             const hasAnyActiveMode =
               (!isMobileViewport && isZenMode) ||
+              isAnalogSenseMode ||
               isShannonMode ||
               isSpiceReplayActive ||
               isDaVinciMode ||
@@ -6421,6 +7837,7 @@ export function App() {
                           type="button"
                           onClick={() => {
                             if (!isMobileViewport) setIsZenMode(false);
+                            setIsAnalogSenseMode(false);
                             setIsShannonMode(false);
                             handleStopSiliconReplay();
                             setIsDaVinciMode(false);
@@ -6518,6 +7935,59 @@ export function App() {
                         {lang === 'en' ? 'Combine freely' : 'Birlikte açılabilir'}
                       </span>
                     </div>
+
+                    {/* Analog Sense — Live Analog Layout X-Ray (Symmetry, Coupling C_c, Dummy/LOD) */}
+                    <button
+                      type="button"
+                      data-testid="modes-analog-sense-btn"
+                      onClick={() => {
+                        dismissModesTip();
+                        setIsModesMenuOpen(false);
+                        setIsAnalogSenseMode((v) => {
+                          if (!v) setIsShannonMode(false);
+                          return !v;
+                        });
+                      }}
+                      className={`w-full flex items-center justify-between gap-2.5 p-2 rounded-xl border text-left transition cursor-pointer ${
+                        isAnalogSenseMode
+                          ? 'bg-emerald-500/15 border-emerald-400/65'
+                          : 'bg-slate-950/70 border-slate-800 hover:border-emerald-400/45 hover:bg-slate-800/60'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div
+                          className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                            isAnalogSenseMode
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-emerald-500/15 text-emerald-300'
+                          }`}
+                        >
+                          <Eye className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 font-bold text-[11.5px] text-slate-100 leading-tight">
+                            <span>{lang === 'en' ? 'Analog Sense X-Ray' : 'Analog Sense Röntgen'}</span>
+                            {!isMobileViewport && (
+                              <span className="px-1 py-0.2 rounded bg-slate-800 text-[11px] font-mono text-emerald-300">
+                                ⇧A
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-400 truncate">
+                            {lang === 'en'
+                              ? 'Live centroids, C_c arcs & dummy/LOD audit'
+                              : 'Canlı simetri, C_c kuplaj & dummy/LOD analizi'}
+                          </div>
+                        </div>
+                      </div>
+                      <span
+                        className={`w-8 h-4.5 rounded-full p-0.5 flex items-center transition shrink-0 ${
+                          isAnalogSenseMode ? 'bg-emerald-500 justify-end' : 'bg-slate-700 justify-start'
+                        }`}
+                      >
+                        <span className="w-3.5 h-3.5 rounded-full bg-white shadow" />
+                      </span>
+                    </button>
 
                     {/* Shannon Switch View (1937) */}
                     <button
@@ -7735,6 +9205,7 @@ export function App() {
                   }
                   className={`flex items-center justify-center gap-1 min-w-[34px] min-h-[36px] sm:min-w-0 sm:min-h-0 px-2 py-1.5 sm:px-2 sm:py-1 rounded-full transition ${
                     isModesMenuOpen ||
+                    isAnalogSenseMode ||
                     isShannonMode ||
                     isDaVinciMode ||
                     isNeonGridMode ||
@@ -8023,7 +9494,7 @@ export function App() {
                       data-testid="mobile-menu-explorer-3d-btn"
                       onClick={() => {
                         setIsMobileMenuOpen(false);
-                        setIsSiliconWalkOpen(true);
+                        handleOpenSiliconWalk();
                       }}
                       className="flex items-center gap-2 px-2.5 py-2 rounded-xl bg-cyan-950/65 border border-cyan-500/45 text-cyan-200 font-semibold text-left"
                     >
@@ -8108,6 +9579,25 @@ export function App() {
                   <div className="grid grid-cols-2 gap-1.5">
                     <button
                       type="button"
+                      data-testid="mobile-menu-projects-btn"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setIsProjectsModalOpen(true);
+                      }}
+                      className="col-span-2 flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-slate-800/90 border border-slate-700 text-slate-100 hover:bg-slate-700/90 font-semibold text-left cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <Database className="w-4 h-4 text-sky-400 shrink-0" />
+                        <span className="truncate">
+                          {lang === 'en' ? 'My Projects & Auto-Save' : 'Projelerim & Otomatik Kayıt'}
+                        </span>
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 font-mono text-[11px] text-sky-300 tabular-nums shrink-0">
+                        {workspaceProjects.length}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
                       data-testid="mobile-menu-guide-btn"
                       onClick={() => {
                         setIsMobileMenuOpen(false);
@@ -8122,6 +9612,26 @@ export function App() {
                       <span className="flex items-center gap-2">
                         <Compass className={`w-4 h-4 shrink-0 ${isWorkflowGuideOpen ? 'text-white' : 'text-sky-400'}`} />
                         <span>{lang === 'en' ? 'Workflow Guides (Step-by-Step)' : 'Adım Adım Rehberler'}</span>
+                      </span>
+                      <ChevronRight className="w-3.5 h-3.5 opacity-75 shrink-0" />
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="mobile-menu-rtl-btn"
+                      onClick={() => {
+                        setIsMobileMenuOpen(false);
+                        setRtlEditTargetCellId(null);
+                        setIsRtlSynthModalOpen(true);
+                      }}
+                      className={`col-span-2 flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border font-semibold text-left cursor-pointer ${
+                        isRtlSynthModalOpen
+                          ? 'bg-emerald-700 border-emerald-500 text-white'
+                          : 'bg-slate-800/90 border-slate-700 text-slate-100 hover:bg-slate-700/90'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Cpu className={`w-4 h-4 shrink-0 ${isRtlSynthModalOpen ? 'text-white' : 'text-emerald-400'}`} />
+                        <span>{lang === 'en' ? 'Verilog RTL → GDSII Studio' : 'Verilog RTL → GDSII Stüdyosu'}</span>
                       </span>
                       <ChevronRight className="w-3.5 h-3.5 opacity-75 shrink-0" />
                     </button>
@@ -9766,11 +11276,17 @@ export function App() {
                 requestedModeSignal={requestedSpiceModeSignal}
                 importedSpiceSourcesSignal={importedSpiceSourcesSignal}
                 circuitSignature={liveCircuitSignature}
-                suspendSimulations={isHeavyFullscreenViewOpen}
+                suspendSimulations={
+                  isHeavyFullscreenViewOpen ||
+                  (!annotateOpOnLayout &&
+                    (rightTab !== 'sim' ||
+                      (isMobileViewport ? !isMobileInspectorOpen : !isRightPanelOpen)))
+                }
                 annotateOpOnLayout={annotateOpOnLayout}
                 onToggleAnnotateOpOnLayout={() => setAnnotateOpOnLayout((v) => !v)}
                 onLatestOpResult={setLatestOpResult}
                 isSiliconReplayActive={isSpiceReplayActive}
+                couplingCaps={includeCouplingCaps ? analogSenseReport?.couplingCaps : undefined}
                 siliconReplayTimeNs={spiceReplayFrame?.timeNs ?? null}
                 onStartSiliconReplay={handleStartSiliconReplay}
                 onStopSiliconReplay={handleStopSiliconReplay}
@@ -9944,6 +11460,38 @@ export function App() {
               </span>
             </button>
           )}
+          <span className="h-3 w-px bg-slate-700/80 shrink-0 hidden md:inline" aria-hidden="true" />
+          <button
+            type="button"
+            data-testid="statusbar-project-btn"
+            onPointerEnter={() => prefetchChunk(loadProjectsModal)}
+            onClick={() => setIsProjectsModalOpen(true)}
+            className="hidden md:inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded hover:bg-slate-800/90 text-[10.5px] font-mono text-slate-300 hover:text-white whitespace-nowrap cursor-pointer transition min-w-0 max-w-[190px]"
+            title={
+              lang === 'en'
+                ? 'Projects & Local Auto-Save (Ctrl+S to save, Ctrl+Shift+P to switch)'
+                : 'Projeler ve Yerel Otomatik Kayıt (Kaydet: Ctrl+S, Değiştir: Ctrl+Shift+P)'
+            }
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                projectSaveStatus === 'saving'
+                  ? 'bg-sky-400 animate-pulse'
+                  : projectSaveStatus === 'synced' || projectSaveStatus === 'saved'
+                  ? 'bg-emerald-400'
+                  : 'bg-slate-500'
+              }`}
+              aria-hidden="true"
+            />
+            <span className="truncate font-medium">{activeProjectName}</span>
+            {linkedDiskFileName ? (
+              <span className="text-slate-400 shrink-0">· Disk</span>
+            ) : cloudSessions.dropbox || cloudSessions.google_drive ? (
+              <span className="text-slate-400 shrink-0">
+                · {cloudSessions.dropbox ? 'Dropbox' : 'Drive'}
+              </span>
+            ) : null}
+          </button>
         </div>
 
         <div className="flex items-center gap-2.5 shrink-0 font-mono whitespace-nowrap">
@@ -10248,6 +11796,7 @@ export function App() {
           setIsFabProcessOpen(false);
           setIsFullChipModalOpen(false);
           setIsSettingsOpen(false);
+          setIsProjectsModalOpen(false);
           setIsSchematicEditorOpen(false);
           setIsTextbookOpen(false);
         }}
@@ -10262,40 +11811,54 @@ export function App() {
         }
       >
       {/* ==================== TECH FILE MODAL ==================== */}
-      {isTechModalOpen && (
-        <TechFileModal
-          lang={lang}
-          tech={tech}
-          onApplyTech={handleSelectTech}
-          onClose={() => setIsTechModalOpen(false)}
-        />
-      )}
+      <SmoothPresence
+        open={isTechModalOpen}
+        variant="modal"
+        render={() => (
+          <TechFileModal
+            lang={lang}
+            tech={tech}
+            onApplyTech={handleSelectTech}
+            onClose={() => setIsTechModalOpen(false)}
+          />
+        )}
+      />
 
       {/* ==================== PARAMETRIC CELL (PCELL) & ANALOG GENERATOR MODAL ==================== */}
-      {isPCellModalOpen && (
-        <PCellModal
-          lang={lang}
-          tech={tech}
-          onStartPlacePCell={(cell) => {
-            setPlacingCell(cell);
-            setActiveTool('select');
-          }}
-          onSavePCellToLibrary={(cell) => handleAddCustomCell(cell, false)}
-          onClose={() => setIsPCellModalOpen(false)}
-        />
-      )}
+      <SmoothPresence
+        open={isPCellModalOpen}
+        variant="modal"
+        render={() => (
+          <PCellModal
+            lang={lang}
+            tech={tech}
+            onStartPlacePCell={(cell) => {
+              setPlacingCell(cell);
+              setActiveTool('select');
+            }}
+            onSavePCellToLibrary={(cell) => handleAddCustomCell(cell, false)}
+            onClose={() => setIsPCellModalOpen(false)}
+          />
+        )}
+      />
 
       {/* ==================== GDSII IMPORT PREVIEW & LAYER MAPPER MODAL ==================== */}
-      {pendingGdsImport && (
-        <GdsImportModal
-          lang={lang}
-          buffer={pendingGdsImport.buffer}
-          fileName={pendingGdsImport.fileName}
-          tech={tech}
-          onConfirmImport={handleConfirmGdsImport}
-          onClose={() => setPendingGdsImport(null)}
-        />
-      )}
+      <SmoothPresence
+        open={Boolean(pendingGdsImport)}
+        variant="modal"
+        render={() =>
+          pendingGdsImport ? (
+            <GdsImportModal
+              lang={lang}
+              buffer={pendingGdsImport.buffer}
+              fileName={pendingGdsImport.fileName}
+              tech={tech}
+              onConfirmImport={handleConfirmGdsImport}
+              onClose={() => setPendingGdsImport(null)}
+            />
+          ) : null
+        }
+      />
 
       {/* ==================== 3D SILICON STACK VISUALIZER MODAL ==================== */}
       {isSiliconWalkOpen && (
@@ -10326,60 +11889,110 @@ export function App() {
             simResult={simResult}
             simInputMap={effectiveSimInputMap}
             onToggleSimInput={handleToggleSimInput}
+            tranReplay={
+              isTranPayloadFresh && latestTranPayload && spiceReplaySummary
+                ? {
+                    tran: latestTranPayload.tran,
+                    vdd: latestTranPayload.vdd,
+                    engineLabel: latestTranPayload.engineLabel,
+                    summary: spiceReplaySummary,
+                    programCycles: latestTranPayload.programCycles,
+                    initialActive: siliconWalkStartReplay,
+                    initialPlaying: siliconWalkStartReplay ? true : isSpiceReplayPlaying,
+                    initialFrac: spiceReplayFrac,
+                    initialSpeed: spiceReplaySpeed,
+                    initialLoop: spiceReplayLoop,
+                    initialElectronFlow: spiceReplayOptions.electronFlow,
+                    initialBoostAnalogContrast: spiceReplayOptions.boostAnalogContrast,
+                    onSyncFrac: (frac: number) => setSpiceReplayFrac(frac),
+                  }
+                : null
+            }
+            onOpenSpiceSim={() => {
+              setSiliconWalkStartReplay(false);
+              setIsSiliconWalkOpen(false);
+              setRightTab('sim');
+              if (isMobileViewport) {
+                setIsMobileInspectorOpen(true);
+              } else {
+                setIsRightPanelOpen(true);
+              }
+              setRequestedSpiceModeSignal((prev) => ({
+                mode: 'tran',
+                nonce: (prev?.nonce ?? 0) + 1,
+                autoSync: false,
+              }));
+            }}
             onExit={handleExitSiliconWalk}
           />
         </React.Suspense>
       )}
 
       {/* ==================== CLAUDE SHANNON (1937) STORY & LIVE SWITCHING ALGEBRA ==================== */}
-      {isShannonStoryOpen && (
-        <ShannonStoryModal
-          lang={lang}
-          cellName={cellName}
-          mosfets={extraction.mosfets}
-          inputNets={shannonNets.inputNets}
-          outputNets={shannonNets.outputNets}
-          activeInputs={effectiveSimInputMap}
-          onApplyInputVector={(vec) => {
-            setSimInputMap((prev) => ({ ...prev, ...vec }));
-          }}
-          onClose={() => setIsShannonStoryOpen(false)}
-        />
-      )}
+      <SmoothPresence
+        open={isShannonStoryOpen}
+        variant="modal"
+        render={() => (
+          <ShannonStoryModal
+            lang={lang}
+            cellName={cellName}
+            mosfets={extraction.mosfets}
+            inputNets={shannonNets.inputNets}
+            outputNets={shannonNets.outputNets}
+            activeInputs={effectiveSimInputMap}
+            onApplyInputVector={(vec) => {
+              setSimInputMap((prev) => ({ ...prev, ...vec }));
+            }}
+            onClose={() => setIsShannonStoryOpen(false)}
+          />
+        )}
+      />
 
       {/* ==================== 2D FFT 193nm DUV / EUV PHOTOLITHOGRAPHY & AUTO-OPC LAB ==================== */}
-      {isLithoSimOpen && (
-        <LithoSimModal
-          lang={lang}
-          cellName={cellName}
-          boxes={flattened.boxes}
-          tech={tech}
-          onClose={() => setIsLithoSimOpen(false)}
-        />
-      )}
+      <SmoothPresence
+        open={isLithoSimOpen}
+        variant="modal"
+        render={() => (
+          <LithoSimModal
+            lang={lang}
+            cellName={cellName}
+            boxes={flattened.boxes}
+            tech={tech}
+            onClose={() => setIsLithoSimOpen(false)}
+          />
+        )}
+      />
 
       {/* ==================== DECAP OPTICAL MICROSCOPE & FIB-SEM PHOTO STUDIO ==================== */}
-      {isMicroscopeOpen && (
-        <MicroscopePhotoModal
-          lang={lang}
-          cellName={cellName}
-          boxes={flattened.boxes}
-          tech={tech}
-          onClose={() => setIsMicroscopeOpen(false)}
-        />
-      )}
+      <SmoothPresence
+        open={isMicroscopeOpen}
+        variant="modal"
+        render={() => (
+          <MicroscopePhotoModal
+            lang={lang}
+            cellName={cellName}
+            boxes={flattened.boxes}
+            tech={tech}
+            onClose={() => setIsMicroscopeOpen(false)}
+          />
+        )}
+      />
 
       {/* ==================== CLEANROOM FAB TIME-MACHINE ANIMATION ==================== */}
-      {isFabProcessOpen && (
-        <FabProcessModal
-          lang={lang}
-          cellName={cellName}
-          boxes={flattened.boxes}
-          tech={tech}
-          onOpenFullChip={() => setIsFullChipModalOpen(true)}
-          onClose={() => setIsFabProcessOpen(false)}
-        />
-      )}
+      <SmoothPresence
+        open={isFabProcessOpen}
+        variant="modal"
+        render={() => (
+          <FabProcessModal
+            lang={lang}
+            cellName={cellName}
+            boxes={flattened.boxes}
+            tech={tech}
+            onOpenFullChip={() => setIsFullChipModalOpen(true)}
+            onClose={() => setIsFabProcessOpen(false)}
+          />
+        )}
+      />
 
       {is3DModalOpen && (
         <React.Suspense
@@ -10419,50 +12032,58 @@ export function App() {
       )}
 
       {/* ==================== FULL CHIP PADFRAME, ESD & WIREBOND PACKAGE MODAL ==================== */}
-      {isFullChipModalOpen && (
-        <FullChipModal
-          lang={lang}
-          cellName={cellName}
-          boxes={flattened.boxes}
-          labels={flattened.labels}
-          tech={tech}
-          mosfets={extraction.mosfets}
-          nets={extraction.nets}
-          simResult={simResult}
-          simInputMap={simInputMap}
-          onToggleSimInput={(netName: string) =>
-            setSimInputMap((prev) => ({
-              ...prev,
-              [netName]: !prev[netName],
-            }))
-          }
-          vddVoltage={spiceOptions.vddVoltage}
-          onLoadFullChipExample={() => handleLoadExample('soc_pad_ring_chip')}
-          onClose={() => setIsFullChipModalOpen(false)}
-        />
-      )}
+      <SmoothPresence
+        open={isFullChipModalOpen}
+        variant="modal"
+        render={() => (
+          <FullChipModal
+            lang={lang}
+            cellName={cellName}
+            boxes={flattened.boxes}
+            labels={flattened.labels}
+            tech={tech}
+            mosfets={extraction.mosfets}
+            nets={extraction.nets}
+            simResult={simResult}
+            simInputMap={simInputMap}
+            onToggleSimInput={(netName: string) =>
+              setSimInputMap((prev) => ({
+                ...prev,
+                [netName]: !prev[netName],
+              }))
+            }
+            vddVoltage={spiceOptions.vddVoltage}
+            onLoadFullChipExample={() => handleLoadExample('soc_pad_ring_chip')}
+            onClose={() => setIsFullChipModalOpen(false)}
+          />
+        )}
+      />
 
       {/* ==================== SUBCIRCUIT / STANDARD CELL LIBRARY & IMPORT MODAL ==================== */}
-      {isSubcircuitModalOpen && (
-        <SubcircuitLibraryModal
-          lang={lang}
-          tech={tech}
-          currentCellName={cellName}
-          currentBoxes={flattened.boxes}
-          currentLabels={flattened.labels}
-          builtinCells={BUILTIN_SUBCIRCUITS}
-          customCells={customCells}
-          placingOptions={placingOptions}
-          onChangePlacingOptions={setPlacingOptions}
-          onStartPlaceCell={(cell) => {
-            setPlacingCell(cell);
-            setActiveTool('select');
-          }}
-          onAddCustomCell={handleAddCustomCell}
-          onDeleteCustomCell={handleDeleteCustomCell}
-          onClose={() => setIsSubcircuitModalOpen(false)}
-        />
-      )}
+      <SmoothPresence
+        open={isSubcircuitModalOpen}
+        variant="modal"
+        render={() => (
+          <SubcircuitLibraryModal
+            lang={lang}
+            tech={tech}
+            currentCellName={cellName}
+            currentBoxes={flattened.boxes}
+            currentLabels={flattened.labels}
+            builtinCells={BUILTIN_SUBCIRCUITS}
+            customCells={customCells}
+            placingOptions={placingOptions}
+            onChangePlacingOptions={setPlacingOptions}
+            onStartPlaceCell={(cell) => {
+              setPlacingCell(cell);
+              setActiveTool('select');
+            }}
+            onAddCustomCell={handleAddCustomCell}
+            onDeleteCustomCell={handleDeleteCustomCell}
+            onClose={() => setIsSubcircuitModalOpen(false)}
+          />
+        )}
+      />
 
       {/* ==================== UNIFIED PROJECT OVERWRITE CONFIRMATION MODAL ==================== */}
       {pendingProjectReplace && (
@@ -10608,8 +12229,32 @@ export function App() {
         );
       })()}
 
+      {/* ==================== SILICON ARENA MODAL (7 LEVELS & ZERO-SERVER JUDGE LEADERBOARD) ==================== */}
+      {isArenaModalOpen && (
+        <ChunkErrorBoundary lang={lang} onDismiss={() => setIsArenaModalOpen(false)}>
+          <React.Suspense fallback={null}>
+            <SiliconArenaModal
+              lang={lang}
+              isOpen={isArenaModalOpen}
+              activeChallengeId={activeArenaChallengeId}
+              progress={arenaProgress}
+              onUpdateIdentity={(playerName, affiliation) => {
+                setArenaProgress((prev) => {
+                  const next = { ...prev, playerName, affiliation };
+                  saveArenaProgress(next);
+                  return next;
+                });
+              }}
+              onStartChallenge={handleStartArenaChallenge}
+              onInspectSubmission={handleInspectJudgeSubmission}
+              onClose={() => setIsArenaModalOpen(false)}
+            />
+          </React.Suspense>
+        </ChunkErrorBoundary>
+      )}
+
       {/* ==================== FLOATING STEP-BY-STEP WORKFLOW GUIDE ==================== */}
-      {isWorkflowGuideOpen && !isSchematicEditorOpen && (!isZenMode || isMobileViewport) && (
+      {isWorkflowGuideOpen && !isLaunchSplashOpen && (!isZenMode || isMobileViewport) && (
         <WorkflowGuidePanel
           lang={lang}
           activeGuideId={activeWorkflowGuideId}
@@ -10620,6 +12265,8 @@ export function App() {
             isAnyModalOpen ||
             (isMobileViewport && (isMobileInspectorOpen || isMobileMenuOpen || isMobileLayersOpen))
           }
+          isRtlStudioOpen={isRtlSynthModalOpen}
+          isSchematicOpen={isSchematicEditorOpen}
           isMobileViewport={isMobileViewport}
           onAction={(actionId) => {
             if (actionId === 'open_rtl') {
@@ -10631,7 +12278,7 @@ export function App() {
             } else if (actionId === 'start_replay') {
               handleLaunchSiliconReplayFromMenu();
             } else if (actionId === 'open_3d_walk') {
-              setIsSiliconWalkOpen(true);
+              handleOpenSiliconWalk();
             } else if (actionId === 'open_schematic') {
               setIsSchematicEditorOpen(true);
             } else if (actionId === 'open_lvs') {
@@ -10652,33 +12299,51 @@ export function App() {
         />
       )}
 
-      {/* ==================== CONCISE STARTUP WELCOME SCREEN ==================== */}
-      {isWelcomeOpen && (
-        <WelcomeModal
+      {/* ==================== MINIMALIST VECTOR LAUNCH SPLASH ==================== */}
+      {isLaunchSplashOpen && (
+        <LaunchSplash
           lang={lang}
-          onStartLayout={(dontShow) => dismissWelcome(dontShow)}
-          onStartGuidedFlow={(dontShow) => {
-            dismissWelcome(dontShow);
-            setActiveWorkflowGuideId('cpu_asm');
-            setIsWorkflowGuideOpen(true);
-          }}
-          onEnterZenMode={(dontShow) => {
-            dismissWelcome(dontShow);
-            enterZenMode();
-          }}
-          onOpenSchematic={(dontShow) => {
-            dismissWelcome(dontShow);
-            setIsSchematicEditorOpen(true);
-          }}
-          onOpenSettings={(dontShow) => {
-            dismissWelcome(dontShow);
-            setIsSettingsOpen(true);
+          techName={tech.name}
+          isReplay={isLaunchSplashReplay}
+          onFinish={() => {
+            setIsLaunchSplashOpen(false);
+            setIsLaunchSplashReplay(false);
           }}
         />
       )}
 
+      {/* ==================== CONCISE STARTUP WELCOME SCREEN ==================== */}
+      <SmoothPresence
+        open={isWelcomeOpen && !isLaunchSplashOpen}
+        variant="modal"
+        render={() => (
+          <WelcomeModal
+            lang={lang}
+            onStartLayout={(dontShow) => dismissWelcome(dontShow)}
+            onStartGuidedFlow={(dontShow) => {
+              dismissWelcome(dontShow);
+              setActiveWorkflowGuideId('cpu_asm');
+              setIsWorkflowGuideOpen(true);
+            }}
+            onEnterZenMode={(dontShow) => {
+              dismissWelcome(dontShow);
+              enterZenMode();
+            }}
+            onOpenSchematic={(dontShow) => {
+              dismissWelcome(dontShow);
+              setIsSchematicEditorOpen(true);
+            }}
+            onOpenSettings={(dontShow) => {
+              dismissWelcome(dontShow);
+              setIsSettingsOpen(true);
+            }}
+          />
+        )}
+      />
+
       {/* ==================== NON-INTRUSIVE WHAT'S NEW (RETURNING USERS ONLY) ==================== */}
       {showWhatsNewToast &&
+        !isLaunchSplashOpen &&
         !isWelcomeOpen &&
         !isWhatsNewModalOpen &&
         !isSettingsOpen &&
@@ -10697,6 +12362,7 @@ export function App() {
 
       {/* ==================== ONE-TIME COMPANION LAB ANNOUNCEMENT: EM STUDIO ==================== */}
       {showEmStudioPromo &&
+        !isLaunchSplashOpen &&
         !isZenMode &&
         !isWelcomeOpen &&
         !showWhatsNewToast &&
@@ -10767,63 +12433,150 @@ export function App() {
           </div>
         )}
 
-      {isWhatsNewModalOpen && (
-        <WhatsNewModal
-          lang={lang}
-          onTryExample={(exampleId) => handleLoadExample(exampleId)}
-          onClose={() => setIsWhatsNewModalOpen(false)}
-        />
-      )}
+      <SmoothPresence
+        open={isWhatsNewModalOpen}
+        variant="modal"
+        render={() => (
+          <WhatsNewModal
+            lang={lang}
+            onTryExample={(exampleId) => handleLoadExample(exampleId)}
+            onClose={() => setIsWhatsNewModalOpen(false)}
+          />
+        )}
+      />
 
-      {isSettingsOpen && (
-        <SettingsModal
-          lang={lang}
-          onChangeLang={setLang}
-          themeId={themeId}
-          onChangeTheme={setThemeId}
-          canvasMode={canvasMode}
-          onChangeCanvasMode={setCanvasMode}
-          tech={tech}
-          showWelcomeOnStartup={showWelcomeOnStartup}
-          onToggleWelcomeOnStartup={handleToggleWelcomePref}
-          uiAnimationsEnabled={uiAnimationsEnabled}
-          onToggleUiAnimations={setUiAnimationsEnabled}
-          onOpenWhatsNew={openWhatsNew}
-          onClose={() => setIsSettingsOpen(false)}
-        />
-      )}
+      <SmoothPresence
+        open={isSettingsOpen}
+        variant="modal"
+        render={() => (
+          <SettingsModal
+            lang={lang}
+            onChangeLang={setLang}
+            themeId={themeId}
+            onChangeTheme={setThemeId}
+            canvasMode={canvasMode}
+            onChangeCanvasMode={setCanvasMode}
+            tech={tech}
+            showWelcomeOnStartup={showWelcomeOnStartup}
+            onToggleWelcomeOnStartup={handleToggleWelcomePref}
+            uiAnimationsEnabled={uiAnimationsEnabled}
+            onToggleUiAnimations={setUiAnimationsEnabled}
+            onOpenWhatsNew={openWhatsNew}
+            onReplaySplash={() => {
+              setIsSettingsOpen(false);
+              setIsLaunchSplashReplay(true);
+              setIsLaunchSplashOpen(true);
+            }}
+            onClose={() => setIsSettingsOpen(false)}
+          />
+        )}
+      />
 
       {/* ==================== FULL-SCREEN SCHEMATIC COMPOSER MODAL ==================== */}
-      {isSchematicEditorOpen && (
-        <SchematicEditorModal
-          lang={lang}
-          tech={tech}
-          extractedMosfets={extraction.mosfets}
-          extractedPassives={extraction.passives ?? []}
-          extraction={extraction}
-          layoutBoxes={flattened.boxes}
-          layoutLabels={flattened.labels}
-          layoutTopBoxes={activeBoxes}
-          layoutTopLabels={activeLabels}
-          layoutInstances={activeInstances}
-          layoutCellLibrary={cellLibrary}
-          currentCellName={cellName}
-          hasExistingLayout={activeBoxes.length > 0 || activeInstances.length > 0}
-          onPushSchematicToLayout={handlePushSchematicToLayout}
-          onAppendSchematicDevices={handleAppendSchematicDevices}
-          onSetGoldenLvsNetlist={handleSetGoldenLvsNetlist}
-          onSyncGoldenLvsNetlistSilently={handleSyncGoldenLvsSilently}
-          onClose={() => setIsSchematicEditorOpen(false)}
-        />
-      )}
+      <SmoothPresence
+        open={isSchematicEditorOpen}
+        variant="fullscreen"
+        render={() => (
+          <SchematicEditorModal
+            lang={lang}
+            tech={tech}
+            extractedMosfets={extraction.mosfets}
+            extractedPassives={extraction.passives ?? []}
+            extraction={extraction}
+            layoutBoxes={flattened.boxes}
+            layoutLabels={flattened.labels}
+            layoutTopBoxes={activeBoxes}
+            layoutTopLabels={activeLabels}
+            layoutInstances={activeInstances}
+            layoutCellLibrary={cellLibrary}
+            currentCellName={cellName}
+            hasExistingLayout={activeBoxes.length > 0 || activeInstances.length > 0}
+            onPushSchematicToLayout={handlePushSchematicToLayout}
+            onAppendSchematicDevices={handleAppendSchematicDevices}
+            onSetGoldenLvsNetlist={handleSetGoldenLvsNetlist}
+            onSyncGoldenLvsNetlistSilently={handleSyncGoldenLvsSilently}
+            onClose={() => {
+              setIsSchematicEditorOpen(false);
+              setSchematicSaveTick((n) => n + 1);
+            }}
+          />
+        )}
+      />
 
-      {/* ==================== RTL / BOOLEAN → HIERARCHICAL GDSII SYNTHESIZER MODAL ==================== */}
+      {/* ==================== MY PROJECTS, AUTO-SAVE & DISK SYNC MODAL ==================== */}
+      <SmoothPresence
+        open={isProjectsModalOpen}
+        variant="modal"
+        render={() => (
+          <ProjectsModal
+            lang={lang}
+            projects={workspaceProjects}
+            activeProjectId={activeProjectId}
+            activeProjectName={activeProjectName}
+            activeCellName={cellName}
+            activeTechName={tech.name}
+            activeMosfetCount={extraction.mosfets.length}
+            activeBoxCount={boxes.length}
+            saveStatus={projectSaveStatus}
+            lastSavedAt={lastProjectSavedAt}
+            linkedDiskFileName={linkedDiskFileName}
+            cloudSessions={cloudSessions}
+            cloudBusyProvider={cloudBusyProvider}
+            cloudLastSummary={cloudLastSummary}
+            cloudError={cloudError}
+            onSelectProject={(id) => {
+              void handleOpenWorkspaceProject(id);
+            }}
+            onCreateNewProject={(name) => {
+              void handleCreateNewProject(name);
+            }}
+            onRenameProject={(id, nextName) => {
+              void handleRenameWorkspaceProject(id, nextName);
+            }}
+            onDuplicateProject={(id) => {
+              void handleDuplicateWorkspaceProject(id);
+            }}
+            onDeleteProject={(id) => {
+              void handleDeleteWorkspaceProject(id);
+            }}
+            onExportProjectJson={(id) => handleExportProjectJson(id)}
+            onExportWorkspaceBundle={() => {
+              void handleExportWorkspaceBundle();
+            }}
+            onSaveNow={() => {
+              void handleSaveWorkspaceNow();
+            }}
+            onOpenDiskFile={() => {
+              void handleOpenLocalDiskFile();
+            }}
+            onSaveAsDiskFile={() => {
+              void handleSaveAsDiskFile();
+            }}
+            onUnlinkDiskFile={handleUnlinkDiskFile}
+            onImportFromUpload={() => {
+              fileInputRef.current?.click();
+            }}
+            onConnectCloud={(provider) => {
+              void handleConnectCloud(provider);
+            }}
+            onDisconnectCloud={handleDisconnectCloud}
+            onSyncCloud={(provider) => {
+              void handleSyncCloud(provider);
+            }}
+            onClose={() => setIsProjectsModalOpen(false)}
+          />
+        )}
+      />
+
+      {/* ==================== FULL-SCREEN RTL / BOOLEAN → HIERARCHICAL GDSII STUDIO ==================== */}
       {isRtlSynthModalOpen && (
         <RtlSynthModal
           lang={lang}
           tech={tech}
           hasExistingCanvasContent={activeBoxes.length > 0 || activeInstances.length > 0}
           editMacroTarget={activeRtlMacroTarget}
+          isGuideOpen={isWorkflowGuideOpen}
+          onToggleGuide={() => setIsWorkflowGuideOpen((v) => !v)}
           onApplySynthesizedLayout={handleApplySynthesizedLayout}
           onInsertSynthesizedMacro={handleInsertSynthesizedMacro}
           onUpdateMacroInPlace={handleUpdateSynthesizedMacroInPlace}
@@ -10835,36 +12588,44 @@ export function App() {
       )}
 
       {/* ==================== CLASSROOM LAB SIGN-OFF CERTIFICATE & SHARE URL MODAL ==================== */}
-      {isLabReportModalOpen && (
-        <LabReportModal
-          lang={lang}
-          cellName={cellName}
-          tech={tech}
-          topBoxes={boxes}
-          topLabels={labels}
-          instances={instances}
-          cellLibrary={cellLibrary}
-          flattenedBoxes={flattened.boxes}
-          flattenedLabels={flattened.labels}
-          extraction={extraction}
-          lvsReport={lvsReport}
-          signoffReport={signoffReport}
-          vddVoltage={spiceOptions.vddVoltage}
-          onClose={() => setIsLabReportModalOpen(false)}
-        />
-      )}
+      <SmoothPresence
+        open={isLabReportModalOpen}
+        variant="modal"
+        render={() => (
+          <LabReportModal
+            lang={lang}
+            cellName={cellName}
+            tech={tech}
+            topBoxes={boxes}
+            topLabels={labels}
+            instances={instances}
+            cellLibrary={cellLibrary}
+            flattenedBoxes={flattened.boxes}
+            flattenedLabels={flattened.labels}
+            extraction={extraction}
+            lvsReport={lvsReport}
+            signoffReport={signoffReport}
+            vddVoltage={spiceOptions.vddVoltage}
+            onClose={() => setIsLabReportModalOpen(false)}
+          />
+        )}
+      />
 
       {/* ==================== FULL-SCREEN INTERACTIVE VLSI 101 → PRO TEXTBOOK MODAL ==================== */}
-      {isTextbookOpen && textbookViewMode === 'modal' && (
-        <VlsiTextbookModal
-          lang={lang}
-          viewMode={textbookViewMode}
-          onChangeViewMode={setTextbookViewMode}
-          onClose={() => setIsTextbookOpen(false)}
-          onExecuteAction={handleExecuteTextbookAction}
-          justLaunchedActionId={justLaunchedTextbookActionId}
-        />
-      )}
+      <SmoothPresence
+        open={isTextbookOpen && textbookViewMode === 'modal'}
+        variant="modal"
+        render={() => (
+          <VlsiTextbookModal
+            lang={lang}
+            viewMode={textbookViewMode}
+            onChangeViewMode={setTextbookViewMode}
+            onClose={() => setIsTextbookOpen(false)}
+            onExecuteAction={handleExecuteTextbookAction}
+            justLaunchedActionId={justLaunchedTextbookActionId}
+          />
+        )}
+      />
       </React.Suspense>
       </ChunkErrorBoundary>
 

@@ -2,6 +2,11 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
 import './index.css';
+import { handleOAuthPopupCallbackIfPresent } from './engine/cloudSyncEngine';
+
+// If this window is an OAuth2 popup redirect callback (Dropbox / Google Drive),
+// hand the authorization response back to the opener tab and close immediately without booting the full CAD app.
+const isOAuthPopupHandled = handleOAuthPopupCallbackIfPresent();
 
 // Auto-recover cleanly if a new deploy replaces hashed lazy chunks while an old tab is open
 window.addEventListener('vite:preloadError', (event) => {
@@ -19,8 +24,10 @@ window.addEventListener('vite:preloadError', (event) => {
   }
 });
 
-ReactDOM.createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>
-);
+if (!isOAuthPopupHandled) {
+  ReactDOM.createRoot(document.getElementById('root')!).render(
+    <React.StrictMode>
+      <App />
+    </React.StrictMode>
+  );
+}

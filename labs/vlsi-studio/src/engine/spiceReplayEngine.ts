@@ -14,7 +14,7 @@
  * ============================================================================
  */
 
-import { ExtractedMosfet, TechFile } from '../types/vlsi';
+import { ExtractedMosfet, SpiceModelCard, TechFile } from '../types/vlsi';
 import { parseModelCard, TranSimResult } from './spiceSimulator';
 
 export type ReplayMosfetRegion = 'OFF' | 'SUBTH' | 'LIN' | 'SAT';
@@ -119,6 +119,27 @@ function isGndName(name: string): boolean {
 
 function clamp01(v: number): number {
   return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+const modelCardCache = new WeakMap<
+  SpiceModelCard,
+  { n?: ReturnType<typeof parseModelCard>; p?: ReturnType<typeof parseModelCard> }
+>();
+function getCachedModelCard(
+  card: SpiceModelCard,
+  isPmos: boolean
+): ReturnType<typeof parseModelCard> {
+  let entry = modelCardCache.get(card);
+  if (!entry) {
+    entry = {};
+    modelCardCache.set(card, entry);
+  }
+  if (isPmos) {
+    if (!entry.p) entry.p = parseModelCard(card, true);
+    return entry.p;
+  }
+  if (!entry.n) entry.n = parseModelCard(card, false);
+  return entry.n;
 }
 
 function lerp(a: number, b: number, t: number): number {
@@ -467,8 +488,8 @@ export function sampleSpiceReplayFrame(
 
   // Compute real-time MOSFET operating region, channel current I_D(t) & switching power P_D(t)
   // Uses 100% EXACT ngspice-46 BSIM4.8.2 @m[id](t) whenever available, with Level-1 fallback for Fast TS mode!
-  const nMod = parseModelCard(tech.models.nmos, false);
-  const pMod = parseModelCard(tech.models.pmos, true);
+  const nMod = getCachedModelCard(tech.models.nmos, false);
+  const pMod = getCachedModelCard(tech.models.pmos, true);
   const vthN = Math.max(0.15, Math.abs(nMod.vto));
   const vthP = Math.max(0.15, Math.abs(pMod.vto));
   const kpN = Math.max(20e-6, nMod.kp); // A/V^2

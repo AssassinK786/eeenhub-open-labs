@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Box,
@@ -65,12 +65,12 @@ export const WORKFLOW_GUIDES: WorkflowGuideDef[] = [
     titleTr: 'Verilog CPU → GDSII → Silikonda Assembly',
     steps: [
       {
-        titleEn: 'Open RTL / Boolean → GDSII',
-        titleTr: 'RTL / Boolean → GDSII Penceresini Aç',
+        titleEn: 'Open RTL → GDSII Studio',
+        titleTr: 'RTL → GDSII Stüdyosunu Aç',
         bodyEn:
-          'Open Generate → RTL / Boolean → GDSII (or click below) to launch the Yosys 0.57 WASM + ABC synthesizer.',
+          'Click "RTL" in the top toolbar (or Generate → RTL / Boolean → GDSII) to launch the full-screen Yosys 0.57 WASM + ABC synthesizer.',
         bodyTr:
-          'Yosys 0.57 WASM + ABC sentezleyiciyi başlatmak için Üret → RTL / Boolean → GDSII menüsünü (veya alttaki butonu) açın.',
+          'Tam ekran Yosys 0.57 WASM + ABC sentezleyiciyi başlatmak için üst çubuktaki "RTL" butonuna (veya Üret → RTL / Boolean → GDSII menüsüne) tıklayın.',
         actions: [
           {
             id: 'open_rtl',
@@ -227,9 +227,9 @@ export const WORKFLOW_GUIDES: WorkflowGuideDef[] = [
         titleEn: 'Insert Verilog Block as Hard Macro',
         titleTr: 'Verilog Bloğunu Hard Macro Ekle',
         bodyEn:
-          'In Generate → RTL / Boolean → GDSII, synthesize any Verilog module and click "Insert as Hard Macro (Keep Chip)" to place it beside your existing layout.',
+          'Click "RTL" in the top toolbar (or Generate → RTL / Boolean → GDSII), synthesize any Verilog module, and click "Insert as Hard Macro (Keep Chip)" to place it beside your existing layout.',
         bodyTr:
-          'Üret → RTL / Boolean → GDSII içinde bir Verilog modülünü sentezleyip "Çipe Hard Macro (Subcircuit) Ekle" ile mevcut devrenizin yanına yerleştirin.',
+          'Üst çubuktaki "RTL" butonuna (veya Üret → RTL / Boolean → GDSII) tıklayın, bir Verilog modülünü sentezleyip "Çipe Hard Macro (Subcircuit) Ekle" ile mevcut devrenizin yanına yerleştirin.',
         actions: [
           {
             id: 'open_rtl',
@@ -362,6 +362,8 @@ export interface WorkflowGuidePanelProps {
   mosfetCount: number;
   hasReplayReady: boolean;
   isAnyModalOpen: boolean;
+  isRtlStudioOpen?: boolean;
+  isSchematicOpen?: boolean;
   isMobileViewport?: boolean;
   onAction: (actionId: WorkflowStepAction['id']) => void;
   onClose: () => void;
@@ -374,12 +376,55 @@ export const WorkflowGuidePanel: React.FC<WorkflowGuidePanelProps> = ({
   mosfetCount,
   hasReplayReady,
   isAnyModalOpen,
+  isRtlStudioOpen = false,
+  isSchematicOpen = false,
   isMobileViewport = false,
   onAction,
   onClose,
 }) => {
   const [stepIndex, setStepIndex] = useState<number>(0);
   const [isMinimized, setIsMinimized] = useState<boolean>(false);
+  const [modalExpanded, setModalExpanded] = useState<boolean>(false);
+
+  const isFullscreenStudioOpen = isRtlStudioOpen || isSchematicOpen;
+  const isCenteredModalOpen = isAnyModalOpen && !isFullscreenStudioOpen;
+
+  const prevRtlOpenRef = useRef<boolean>(isRtlStudioOpen);
+  const prevSchematicOpenRef = useRef<boolean>(isSchematicOpen);
+
+  // Auto-collapse over centered modals when they open, while still letting users expand on click
+  useEffect(() => {
+    if (isCenteredModalOpen) {
+      setModalExpanded(false);
+    }
+  }, [isCenteredModalOpen]);
+
+  // Smart step progression when entering/leaving full-screen RTL Studio or Schematic Composer
+  useEffect(() => {
+    const wasRtlOpen = prevRtlOpenRef.current;
+    prevRtlOpenRef.current = isRtlStudioOpen;
+
+    if (isRtlStudioOpen && activeGuideId === 'cpu_asm' && stepIndex === 0) {
+      setStepIndex(1);
+    } else if (
+      wasRtlOpen &&
+      !isRtlStudioOpen &&
+      activeGuideId === 'cpu_asm' &&
+      mosfetCount >= 200 &&
+      (stepIndex === 1 || stepIndex === 2)
+    ) {
+      setStepIndex(3);
+    }
+  }, [isRtlStudioOpen, activeGuideId, stepIndex, mosfetCount]);
+
+  useEffect(() => {
+    const wasSchOpen = prevSchematicOpenRef.current;
+    prevSchematicOpenRef.current = isSchematicOpen;
+
+    if (!wasSchOpen && isSchematicOpen && activeGuideId === 'sch_lvs' && stepIndex === 0) {
+      setStepIndex(1);
+    }
+  }, [isSchematicOpen, activeGuideId, stepIndex]);
 
   const guide = useMemo(
     () => WORKFLOW_GUIDES.find((g) => g.id === activeGuideId) ?? WORKFLOW_GUIDES[0],
@@ -393,6 +438,20 @@ export const WorkflowGuidePanel: React.FC<WorkflowGuidePanelProps> = ({
     onChangeGuideId(id);
     setStepIndex(0);
     setIsMinimized(false);
+    setModalExpanded(true);
+  };
+
+  const handleExpand = () => {
+    setIsMinimized(false);
+    setModalExpanded(true);
+  };
+
+  const handleMinimize = () => {
+    if (isCenteredModalOpen) {
+      setModalExpanded(false);
+    } else {
+      setIsMinimized(true);
+    }
   };
 
   const renderActionIcon = (id: WorkflowStepAction['id']) => {
@@ -418,16 +477,22 @@ export const WorkflowGuidePanel: React.FC<WorkflowGuidePanelProps> = ({
     }
   };
 
-  // Auto-compact to a non-blocking whisper pill while a modal/drawer is open (or when user collapses)
-  if (isMinimized || isAnyModalOpen) {
+  // Auto-compact over centered modals (clickable to expand anytime); stay freely expandable over full-screen RTL/Schematic studios
+  const isCollapsed = isMinimized || (isCenteredModalOpen && !modalExpanded);
+
+  if (isCollapsed) {
     return (
       <div
         role="region"
         aria-label={lang === 'en' ? 'Workflow Guide' : 'Adım Adım Rehber'}
         data-testid="workflow-guide-pill"
-        className={`fixed z-[60] max-w-[min(360px,calc(100vw-24px))] flex items-center gap-2 px-2.5 py-1 rounded-lg bg-slate-900/95 border border-slate-700/90 shadow-2xl text-xs text-slate-100 ${
-          isAnyModalOpen
-            ? 'top-1.5 left-1/2 -translate-x-1/2'
+        className={`fixed z-[60] max-w-[min(360px,calc(100vw-24px))] flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-slate-900/95 border border-slate-700/90 shadow-2xl text-xs text-slate-100 ${
+          isRtlStudioOpen
+            ? 'bottom-16 right-3'
+            : isSchematicOpen
+            ? 'bottom-16 left-3'
+            : isCenteredModalOpen
+            ? 'bottom-3 left-3'
             : isMobileViewport
             ? 'vlsi-bottom-above-dock left-1/2 -translate-x-1/2'
             : 'bottom-9 left-3 md:left-[236px]'
@@ -436,7 +501,8 @@ export const WorkflowGuidePanel: React.FC<WorkflowGuidePanelProps> = ({
         <Compass className="w-3.5 h-3.5 text-sky-400 shrink-0" />
         <button
           type="button"
-          onClick={() => setIsMinimized(false)}
+          data-testid="workflow-guide-expand-btn"
+          onClick={handleExpand}
           className="flex items-center gap-1.5 min-w-0 text-left hover:text-white cursor-pointer"
           title={lang === 'en' ? 'Expand step-by-step guide' : 'Adım adım rehberi aç'}
         >
@@ -447,16 +513,14 @@ export const WorkflowGuidePanel: React.FC<WorkflowGuidePanelProps> = ({
             {lang === 'en' ? step.titleEn : step.titleTr}
           </span>
         </button>
-        {!isAnyModalOpen && (
-          <button
-            type="button"
-            onClick={() => setIsMinimized(false)}
-            className="p-0.5 rounded text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer shrink-0"
-            aria-label={lang === 'en' ? 'Expand guide' : 'Rehberi büyüt'}
-          >
-            <ChevronDown className="w-3.5 h-3.5 rotate-180" />
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={handleExpand}
+          className="p-0.5 rounded text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer shrink-0"
+          aria-label={lang === 'en' ? 'Expand guide' : 'Rehberi büyüt'}
+        >
+          <ChevronDown className="w-3.5 h-3.5 rotate-180" />
+        </button>
         <button
           type="button"
           onClick={onClose}
@@ -474,9 +538,17 @@ export const WorkflowGuidePanel: React.FC<WorkflowGuidePanelProps> = ({
       role="region"
       aria-label={lang === 'en' ? 'Step-by-Step Workflow Guide' : 'Adım Adım Çalışma Rehberi'}
       data-testid="workflow-guide-panel"
-      className={`fixed z-40 rounded-xl bg-slate-900/96 border border-slate-700/90 shadow-2xl text-slate-100 overflow-hidden vlsi-popover-in ${
+      className={`fixed z-[60] rounded-xl bg-slate-900/96 border border-slate-700/90 shadow-2xl text-slate-100 overflow-hidden vlsi-popover-in ${
         isMobileViewport
-          ? 'vlsi-bottom-above-dock left-1/2 -translate-x-1/2 w-[min(368px,calc(100vw-16px))] max-h-[56dvh] overflow-y-auto'
+          ? isRtlStudioOpen
+            ? 'bottom-24 left-1/2 -translate-x-1/2 w-[min(368px,calc(100vw-16px))] max-h-[48dvh] overflow-y-auto'
+            : 'vlsi-bottom-above-dock left-1/2 -translate-x-1/2 w-[min(368px,calc(100vw-16px))] max-h-[56dvh] overflow-y-auto'
+          : isRtlStudioOpen
+          ? 'bottom-16 right-3 w-[min(368px,calc(100vw-24px))] max-h-[calc(100dvh-136px)] overflow-y-auto'
+          : isSchematicOpen
+          ? 'bottom-16 left-3 w-[min(368px,calc(100vw-24px))] max-h-[calc(100dvh-136px)] overflow-y-auto'
+          : isCenteredModalOpen
+          ? 'bottom-3 left-3 w-[min(368px,calc(100vw-24px))] max-h-[calc(100dvh-24px)] overflow-y-auto'
           : 'bottom-9 left-3 md:left-[236px] w-[min(368px,calc(100vw-24px))]'
       }`}
     >
@@ -497,7 +569,8 @@ export const WorkflowGuidePanel: React.FC<WorkflowGuidePanelProps> = ({
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            onClick={() => setIsMinimized(true)}
+            data-testid="workflow-guide-minimize-btn"
+            onClick={handleMinimize}
             className="p-1 rounded-md text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
             title={lang === 'en' ? 'Minimize guide' : 'Rehberi küçült'}
             aria-label={lang === 'en' ? 'Minimize guide' : 'Rehberi küçült'}
@@ -592,7 +665,13 @@ export const WorkflowGuidePanel: React.FC<WorkflowGuidePanelProps> = ({
         {/* 1-Click Action Launcher(s) + Prev/Next */}
         <div className="flex items-center justify-between gap-2 pt-0.5">
           <div className="flex items-center gap-1.5 flex-wrap">
-            {(step.actions ?? []).map((act) => {
+            {(step.actions ?? [])
+              .filter(
+                (act) =>
+                  !(act.id === 'open_rtl' && isRtlStudioOpen) &&
+                  !(act.id === 'open_schematic' && isSchematicOpen)
+              )
+              .map((act) => {
               const isReplayWaiting = act.id === 'start_replay' && !hasReplayReady;
               return (
                 <button

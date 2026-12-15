@@ -1,4 +1,4 @@
-import type { YosysSynthesisOutput } from './yosysCore';
+import type { VerilogSourceFile, YosysSynthesisOutput } from './yosysCore';
 
 export type YosysWorkerState = 'idle' | 'loading' | 'ready' | 'running' | 'error';
 
@@ -149,7 +149,11 @@ class YosysWorkerClient {
     });
   }
 
-  synthesize(code: string, customTopName?: string): Promise<YosysSynthesisOutput> {
+  synthesize(
+    code: string,
+    customTopName?: string,
+    options?: { autoSanitize?: boolean; files?: VerilogSourceFile[] }
+  ): Promise<YosysSynthesisOutput> {
     if (!this.hasLoadedOnce) {
       this.emitStatus({
         state: 'loading',
@@ -166,7 +170,9 @@ class YosysWorkerClient {
     return this.call<YosysSynthesisOutput>('synthesize', {
       assetBaseUrl: this.resolveAssetBaseUrl(),
       code,
+      files: options?.files,
       customTopName,
+      autoSanitize: options?.autoSanitize ?? true,
     });
   }
 

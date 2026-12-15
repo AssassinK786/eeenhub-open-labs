@@ -116,6 +116,8 @@ export interface AnalogMnaOptions {
   externalVddLoads?: AnalogVddLoad[];
   /** Optional unity-gain negative feedback wire connecting outNode <-> fbInNode */
   feedbackPair?: { outNode: string; fbInNode: string } | null;
+  /** Optional layout-extracted inter-net coupling capacitors (C_c) injected into Post-Layout PEX netlists */
+  couplingCaps?: Array<{ netA: string; netB: string; capFf: number }>;
 }
 
 export type StimulusKind =

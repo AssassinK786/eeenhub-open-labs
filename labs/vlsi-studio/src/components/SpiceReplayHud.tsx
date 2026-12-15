@@ -12,6 +12,7 @@ import React, { useState } from 'react';
 import {
   Activity,
   ArrowRightLeft,
+  Box,
   HelpCircle,
   Pause,
   Play,
@@ -62,6 +63,7 @@ export interface SpiceReplayHudProps {
   onToggleLoop: () => void;
   onChangeSpeed: (speed: 0.15 | 0.5 | 1 | 2) => void;
   onChangeOptions: (next: Partial<SpiceReplayOptions>) => void;
+  onOpen3DWalk?: () => void;
   onClose: () => void;
 }
 
@@ -83,6 +85,7 @@ export const SpiceReplayHud: React.FC<SpiceReplayHudProps> = ({
   onToggleLoop,
   onChangeSpeed,
   onChangeOptions,
+  onOpen3DWalk,
   onClose,
 }) => {
   const [showGuide, setShowGuide] = useState(false);
@@ -351,6 +354,23 @@ export const SpiceReplayHud: React.FC<SpiceReplayHudProps> = ({
               <Sparkles className="w-3 h-3" />
               <span>ΔV</span>
             </button>
+
+            {onOpen3DWalk && (
+              <button
+                type="button"
+                data-testid="spice-replay-open-3d-walk"
+                onClick={onOpen3DWalk}
+                className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-mono font-semibold text-slate-100 flex items-center gap-1 transition cursor-pointer whitespace-nowrap"
+                title={
+                  lang === 'en'
+                    ? 'Walk inside this live SPICE Replay in 3D Silicon Explorer (60 FPS voltages & 3D current streams)'
+                    : 'Bu canlı SPICE tekrarının içinde 3B Silikon Gezgini ile yürü (60 FPS gerilim & 3B akım akışı)'
+                }
+              >
+                <Box className="w-3 h-3 text-slate-300 shrink-0" />
+                <span>{lang === 'en' ? '3D Walk' : '3B Gez'}</span>
+              </button>
+            )}
 
             <button
               type="button"

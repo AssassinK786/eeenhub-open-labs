@@ -33,6 +33,7 @@ import {
 } from '../engine/atmosphereModes';
 import type { CanvasSurfaceColors } from '../data/themes';
 import type { DcOpResult } from '../engine/spiceSimulator';
+import type { AnalogSenseReport } from '../engine/analogSenseEngine';
 import {
   lookupReplayVoltage,
   SpiceReplayFrame,
@@ -772,6 +773,9 @@ interface LayoutCanvasProps {
   /** Live DC Operating Point Back-Annotation overlay (Id, gm/Id, Vov, SAT/SUBTH/LIN/OFF on MOSFETs) */
   showDcOpOverlay?: boolean;
   dcOpOverlay?: DcOpResult | null;
+  /** Live Analog Sense X-Ray overlay (Symmetry centroids, inter-net C_c coupling arcs, dummy/LOD edges) */
+  analogSenseMode?: boolean;
+  analogSenseReport?: AnalogSenseReport | null;
   /** Live Replay SPICE on Silicon transient playback frame, summary & overlay options */
   spiceReplayFrame?: SpiceReplayFrame | null;
   spiceReplaySummary?: SpiceReplaySummary | null;
@@ -872,6 +876,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   daVinciSubtitle = '',
   showDcOpOverlay = false,
   dcOpOverlay = null,
+  analogSenseMode = false,
+  analogSenseReport = null,
   spiceReplayFrame = null,
   spiceReplaySummary = null,
   spiceReplayOptions,
@@ -6350,6 +6356,319 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       }
     }
 
+    // Live Analog Sense X-Ray Overlay: Symmetry Centroids, Inter-Net C_c Coupling Arcs & Dummy/LOD Outer-Edge Brackets
+    if (analogSenseMode && analogSenseReport && !shannonMode && !spiceReplayFrame) {
+      const mapWorldPt = (wx: number, wy: number) => {
+        const lr = worldRectToLocal({ x1: wx, y1: wy, x2: wx, y2: wy });
+        return lambdaToScreen(lr.x1, lr.y1);
+      };
+
+      ctx.save();
+
+      // 1. Dummy Poly / STI (LOD) Outer-Edge Brackets on audited transistors
+      for (const ef of analogSenseReport.edgeFindings) {
+        const lr = worldRectToLocal({ x1: ef.x, y1: ef.y1, x2: ef.x, y2: ef.y2 });
+        const top = lambdaToScreen(lr.x1, lr.y2);
+        const bot = lambdaToScreen(lr.x1, lr.y1);
+        const hPx = Math.abs(bot.sy - top.sy);
+        if (hPx < 5) continue;
+
+        if (!ef.protected) {
+          const dir = ef.side === 'left' ? -1 : 1;
+          const bx = top.sx + dir * 4;
+          const tick = 5;
+          ctx.strokeStyle = isLightPaper ? '#b45309' : '#f59e0b';
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ctx.moveTo(bx - dir * tick, top.sy);
+          ctx.lineTo(bx, top.sy);
+          ctx.lineTo(bx, bot.sy);
+          ctx.lineTo(bx - dir * tick, bot.sy);
+          ctx.stroke();
+        } else if (zoom >= 4.5) {
+          const dir = ef.side === 'left' ? -1 : 1;
+          const bx = top.sx + dir * 3;
+          ctx.strokeStyle = isLightPaper
+            ? 'rgba(4, 120, 87, 0.7)'
+            : 'rgba(52, 211, 153, 0.65)';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.moveTo(bx, top.sy + 2);
+          ctx.lineTo(bx, bot.sy - 2);
+          ctx.stroke();
+        }
+      }
+
+      // 2. Real Inter-Net Capacitive Coupling (C_c) Electric-Field Arcs & Vertical Crossing Markers
+      for (const arc of analogSenseReport.couplingArcs) {
+        const s1 = mapWorldPt(arc.x1, arc.y1);
+        const s2 = mapWorldPt(arc.x2, arc.y2);
+        const isCrit = arc.severity === 'critical';
+        const strokeCol = isCrit
+          ? isLightPaper
+            ? '#be185d'
+            : '#f472b6'
+          : isLightPaper
+            ? '#0284c7'
+            : '#38bdf8';
+
+        if (arc.kind === 'vertical') {
+          // Inter-layer vertical overlap capacitor marker
+          ctx.strokeStyle = strokeCol;
+          ctx.lineWidth = isCrit ? 1.8 : 1.4;
+          ctx.setLineDash([2.5, 2.5]);
+          ctx.beginPath();
+          ctx.arc(s1.sx, s1.sy, isCrit ? 6.5 : 5, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = strokeCol;
+          ctx.beginPath();
+          ctx.arc(s1.sx, s1.sy, 2.4, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (zoom >= 4.8 && (isCrit || arc.capFf >= 0.14)) {
+            const labelTxt = `${arc.capFf.toFixed(2)}fF`;
+            ctx.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
+            const tw = ctx.measureText(labelTxt).width;
+            const px = s1.sx + 8;
+            const py = s1.sy - 13;
+            ctx.fillStyle = isLightPaper ? 'rgba(255,252,244,0.92)' : 'rgba(15,23,42,0.9)';
+            ctx.strokeStyle = strokeCol;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.roundRect(px, py, tw + 8, 15, 3);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = strokeCol;
+            ctx.fillText(labelTxt, px + 4, py + 10.5);
+          }
+        } else {
+          // Lateral parallel same-layer electric field fringe arcs
+          const dx = s2.sx - s1.sx;
+          const dy = s2.sy - s1.sy;
+          const len = Math.hypot(dx, dy);
+          if (len < 2) continue;
+          const nx = -dy / len;
+          const ny = dx / len;
+          const bow = Math.min(14, Math.max(5, len * 0.28));
+          const mx = (s1.sx + s2.sx) / 2;
+          const my = (s1.sy + s2.sy) / 2;
+
+          ctx.strokeStyle = strokeCol;
+          ctx.lineWidth = isCrit ? 1.8 : 1.35;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(s1.sx, s1.sy);
+          ctx.quadraticCurveTo(mx + nx * bow, my + ny * bow, s2.sx, s2.sy);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(s1.sx, s1.sy);
+          ctx.quadraticCurveTo(mx - nx * bow, my - ny * bow, s2.sx, s2.sy);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.fillStyle = strokeCol;
+          ctx.beginPath();
+          ctx.arc(s1.sx, s1.sy, 2.3, 0, Math.PI * 2);
+          ctx.arc(s2.sx, s2.sy, 2.3, 0, Math.PI * 2);
+          ctx.fill();
+
+          if (zoom >= 4.2 && (isCrit || arc.capFf >= 0.16)) {
+            const labelTxt = `${arc.capFf.toFixed(2)}fF`;
+            ctx.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
+            const tw = ctx.measureText(labelTxt).width;
+            const px = mx - tw / 2 - 4;
+            const py = my - 8;
+            ctx.fillStyle = isLightPaper ? 'rgba(255,252,244,0.92)' : 'rgba(15,23,42,0.9)';
+            ctx.strokeStyle = strokeCol;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.roundRect(px, py, tw + 8, 15, 3);
+            ctx.fill();
+            ctx.stroke();
+            ctx.fillStyle = strokeCol;
+            ctx.fillText(labelTxt, px + 4, py + 10.5);
+          }
+        }
+      }
+
+      // 3. Matched Pair Leg Halos, Symmetry Mirror Axis & Area-Weighted Centroid Crosshairs
+      for (const pair of analogSenseReport.matchedPairs) {
+        const bA = worldRectToLocal(pair.legA.bbox);
+        const bB = worldRectToLocal(pair.legB.bbox);
+        const pA1 = lambdaToScreen(bA.x1, bA.y2);
+        const pA2 = lambdaToScreen(bA.x2, bA.y1);
+        const pB1 = lambdaToScreen(bB.x1, bB.y2);
+        const pB2 = lambdaToScreen(bB.x2, bB.y1);
+
+        // Subtle leg A (sky) & leg B (violet) outlines so fingers are immediately distinguishable
+        ctx.fillStyle = isLightPaper ? 'rgba(2, 132, 199, 0.08)' : 'rgba(56, 189, 248, 0.10)';
+        ctx.strokeStyle = isLightPaper ? 'rgba(2, 132, 199, 0.7)' : 'rgba(56, 189, 248, 0.75)';
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([4, 3]);
+        ctx.fillRect(pA1.sx - 3, pA1.sy - 3, pA2.sx - pA1.sx + 6, pA2.sy - pA1.sy + 6);
+        ctx.strokeRect(pA1.sx - 3, pA1.sy - 3, pA2.sx - pA1.sx + 6, pA2.sy - pA1.sy + 6);
+
+        ctx.fillStyle = isLightPaper ? 'rgba(124, 58, 237, 0.08)' : 'rgba(167, 139, 250, 0.10)';
+        ctx.strokeStyle = isLightPaper ? 'rgba(124, 58, 237, 0.7)' : 'rgba(167, 139, 250, 0.75)';
+        ctx.fillRect(pB1.sx - 3, pB1.sy - 3, pB2.sx - pB1.sx + 6, pB2.sy - pB1.sy + 6);
+        ctx.strokeRect(pB1.sx - 3, pB1.sy - 3, pB2.sx - pB1.sx + 6, pB2.sy - pB1.sy + 6);
+        ctx.setLineDash([]);
+
+        const cA = mapWorldPt(pair.legA.cxLambda, pair.legA.cyLambda);
+        const cB = mapWorldPt(pair.legB.cxLambda, pair.legB.cyLambda);
+        const midX = (cA.sx + cB.sx) / 2;
+        const midY = (cA.sy + cB.sy) / 2;
+
+        const statusCol =
+          pair.status === 'common_centroid'
+            ? isLightPaper
+              ? '#047857'
+              : '#34d399'
+            : pair.status === 'aligned'
+              ? isLightPaper
+                ? '#0369a1'
+                : '#38bdf8'
+              : isLightPaper
+                ? '#b45309'
+                : '#fbbf24';
+
+        // Symmetry mirror axis perpendicular to centroid vector
+        const vdx = cB.sx - cA.sx;
+        const vdy = cB.sy - cA.sy;
+        const vLen = Math.hypot(vdx, vdy);
+        const axisSpan = Math.max(
+          28,
+          Math.max(pA2.sy, pB2.sy) - Math.min(pA1.sy, pB1.sy) + 26
+        );
+        ctx.strokeStyle = statusCol;
+        ctx.globalAlpha = 0.55;
+        ctx.lineWidth = 1.3;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        if (vLen >= 2) {
+          const ax = -vdy / vLen;
+          const ay = vdx / vLen;
+          ctx.moveTo(midX - ax * (axisSpan / 2), midY - ay * (axisSpan / 2));
+          ctx.lineTo(midX + ax * (axisSpan / 2), midY + ay * (axisSpan / 2));
+        } else {
+          ctx.moveTo(midX, midY - axisSpan / 2);
+          ctx.lineTo(midX, midY + axisSpan / 2);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
+
+        // Connecting centroid delta vector
+        if (vLen >= 2) {
+          ctx.strokeStyle = statusCol;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(cA.sx, cA.sy);
+          ctx.lineTo(cB.sx, cB.sy);
+          ctx.stroke();
+        }
+
+        // Precision centroid bullseye crosshairs
+        const drawBullseye = (sx: number, sy: number, col: string, doubleRing: boolean) => {
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.arc(sx, sy, 5.5, 0, Math.PI * 2);
+          ctx.stroke();
+          if (doubleRing) {
+            ctx.beginPath();
+            ctx.arc(sx, sy, 9.5, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+          ctx.beginPath();
+          ctx.moveTo(sx - 8, sy);
+          ctx.lineTo(sx + 8, sy);
+          ctx.moveTo(sx, sy - 8);
+          ctx.lineTo(sx, sy + 8);
+          ctx.stroke();
+        };
+
+        if (pair.status === 'common_centroid' && vLen < 4) {
+          drawBullseye(midX, midY, statusCol, true);
+        } else {
+          drawBullseye(cA.sx, cA.sy, isLightPaper ? '#0284c7' : '#38bdf8', false);
+          drawBullseye(cB.sx, cB.sy, isLightPaper ? '#7c3aed' : '#a78bfa', false);
+        }
+
+        // Crisp symmetry + offset pill above pair
+        const topY = Math.min(pA1.sy, pB1.sy) - 24;
+        const pillText =
+          pair.status === 'common_centroid'
+            ? `CC Lock ✓ · Vos ${pair.estVosMv.toFixed(1)}mV`
+            : `Δ=${pair.centroidDistUm.toFixed(2)}µm · Vos≈${pair.estVosMv.toFixed(1)}mV`;
+        ctx.font = 'bold 10.5px "JetBrains Mono", ui-monospace, monospace';
+        const ptw = ctx.measureText(pillText).width;
+        const pbw = ptw + 14;
+        const pbh = 19;
+        const pbx = midX - pbw / 2;
+        const pby = topY;
+
+        ctx.fillStyle = isLightPaper ? 'rgba(255, 252, 244, 0.95)' : 'rgba(15, 23, 42, 0.94)';
+        ctx.strokeStyle = statusCol;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.roundRect(pbx, pby, pbw, pbh, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = isLightPaper ? '#0f172a' : statusCol;
+        ctx.fillText(pillText, pbx + 7, pby + 13);
+      }
+
+      // 4. Compact Operating-Point Micro-Badges (SAT / SUBTH / LIN / OFF) when DC OP data is ready
+      if (dcOpOverlay && !showDcOpOverlay && zoom >= 3.2) {
+        for (const m of mosfets) {
+          const mop = dcOpOverlay.mosfetOps[m.id];
+          if (!mop) continue;
+          const chRect = worldRectToLocal(m.channelBbox);
+          const p1 = lambdaToScreen(chRect.x1, chRect.y2);
+          const p2 = lambdaToScreen(chRect.x2, chRect.y1);
+          const cx = (p1.sx + p2.sx) / 2;
+          const cy = (p1.sy + p2.sy) / 2;
+          const regShort =
+            mop.region === 'SATURATION'
+              ? 'SAT'
+              : mop.region === 'SUBTHRESHOLD'
+                ? 'SUB'
+                : mop.region === 'LINEAR'
+                  ? 'LIN'
+                  : 'OFF';
+          const regCol =
+            mop.region === 'SATURATION'
+              ? isLightPaper
+                ? '#047857'
+                : '#34d399'
+              : mop.region === 'SUBTHRESHOLD'
+                ? isLightPaper
+                  ? '#6d28d9'
+                  : '#a78bfa'
+                : mop.region === 'LINEAR'
+                  ? isLightPaper
+                    ? '#b45309'
+                    : '#fbbf24'
+                  : '#94a3b8';
+          ctx.font = 'bold 9.5px "JetBrains Mono", ui-monospace, monospace';
+          const tw = ctx.measureText(regShort).width;
+          ctx.fillStyle = isLightPaper ? 'rgba(255,252,244,0.92)' : 'rgba(9,13,24,0.9)';
+          ctx.strokeStyle = regCol;
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.roundRect(cx - tw / 2 - 4, cy - 7, tw + 8, 14, 3);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = regCol;
+          ctx.fillText(regShort, cx - tw / 2, cy + 3.5);
+        }
+      }
+
+      ctx.restore();
+    }
+
     if (showDrcOverlay && drcViolations.length > 0) {
       for (const v of drcViolations) {
         const isSel = v.id === highlightedDrcId;
@@ -8155,6 +8474,8 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
     daVinciSubtitle,
     showDcOpOverlay,
     dcOpOverlay,
+    analogSenseMode,
+    analogSenseReport,
     spiceReplayFrame,
     spiceReplaySummary,
     spiceReplayOptions,
