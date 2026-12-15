@@ -540,7 +540,9 @@ export const WorkflowGuidePanel: React.FC<WorkflowGuidePanelProps> = ({
       data-testid="workflow-guide-panel"
       className={`fixed z-[60] rounded-xl bg-slate-900/96 border border-slate-700/90 shadow-2xl text-slate-100 overflow-hidden vlsi-popover-in ${
         isMobileViewport
-          ? 'vlsi-bottom-above-dock left-1/2 -translate-x-1/2 w-[min(368px,calc(100vw-16px))] max-h-[56dvh] overflow-y-auto'
+          ? isRtlStudioOpen
+            ? 'bottom-24 left-1/2 -translate-x-1/2 w-[min(368px,calc(100vw-16px))] max-h-[48dvh] overflow-y-auto'
+            : 'vlsi-bottom-above-dock left-1/2 -translate-x-1/2 w-[min(368px,calc(100vw-16px))] max-h-[56dvh] overflow-y-auto'
           : isRtlStudioOpen
           ? 'bottom-16 right-3 w-[min(368px,calc(100vw-24px))] max-h-[calc(100dvh-136px)] overflow-y-auto'
           : isSchematicOpen

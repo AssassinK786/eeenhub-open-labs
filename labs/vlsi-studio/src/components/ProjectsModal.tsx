@@ -630,11 +630,11 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
                     <div
                       key={proj.id}
                       data-testid={`project-row-${proj.id}`}
-                      className={`px-4 py-2.5 flex items-center justify-between gap-3 transition ${
+                      className={`px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-3 transition ${
                         isActive ? 'bg-slate-800/45' : 'hover:bg-slate-800/30'
                       }`}
                     >
-                      <div className="flex items-center gap-3 min-w-0 flex-1">
+                      <div className="flex items-center gap-3 min-w-0 flex-1 w-full">
                         <SiliconThumb project={proj} />
                         <div className="min-w-0 flex-1 space-y-0.5">
                           <div className="flex items-center gap-2 min-w-0">
@@ -706,10 +706,11 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-1 shrink-0">
-                        <span className="hidden md:inline font-mono text-[11px] text-slate-500 tabular-nums mr-2">
+                      <div className="w-full sm:w-auto flex items-center justify-between sm:justify-end gap-1 pt-1.5 sm:pt-0 border-t border-slate-800/60 sm:border-t-0 shrink-0">
+                        <span className="font-mono text-[11px] text-slate-500 tabular-nums sm:hidden md:inline md:mr-2">
                           {formatRelativeTimestamp(proj.updatedAt, lang)}
                         </span>
+                        <div className="flex items-center gap-1 shrink-0">
 
                         {!isActive && (
                           <button
@@ -786,6 +787,7 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
                         )}
+                        </div>
                       </div>
                     </div>
                   );
@@ -1043,7 +1045,7 @@ export const ProjectsModal: React.FC<ProjectsModalProps> = ({
               ? 'Local IndexedDB auto-save'
               : 'Yerel IndexedDB otomatik kayıt'}
           </span>
-          <span className="truncate text-slate-500">
+          <span className="hidden sm:inline truncate text-slate-500">
             {lang === 'en'
               ? 'Drop .vlsi.json / .gds anywhere'
               : '.vlsi.json / .gds sürükleyip bırakın'}

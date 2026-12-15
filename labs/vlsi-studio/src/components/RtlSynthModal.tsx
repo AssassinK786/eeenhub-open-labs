@@ -117,7 +117,10 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
   const [activeTab, setActiveTab] = useState<InspectorTab>('netlist');
   const [copiedVerilog, setCopiedVerilog] = useState(false);
   const [showPrGuide, setShowPrGuide] = useState(false);
-  const [showPresetsBar, setShowPresetsBar] = useState(true);
+  const [showPresetsBar, setShowPresetsBar] = useState(
+    () => (typeof window === 'undefined' ? true : window.innerWidth >= 1024)
+  );
+  const [mobilePane, setMobilePane] = useState<'editor' | 'inspector'>('editor');
   const [autoSanitize, setAutoSanitize] = useState(true);
   const [showSanitizedPreview, setShowSanitizedPreview] = useState(false);
   const [isClosing, setIsClosing] = useState(false);
@@ -310,6 +313,7 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
       } else if (activeTab === 'lint') {
         setActiveTab('netlist');
       }
+      setMobilePane('inspector');
     } catch (err) {
       if (!mountedRef.current) return;
       if (isYosysAbortedError(err)) {
@@ -471,28 +475,31 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
       }`}
     >
       {/* ==================== FULL-WIDTH PRECISION IDE TOP BAR ==================== */}
-      <header className="px-3 sm:px-4 py-2 vlsi-chrome-header border-b border-slate-800 flex items-center justify-between gap-2.5 flex-wrap shrink-0">
+      <header className="px-2.5 sm:px-4 py-1.5 sm:py-2 vlsi-chrome-header border-b border-slate-800 flex items-center justify-between gap-2 flex-wrap shrink-0">
         {/* Left: Studio Identity + Top Cell + PDK */}
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="w-8 h-8 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-center shrink-0">
-            <Cpu className="w-4 h-4 text-emerald-400" />
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-7 h-7 sm:w-8 sm:h-8 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-center shrink-0">
+            <Cpu className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-emerald-400" />
           </div>
           <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <h1 className="text-sm font-bold text-white leading-tight whitespace-nowrap">
-                {lang === 'en' ? 'RTL → GDSII Studio' : 'RTL → GDSII Stüdyosu'}
+            <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+              <h1 className="text-[13px] sm:text-sm font-bold text-white leading-tight whitespace-nowrap">
+                {lang === 'en' ? 'RTL → GDSII' : 'RTL → GDSII'}
+                <span className="hidden sm:inline">
+                  {lang === 'en' ? ' Studio' : ' Stüdyosu'}
+                </span>
               </h1>
               <span className="text-[11px] px-2 py-0.5 rounded bg-slate-800 text-emerald-300 border border-slate-700 font-mono font-semibold hidden sm:inline">
                 Yosys {YOSYS_WASM_DOWNLOAD_INFO.yosysVersion} · {YOSYS_WASM_DOWNLOAD_INFO.license}
               </span>
-              <div className="flex items-center gap-1.5">
-                <span className="text-[11px] text-slate-400 font-mono">TOP:</span>
+              <div className="flex items-center gap-1">
+                <span className="hidden sm:inline text-[11px] text-slate-400 font-mono">TOP:</span>
                 <input
                   type="text"
                   aria-label={lang === 'en' ? 'Top Cell Name' : 'Üst Hücre Adı'}
                   value={customCellName}
                   onChange={(e) => setCustomCellName(e.target.value)}
-                  className="w-32 sm:w-36 bg-slate-900 border border-slate-700 focus:border-sky-500 rounded-md px-2 py-0.5 font-mono text-[11px] text-cyan-300 focus:outline-none"
+                  className="w-24 sm:w-36 bg-slate-900 border border-slate-700 focus:border-sky-500 rounded-md px-1.5 sm:px-2 py-0.5 font-mono text-[11px] text-cyan-300 focus:outline-none"
                   placeholder="TOP_CELL"
                 />
               </div>
@@ -504,7 +511,7 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
         </div>
 
         {/* Right: Engine Switch + Primary Actions + Return to Layout */}
-        <div className="flex items-center gap-1.5 flex-wrap">
+        <div className="flex items-center gap-1 sm:gap-1.5 flex-wrap w-full sm:w-auto justify-between sm:justify-end">
           <div
             role="group"
             aria-label={lang === 'en' ? 'Synthesis Engine' : 'Sentez Motoru'}
@@ -513,14 +520,15 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
             <button
               type="button"
               onClick={() => setEngineMode('yosys')}
-              className={`px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+              className={`px-2 sm:px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1 sm:gap-1.5 transition cursor-pointer ${
                 engineMode === 'yosys'
                   ? 'bg-slate-800 text-white border border-emerald-500/50'
                   : 'text-slate-400 hover:text-slate-200 border border-transparent'
               }`}
             >
               <Cpu className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Yosys WASM</span>
+              <span>Yosys</span>
+              <span className="hidden sm:inline">WASM</span>
               <span className="font-mono text-[11px] text-slate-400 tabular-nums hidden md:inline">
                 {wasmReady ? (lang === 'en' ? '· Ready' : '· Hazır') : `· ${YOSYS_WASM_DOWNLOAD_INFO.gzipMb}MB`}
               </span>
@@ -531,74 +539,81 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                 setEngineMode('builtin');
                 setActiveTab('netlist');
               }}
-              className={`px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+              className={`px-2 sm:px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1 sm:gap-1.5 transition cursor-pointer ${
                 engineMode === 'builtin'
                   ? 'bg-slate-800 text-white border border-sky-500/50'
                   : 'text-slate-400 hover:text-slate-200 border border-transparent'
               }`}
             >
               <Zap className="w-3.5 h-3.5 text-sky-400" />
-              <span>{lang === 'en' ? 'Boolean (0MB)' : 'Boolean (0MB)'}</span>
+              <span>Boolean</span>
+              <span className="hidden sm:inline">(0MB)</span>
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={handleDownloadDirectGds}
-            disabled={!canPlaceLayout}
-            className="px-2.5 py-1.5 rounded-lg bg-slate-800/85 hover:bg-slate-700 disabled:opacity-40 border border-slate-700/85 text-[11px] text-slate-100 font-semibold flex items-center gap-1.5 transition cursor-pointer"
-          >
-            <Download className="w-3.5 h-3.5 text-emerald-400" />
-            <span>.gds</span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="rtl-footer-report-btn"
-            onClick={handlePrintDesignReport}
-            disabled={!activeResult}
-            className="px-2.5 py-1.5 rounded-lg bg-slate-800/85 hover:bg-slate-700 disabled:opacity-40 border border-slate-700/85 text-[11px] text-slate-100 font-semibold flex items-center gap-1.5 transition cursor-pointer"
-            title={
-              lang === 'en'
-                ? 'Open Printable / PDF Synthesis & Place-and-Route Design Report'
-                : 'Yazdırılabilir / PDF Sentez ve P&R Tasarım Raporunu Aç'
-            }
-          >
-            <FileText className="w-3.5 h-3.5 text-slate-300" />
-            <span className="hidden md:inline">{lang === 'en' ? 'Report' : 'Rapor'}</span>
-          </button>
-
-          {onToggleGuide && (
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
             <button
               type="button"
-              data-testid="rtl-header-guide-btn"
-              aria-pressed={isGuideOpen}
-              onClick={onToggleGuide}
-              className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 transition cursor-pointer ${
-                isGuideOpen
-                  ? 'bg-sky-500/20 border-sky-400/70 text-sky-200'
-                  : 'bg-slate-800/85 hover:bg-slate-700 border-slate-700/85 text-slate-100'
-              }`}
+              onClick={handleDownloadDirectGds}
+              disabled={!canPlaceLayout}
+              className="px-2 sm:px-2.5 py-1 sm:py-1.5 rounded-lg bg-slate-800/85 hover:bg-slate-700 disabled:opacity-40 border border-slate-700/85 text-[11px] text-slate-100 font-semibold flex items-center gap-1 transition cursor-pointer"
+              title={lang === 'en' ? 'Export binary GDSII (.gds)' : 'İkili GDSII (.gds) indir'}
+            >
+              <Download className="w-3.5 h-3.5 text-emerald-400" />
+              <span className="hidden sm:inline">.gds</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="rtl-footer-report-btn"
+              onClick={handlePrintDesignReport}
+              disabled={!activeResult}
+              className="px-2 sm:px-2.5 py-1 sm:py-1.5 rounded-lg bg-slate-800/85 hover:bg-slate-700 disabled:opacity-40 border border-slate-700/85 text-[11px] text-slate-100 font-semibold flex items-center gap-1.5 transition cursor-pointer"
               title={
                 lang === 'en'
-                  ? 'Toggle Step-by-Step Workflow Guide'
-                  : 'Adım Adım Çalışma Rehberini Aç / Kapat'
+                  ? 'Open Printable / PDF Synthesis & Place-and-Route Design Report'
+                  : 'Yazdırılabilir / PDF Sentez ve P&R Tasarım Raporunu Aç'
               }
             >
-              <Compass className={`w-3.5 h-3.5 ${isGuideOpen ? 'text-sky-300' : 'text-sky-400'}`} />
-              <span className="hidden md:inline">{lang === 'en' ? 'Guide' : 'Rehber'}</span>
+              <FileText className="w-3.5 h-3.5 text-slate-300" />
+              <span className="hidden md:inline">{lang === 'en' ? 'Report' : 'Rapor'}</span>
             </button>
-          )}
 
-          <button
-            type="button"
-            data-testid="rtl-back-to-layout-btn"
-            onClick={requestAnimatedClose}
-            className="px-3 py-1.5 rounded-lg bg-sky-700 hover:bg-sky-600 border border-sky-500/50 text-[11px] text-white font-semibold flex items-center gap-1.5 transition shrink-0 cursor-pointer"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span>{lang === 'en' ? 'Switch to Layout View' : 'Serim Görünümüne Dön'}</span>
-          </button>
+            {onToggleGuide && (
+              <button
+                type="button"
+                data-testid="rtl-header-guide-btn"
+                aria-pressed={isGuideOpen}
+                onClick={onToggleGuide}
+                className={`px-2 sm:px-2.5 py-1 sm:py-1.5 rounded-lg border text-[11px] font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+                  isGuideOpen
+                    ? 'bg-sky-500/20 border-sky-400/70 text-sky-200'
+                    : 'bg-slate-800/85 hover:bg-slate-700 border-slate-700/85 text-slate-100'
+                }`}
+                title={
+                  lang === 'en'
+                    ? 'Toggle Step-by-Step Workflow Guide'
+                    : 'Adım Adım Çalışma Rehberini Aç / Kapat'
+                }
+              >
+                <Compass className={`w-3.5 h-3.5 ${isGuideOpen ? 'text-sky-300' : 'text-sky-400'}`} />
+                <span className="hidden md:inline">{lang === 'en' ? 'Guide' : 'Rehber'}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              data-testid="rtl-back-to-layout-btn"
+              onClick={requestAnimatedClose}
+              className="px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-lg bg-sky-700 hover:bg-sky-600 border border-sky-500/50 text-[11px] text-white font-semibold flex items-center gap-1 sm:gap-1.5 transition shrink-0 cursor-pointer"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span className="sm:hidden">{lang === 'en' ? 'Layout' : 'Serim'}</span>
+              <span className="hidden sm:inline">
+                {lang === 'en' ? 'Switch to Layout View' : 'Serim Görünümüne Dön'}
+              </span>
+            </button>
+          </div>
         </div>
       </header>
 
@@ -623,17 +638,24 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
           )}
 
           {engineMode === 'yosys' && !wasmReady && !isSynthesizing && (
-            <div className="rounded-lg bg-slate-950 border border-amber-500/40 px-3 py-2 flex items-start gap-2.5">
-              <HardDriveDownload className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-              <div className="text-xs text-slate-300 leading-relaxed">
+            <div className="rounded-lg bg-slate-950 border border-amber-500/40 px-2.5 sm:px-3 py-1.5 sm:py-2 flex items-start gap-2">
+              <HardDriveDownload className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="text-[11px] sm:text-xs text-slate-300 leading-snug sm:leading-relaxed">
                 <span className="font-semibold text-amber-200">
                   {lang === 'en'
-                    ? `One-time WASM download (~${YOSYS_WASM_DOWNLOAD_INFO.gzipMb} MB compressed, ~${YOSYS_WASM_DOWNLOAD_INFO.rawMb.toFixed(0)} MB uncompressed): `
-                    : `Tek seferlik WASM indirmesi (~${YOSYS_WASM_DOWNLOAD_INFO.gzipMb} MB sıkıştırılmış, ~${YOSYS_WASM_DOWNLOAD_INFO.rawMb.toFixed(0)} MB ham): `}
+                    ? `One-time WASM download (~${YOSYS_WASM_DOWNLOAD_INFO.gzipMb} MB): `
+                    : `Tek seferlik WASM indirmesi (~${YOSYS_WASM_DOWNLOAD_INFO.gzipMb} MB): `}
                 </span>
-                {lang === 'en'
-                  ? 'Yosys 0.57 (ISC license) loads only when you click Synthesize and is cached locally so subsequent runs take ~1 s.'
-                  : 'Yosys 0.57 (ISC lisanslı) yalnızca Sentezle butonuna bastığınızda indirilir ve önbelleğe alınır; sonraki sentezler ~1 sn sürer.'}
+                <span>
+                  {lang === 'en'
+                    ? 'Yosys 0.57 (ISC) loads on Synthesize and caches locally.'
+                    : 'Yosys 0.57 (ISC) Sentezle’ye basınca iner ve önbelleğe alınır.'}
+                </span>
+                <span className="hidden sm:inline">
+                  {lang === 'en'
+                    ? ` (~${YOSYS_WASM_DOWNLOAD_INFO.rawMb.toFixed(0)} MB raw · subsequent runs ~1 s.)`
+                    : ` (~${YOSYS_WASM_DOWNLOAD_INFO.rawMb.toFixed(0)} MB ham · sonraki sentezler ~1 sn.)`}
+                </span>
               </div>
             </div>
           )}
@@ -682,12 +704,57 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
         </div>
       )}
 
+      {/* ==================== MOBILE / COMPACT PANE SWITCHER (< lg) ==================== */}
+      <div
+        role="tablist"
+        aria-label={lang === 'en' ? 'RTL Studio Views' : 'RTL Stüdyo Görünümleri'}
+        className="lg:hidden px-3 bg-slate-950 border-b border-slate-800 flex items-center gap-4 shrink-0"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobilePane === 'editor'}
+          data-testid="rtl-mobile-tab-editor"
+          onClick={() => setMobilePane('editor')}
+          className={`py-2 text-xs font-semibold border-b-2 -mb-px flex items-center gap-1.5 transition cursor-pointer ${
+            mobilePane === 'editor'
+              ? 'border-emerald-400 text-white'
+              : 'border-transparent text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <FileCode2 className="w-3.5 h-3.5" />
+          <span>{lang === 'en' ? 'Verilog Editor' : 'Verilog Editörü'}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mobilePane === 'inspector'}
+          data-testid="rtl-mobile-tab-inspector"
+          onClick={() => setMobilePane('inspector')}
+          className={`py-2 text-xs font-semibold border-b-2 -mb-px flex items-center gap-1.5 transition cursor-pointer ${
+            mobilePane === 'inspector'
+              ? 'border-emerald-400 text-white'
+              : 'border-transparent text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <SlidersHorizontal className="w-3.5 h-3.5" />
+          <span>{lang === 'en' ? 'P&R & Output' : 'P&R & Çıktı'}</span>
+          {activeResult && (
+            <span className="font-mono text-[10.5px] text-emerald-300 tabular-nums">
+              {activeResult.stats.mosfetCount}M
+            </span>
+          )}
+        </button>
+      </div>
+
       {/* ==================== MAIN FULL-HEIGHT SPLIT IDE WORKSPACE ==================== */}
       <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
         {/* LEFT PANE: Presets + Pre-Flight Sanitizer + Full-Height Line-Numbered Verilog Editor */}
         <section
           aria-label={lang === 'en' ? 'Verilog RTL Editor' : 'Verilog RTL Editörü'}
-          className="lg:w-[52%] min-h-0 flex flex-col border-b lg:border-b-0 lg:border-r border-slate-800 bg-slate-950"
+          className={`${
+            mobilePane === 'editor' ? 'flex flex-1' : 'hidden'
+          } lg:flex lg:flex-none lg:w-[52%] min-h-0 flex-col border-b lg:border-b-0 lg:border-r border-slate-800 bg-slate-950 overflow-hidden`}
         >
           {/* Presets & File Toolbar */}
           <div className="px-3.5 py-2 bg-slate-900/75 border-b border-slate-800 space-y-2 shrink-0">
@@ -842,7 +909,10 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
               <button
                 type="button"
                 data-testid="rtl-view-lint-btn"
-                onClick={() => setActiveTab('lint')}
+                onClick={() => {
+                  setActiveTab('lint');
+                  setMobilePane('inspector');
+                }}
                 className="px-2 py-0.5 rounded-md bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-slate-100 shrink-0 cursor-pointer"
               >
                 {lang === 'en'
@@ -952,7 +1022,9 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
         {/* RIGHT PANE: Place & Route Controls + Full-Height Synthesis Inspector */}
         <section
           aria-label={lang === 'en' ? 'Synthesis and Place-and-Route Inspector' : 'Sentez ve P&R İnceleyici'}
-          className="lg:w-[48%] min-h-0 flex flex-col bg-slate-900/50 overflow-hidden"
+          className={`${
+            mobilePane === 'inspector' ? 'flex flex-1' : 'hidden'
+          } lg:flex lg:flex-none lg:w-[48%] min-h-0 flex-col bg-slate-900/50 overflow-y-auto lg:overflow-hidden`}
         >
           {/* Compact Place & Route Strategy Bar */}
           <div className="px-3.5 py-2.5 bg-slate-900/90 border-b border-slate-800 space-y-2 shrink-0">
@@ -1174,34 +1246,35 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
           </div>
 
           {/* Flush Hairline Output Tabs */}
-          <div className="flex items-center justify-between gap-2 border-b border-slate-800 px-3.5 bg-slate-950/60 shrink-0">
-            <div className="flex items-center gap-1 overflow-x-auto vlsi-no-scrollbar min-w-0">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-800 px-2.5 sm:px-3.5 bg-slate-950/60 shrink-0">
+            <div className="flex items-center gap-0.5 sm:gap-1 overflow-x-auto vlsi-no-scrollbar min-w-0">
               <button
                 type="button"
                 onClick={() => setActiveTab('netlist')}
-                className={`px-2.5 py-2.5 text-xs font-semibold border-b-2 transition cursor-pointer whitespace-nowrap shrink-0 ${
+                className={`px-2 sm:px-2.5 py-2 sm:py-2.5 text-[11px] sm:text-xs font-semibold border-b-2 transition cursor-pointer whitespace-nowrap shrink-0 ${
                   activeTab === 'netlist'
                     ? 'border-emerald-400 text-white'
                     : 'border-transparent text-slate-400 hover:text-slate-200'
                 }`}
               >
-                {lang === 'en' ? 'Netlist & Area' : 'Netlist & Alan'}
+                <span className="sm:hidden">{lang === 'en' ? 'Netlist' : 'Netlist'}</span>
+                <span className="hidden sm:inline">{lang === 'en' ? 'Netlist & Area' : 'Netlist & Alan'}</span>
               </button>
               <button
                 type="button"
                 data-testid="rtl-tab-lint"
                 onClick={() => setActiveTab('lint')}
-                className={`px-2.5 py-2.5 text-xs font-semibold border-b-2 transition cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                className={`px-2 sm:px-2.5 py-2 sm:py-2.5 text-[11px] sm:text-xs font-semibold border-b-2 transition cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0 ${
                   activeTab === 'lint'
                     ? 'border-amber-400 text-white'
                     : 'border-transparent text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <Filter className="w-3.5 h-3.5" />
-                <span>{lang === 'en' ? 'RTL Lint' : 'RTL Denetim'}</span>
+                <Filter className="w-3.5 h-3.5 hidden sm:inline" />
+                <span>{lang === 'en' ? 'Lint' : 'Denetim'}</span>
                 {liveSanitize.notices.length > 0 && (
                   <span
-                    className={`px-1.5 py-0.2 rounded font-mono tabular-nums text-[11px] font-bold ${
+                    className={`px-1 rounded font-mono tabular-nums text-[10.5px] font-bold ${
                       liveSanitize.warningCount > 0
                         ? 'bg-amber-500/20 text-amber-300'
                         : 'bg-sky-500/20 text-sky-300'
@@ -1215,40 +1288,40 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                 type="button"
                 onClick={() => setActiveTab('verilog')}
                 disabled={!activeResult?.gateLevelVerilog}
-                className={`px-2.5 py-2.5 text-xs font-semibold border-b-2 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                className={`px-2 sm:px-2.5 py-2 sm:py-2.5 text-[11px] sm:text-xs font-semibold border-b-2 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1 whitespace-nowrap shrink-0 ${
                   activeTab === 'verilog'
                     ? 'border-emerald-400 text-white'
                     : 'border-transparent text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <FileCode2 className="w-3.5 h-3.5" />
+                <FileCode2 className="w-3.5 h-3.5 hidden sm:inline" />
                 <span>{lang === 'en' ? 'Gate .v' : 'Kapı .v'}</span>
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab('log')}
                 disabled={!activeResult?.yosysLog}
-                className={`px-2.5 py-2.5 text-xs font-semibold border-b-2 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                className={`px-2 sm:px-2.5 py-2 sm:py-2.5 text-[11px] sm:text-xs font-semibold border-b-2 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1 whitespace-nowrap shrink-0 ${
                   activeTab === 'log'
                     ? 'border-emerald-400 text-white'
                     : 'border-transparent text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <Terminal className="w-3.5 h-3.5" />
-                <span>{lang === 'en' ? 'Yosys Log' : 'Yosys Günlüğü'}</span>
+                <Terminal className="w-3.5 h-3.5 hidden sm:inline" />
+                <span>{lang === 'en' ? 'Log' : 'Günlük'}</span>
               </button>
               <button
                 type="button"
                 data-testid="rtl-tab-report"
                 onClick={() => setActiveTab('report')}
                 disabled={!activeResult}
-                className={`px-2.5 py-2.5 text-xs font-semibold border-b-2 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                className={`px-2 sm:px-2.5 py-2 sm:py-2.5 text-[11px] sm:text-xs font-semibold border-b-2 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1 whitespace-nowrap shrink-0 ${
                   activeTab === 'report'
                     ? 'border-emerald-400 text-white'
                     : 'border-transparent text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <FileText className="w-3.5 h-3.5" />
+                <FileText className="w-3.5 h-3.5 hidden sm:inline" />
                 <span>{lang === 'en' ? 'Report' : 'Rapor'}</span>
               </button>
             </div>
@@ -1695,8 +1768,8 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
       </div>
 
       {/* ==================== BOTTOM ACTION DOCK ==================== */}
-      <footer className="px-4 py-2.5 bg-slate-950 border-t border-slate-800 flex items-center justify-between gap-2 flex-wrap shrink-0">
-        <div className="flex items-center gap-2 flex-wrap">
+      <footer className="px-2.5 sm:px-4 py-2 sm:py-2.5 bg-slate-950 border-t border-slate-800 flex items-center justify-between gap-2 flex-wrap shrink-0">
+        <div className="hidden lg:flex items-center gap-2 flex-wrap">
           {activeResult?.gateLevelVerilog && (
             <button
               type="button"
@@ -1707,14 +1780,14 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
               <span>{lang === 'en' ? 'Export Gate .v' : 'Kapı .v İndir'}</span>
             </button>
           )}
-          <span className="text-[11px] font-mono text-slate-400 hidden sm:inline">
+          <span className="text-[11px] font-mono text-slate-400">
             {lang === 'en'
               ? 'Cells: INV_X1 / NAND2_X1 / NOR2_X1 · Open-Source Yosys 0.57 (ISC)'
               : 'Hücreler: INV_X1 / NAND2_X1 / NOR2_X1 · Açık Kaynak Yosys 0.57 (ISC)'}
           </span>
         </div>
 
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="w-full lg:w-auto grid grid-cols-2 sm:flex items-center gap-1.5 sm:gap-2">
           {engineMode === 'yosys' && (
             <button
               type="button"
@@ -1723,8 +1796,8 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
               disabled={isSynthesizing || !code.trim()}
               className={
                 needsYosysRun
-                  ? 'px-4 py-2 rounded-lg bg-sky-700 hover:bg-sky-600 disabled:opacity-45 border border-sky-500/45 text-white font-semibold flex items-center gap-1.5 shadow-sm transition cursor-pointer'
-                  : 'px-3.5 py-2 rounded-lg bg-slate-800/85 hover:bg-slate-700 disabled:opacity-45 border border-slate-700/85 text-slate-100 font-semibold flex items-center gap-1.5 transition cursor-pointer'
+                  ? 'col-span-2 sm:col-span-1 px-3 sm:px-4 py-1.5 sm:py-2 rounded-lg bg-sky-700 hover:bg-sky-600 disabled:opacity-45 border border-sky-500/45 text-white text-[11.5px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 shadow-sm transition cursor-pointer'
+                  : 'col-span-2 sm:col-span-1 px-3 sm:px-3.5 py-1.5 sm:py-2 rounded-lg bg-slate-800/85 hover:bg-slate-700 disabled:opacity-45 border border-slate-700/85 text-slate-100 text-[11.5px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer'
               }
             >
               {isSynthesizing ? (
@@ -1739,8 +1812,8 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
               <span>
                 {wasmReady
                   ? lang === 'en'
-                    ? 'Synthesize (Ctrl+Enter)'
-                    : 'Sentezle (Ctrl+Enter)'
+                    ? 'Synthesize'
+                    : 'Sentezle'
                   : lang === 'en'
                     ? `Download (~${YOSYS_WASM_DOWNLOAD_INFO.gzipMb} MB) & Synthesize`
                     : `İndir (~${YOSYS_WASM_DOWNLOAD_INFO.gzipMb} MB) & Sentezle`}
@@ -1758,10 +1831,10 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                     onInsertSynthesizedMacro(activeResult, code);
                   }}
                   disabled={!canPlaceLayout}
-                  className="px-3.5 py-2 rounded-lg bg-slate-800/85 hover:bg-slate-700 disabled:opacity-40 border border-slate-700/85 text-slate-100 font-semibold flex items-center gap-1.5 transition cursor-pointer"
+                  className="px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-lg bg-slate-800/85 hover:bg-slate-700 disabled:opacity-40 border border-slate-700/85 text-slate-100 text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
                 >
-                  <PackagePlus className="w-4 h-4 text-sky-400" />
-                  <span>{lang === 'en' ? 'Insert as New Macro' : 'Yeni Makro Ekle'}</span>
+                  <PackagePlus className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-sky-400 shrink-0" />
+                  <span className="truncate">{lang === 'en' ? 'New Macro' : 'Yeni Makro'}</span>
                 </button>
               )}
               <button
@@ -1773,15 +1846,13 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                 disabled={!canPlaceLayout}
                 className={
                   needsYosysRun
-                    ? 'px-4 py-2 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/85 disabled:opacity-40 text-slate-100 font-semibold flex items-center gap-2 transition cursor-pointer'
-                    : 'px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 border border-emerald-500/40 disabled:opacity-40 text-white font-semibold flex items-center gap-2 shadow-sm transition cursor-pointer'
+                    ? 'px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/85 disabled:opacity-40 text-slate-100 text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer'
+                    : 'px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 border border-emerald-500/40 disabled:opacity-40 text-white text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 shadow-sm transition cursor-pointer'
                 }
               >
-                <RefreshCw className="w-4 h-4" />
-                <span>
-                  {lang === 'en'
-                    ? 'Update Macro In-Place (Keep Chip Fixed)'
-                    : 'Makroyu Yerinde Güncelle (Çipin Kalanı Sabit)'}
+                <RefreshCw className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+                <span className="truncate">
+                  {lang === 'en' ? 'Update In-Place' : 'Yerinde Güncelle'}
                 </span>
               </button>
             </>
@@ -1794,10 +1865,13 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                   onApplySynthesizedLayout(activeResult);
                 }}
                 disabled={!canPlaceLayout}
-                className="px-3.5 py-2 rounded-lg bg-slate-800/85 hover:bg-slate-700 disabled:opacity-40 border border-slate-700/85 text-slate-100 font-semibold flex items-center gap-1.5 transition cursor-pointer"
+                className="px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-lg bg-slate-800/85 hover:bg-slate-700 disabled:opacity-40 border border-slate-700/85 text-slate-100 text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
               >
-                <Play className="w-4 h-4 text-slate-300" />
-                <span>
+                <Play className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-slate-300 shrink-0" />
+                <span className="sm:hidden truncate">
+                  {lang === 'en' ? 'Replace Canvas' : 'Tuvali Değiştir'}
+                </span>
+                <span className="hidden sm:inline">
                   {lang === 'en' ? 'Replace Canvas (Top Cell)' : 'Tuvali Değiştir (Ana Hücre)'}
                 </span>
               </button>
@@ -1810,12 +1884,15 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                 disabled={!canPlaceLayout}
                 className={
                   needsYosysRun
-                    ? 'px-4 py-2 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/85 disabled:opacity-40 text-slate-100 font-semibold flex items-center gap-2 transition cursor-pointer'
-                    : 'px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 border border-emerald-500/40 disabled:opacity-40 text-white font-semibold flex items-center gap-2 shadow-sm transition cursor-pointer'
+                    ? 'px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/85 disabled:opacity-40 text-slate-100 text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer'
+                    : 'px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 border border-emerald-500/40 disabled:opacity-40 text-white text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 shadow-sm transition cursor-pointer'
                 }
               >
-                <PackagePlus className="w-4 h-4" />
-                <span>
+                <PackagePlus className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+                <span className="sm:hidden truncate">
+                  {lang === 'en' ? 'Hard Macro' : 'Hard Macro'}
+                </span>
+                <span className="hidden sm:inline">
                   {lang === 'en'
                     ? 'Insert as Hard Macro (Keep Chip)'
                     : 'Çipe Hard Macro (Subcircuit) Ekle'}
@@ -1832,10 +1909,10 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                     onInsertSynthesizedMacro(activeResult, code);
                   }}
                   disabled={!canPlaceLayout}
-                  className="px-3.5 py-2 rounded-lg bg-slate-800/85 hover:bg-slate-700 disabled:opacity-40 border border-slate-700/85 text-slate-100 font-semibold flex items-center gap-1.5 transition cursor-pointer"
+                  className="px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-lg bg-slate-800/85 hover:bg-slate-700 disabled:opacity-40 border border-slate-700/85 text-slate-100 text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
                 >
-                  <PackagePlus className="w-4 h-4 text-sky-400" />
-                  <span>{lang === 'en' ? 'Insert as Hard Macro' : 'Hard Macro Olarak Ekle'}</span>
+                  <PackagePlus className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-sky-400 shrink-0" />
+                  <span className="truncate">{lang === 'en' ? 'Hard Macro' : 'Hard Macro'}</span>
                 </button>
               )}
               <button
@@ -1847,12 +1924,15 @@ export const RtlSynthModal: React.FC<RtlSynthModalProps> = ({
                 disabled={!canPlaceLayout}
                 className={
                   needsYosysRun
-                    ? 'px-4 py-2 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/85 disabled:opacity-40 text-slate-100 font-semibold flex items-center gap-2 transition cursor-pointer'
-                    : 'px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 border border-emerald-500/40 disabled:opacity-40 text-white font-semibold flex items-center gap-2 shadow-sm transition cursor-pointer'
+                    ? 'px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-slate-700/85 disabled:opacity-40 text-slate-100 text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer'
+                    : 'px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg bg-emerald-700 hover:bg-emerald-600 border border-emerald-500/40 disabled:opacity-40 text-white text-[11px] sm:text-xs font-semibold flex items-center justify-center gap-1.5 shadow-sm transition cursor-pointer'
                 }
               >
-                <Play className="w-4 h-4" />
-                <span>
+                <Play className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+                <span className="sm:hidden truncate">
+                  {lang === 'en' ? 'Place on Canvas' : 'Tuvale Yerleştir'}
+                </span>
+                <span className="hidden sm:inline">
                   {lang === 'en'
                     ? 'Place & Route on Canvas (0 DRC + LVS Clean)'
                     : 'Tuvalde Yerleştir ve Bağla (0 DRC + LVS Temiz)'}
