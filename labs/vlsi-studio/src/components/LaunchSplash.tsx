@@ -23,6 +23,7 @@ export const LaunchSplash: React.FC<LaunchSplashProps> = ({
   const [progress, setProgress] = useState(8);
   const finishedRef = useRef(false);
   const exitingRef = useRef(false);
+  const mountedAtRef = useRef(Date.now());
   const onFinishRef = useRef(onFinish);
   onFinishRef.current = onFinish;
 
@@ -40,24 +41,27 @@ export const LaunchSplash: React.FC<LaunchSplashProps> = ({
   }, []);
 
   useEffect(() => {
+    const isMobile =
+      typeof window !== 'undefined' &&
+      (window.innerWidth < 768 || (window.innerHeight < 520 && window.innerWidth < 960));
     const motionOff =
       document.documentElement.getAttribute('data-ui-motion') === 'off' ||
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
     if (motionOff) {
       const tProg = window.setTimeout(() => setProgress(100), 220);
-      const tQuickExit = window.setTimeout(() => triggerExit(true), 1400);
+      const tQuickExit = window.setTimeout(() => triggerExit(true), isMobile ? 1850 : 1200);
       return () => {
         window.clearTimeout(tProg);
         window.clearTimeout(tQuickExit);
       };
     }
 
-    const t1 = window.setTimeout(() => setProgress(38), 160);
-    const t2 = window.setTimeout(() => setProgress(76), 1050);
-    const t3 = window.setTimeout(() => setProgress(96), 1950);
-    const t4 = window.setTimeout(() => setProgress(100), 2450);
-    const tExit = window.setTimeout(() => triggerExit(false), 2800);
+    // Desktop keeps the crisp 1.65s dwell; mobile gets a calmer 2.2s breath before the 980ms velvet fade
+    const t1 = window.setTimeout(() => setProgress(44), 100);
+    const t2 = window.setTimeout(() => setProgress(84), isMobile ? 960 : 780);
+    const t3 = window.setTimeout(() => setProgress(100), isMobile ? 1760 : 1320);
+    const tExit = window.setTimeout(() => triggerExit(false), isMobile ? 2200 : 1650);
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ') {
@@ -71,7 +75,6 @@ export const LaunchSplash: React.FC<LaunchSplashProps> = ({
       window.clearTimeout(t1);
       window.clearTimeout(t2);
       window.clearTimeout(t3);
-      window.clearTimeout(t4);
       window.clearTimeout(tExit);
       window.removeEventListener('keydown', onKey);
     };
@@ -86,7 +89,10 @@ export const LaunchSplash: React.FC<LaunchSplashProps> = ({
       aria-modal="true"
       aria-label="VLSI Studio"
       data-testid="vlsi-launch-splash"
-      onClick={() => triggerExit(true)}
+      onClick={() => {
+        if (Date.now() - mountedAtRef.current < 450) return;
+        triggerExit(true);
+      }}
       style={isReplay ? undefined : { backgroundColor: '#050810' }}
       className={`fixed inset-0 z-[100] flex items-center justify-center p-4 cursor-pointer select-none vlsi-splash-backdrop ${
         isReplay ? 'vlsi-splash-backdrop-replay' : ''
