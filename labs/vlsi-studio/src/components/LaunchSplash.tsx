@@ -45,18 +45,19 @@ export const LaunchSplash: React.FC<LaunchSplashProps> = ({
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
     if (motionOff) {
-      const tProg = window.setTimeout(() => setProgress(100), 120);
-      const tQuickExit = window.setTimeout(() => triggerExit(true), 460);
+      const tProg = window.setTimeout(() => setProgress(100), 220);
+      const tQuickExit = window.setTimeout(() => triggerExit(true), 1400);
       return () => {
         window.clearTimeout(tProg);
         window.clearTimeout(tQuickExit);
       };
     }
 
-    const t1 = window.setTimeout(() => setProgress(44), 100);
-    const t2 = window.setTimeout(() => setProgress(84), 780);
-    const t3 = window.setTimeout(() => setProgress(100), 1320);
-    const tExit = window.setTimeout(() => triggerExit(false), 1650);
+    const t1 = window.setTimeout(() => setProgress(38), 160);
+    const t2 = window.setTimeout(() => setProgress(76), 1050);
+    const t3 = window.setTimeout(() => setProgress(96), 1950);
+    const t4 = window.setTimeout(() => setProgress(100), 2450);
+    const tExit = window.setTimeout(() => triggerExit(false), 2800);
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' || e.key === 'Enter' || e.key === ' ') {
@@ -70,6 +71,7 @@ export const LaunchSplash: React.FC<LaunchSplashProps> = ({
       window.clearTimeout(t1);
       window.clearTimeout(t2);
       window.clearTimeout(t3);
+      window.clearTimeout(t4);
       window.clearTimeout(tExit);
       window.removeEventListener('keydown', onKey);
     };

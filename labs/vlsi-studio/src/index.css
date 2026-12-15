@@ -1235,7 +1235,7 @@ body,
 }
 
 .vlsi-splash-prisms {
-  animation: vlsi-splash-prism-drift 2200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: vlsi-splash-prism-drift 3400ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 @media (prefers-reduced-motion: reduce) {
