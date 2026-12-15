@@ -14,6 +14,7 @@ type WorkerRequest =
         assetBaseUrl: string;
         code: string;
         customTopName?: string;
+        autoSanitize?: boolean;
       };
     };
 
@@ -131,6 +132,7 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
     if (req.cmd === 'synthesize') {
       const data: YosysSynthesisOutput = await runYosysSynthesis(runYosysFn, req.payload.code, {
         customTopName: req.payload.customTopName,
+        autoSanitize: req.payload.autoSanitize ?? true,
         fetchProgress: handleFetchProgress,
         onProgress: (pct, stage) => {
           self.postMessage({ type: 'status', state: 'running', pct, stage });

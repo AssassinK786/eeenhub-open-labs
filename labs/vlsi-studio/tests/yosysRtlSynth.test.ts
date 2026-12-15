@@ -47,6 +47,7 @@ import {
 import {
   normalizeVerilogForYosys,
   runYosysSynthesis,
+  sanitizeVerilogForSynthesis,
   YOSYS_WASM_DOWNLOAD_INFO,
 } from '../src/engine/yosysCore';
 
@@ -1141,6 +1142,90 @@ async function main() {
           otcBus(6, 'ACC') === 6
       );
     }
+  }
+
+  // ---- PRE-SYNTHESIS NON-SYNTHESIZABLE VERILOG SANITIZER & REAL YOSYS TEST ----
+  {
+    const sky130 = TECH_PRESETS[0];
+    const messyVerilog = `
+\`timescale 1ns/1ps
+module adder_with_prints #(parameter W = 2) (
+  input wire [W-1:0] a,
+  input wire [W-1:0] b,
+  output reg [W:0] sum
+);
+  // Comment mentioning $display and initial must NOT trigger false positives
+  initial begin
+    $display("Booting simulation with #5 and end inside string");
+  end
+
+  always @(*) begin
+    sum = #5 a + b;
+    if (a == 2'b11)
+      $display("a is max: %d", a);
+  end
+endmodule
+
+module tb_adder;
+  reg [1:0] a;
+  reg [1:0] b;
+  wire [2:0] sum;
+  always #5 a = ~a;
+  initial begin
+    a = 0; b = 1;
+    $monitor("sum=%d", sum);
+    #20 $finish;
+  end
+endmodule
+`;
+    const san = sanitizeVerilogForSynthesis(messyVerilog, { autoStrip: true });
+    check(
+      'Sanitizer detects DUT module & strips 0-port testbench, $display, initial, #delay, timescale while keeping #(parameter W = 2)',
+      san.detectedDutModule === 'adder_with_prints' &&
+        san.strippedTestbenches.includes('tb_adder') &&
+        san.ignoredCount >= 4 &&
+        san.sanitizedVerilog.includes('#(parameter W = 2)') &&
+        !san.sanitizedVerilog.includes('tb_adder')
+    );
+
+    const synthMessy = await runYosysSynthesis(runYosys, messyVerilog, { autoSanitize: true });
+    const prMessy = placeAndRouteSynthNetlist(synthMessy, sky130, 'ADDER_WITH_PRINTS', {
+      engine: 'yosys',
+      yosysVersion: synthMessy.yosysVersion,
+    });
+    const flatMessy = flattenHierarchy(prMessy.boxes, prMessy.labels, prMessy.instances, prMessy.cellLibrary);
+    const extMessy = extractLayout(flatMessy.boxes, flatMessy.labels, sky130, 'en');
+    const lvsMessy = runLvsVerification(
+      parseSpiceReferenceNetlist(prMessy.goldenSpiceNetlist, sky130),
+      extMessy,
+      'en',
+      15,
+      [],
+      flatMessy.boxes,
+      flatMessy.labels
+    );
+    check(
+      'Real Yosys WASM synthesizes messy Verilog ($display + initial + #5 + tb_adder) into 0 DRC & LVS Clean CMOS silicon!',
+      synthMessy.gates.length >= 6 &&
+        extMessy.drcViolations.length === 0 &&
+        lvsMessy.status === 'pass'
+    );
+
+    const hardWarnVerilog = `
+module bad_hw(input clk, output reg y);
+  real gain;
+  always @(posedge clk) begin
+    while (clk) y <= ~y;
+  end
+endmodule
+`;
+    const hardSan = sanitizeVerilogForSynthesis(hardWarnVerilog, { autoStrip: true });
+    check(
+      'Sanitizer emits explicit warnings for non-synthesizable real & while keywords',
+      hardSan.warningCount >= 2 &&
+        hardSan.notices.some((n) => n.snippet === 'real') &&
+        hardSan.notices.some((n) => n.snippet === 'while')
+    );
   }
 
   console.log(`\nYosys RTL Synthesis Suite: ${passed} passed, ${failed} failed.`);

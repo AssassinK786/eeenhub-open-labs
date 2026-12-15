@@ -1,4 +1,4 @@
-# VLSI Studio (`v1.9.0`)
+# VLSI Studio (`v1.9.5`)
 
 Part of **[EEENHUB Open Web Labs](https://github.com/baykalsarioglu/eeenhub-open-labs)** — developed at the **Department of Electrical & Electronics Engineering, Istanbul Bilgi University** ([eeenhub.com/vlsi](https://eeenhub.com/vlsi/)).
 
@@ -13,7 +13,15 @@ npm run verify:all  # Run 10,200+ workflow, chaos, tapeout, hierarchy, PCell, re
 npm run build       # Typecheck & build static bundle into dist/
 ```
 
-## Key Highlights (`v1.9.0`)
+## Key Highlights (`v1.9.5`)
+
+- **Projects Workspace, IndexedDB Auto-Save, `Ctrl+S` Disk Sync & Browser-Native Cloud Sync (`v1.9.5`):**
+  - **Multi-Project Workspace & Session Recovery:** Every edit auto-saves locally to IndexedDB (Layout + Schematic + Subcells/RTL + LVS Golden Reference + SPICE options) with real vector silicon thumbnails, instant project switching, rename/duplicate/delete, `.vlsi-workspace.json` full-workspace backup, drag-and-drop import, and zero-loss `F5` session recovery.
+  - **Direct Disk & Zero-Backend Cloud Sync:** Bind a `.vlsi.json` inside any local Google Drive, Dropbox, OneDrive, or Git folder via the File System Access API for in-place `Ctrl+S` saving, or connect **Dropbox (OAuth2 PKCE App Folder)** and **Google Drive (`drive.file` folder)** directly from the browser for bidirectional timestamp-aware sync (see [docs/CLOUD_SYNC_SETUP.md](docs/CLOUD_SYNC_SETUP.md)).
+- **Full-Screen RTL → GDSII Studio, Non-Synthesizable Verilog Auto-Sanitizer & Analog Sense Live X-Ray (`v1.9.5`):**
+  - **Dedicated Full-Screen RTL IDE:** 1-click top-bar **`RTL`** studio with line-numbered Verilog editing, `.v` upload, 1-click in-studio **`Guide`** overlay, and lexical pre-synthesis sanitization (`RTL Lint` tab) automatically ignoring simulation-only `` `timescale ``, `$display`/`$monitor`/`$finish`, `initial` blocks, `#delays` (preserving `#(parameter ...)`), and 0-port testbenches.
+  - **Analog Sense Live X-Ray (`Shift+A`):** Real-time common-centroid differential-pair / current-mirror symmetry & `Vos` overlay, tile-coalesced Sakurai–Tamaru inter-net coupling `C_c` arcs with genuine `ngspice-46` BSIM4.8 PEX injection, STI/LOD outer-edge dummy-poly audit, and live operating-region badges.
+  - **Zero-Flash Minimalist Launch Splash & Precision Desktop CAD UI:** Pure-vector obsidian launch splash, velvety modal transitions, distilled single-focus Welcome & Educational Verification notice (zero stacked startup popups), monochrome `File`/`Generate` menus, and 3-tier Schematic LOD.
 
 - **Advanced Place & Route (`OTC M2–M5` Manhattan + Annealing + Flipped Rail), 1,088-MOSFET CPU Assembly on BSIM4.8, RTL Design Reports, Substrate Soft-Connect DRC & Graphite Desktop EDA UI (`v1.9.0`):**
   - **Live `<10 ms` Place & Route Engine:** Switch live between **Topological / Barycenter / Simulated Annealing** placement, **Standard vs. ASIC Flipped Shared-Rail** alternating rows, configurable rows, and **Left-Edge (`M2/M3`)**, **Dedicated**, or PDK-aware **Over-the-Cell Manhattan (`OTC M2–5`: `M2 H · M3 V · M4 H · M5 V`)** routing — shrinking the 1,088-MOSFET CPU die area up to **-82%** and wirelength **-57%** (`0 DRC`, `0` false MIM passives, `1088/1088` LVS Clean) with a bilingual (EN/TR) **Manhattan Orthogonality & Inter-Layer Coupling** educational notice, on-demand `(?)` P&R glossary, and printable/PDF + `.md` **RTL Design Reports**.

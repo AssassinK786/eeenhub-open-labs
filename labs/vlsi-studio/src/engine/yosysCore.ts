@@ -40,6 +40,35 @@ export interface YosysSynthesisStat {
   hasSequentialElements: boolean;
 }
 
+export type VerilogLintKind =
+  | 'testbench_module'
+  | 'system_task'
+  | 'initial_block'
+  | 'clock_gen'
+  | 'timing_delay'
+  | 'timescale'
+  | 'non_synth_keyword';
+
+export interface VerilogLintNotice {
+  id: string;
+  kind: VerilogLintKind;
+  severity: 'info' | 'warning';
+  action: 'ignored' | 'warning';
+  line: number;
+  snippet: string;
+  messageEn: string;
+  messageTr: string;
+}
+
+export interface VerilogSanitizeReport {
+  sanitizedVerilog: string;
+  notices: VerilogLintNotice[];
+  ignoredCount: number;
+  warningCount: number;
+  detectedDutModule?: string;
+  strippedTestbenches: string[];
+}
+
 export interface YosysSynthesisOutput extends SynthNetlist {
   yosysVersion: string;
   gateLevelVerilog: string;
@@ -47,6 +76,7 @@ export interface YosysSynthesisOutput extends SynthNetlist {
   statSummary: YosysSynthesisStat;
   elapsedMs: number;
   autoWrappedModule: boolean;
+  sanitizeReport?: VerilogSanitizeReport;
 }
 
 /**
@@ -191,6 +221,457 @@ const VERILOG_KEYWORDS = new Set([
   'integer',
   'logic',
 ]);
+
+const NON_SYNTH_SYSTEM_TASKS = new Set([
+  '$display',
+  '$displayb',
+  '$displayh',
+  '$displayo',
+  '$write',
+  '$writeb',
+  '$writeh',
+  '$writeo',
+  '$strobe',
+  '$strobeb',
+  '$strobeh',
+  '$strobeo',
+  '$monitor',
+  '$monitorb',
+  '$monitorh',
+  '$monitoro',
+  '$fdisplay',
+  '$fwrite',
+  '$fstrobe',
+  '$fmonitor',
+  '$fopen',
+  '$fclose',
+  '$finish',
+  '$stop',
+  '$dumpfile',
+  '$dumpvars',
+  '$dumpon',
+  '$dumpoff',
+  '$dumpall',
+  '$dumpflush',
+  '$readmemh',
+  '$readmemb',
+  '$info',
+  '$warning',
+  '$error',
+  '$fatal',
+  '$random',
+  '$urandom',
+  '$urandom_range',
+  '$time',
+  '$realtime',
+  '$stime',
+]);
+
+/** Masks // comments, /* comments *\/, and "..." strings with spaces while preserving exact offsets & newlines. */
+function maskVerilogCommentsAndStrings(src: string): string {
+  const out = src.split('');
+  const n = src.length;
+  let i = 0;
+  while (i < n) {
+    const ch = src[i];
+    const next = i + 1 < n ? src[i + 1] : '';
+    if (ch === '/' && next === '/') {
+      out[i] = ' ';
+      out[i + 1] = ' ';
+      i += 2;
+      while (i < n && src[i] !== '\n') {
+        out[i] = ' ';
+        i++;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      out[i] = ' ';
+      out[i + 1] = ' ';
+      i += 2;
+      while (i < n) {
+        if (src[i] === '*' && i + 1 < n && src[i + 1] === '/') {
+          out[i] = ' ';
+          out[i + 1] = ' ';
+          i += 2;
+          break;
+        }
+        if (src[i] !== '\n') out[i] = ' ';
+        i++;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      out[i] = ' ';
+      i++;
+      while (i < n) {
+        if (src[i] === '\\' && i + 1 < n) {
+          out[i] = ' ';
+          if (src[i + 1] !== '\n') out[i + 1] = ' ';
+          i += 2;
+          continue;
+        }
+        const isEnd = src[i] === '"';
+        if (src[i] !== '\n') out[i] = ' ';
+        i++;
+        if (isEnd) break;
+      }
+      continue;
+    }
+    i++;
+  }
+  return out.join('');
+}
+
+function offsetToLine(src: string, offset: number): number {
+  let line = 1;
+  const lim = Math.min(offset, src.length);
+  for (let i = 0; i < lim; i++) {
+    if (src[i] === '\n') line++;
+  }
+  return line;
+}
+
+function compactSnippet(raw: string): string {
+  const oneLine = raw.replace(/\s+/g, ' ').trim();
+  return oneLine.length > 68 ? `${oneLine.slice(0, 65)}...` : oneLine;
+}
+
+function blankCharsPreserveNewlines(chars: string[], start: number, end: number, leadChar?: string): void {
+  let placedLead = false;
+  for (let i = start; i < end && i < chars.length; i++) {
+    if (chars[i] === '\n') continue;
+    if (leadChar && !placedLead) {
+      chars[i] = leadChar;
+      placedLead = true;
+    } else {
+      chars[i] = ' ';
+    }
+  }
+}
+
+/** Finds end index (exclusive) of a Verilog procedural statement or nested begin...end block starting at `pos`. */
+function findProceduralStatementEnd(masked: string, startPos: number): number {
+  const n = masked.length;
+  let i = startPos;
+  while (i < n && /\s/.test(masked[i])) i++;
+
+  // Optional label or begin...end block
+  if (masked.slice(i).match(/^begin\b/)) {
+    let depth = 0;
+    const tokRe = /\b(begin|end)\b/g;
+    tokRe.lastIndex = i;
+    let m: RegExpExecArray | null;
+    while ((m = tokRe.exec(masked)) !== null) {
+      if (m[1] === 'begin') depth++;
+      else {
+        depth--;
+        if (depth === 0) {
+          return tokRe.lastIndex;
+        }
+      }
+    }
+    return n;
+  }
+
+  // Otherwise single statement terminated by ';' (respecting parentheses)
+  let paren = 0;
+  while (i < n) {
+    const ch = masked[i];
+    if (ch === '(') paren++;
+    else if (ch === ')' && paren > 0) paren--;
+    else if (ch === ';' && paren === 0) return i + 1;
+    i++;
+  }
+  return n;
+}
+
+/**
+ * Inspects Verilog/SystemVerilog source for non-synthesizable simulation constructs
+ * (`$display`, `$monitor`, `$finish`, `initial`, `#delay`, `always #clk`, `timescale`,
+ * 0-port testbench modules, `real`, `while`, `fork/join`, `force/release`), optionally
+ * strips simulation-only constructs cleanly while preserving line numbers, and returns
+ * structured bilingual diagnostics.
+ */
+export function sanitizeVerilogForSynthesis(
+  rawCode: string,
+  options?: { autoStrip?: boolean }
+): VerilogSanitizeReport {
+  const autoStrip = options?.autoStrip ?? true;
+  const notices: VerilogLintNotice[] = [];
+  const strippedTestbenches: string[] = [];
+  let detectedDutModule: string | undefined;
+
+  if (!rawCode.trim()) {
+    return {
+      sanitizedVerilog: rawCode,
+      notices: [],
+      ignoredCount: 0,
+      warningCount: 0,
+      strippedTestbenches: [],
+    };
+  }
+
+  const outChars = rawCode.split('');
+  const maskedChars = maskVerilogCommentsAndStrings(rawCode).split('');
+  const getMasked = () => maskedChars.join('');
+
+  const applyBlank = (start: number, end: number, leadChar?: string) => {
+    if (autoStrip) {
+      blankCharsPreserveNewlines(outChars, start, end, leadChar);
+    }
+    blankCharsPreserveNewlines(maskedChars, start, end, leadChar);
+  };
+
+  // 1. Detect & ignore 0-port simulation testbench modules when a real DUT module with ports exists
+  {
+    const masked = getMasked();
+    const modRe = /\bmodule\s+([A-Za-z_][A-Za-z0-9_]*)\b([\s\S]*?)\bendmodule\b/g;
+    const mods: Array<{
+      name: string;
+      start: number;
+      end: number;
+      hasPorts: boolean;
+      looksLikeTb: boolean;
+    }> = [];
+    let m: RegExpExecArray | null;
+    while ((m = modRe.exec(masked)) !== null) {
+      const name = m[1];
+      const body = m[2];
+      const hasPorts = /\b(input|output|inout)\b/.test(body);
+      const looksLikeTb =
+        !hasPorts || /^(tb_|test_|sim_)/i.test(name) || /(_tb|_test|_testbench)$/i.test(name);
+      mods.push({
+        name,
+        start: m.index,
+        end: modRe.lastIndex,
+        hasPorts,
+        looksLikeTb,
+      });
+    }
+    const dutMods = mods.filter((x) => x.hasPorts && !x.looksLikeTb);
+    const fallbackDut = mods.filter((x) => x.hasPorts);
+    const chosenDut = dutMods[0] ?? fallbackDut[0];
+    if (chosenDut) {
+      detectedDutModule = chosenDut.name;
+    }
+    if (chosenDut && mods.length > 1) {
+      for (const mod of mods) {
+        if (mod.name === chosenDut.name) continue;
+        if (!mod.hasPorts) {
+          strippedTestbenches.push(mod.name);
+          const line = offsetToLine(rawCode, mod.start);
+          notices.push({
+            id: `tb-${mod.name}-${line}`,
+            kind: 'testbench_module',
+            severity: 'info',
+            action: autoStrip ? 'ignored' : 'warning',
+            line,
+            snippet: `module ${mod.name} ... endmodule`,
+            messageEn: autoStrip
+              ? `Ignored 0-port simulation testbench "${mod.name}" — synthesizing design module "${chosenDut.name}" instead.`
+              : `0-port simulation testbench "${mod.name}" detected alongside "${chosenDut.name}" (enable auto-ignore to exclude it).`,
+            messageTr: autoStrip
+              ? `0-portlu "${mod.name}" simülasyon testbench’i otomatik yoksayıldı — tasarım modülü "${chosenDut.name}" sentezleniyor.`
+              : `"${chosenDut.name}" yanında 0-portlu "${mod.name}" testbench modülü tespit edildi (dışlamak için otomatik yoksaymayı açın).`,
+          });
+          applyBlank(mod.start, mod.end);
+        }
+      }
+    }
+  }
+
+  // 2. Strip `timescale / `celldefine / `endcelldefine directives cleanly
+  {
+    const masked = getMasked();
+    const dirRe = /^[ \t]*`(timescale|celldefine|endcelldefine)\b[^\n]*/gm;
+    let m: RegExpExecArray | null;
+    while ((m = dirRe.exec(masked)) !== null) {
+      const start = m.index;
+      const end = dirRe.lastIndex;
+      const line = offsetToLine(rawCode, start);
+      const snippet = compactSnippet(rawCode.slice(start, end));
+      notices.push({
+        id: `dir-${line}-${start}`,
+        kind: 'timescale',
+        severity: 'info',
+        action: autoStrip ? 'ignored' : 'warning',
+        line,
+        snippet,
+        messageEn: autoStrip
+          ? `Ignored simulation directive (${snippet}) — timing scale is only used by event simulators.`
+          : `Simulation directive (${snippet}) has no effect on CMOS gate synthesis.`,
+        messageTr: autoStrip
+          ? `Simülasyon yönergesi (${snippet}) yoksayıldı — zaman ölçeği yalnızca simülatörlerde kullanılır.`
+          : `Simülasyon yönergesi (${snippet}) CMOS kapı sentezini etkilemez.`,
+      });
+      applyBlank(start, end);
+    }
+  }
+
+  // 3. Strip `initial` blocks (`initial begin ... end` or single-statement `initial ...;`)
+  {
+    let guard = 0;
+    while (guard++ < 200) {
+      const masked = getMasked();
+      const m = /\binitial\b/.exec(masked);
+      if (!m) break;
+      const start = m.index;
+      const end = findProceduralStatementEnd(masked, start + m[0].length);
+      const line = offsetToLine(rawCode, start);
+      const snippet = compactSnippet(rawCode.slice(start, Math.min(end, start + 80)));
+      notices.push({
+        id: `init-${line}-${start}`,
+        kind: 'initial_block',
+        severity: 'warning',
+        action: autoStrip ? 'ignored' : 'warning',
+        line,
+        snippet,
+        messageEn: autoStrip
+          ? 'Ignored non-synthesizable "initial" block — physical CMOS registers require an explicit reset pin inside always @(posedge clk or posedge rst).'
+          : 'Non-synthesizable "initial" block detected — physical silicon cannot execute simulation initial blocks; use a reset pin instead.',
+        messageTr: autoStrip
+          ? 'Sentezlenemeyen "initial" bloğu yoksayıldı — fiziksel CMOS yazmaçlar için always @(posedge clk or posedge rst) içinde reset pini kullanın.'
+          : 'Sentezlenemeyen "initial" bloğu tespit edildi — gerçek silikonda başlangıç bloğu çalışmaz; reset sinyali kullanın.',
+      });
+      applyBlank(start, end);
+    }
+  }
+
+  // 4. Strip unconditional simulation clock generators (`always #5 clk = ~clk;` or `always begin #5 ... end`)
+  {
+    let guard = 0;
+    while (guard++ < 100) {
+      const masked = getMasked();
+      const m = /\balways\s+(?:#\d|begin\s+#\d)/.exec(masked);
+      if (!m) break;
+      const start = m.index;
+      const end = findProceduralStatementEnd(masked, start + 'always'.length);
+      const line = offsetToLine(rawCode, start);
+      const snippet = compactSnippet(rawCode.slice(start, Math.min(end, start + 80)));
+      notices.push({
+        id: `clkgen-${line}-${start}`,
+        kind: 'clock_gen',
+        severity: 'warning',
+        action: autoStrip ? 'ignored' : 'warning',
+        line,
+        snippet,
+        messageEn: autoStrip
+          ? 'Ignored simulation clock generator (always #delay) — drive clocks externally from the Pro SPICE or Assembly testbench.'
+          : 'Simulation clock generator (always #delay) is not synthesizable into standard cells.',
+        messageTr: autoStrip
+          ? 'Simülasyon saat üreteci (always #gecikme) yoksayıldı — saati Pro SPICE veya Assembly test ortamından sürün.'
+          : 'Simülasyon saat üreteci (always #gecikme) standart hücrelere sentezlenemez.',
+      });
+      applyBlank(start, end);
+    }
+  }
+
+  // 5. Strip non-synthesizable simulation system tasks (`$display`, `$write`, `$monitor`, `$finish`, `$dumpvars`, ...)
+  {
+    let guard = 0;
+    while (guard++ < 300) {
+      const masked = getMasked();
+      const taskRe = /(\$[A-Za-z_][A-Za-z0-9_]*)/g;
+      let hit: RegExpExecArray | null = null;
+      let cur: RegExpExecArray | null;
+      while ((cur = taskRe.exec(masked)) !== null) {
+        if (NON_SYNTH_SYSTEM_TASKS.has(cur[1].toLowerCase())) {
+          hit = cur;
+          break;
+        }
+      }
+      if (!hit) break;
+      const start = hit.index;
+      const taskName = hit[1];
+      const end = findProceduralStatementEnd(masked, start);
+      const line = offsetToLine(rawCode, start);
+      const snippet = compactSnippet(rawCode.slice(start, end));
+      notices.push({
+        id: `sys-${line}-${start}`,
+        kind: 'system_task',
+        severity: 'info',
+        action: autoStrip ? 'ignored' : 'warning',
+        line,
+        snippet,
+        messageEn: autoStrip
+          ? `Ignored simulation task "${taskName}" — print/dump/control tasks have no physical CMOS gate equivalent.`
+          : `Non-synthesizable simulation task "${taskName}" detected — print/control tasks cannot map to CMOS gates.`,
+        messageTr: autoStrip
+          ? `Simülasyon komutu "${taskName}" yoksayıldı — yazdırma/kontrol komutlarının fiziksel CMOS kapı karşılığı yoktur.`
+          : `Sentezlenemeyen simülasyon komutu "${taskName}" tespit edildi — yazdırma komutları CMOS kapıya dönüşmez.`,
+      });
+      // Replace with ';' null statement so `if (en) $display(...); else ...` remains 100% valid Verilog!
+      applyBlank(start, end, ';');
+    }
+  }
+
+  // 6. Strip behavioral inline timing delays (`#5`, `#10ns`, `#2.5`) without touching `#(...)` parameter lists!
+  {
+    const masked = getMasked();
+    const delayRe = /#(\d+(?:\.\d+)?)(?:\s*(?:fs|ps|ns|us|ms|s))?(?![A-Za-z0-9_])/g;
+    const hits: Array<{ start: number; end: number; text: string }> = [];
+    let m: RegExpExecArray | null;
+    while ((m = delayRe.exec(masked)) !== null) {
+      // Skip if preceded by identifier/digit/tick (e.g. hex literal or macro)
+      const prev = m.index > 0 ? masked[m.index - 1] : ' ';
+      if (/[A-Za-z0-9_']/.test(prev)) continue;
+      hits.push({ start: m.index, end: delayRe.lastIndex, text: rawCode.slice(m.index, delayRe.lastIndex) });
+    }
+    for (const h of hits) {
+      const line = offsetToLine(rawCode, h.start);
+      notices.push({
+        id: `delay-${line}-${h.start}`,
+        kind: 'timing_delay',
+        severity: 'info',
+        action: autoStrip ? 'ignored' : 'warning',
+        line,
+        snippet: h.text.trim(),
+        messageEn: autoStrip
+          ? `Ignored behavioral delay (${h.text.trim()}) — true propagation delay is computed from physical layout + BSIM4.8 SPICE.`
+          : `Behavioral timing delay (${h.text.trim()}) is ignored by hardware synthesis.`,
+        messageTr: autoStrip
+          ? `Davranışsal gecikme (${h.text.trim()}) yoksayıldı — gerçek gecikme fiziksel serim + BSIM4.8 SPICE ile hesaplanır.`
+          : `Davranışsal gecikme (${h.text.trim()}) donanım sentezinde dikkate alınmaz.`,
+      });
+      applyBlank(h.start, h.end);
+    }
+  }
+
+  // 7. Warn on hard non-synthesizable constructs that cannot be silently deleted without altering logic
+  {
+    const masked = getMasked();
+    const hardRe = /\b(real|realtime|force|release|fork|join|wait|while)\b/g;
+    let m: RegExpExecArray | null;
+    while ((m = hardRe.exec(masked)) !== null) {
+      const kw = m[1];
+      const line = offsetToLine(rawCode, m.index);
+      notices.push({
+        id: `hard-${kw}-${line}-${m.index}`,
+        kind: 'non_synth_keyword',
+        severity: 'warning',
+        action: 'warning',
+        line,
+        snippet: kw,
+        messageEn: `Non-synthesizable keyword "${kw}" — rewrite using fixed-width bit vectors ([N:0]) or clocked always @(posedge clk) state machines.`,
+        messageTr: `Sentezlenemeyen "${kw}" anahtar kelimesi — sabit genişlikli bit vektörleri ([N:0]) veya saatli always @(posedge clk) durum makinesiyle yeniden yazın.`,
+      });
+    }
+  }
+
+  notices.sort((a, b) => a.line - b.line);
+  const ignoredCount = notices.filter((n) => n.action === 'ignored').length;
+  const warningCount = notices.filter((n) => n.action === 'warning').length;
+
+  return {
+    sanitizedVerilog: autoStrip ? outChars.join('') : rawCode,
+    notices,
+    ignoredCount,
+    warningCount,
+    detectedDutModule,
+    strippedTestbenches,
+  };
+}
 
 /**
  * Accepts full Verilog/SystemVerilog modules as-is, and automatically wraps bare
@@ -635,12 +1116,18 @@ export async function runYosysSynthesis(
   rawCode: string,
   options?: {
     customTopName?: string;
+    autoSanitize?: boolean;
     onProgress?: (pct: number, stage: string) => void;
     fetchProgress?: YosysRunOptions['fetchProgress'];
   }
 ): Promise<YosysSynthesisOutput> {
   const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
-  const { verilog, autoWrapped } = normalizeVerilogForYosys(rawCode, options?.customTopName);
+  const autoSanitize = options?.autoSanitize ?? true;
+  const sanitizeReport = sanitizeVerilogForSynthesis(rawCode, { autoStrip: autoSanitize });
+  const { verilog, autoWrapped } = normalizeVerilogForYosys(
+    sanitizeReport.sanitizedVerilog,
+    options?.customTopName
+  );
 
   const dec = new TextDecoder();
   let stdoutBuf = '';
@@ -732,5 +1219,6 @@ export async function runYosysSynthesis(
     statSummary,
     elapsedMs,
     autoWrappedModule: autoWrapped,
+    sanitizeReport,
   };
 }

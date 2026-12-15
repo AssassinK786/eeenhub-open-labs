@@ -140,6 +140,8 @@ interface SpiceSimTabProps {
   onLatestOpResult?: (op: DcOpResult | null) => void;
   /** Live Replay SPICE on Silicon synchronization hooks */
   isSiliconReplayActive?: boolean;
+  /** Optional inter-net coupling capacitors (Analog Sense C_c PEX injection) */
+  couplingCaps?: Array<{ netA: string; netB: string; capFf: number }>;
   siliconReplayTimeNs?: number | null;
   onStartSiliconReplay?: (payload: {
     tran: TranSimResult;
@@ -273,6 +275,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   onToggleAnnotateOpOnLayout,
   onLatestOpResult,
   isSiliconReplayActive = false,
+  couplingCaps,
   siliconReplayTimeNs = null,
   onStartSiliconReplay,
   onStopSiliconReplay,
@@ -795,7 +798,13 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
       unityGainFeedback && analogPreset.invFeedbackInput && analogPreset.primaryOut
         ? { outNode: analogPreset.primaryOut, fbInNode: analogPreset.invFeedbackInput }
         : null;
-    return { passives, externalVddLoads, currentSources, feedbackPair };
+    return {
+      passives,
+      externalVddLoads,
+      currentSources,
+      feedbackPair,
+      ...(couplingCaps && couplingCaps.length > 0 ? { couplingCaps } : {}),
+    };
   }, [
     analogPreset,
     simMosfets.length,
@@ -806,6 +815,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     mirrorLoadKOhm,
     pinStimuli,
     unityGainFeedback,
+    couplingCaps,
   ]);
 
   // Extract analog fixed DC biases (VBIAS, VCM, etc.) for .OP, .DC, and .AC

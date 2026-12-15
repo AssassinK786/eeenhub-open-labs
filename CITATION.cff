@@ -7,8 +7,8 @@ authors:
     given-names: "Baykal"
     affiliation: "Department of Electrical & Electronics Engineering, Istanbul Bilgi University"
     email: "baykal.sarioglu@bilgi.edu.tr"
-version: "2026.11"
-date-released: "2026-12-13"
+version: "2026.12"
+date-released: "2026-12-15"
 license: Apache-2.0
 url: "https://eeenhub.com/"
 repository-code: "https://github.com/baykalsarioglu/eeenhub-open-labs"
@@ -16,7 +16,11 @@ abstract: >
   EEENHUB Open Web Labs is a collection of zero-install, 100% client-side
   educational engineering studios developed at the Department of Electrical &
   Electronics Engineering, Istanbul Bilgi University. The suite includes
-  VLSI Studio v1.9.0 (real Yosys 0.57 WASM + ABC Verilog-to-GDSII synthesis,
+  VLSI Studio v1.9.5 (multi-project IndexedDB workspace with Ctrl+S disk sync
+  and browser-native Dropbox PKCE / Google Drive OAuth2 sync, full-screen
+  Yosys 0.57 WASM + ABC Verilog-to-GDSII studio with non-synthesizable Verilog
+  auto-sanitizer, Analog Sense live X-Ray with Sakurai-Tamaru C_c BSIM4 PEX,
+  zero-flash vector launch splash, 3-tier Schematic LOD,
   mixed-signal Hard Macros and in-place Macro Re-Spin ECO, live <10 ms Place &
   Route with Topological/Barycenter/Simulated Annealing placement, ASIC Flipped
   Shared-Rail rows, and PDK-aware Over-the-Cell Manhattan M2-M5 routing with

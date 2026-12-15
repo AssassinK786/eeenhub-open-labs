@@ -1,6 +1,11 @@
 node_modules/
 dist/
 demo-media/
+linkedin-screenshots/
+AGENTS.md
+.env
+.env.local
+.env.*.local
 *.zip
 *.log
 *.tsbuildinfo

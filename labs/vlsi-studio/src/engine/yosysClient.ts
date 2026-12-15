@@ -149,7 +149,11 @@ class YosysWorkerClient {
     });
   }
 
-  synthesize(code: string, customTopName?: string): Promise<YosysSynthesisOutput> {
+  synthesize(
+    code: string,
+    customTopName?: string,
+    options?: { autoSanitize?: boolean }
+  ): Promise<YosysSynthesisOutput> {
     if (!this.hasLoadedOnce) {
       this.emitStatus({
         state: 'loading',
@@ -167,6 +171,7 @@ class YosysWorkerClient {
       assetBaseUrl: this.resolveAssetBaseUrl(),
       code,
       customTopName,
+      autoSanitize: options?.autoSanitize ?? true,
     });
   }
 

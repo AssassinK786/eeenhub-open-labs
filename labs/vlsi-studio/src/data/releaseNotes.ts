@@ -28,9 +28,60 @@ export interface ReleaseEntry {
 
 export const RELEASE_NOTES: ReleaseEntry[] = [
   {
-    version: '1.9.0',
+    version: '1.9.5',
     dateEn: 'Latest Release',
     dateTr: 'Son Sürüm',
+    headlineEn:
+      'Projects Workspace (IndexedDB Auto-Save, Ctrl+S Local Disk Sync & Browser-Native Dropbox / Google Drive OAuth2), Full-Screen RTL → GDSII Studio with Verilog Auto-Sanitizer, Analog Sense Live X-Ray & Zero-Flash CAD Polish',
+    headlineTr:
+      'Projeler Çalışma Alanı (IndexedDB Otomatik Kayıt, Ctrl+S Yerel Disk & Tarayıcı İçi Dropbox / Google Drive OAuth2), Tam Ekran RTL → GDSII Stüdyosu + Verilog Otomatik Temizleyici, Analog Sense Canlı X-Ray & Sade CAD Arayüzü',
+    highlights: [
+      {
+        tagEn: 'Projects & Cloud',
+        tagTr: 'Proje & Bulut',
+        titleEn: 'Multi-Project Workspace, IndexedDB Auto-Save, Ctrl+S Disk Sync & Dropbox / Google Drive OAuth2',
+        titleTr: 'Çoklu Proje Yöneticisi, IndexedDB Otomatik Kayıt, Ctrl+S Disk & Dropbox / Google Drive OAuth2',
+        detailEn:
+          'Never lose layout or schematic progress on refresh: every edit auto-saves locally to IndexedDB with vector silicon thumbnails and seamless F5 session recovery (Layout + Schematic + Subcells/RTL + LVS + SPICE). Bind a .vlsi.json file in any local Drive, Dropbox, OneDrive, or Git folder for direct in-place Ctrl+S writes, drag-and-drop project/GDS files onto the canvas, or connect Dropbox (OAuth2 PKCE App Folder) / Google Drive (drive.file) directly from the browser for bidirectional sync.',
+        detailTr:
+          'Sayfa yenilense bile tek bir çizim kaybolmaz: her değişiklik vektör silikon önizlemeleriyle tarayıcıdaki IndexedDB’ye otomatik kaydedilir ve F5 sonrası kaldığı yerden açılır (Layout + Şema + Alt Hücre/RTL + LVS + SPICE). Masaüstü Drive/Dropbox/OneDrive/Git klasöründeki bir .vlsi.json dosyasını bağlayarak Ctrl+S ile doğrudan üzerine yazın, sürükle-bırak açın veya doğrudan tarayıcıdan Dropbox (OAuth2 PKCE) / Google Drive (drive.file) ile çift yönlü senkronlayın.',
+      },
+      {
+        tagEn: 'RTL Studio & Lint',
+        tagTr: 'RTL Stüdyo & Lint',
+        titleEn: 'Full-Screen RTL → GDSII IDE Workbench, Top-Bar RTL Access & Non-Synthesizable Verilog Sanitizer',
+        titleTr: 'Tam Ekran RTL → GDSII Stüdyosu, Üst Çubuk RTL Erişimi & Sentezlenemeyen Verilog Temizleyici',
+        detailEn:
+          'Promoted RTL → GDSII to a dedicated full-screen IDE with line-numbered Verilog editing, .v file upload, 1-click top-bar RTL & Guide access, and an intelligent pre-synthesis sanitizer (RTL Lint tab) that automatically strips simulation-only `timescale, $display/$monitor/$finish, initial blocks, #delays (preserving #(parameter ...)), and 0-port testbenches while warning on non-synthesizable constructs.',
+        detailTr:
+          'RTL → GDSII artık satır numaralı Verilog editörü, .v dosya yükleme, üst çubuktan tek tıkla RTL & Rehber erişimi ve akıllı ön-sentez temizleyici (RTL Lint sekmesi) ile tam ekran bir stüdyo: simülasyona özel `timescale, $display/$finish, initial, #gecikme (parametre #(W=2) korunarak) ve 0-portlu testbench blokları otomatik yoksayılır.',
+      },
+      {
+        tagEn: 'Analog Sense X-Ray',
+        tagTr: 'Analog Sense X-Ray',
+        titleEn: 'Live Analog Layout X-Ray (Common-Centroid Symmetry, Vos, Sakurai–Tamaru C_c PEX & Dummy-Poly STI)',
+        titleTr: 'Canlı Analog Serim X-Ray (Common-Centroid Simetri, Vos, Sakurai–Tamaru C_c PEX & Dummy-Poly STI)',
+        detailEn:
+          'Toggle Analog Sense (Shift+A or Modes) to visualize differential-pair / current-mirror common-centroid axes, thermal-gradient offset estimates (Vos), inter-net 2D/3D coupling capacitance arcs (with real C_c injection into BSIM4.8 post-layout PEX), STI/LOD outer-edge dummy-poly audits, and live transistor operating-region badges directly on the mask layout.',
+        detailTr:
+          'Analog Sense (Shift+A veya Modlar) ile diferansiyel çift / akım aynası ağırlık merkezi simetrisi, tahmini ofset (Vos), iletkenler arası Sakurai–Tamaru kuplaj kapasitesi yayları (BSIM4.8 PEX’e gerçek C_c enjeksiyonuyla), STI/LOD kenar dummy-poly denetimi ve canlı transistör çalışma bölgesi etiketleri doğrudan maske üzerinde görüntülenir.',
+      },
+      {
+        tagEn: 'Precision CAD Polish',
+        tagTr: 'Sade CAD Deneyimi',
+        titleEn: 'Zero-Flash Minimalist Launch Splash, Velvet Modal Choreography & Monochrome Desktop CAD Menus',
+        titleTr: 'Sıfır-Flaş Minimalist Açılış Ekranı, Yumuşak Pencere Geçişleri & Sade Monokrom CAD Menüleri',
+        detailEn:
+          'Added a serene pure-vector obsidian launch splash (~6 KB, zero boot flash, replayable in Settings), smooth open/close modal choreography across every studio window, a distilled single-focus Welcome & Educational Notice dialog (zero stacked startup toasts), monochrome File/Generate menus with keyboard shortcuts, and 3-tier Schematic LOD.',
+        detailTr:
+          'Sıfır flaşlı saf vektör açılış ekranı (~6 KB, Ayarlar’dan tekrar izlenebilir), tüm pencerelerde yumuşak açılış/kapanış geçişleri, tek odaklı sadeleştirilmiş Welcome/Eğitim uyarısı (üst üste binen bildirimler kaldırıldı), kısayollu monokrom Dosya/Üret menüleri ve 3 kademeli Şema LOD eklendi.',
+      },
+    ],
+  },
+  {
+    version: '1.9.0',
+    dateEn: 'Previous Release',
+    dateTr: 'Önceki Sürüm',
     headlineEn:
       'Advanced Place & Route (Simulated Annealing & Flipped Shared-Rail), 1,088-MOSFET CPU Assembly on Real BSIM4.8 Silicon, Replay on Silicon, Graphite Desktop EDA Redesign & Step-by-Step Workflow Guides',
     headlineTr:

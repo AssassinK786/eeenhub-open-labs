@@ -28,6 +28,18 @@ import createNgspiceModule from '@o.z/ngspice-wasm';
 import { TECH_PRESETS } from '../src/data/defaultTech';
 import { EXAMPLE_CELLS } from '../src/data/exampleLayouts';
 import { extractLayout, subtractIntervals1D } from '../src/engine/extractor';
+import { analyzeAnalogSense } from '../src/engine/analogSenseEngine';
+import {
+  ARENA_CHALLENGES,
+  ArenaBsim4Runner,
+  buildChallengeSubmission,
+  computeSiliconElo,
+  evaluateChallengeLocal,
+  evaluateChallengeWithBsim4,
+  getArenaChallenge,
+  parseChallengeSubmission,
+  verifyChallengeSubmissionWithBsim4,
+} from '../src/engine/challengeArenaEngine';
 import {
   buildGroupBoundsCache,
   buildInstanceRenderCache,
@@ -2295,6 +2307,338 @@ function runSuite10_LodRenderCacheAndDummyFillOptimization(): void {
   );
 }
 
+// ============================================================================
+// SUITE 11: ANALOG SENSE LIVE X-RAY & REAL BSIM4 INTER-NET C_c PEX INJECTION
+// ============================================================================
+async function runSuite11_AnalogSenseAndCouplingPex(): Promise<void> {
+  console.log('\n--- Suite 11: Analog Sense Live X-Ray & Inter-Net C_c BSIM4 PEX ---');
+  const tech = TECH_PRESETS[0];
+
+  // S11.1: 5T Diff Pair OTA detects both Differential Pair & Current Mirror + coupling C_c
+  const otaEx = EXAMPLE_CELLS.find((e) => e.id === 'ota_5t_diff')!;
+  const otaExt = extractLayout(otaEx.boxes, otaEx.labels, tech, 'en');
+  const otaSense = analyzeAnalogSense(otaEx.boxes, otaExt.mosfets, otaExt.nets, tech);
+  const otaHasDiff = otaSense.matchedPairs.some((p) => p.kind === 'diff_pair');
+  const otaHasMirror = otaSense.matchedPairs.some((p) => p.kind === 'current_mirror');
+  check(
+    'S11.1:AnalogSense5TOtaDetectsDiffPairMirrorAndCoupling',
+    otaHasDiff &&
+      otaHasMirror &&
+      otaSense.couplingCaps.length > 0 &&
+      otaSense.totalCouplingCapFf > 0.1 &&
+      otaSense.artistryScore >= 0 &&
+      otaSense.artistryScore <= 100 &&
+      otaSense.mentorTipEn.length > 10 &&
+      otaSense.mentorTipTr.length > 10,
+    `pairs=${otaSense.matchedPairs.length} diff=${otaHasDiff} mirror=${otaHasMirror} ccPairs=${otaSense.couplingCaps.length} sumCc=${otaSense.totalCouplingCapFf}fF score=${otaSense.artistryScore}`
+  );
+
+  // S11.2: 2-Stage Miller Op-Amp detects analog pairs + real vertical/lateral coupling arcs
+  const millerEx = EXAMPLE_CELLS.find((e) => e.id === 'miller_opamp_2stg')!;
+  const millerExt = extractLayout(millerEx.boxes, millerEx.labels, tech, 'en');
+  const millerSense = analyzeAnalogSense(millerEx.boxes, millerExt.mosfets, millerExt.nets, tech);
+  check(
+    'S11.2:AnalogSenseMillerOpAmpDetectsPairsAndCouplingArcs',
+    millerSense.matchedPairs.length >= 2 &&
+      millerSense.couplingArcs.length > 0 &&
+      millerSense.couplingCaps.length > 0,
+    `pairs=${millerSense.matchedPairs.length} arcs=${millerSense.couplingArcs.length} sumCc=${millerSense.totalCouplingCapFf}fF score=${millerSense.artistryScore}`
+  );
+
+  // S11.3: 1:2 Current Mirror detects ~1:2 width ratio accurately
+  const cmEx = EXAMPLE_CELLS.find((e) => e.id === 'current_mirror_1to2')!;
+  const cmExt = extractLayout(cmEx.boxes, cmEx.labels, tech, 'en');
+  const cmSense = analyzeAnalogSense(cmEx.boxes, cmExt.mosfets, cmExt.nets, tech);
+  const cmPair = cmSense.matchedPairs.find((p) => p.kind === 'current_mirror');
+  check(
+    'S11.3:AnalogSenseCurrentMirrorDetectsWidthRatio',
+    Boolean(cmPair) && cmPair!.widthRatio >= 1.8 && cmPair!.widthRatio <= 2.2,
+    `mirror=${cmPair?.label ?? 'none'} ratio=1:${cmPair?.widthRatio ?? 0}`
+  );
+
+  // S11.4: ABBA Common-Centroid Diff Pair PCell achieves CC Lock (<=0.2um) & Dummy Poly Protection!
+  const abbaWithDummy = generatePCell(
+    {
+      kind: 'diff_pair',
+      mosType: 'nmos',
+      wPerFingerLambda: 8,
+      lLambda: 2,
+      pattern: 'abba',
+      dummyGates: true,
+      guardRing: false,
+    },
+    tech
+  );
+  const abbaExt = extractLayout(abbaWithDummy.cell.boxes, abbaWithDummy.cell.labels, tech, 'en');
+  const abbaSense = analyzeAnalogSense(abbaWithDummy.cell.boxes, abbaExt.mosfets, abbaExt.nets, tech);
+  const abbaDiff = abbaSense.matchedPairs.find((p) => p.kind === 'diff_pair');
+
+  const abbaNoDummy = generatePCell(
+    {
+      kind: 'diff_pair',
+      mosType: 'nmos',
+      wPerFingerLambda: 8,
+      lLambda: 2,
+      pattern: 'abba',
+      dummyGates: false,
+      guardRing: false,
+    },
+    tech
+  );
+  const abbaNoDummyExt = extractLayout(
+    abbaNoDummy.cell.boxes,
+    abbaNoDummy.cell.labels,
+    tech,
+    'en'
+  );
+  const abbaNoDummySense = analyzeAnalogSense(
+    abbaNoDummy.cell.boxes,
+    abbaNoDummyExt.mosfets,
+    abbaNoDummyExt.nets,
+    tech
+  );
+  check(
+    'S11.4:AbbaCommonCentroidLockAndDummyLodAudit',
+    Boolean(abbaDiff) &&
+      abbaDiff!.status === 'common_centroid' &&
+      abbaDiff!.centroidDistUm <= 0.2 &&
+      abbaSense.dummyScore === 100 &&
+      abbaSense.exposedEdgeCount === 0 &&
+      abbaNoDummySense.exposedEdgeCount > 0 &&
+      abbaNoDummySense.dummyScore < 100,
+    `abbaStatus=${abbaDiff?.status ?? 'none'} dist=${abbaDiff?.centroidDistUm ?? -1}um dummyWith=${abbaSense.dummyScore} dummyWithout=${abbaNoDummySense.dummyScore} exposedWithout=${abbaNoDummySense.exposedEdgeCount}`
+  );
+
+  // S11.5: Real ngspice-46 BSIM4.8 .AC Bode with Analog Sense C_c coupling caps injected cleanly
+  const acRes = await runNgspiceAcBode(createNgspiceModule, {
+    mosfets: otaExt.mosfets,
+    nets: otaExt.nets,
+    passives: otaExt.passives,
+    tech,
+    acInput: 'VIP',
+    invInputNet: 'VIN',
+    isDifferential: true,
+    acOutput: 'VOUT',
+    fixedInputs: { VIP: 0.9, VIN: 0.9, VBIAS: 0.65 },
+    vddVoltage: 1.8,
+    loadCapFf: 20,
+    fStartHz: 1e3,
+    fStopHz: 1e9,
+    ptsPerDec: 6,
+    mnaOpts: {
+      couplingCaps: otaSense.couplingCaps,
+    },
+  });
+  const hasCcInDeck = acRes.netlist.includes('C_CC_1 ');
+  check(
+    'S11.5:NgspiceBsim4InjectsRealCouplingCapsIntoPostLayoutPex',
+    hasCcInDeck &&
+      acRes.points.length >= 20 &&
+      Number.isFinite(acRes.metrics.dcGainDb) &&
+      acRes.metrics.dcGainDb > 15,
+    `hasC_CC=${hasCcInDeck} pts=${acRes.points.length} dcGain=${acRes.metrics.dcGainDb.toFixed(1)}dB`
+  );
+}
+
+// ============================================================================
+// SUITE 12: SILICON ARENA 7-LEVEL BSIM4 REFEREE & ANTI-CHEAT JUDGE VERIFIER
+// ============================================================================
+async function runSuite12_SiliconArenaRefereeAndAntiCheat(): Promise<void> {
+  console.log('\n--- Suite 12: Silicon Arena 7-Level BSIM4 Referee & Anti-Cheat Judge ---');
+  const tech = TECH_PRESETS[0];
+  const nodeRunner: ArenaBsim4Runner = {
+    runDcSweep: (p) => runNgspiceDcSweep(createNgspiceModule, p),
+    runTransient: (p) => runNgspiceTransient(createNgspiceModule, p),
+    runOp: (p) => runNgspiceDcOp(createNgspiceModule, p),
+    runAcBode: (p) => runNgspiceAcBode(createNgspiceModule, p),
+  };
+
+  // S12.1: Every one of the 7 Arena starter layouts is 0 DRC, 0 Hard Tap ERC, LVS Clean — AND fails >= 1 puzzle gate on Turn 1!
+  let allStartersClean = true;
+  let allStartersRequireWork = true;
+  const starterNotes: string[] = [];
+  for (const ch of ARENA_CHALLENGES) {
+    const st = ch.buildStarter();
+    const loc = evaluateChallengeLocal({
+      challenge: ch,
+      boxes: st.boxes,
+      labels: st.labels,
+      tech,
+      lang: 'en',
+    });
+    if (loc.drcCount !== 0 || loc.hardSignoffCount !== 0 || loc.lvsStatus !== 'pass') {
+      allStartersClean = false;
+      starterNotes.push(
+        `Lv${ch.level}(drc=${loc.drcCount},tap=${loc.hardSignoffCount},lvs=${loc.lvsStatus})`
+      );
+    }
+    // Verify no starter can pass immediately on Turn 1 without edits (Lv1 fails BSIM4 VM, Lv2-7 fail local spec gates!)
+    if (ch.level >= 2 && loc.allLocalGatesPass) {
+      allStartersRequireWork = false;
+      starterNotes.push(`Lv${ch.level}(STARTER_TOO_EASY)`);
+    }
+  }
+  check(
+    'S12.1:All7ArenaStartersAreCleanAndCannotInstantPass',
+    allStartersClean && allStartersRequireWork && ARENA_CHALLENGES.length === 7,
+    starterNotes.length > 0 ? starterNotes.join(' ') : '7/7 starters clean & require real player edits'
+  );
+
+  // S12.2: Lv1 Starter fails skewed VM while Balanced CMOS Inverter passes real BSIM4 .DC & wins Medal!
+  const lv1 = getArenaChallenge('lv1_first_silicon')!;
+  const lv1Starter = lv1.buildStarter();
+  const lv1FailRes = await evaluateChallengeWithBsim4({
+    challenge: lv1,
+    boxes: lv1Starter.boxes,
+    labels: lv1Starter.labels,
+    tech,
+    runner: nodeRunner,
+  });
+  const invSolved = EXAMPLE_CELLS.find((e) => e.id === 'cmos_inverter')!;
+  const lv1PassRes = await evaluateChallengeWithBsim4({
+    challenge: lv1,
+    boxes: invSolved.boxes,
+    labels: invSolved.labels,
+    tech,
+    runner: nodeRunner,
+    elapsedSec: 42.6,
+  });
+  check(
+    'S12.2:ArenaLv1Bsim4DcRejectsSkewedStarterAndAwardsBalancedInverter',
+    !lv1FailRes.passed &&
+      lv1PassRes.passed &&
+      lv1PassRes.medal !== 'none' &&
+      lv1PassRes.score >= 700 &&
+      lv1PassRes.elapsedSec === 42.6,
+    `starterVM=${lv1FailRes.metrics.vmV}V(pass=${lv1FailRes.passed}) solvedVM=${lv1PassRes.metrics.vmV}V(medal=${lv1PassRes.medal},score=${lv1PassRes.score},t=${lv1PassRes.elapsedSec}s)`
+  );
+
+  // S12.3: Lv2 Compact NAND2 passes real BSIM4 .TRAN delay gate & earns Gold/Grandmaster!
+  const lv2 = getArenaChallenge('lv2_compact_nand')!;
+  const nandSolved = EXAMPLE_CELLS.find((e) => e.id === 'cmos_nand2')!;
+  const lv2PassRes = await evaluateChallengeWithBsim4({
+    challenge: lv2,
+    boxes: nandSolved.boxes,
+    labels: nandSolved.labels,
+    tech,
+    runner: nodeRunner,
+  });
+  check(
+    'S12.3:ArenaLv2Bsim4TranVerifiesCompactNand2',
+    lv2PassRes.passed &&
+      lv2PassRes.metrics.tpdPs !== null &&
+      (lv2PassRes.metrics.tpdPs ?? 999) <= 120 &&
+      lv2PassRes.score >= 700,
+    `tpd=${lv2PassRes.metrics.tpdPs}ps medal=${lv2PassRes.medal} score=${lv2PassRes.score}`
+  );
+
+  // S12.4: Lv5 Crosstalk Shielding Starter fails C_c gate; rerouting CLK to quiet margin passes BSIM4 .AC!
+  const lv5 = getArenaChallenge('lv5_silent_routing')!;
+  const lv5Starter = lv5.buildStarter();
+  const lv5FailLocal = evaluateChallengeLocal({
+    challenge: lv5,
+    boxes: lv5Starter.boxes,
+    labels: lv5Starter.labels,
+    tech,
+  });
+  const lv5SolvedBoxes = lv5Starter.boxes
+    .filter((b) => !b.id.startsWith('a5-clk-'))
+    .concat([{ id: 'a5-clk-quiet', layer: 'metal2', x1: 0, y1: -12, x2: 30, y2: -8 }]);
+  const lv5SolvedLabels = lv5Starter.labels.map((l) =>
+    l.text === 'CLK' ? { ...l, x: 15, y: -10 } : l
+  );
+  const lv5PassRes = await evaluateChallengeWithBsim4({
+    challenge: lv5,
+    boxes: lv5SolvedBoxes,
+    labels: lv5SolvedLabels,
+    tech,
+    runner: nodeRunner,
+  });
+  check(
+    'S12.4:ArenaLv5CrosstalkShieldingFailsAggressorAndPassesReroutedClk',
+    !lv5FailLocal.allLocalGatesPass &&
+      lv5FailLocal.analogSense.criticalCouplingCapFf > 0.25 &&
+      lv5PassRes.passed &&
+      lv5PassRes.criticalCcFf <= 0.25,
+    `starterCc=${lv5FailLocal.analogSense.criticalCouplingCapFf}fF solvedCc=${lv5PassRes.criticalCcFf}fF gain=${lv5PassRes.metrics.dcGainDb}dB medal=${lv5PassRes.medal}`
+  );
+
+  // S12.5: Zero-Server Anti-Cheat Judge catches forged JSON score while approving genuine submission!
+  const genuineSub = buildChallengeSubmission({
+    challengeId: lv1.id,
+    playerName: 'Ada Lovelace',
+    affiliation: 'Istanbul Bilgi University',
+    techId: tech.id,
+    craftMode: 'pure_manual',
+    boxes: invSolved.boxes,
+    labels: invSolved.labels,
+    instances: [],
+    cellLibrary: {},
+    result: lv1PassRes,
+  });
+  const genuineParsed = parseChallengeSubmission(JSON.stringify(genuineSub));
+  const genuineJudged = await verifyChallengeSubmissionWithBsim4(
+    genuineParsed,
+    'ada-lv1.vlsichallenge.json',
+    nodeRunner
+  );
+
+  const forgedSub = {
+    ...genuineSub,
+    playerName: 'Cheater Bot',
+    boxes: lv1Starter.boxes,
+    labels: lv1Starter.labels,
+    claimedResult: {
+      passed: true,
+      medal: 'grandmaster' as const,
+      score: 999,
+      dieAreaUm2: 1.0,
+      artistryScore: 100,
+    },
+  };
+  const forgedJudged = await verifyChallengeSubmissionWithBsim4(
+    parseChallengeSubmission(JSON.stringify(forgedSub)),
+    'cheater-lv1.vlsichallenge.json',
+    nodeRunner
+  );
+  check(
+    'S12.5:AntiCheatJudgeApprovesGenuineAndFlagsTamperedJson',
+    !genuineJudged.tampered &&
+      Boolean(genuineJudged.verified?.passed) &&
+      forgedJudged.tampered &&
+      !forgedJudged.verified?.passed,
+    `genuineTampered=${genuineJudged.tampered}(pass=${genuineJudged.verified?.passed}) forgedTampered=${forgedJudged.tampered}(pass=${forgedJudged.verified?.passed})`
+  );
+
+  // S12.6: Silicon Elo rating scales cleanly from 800 baseline
+  const elo0 = computeSiliconElo({ playerName: '', affiliation: '', records: {} });
+  const elo1 = computeSiliconElo({
+    playerName: 'Ada',
+    affiliation: 'Bilgi',
+    records: {
+      lv1_first_silicon: {
+        bestMedal: 'gold',
+        bestScore: 860,
+        bestAreaUm2: 5.8,
+        bestCraftMode: 'pure_manual',
+        completedAtIso: new Date().toISOString(),
+      },
+      lv7_miller_grandmaster: {
+        bestMedal: 'grandmaster',
+        bestScore: 940,
+        bestAreaUm2: 55,
+        bestCraftMode: 'pure_manual',
+        completedAtIso: new Date().toISOString(),
+      },
+    },
+  });
+  check(
+    'S12.6:SiliconEloRatingProgressesDeterministically',
+    elo0.elo === 800 && elo0.solvedCount === 0 && elo1.elo > 1150 && elo1.solvedCount === 2,
+    `elo0=${elo0.elo} elo2=${elo1.elo}(${elo1.titleEn})`
+  );
+}
+
 async function main(): Promise<void> {
   console.log('======================================================================');
   console.log(' VLSI Studio — Label, Internet SPICE Bias & Scope Zoom Verification');
@@ -2310,6 +2654,8 @@ async function main(): Promise<void> {
   runSuite8_PCellDropLatchUpErcSplitNetTorture();
   await runSuite9_ZeroDeadKnobSpiceSensitivity();
   runSuite10_LodRenderCacheAndDummyFillOptimization();
+  await runSuite11_AnalogSenseAndCouplingPex();
+  await runSuite12_SiliconArenaRefereeAndAntiCheat();
 
   console.log('\n======================================================================');
   console.log(` TOTAL: ${totalPass} PASSED, ${totalFail} FAILED`);
