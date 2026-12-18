@@ -8,7 +8,7 @@ authors:
     affiliation: "Department of Electrical & Electronics Engineering, Istanbul Bilgi University"
     email: "baykal.sarioglu@bilgi.edu.tr"
 version: "2026.12"
-date-released: "2026-12-15"
+date-released: "2026-12-18"
 license: Apache-2.0
 url: "https://eeenhub.com/"
 repository-code: "https://github.com/baykalsarioglu/eeenhub-open-labs"
@@ -16,7 +16,10 @@ abstract: >
   EEENHUB Open Web Labs is a collection of zero-install, 100% client-side
   educational engineering studios developed at the Department of Electrical &
   Electronics Engineering, Istanbul Bilgi University. The suite includes
-  VLSI Studio v1.9.6 (live 3D SPICE transient replay inside 3D Silicon Explorer
+  VLSI Studio v1.9.7 (70–100+ MB streaming Web-Worker GDSII/.gds.gz engine,
+  clean-room multi-file PDK .tf/display.drf/.layermap/.lib/.scs importer,
+  pad-preserving full-chip rendering, 77x faster large-die CMP sign-off,
+  universal non-blocking progress bars, live 3D SPICE transient replay inside 3D Silicon Explorer
   with 60 FPS WebGL2 GPU voltage texture and 3D channel/metal/via current
   carrier streams, multi-file Verilog and `include RTL-to-GDSII synthesis
   verified across all 7 Open PDKs, O(1) spatial-hashed large-chip 3D engine,

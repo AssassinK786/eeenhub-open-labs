@@ -194,7 +194,10 @@ function computeCircuitFingerprint(
   tech: TechFile,
   vddVoltage: number
 ): string {
-  let s = `${tech.id}|${tech.prmFileName || ''}|${tech.rawSpiceModels?.length ?? 0}|${vddVoltage}|M${mosfets.length}|P${passives.length}|N${nets.length}|`;
+  const deckFilesSig = tech.spiceDeckFiles
+    ? tech.spiceDeckFiles.map((f) => `${f.path}:${f.content.length}`).join(',')
+    : '';
+  let s = `${tech.id}|${tech.prmFileName || ''}|${tech.rawSpiceModels?.length ?? 0}|${deckFilesSig}|${tech.selectedSpiceCornerSection || ''}|${tech.selectedNmosModel || ''}|${tech.selectedPmosModel || ''}|${vddVoltage}|M${mosfets.length}|P${passives.length}|N${nets.length}|`;
   for (let i = 0; i < mosfets.length; i++) {
     const m = mosfets[i];
     s += `${m.id}:${m.type}:${m.gateNet}:${m.drainNet}:${m.sourceNet}:${m.bulkNet}:${m.wUm}:${m.lUm}:${m.adUm2.toFixed(3)}:${m.asUm2.toFixed(3)};`;

@@ -28,9 +28,50 @@ export interface ReleaseEntry {
 
 export const RELEASE_NOTES: ReleaseEntry[] = [
   {
-    version: '1.9.6',
+    version: '1.9.7',
     dateEn: 'Latest Release',
     dateTr: 'Son Sürüm',
+    headlineEn:
+      '70–100+ MB Streaming Web-Worker GDSII (.gds / .gds.gz), Clean-Room Multi-File PDK Stack (.tf / display.drf / .layermap / .scs / .lib), Full-Chip Pad-Preserving Render (77× Faster Sign-Off) & Live % Progress Bars Everywhere',
+    headlineTr:
+      '70–100+ MB Akışlı Web-Worker GDSII (.gds / .gds.gz), Çok Dosyalı Clean-Room PDK Yükleyici (.tf / display.drf / .layermap / .scs / .lib), Pad Koruyucu Tam-Çip Çizim (77× Hızlı Sign-Off) & Her Yüklemede Canlı % İlerleme Çubukları',
+    highlights: [
+      {
+        tagEn: '70+ MB GDSII',
+        tagTr: '70+ MB GDSII',
+        titleEn: 'Streaming Web-Worker GDSII / .gds.gz Engine with Pad-Preserving Full-Chip Import & Export',
+        titleTr: 'Pad Koruyucu Tam-Çip İçe/Dışa Aktarımlı Web-Worker GDSII / .gds.gz Motoru',
+        detailEn:
+          'Open and export multi-million-shape tape-out dies (70–100+ MB .gds and gzip-compressed .gds.gz) off the main thread in milliseconds with compact Int32 storage, O(unique_cells) DAG inspection, fair water-filling + log-area structural priority (preserving every bond pad, power ring, ESD macro, and core cell), automatic visual styling for unmapped GDS layers, and an active-PDK layer mismatch banner.',
+        detailTr:
+          'Milyonlarca poligonluk gerçek çip dosyalarını (70–100+ MB .gds ve sıkıştırılmış .gds.gz) ana iş parçacığını dondurmadan milisaniyeler içinde açın ve dışa aktarın: kompakt Int32 bellek, adil hücre kotası + alan-öncelikli seçim (tüm bond pad, güç halkası ve makrolar korunur), eşleşmeyen GDS katmanları için otomatik görsel katman boyama ve aktif PDK katman uyumsuzluk uyarısı.',
+      },
+      {
+        tagEn: 'Multi-File PDK',
+        tagTr: 'Çok Dosyalı PDK',
+        titleEn: 'Clean-Room Multi-File PDK Importer (.tf + display.drf + .layermap + .lib / .l / .scs)',
+        titleTr: 'Çok Dosyalı Clean-Room PDK İçe Aktarıcı (.tf + display.drf + .layermap + .lib / .l / .scs)',
+        detailEn:
+          'Select or drag-and-drop multiple open/custom PDK files together in browser memory: S-expression technology files paired with display.drf colors, stream layer maps, and nested .lib/.l/.inc/.scs BSIM3/BSIM4/PSP103 corner decks mounted directly into ngspice-46 with zero server uploads.',
+        detailTr:
+          'Birden fazla PDK dosyasını tarayıcı belleğinde tek seferde birleştirin: .tf teknoloji dosyalarıyla eşleştirilen display.drf renkleri, katman haritaları ve iç içe .lib/.l/.inc/.scs BSIM3/BSIM4/PSP103 köşe modelleri doğrudan yerel ngspice-46 içine yüklenir.',
+      },
+      {
+        tagEn: 'Zero-Freeze UX',
+        tagTr: 'Donmasız Akış',
+        titleEn: 'Instant Startup Recovery, 77× Faster Large-Die Sign-Off & Mandatory Live % Progress Bars',
+        titleTr: 'Anında Açılış, 77× Hızlı Büyük Çip Sign-Off & Her Büyük Yüklemede Canlı % Çubuğu',
+        detailEn:
+          'Fixed low-zoom frustum culling on millimeter-scale dies, eliminated the 5.5 s CMP tile stall (72 ms), added deferred instant boot for >4,000-shape saved chips with 1-click Load Chip, and wired non-blocking % progress bars across GDS/PDK/JSON/Magic open, replace, restore, and export.',
+        detailTr:
+          'Milimetre ölçekli çiplerde düşük yakınlaştırma kırpılması ve 5.5 sn süren CMP yoğunluk takılması (72 ms) giderildi; >4.000 şekilli kayıtlı çipler için anında açılış + tek tık Load Chip ve tüm GDS/PDK/proje açma, geri yükleme ve dışa aktarma adımlarına canlı % ilerleme çubuğu eklendi.',
+      },
+    ],
+  },
+  {
+    version: '1.9.6',
+    dateEn: 'v1.9.6',
+    dateTr: 'v1.9.6',
     headlineEn:
       'Live 3D SPICE Replay inside 3D Silicon Explorer (60 FPS GPU Voltage Texture + 3D Channel, Metal & Vertical Via Current Streams) and Multi-File Verilog & `include RTL → GDSII Support',
     headlineTr:

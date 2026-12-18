@@ -487,6 +487,134 @@ m_inner_p d g s b custom_pfet_mod w={w} l={l} ad={ad} as={as} pd={pd} ps={ps}
     check((res.mosfetOps[nmosInv.id]?.idUa ?? 0) > 1, `${label} deck gracefully fell back to calibrated BSIM4.8.2`, `Id=${res.mosfetOps[nmosInv.id]?.idUa}uA`);
   }
 
+  // 5F. Multi-File Nested .LIB + LEVEL=49 BSIM3v3 + Single-Quoted Math + Explicit Core vs I/O Device Selection
+  const multiTopLib = `
+.lib tt_mm
+.param dvth_n=0.01 dvth_p=-0.01
+.lib "models/mos_devices.l" dev_tt
+.endl tt_mm
+.lib ff_mm
+.param dvth_n=-0.06 dvth_p=0.06
+.lib "models/mos_devices.l" dev_tt
+.endl ff_mm
+`;
+  const multiLeafMos = `
+.lib dev_tt
+.model nch_core.1 nmos level=49 version=3.24 vth0='0.40+dvth_n' tox=4.1e-9 u0=420 lmin=0.12u lmax=10u wmin=0.20u wmax=100u
+.model nch_io.1 nmos level=49 version=3.24 vth0='0.68+dvth_n' tox=7.0e-9 u0=380 lmin=0.12u lmax=10u wmin=0.20u wmax=100u
+.model pch_core.1 pmos level=49 version=3.24 vth0='-0.42+dvth_p' tox=4.1e-9 u0=125 lmin=0.12u lmax=10u wmin=0.20u wmax=100u
+.model pch_io.1 pmos level=49 version=3.24 vth0='-0.70+dvth_p' tox=7.0e-9 u0=115 lmin=0.12u lmax=10u wmin=0.20u wmax=100u
+.endl dev_tt
+`;
+  const multiCoreTech = {
+    ...sky130,
+    isCustom: true,
+    prmFileName: 'toplevel.lib',
+    rawSpiceModels: multiTopLib,
+    spiceDeckFiles: [
+      { path: 'toplevel.lib', content: multiTopLib },
+      { path: 'models/mos_devices.l', content: multiLeafMos },
+    ],
+    selectedSpiceCornerSection: 'tt_mm',
+    selectedNmosModel: 'nch_core',
+    selectedPmosModel: 'pch_core',
+  };
+  const multiIoTech = {
+    ...multiCoreTech,
+    selectedNmosModel: 'nch_io',
+    selectedPmosModel: 'pch_io',
+  };
+  const multiFfTech = {
+    ...multiCoreTech,
+    selectedSpiceCornerSection: 'ff_mm',
+  };
+  const opMultiCore = await runNgspiceDcOp(factory, { mosfets: invEx.mosfets, nets: invEx.nets, tech: multiCoreTech, fixedInputs: { IN: 0.9 }, vddVoltage: 1.8, loadCapFf: 15 });
+  const opMultiIo = await runNgspiceDcOp(factory, { mosfets: invEx.mosfets, nets: invEx.nets, tech: multiIoTech, fixedInputs: { IN: 0.9 }, vddVoltage: 1.8, loadCapFf: 15 });
+  const opMultiFf = await runNgspiceDcOp(factory, { mosfets: invEx.mosfets, nets: invEx.nets, tech: multiFfTech, fixedInputs: { IN: 0.9 }, vddVoltage: 1.8, loadCapFf: 15 });
+  check(
+    !opMultiCore.warningEn &&
+      (opMultiCore.deckLabel?.includes('toplevel.lib (+1)') ?? false) &&
+      (opMultiCore.mosfetOps[nmosInv.id]?.idUa ?? 0) > (opMultiIo.mosfetOps[nmosInv.id]?.idUa ?? 9999),
+    'Multi-file nested .lib BSIM3v3 + Core vs I/O model picker produces distinct physical Id',
+    `CoreId=${opMultiCore.mosfetOps[nmosInv.id]?.idUa}uA > IoId=${opMultiIo.mosfetOps[nmosInv.id]?.idUa}uA`
+  );
+  check(
+    opMultiFf.iddUa > opMultiCore.iddUa,
+    'Multi-file explicit corner selector [ff_mm] increases Idd vs [tt_mm]',
+    `FF=${opMultiFf.iddUa}uA > TT=${opMultiCore.iddUa}uA`
+  );
+
+  // 5G. Multi-File Spectre (.scs) Transpiled Binned BSIM4 Deck Running End-to-End on Real ngspice-46 (.OP + .TRAN)
+  const scsTop = `
+simulator lang=spectre
+library generic_scs_pdk
+section tt
+  parameters dv_s=0.01
+  include "bsim4_bins.scs" section=mos_tt
+endsection tt
+endlibrary generic_scs_pdk
+`;
+  const scsLeaf = `
+simulator lang=spectre
+section mos_tt
+  model nch_scs bsim4 {
+    type=n
+    toxe=3.0e-9
+    1: { lmin=0.06u lmax=0.25u vth0=0.38+dv_s u0=0.042 }
+    2: { lmin=0.25u lmax=10u vth0=0.35+dv_s u0=0.045 }
+  }
+  model pch_scs bsim4 {
+    type=p
+    toxe=3.1e-9
+    vth0=-0.40-dv_s
+    u0=0.012
+  }
+endsection mos_tt
+`;
+  const scsTech = {
+    ...sky130,
+    isCustom: true,
+    prmFileName: 'top.scs',
+    rawSpiceModels: scsTop,
+    spiceDeckFiles: [
+      { path: 'top.scs', content: scsTop },
+      { path: 'bsim4_bins.scs', content: scsLeaf },
+    ],
+  };
+  const opScs = await runNgspiceDcOp(factory, { mosfets: invEx.mosfets, nets: invEx.nets, tech: scsTech, fixedInputs: { IN: 0.9 }, vddVoltage: 1.8, loadCapFf: 15 });
+  const tranScs = await runNgspiceTransient(factory, {
+    mosfets: invEx.mosfets,
+    nets: invEx.nets,
+    tech: scsTech,
+    config: { durationNs: 1.0, stepPs: 10, basePeriodNs: 0.8, riseTimePs: 20, loadCapFf: 15, supplyVdd: 1.8, pinStimuli: { IN: { kind: 'unit_step' } } },
+  });
+  check(
+    !opScs.warningEn && (opScs.deckLabel?.includes('(.scs)') ?? false) && (opScs.mosfetOps[nmosInv.id]?.idUa ?? 0) > 5,
+    'Multi-file Spectre (.scs) binned BSIM4 deck transpiles & solves .OP in ngspice-46',
+    `Id=${opScs.mosfetOps[nmosInv.id]?.idUa}uA Vout=${opScs.nodeVoltages['OUT']}V`
+  );
+  check(
+    tranScs.points.length >= 30 && (tranScs.metrics.tpHLPs ?? 9999) < 500,
+    'Multi-file Spectre (.scs) deck drives full BSIM4 .TRAN cleanly',
+    `pts=${tranScs.points.length} tpHL=${tranScs.metrics.tpHLPs}ps`
+  );
+
+  // 5H. Legacy `.option scale=1e-6` + LEVEL=54 Binned Deck Neutralization Guard
+  const scaleDeck = `
+.lib tt
+.option scale=1e-6
+.model nch_sc.1 nmos level=54 version=4.5 vth0=0.38 toxe=2.8e-9 u0=0.042 lmin=0.06 lmax=10 wmin=0.12 wmax=100
+.model pch_sc.1 pmos level=54 version=4.5 vth0=-0.40 toxe=2.8e-9 u0=0.012 lmin=0.06 lmax=10 wmin=0.12 wmax=100
+.endl tt
+`;
+  const scaleTech = { ...sky130, isCustom: true, prmFileName: 'scale_guard.l', rawSpiceModels: scaleDeck };
+  const opScale = await runNgspiceDcOp(factory, { mosfets: invEx.mosfets, nets: invEx.nets, tech: scaleTech, fixedInputs: { IN: 0.9 }, vddVoltage: 1.8, loadCapFf: 15 });
+  check(
+    !opScale.warningEn && (opScale.mosfetOps[nmosInv.id]?.idUa ?? 0) > 5,
+    '`.option scale=1e-6` + LEVEL=54 binned deck safely neutralized & solved with SI W/L',
+    `Id=${opScale.mosfetOps[nmosInv.id]?.idUa}uA Vout=${opScale.nodeVoltages['OUT']}V`
+  );
+
   // 6. Pure Passive RC Filter (0 MOSFETs), Custom Pin Names, & Floating Gate Edge Cases
   console.log('\n=== 6. PASSIVE RC, CUSTOM PIN NAMES & EDGE-CASE SUITE ===');
   const rcNets: ExtractedNet[] = [

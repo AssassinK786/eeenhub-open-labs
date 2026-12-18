@@ -281,7 +281,12 @@ export async function executeNgspiceBatch(
   }
   ng.FS.writeFile('/circuit.cir', netlist);
 
-  const args = ['ngspice', '-n', '-b', '/circuit.cir'];
+  // When a user PDK deck mounts /.spiceinit (e.g. `set ngbehavior=hsa`), allow ngspice-46 to load it.
+  // Built-in calibrated BSIM4.8.2 runs omit /.spiceinit and keep strict `-n` batch isolation.
+  const hasSpiceInit = Boolean(virtualFiles['/.spiceinit']);
+  const args = hasSpiceInit
+    ? ['ngspice', '-b', '/circuit.cir']
+    : ['ngspice', '-n', '-b', '/circuit.cir'];
   const sp = ng.stackSave();
   const argv = ng.stackAlloc((args.length + 1) * 4);
   for (let i = 0; i < args.length; i++) {

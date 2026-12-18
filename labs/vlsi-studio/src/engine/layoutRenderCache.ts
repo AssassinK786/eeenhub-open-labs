@@ -138,7 +138,9 @@ export function computeViewportWorldBounds(
   height: number,
   marginPx = 24
 ): ViewportWorldBounds {
-  const safeZoom = Math.max(0.05, zoom);
+  // Support ultra-wide full-chip & reticle dies (1.5 mm – 20 mm+ where zoom can be 0.005–0.03 px/λ!)
+  // Previously clamping safeZoom >= 0.05 halved & shifted the culling box at zoom < 0.05, clipping bond pads!
+  const safeZoom = Math.max(1e-5, zoom);
   return {
     minX: (-marginPx - panX) / safeZoom,
     maxX: (width + marginPx - panX) / safeZoom,

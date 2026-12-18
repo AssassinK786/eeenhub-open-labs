@@ -351,7 +351,7 @@ export function resolvePhysicalLayer(layerId: LayerId, tech: TechFile): Resolved
     idLow === 'res_high' ||
     idLow === 'res_xhigh' ||
     def.role === 'res_marker' ||
-    /salblock|res_high|res_xhigh|polyres|hrpoly|rpm|urpm|sab/.test(nameLow)
+    /salblock|res_high|res_xhigh|polyres|hrpoly|rpm|urpm|sab|rpo|sblk/.test(nameLow)
   ) {
     return {
       id: layerId,
@@ -453,7 +453,7 @@ export function resolvePhysicalLayer(layerId: LayerId, tech: TechFile): Resolved
     idLow === 'mim_cap' ||
     idLow === 'cap_mim' ||
     def.role === 'cap_dielectric' ||
-    /\b(mim_cap|cap_mim|capm|cmim|mimcap|mim)\b/.test(nameLow)
+    /\b(mim_cap|cap_mim|capm|cmim|mimcap|mim|ctm|mmc)\b/.test(nameLow)
   ) {
     // Physically sits between upper metal plates (e.g. M3-M4 on 5M/6M, or top-1/top on 3M-4M)
     const capLevel = Math.max(2, Math.min(maxMetal - 1, 3));
@@ -516,9 +516,9 @@ export function resolvePhysicalLayer(layerId: LayerId, tech: TechFile): Resolved
     };
   }
 
-  // 11. Contacts & Vias (contact, licon, mcon, via1..via11, topvia1/2)
+  // 11. Contacts & Vias (contact, licon, mcon, via1..via11, vi1..vi9, v1..v9, topvia1/2)
   const topViaMatch = idLow.match(/topvia(\d+)/) || nameLow.match(/topvia\s*(\d+)/);
-  const viaNumMatch = idLow.match(/(?:^|[^a-z])via_?(\d+)/) || nameLow.match(/\bv(?:ia)?_?(\d+)\b/);
+  const viaNumMatch = idLow.match(/(?:^|[^a-z])(?:via|vi|va|v)_?(\d+)/) || nameLow.match(/\bv(?:ia|i|a)?_?(\d+)\b/);
   if (
     idLow === 'contact' ||
     idLow === 'licon' ||
@@ -569,9 +569,9 @@ export function resolvePhysicalLayer(layerId: LayerId, tech: TechFile): Resolved
     };
   }
 
-  // 12. Metals (metal1..metal12, met1..met10, m1..m10, topmetal1/2)
+  // 12. Metals (metal1..metal12, met1..met10, me1..me10, mt1..mt10, m1..m10, topmetal1/2)
   const topMetalMatch = idLow.match(/topmetal(\d+)/) || nameLow.match(/topmetal\s*(\d+)/);
-  const metalNumMatch = idLow.match(/(?:metal|met|m)_?(\d+)/) || nameLow.match(/\b(?:metal|met)\s*(\d+)\b/);
+  const metalNumMatch = idLow.match(/(?:metal|met|me|mt|m)_?(\d+)/) || nameLow.match(/\b(?:metal|met|me|mt)\s*(\d+)\b/);
   if (def.role === 'metal' || Boolean(topMetalMatch) || Boolean(metalNumMatch)) {
     let mLevel = 1;
     if (topMetalMatch) {
