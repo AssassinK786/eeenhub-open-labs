@@ -41,10 +41,11 @@ import {
   importMagicMagFile,
 } from './engine/spiceExporter';
 import {
-  exportGdsFile,
   GdsImportResult,
+  GdsProgressEvent,
   getGdsLayerMapForTech,
 } from './engine/gdsExporter';
+import { gdsClient, isGdsAbortedError } from './engine/gdsClient';
 import { simulateCmosDc } from './engine/quickSim';
 import { classifyCircuitNets, DcOpResult, TranSimResult } from './engine/spiceSimulator';
 import { ngspiceClient } from './engine/ngspiceClient';
@@ -333,6 +334,7 @@ import {
   BookOpen,
   Feather,
   Github,
+  Loader2,
   Maximize2,
   Microscope,
   Minimize2,
@@ -447,9 +449,28 @@ export function App() {
   const [zenExtraLayersOpen, setZenExtraLayersOpen] = useState<boolean>(false);
   const [fitRequestKey, setFitRequestKey] = useState<number>(0);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [pdkMismatchDismissed, setPdkMismatchDismissed] = useState<boolean>(false);
+  const [deferredLargeProject, setDeferredLargeProject] =
+    useState<StoredWorkspaceProject | null>(null);
+  const [workspaceProgress, setWorkspaceProgress] = useState<{
+    titleEn: string;
+    titleTr: string;
+    detailEn?: string;
+    detailTr?: string;
+    pct: number;
+  } | null>(null);
   const [pendingGdsImport, setPendingGdsImport] = useState<{
-    buffer: ArrayBuffer;
+    sessionId: string;
+    file?: File;
+    buffer?: ArrayBuffer;
     fileName: string;
+  } | null>(null);
+  const [gdsExportJob, setGdsExportJob] = useState<{
+    fileName: string;
+    phase: GdsProgressEvent['phase'];
+    pct: number;
+    shapeCount?: number;
+    gzip: boolean;
   } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const fileMenuRef = useRef<HTMLDivElement | null>(null);
@@ -510,6 +531,7 @@ export function App() {
   const [isLabReportModalOpen, setIsLabReportModalOpen] = useState(false);
   const [currentExampleId, setCurrentExampleId] = useState<string>(EXAMPLE_CELLS[0].id);
   const [pendingExampleSwitchId, setPendingExampleSwitchId] = useState<string | null>(null);
+  const [isApplyingProjectReplace, setIsApplyingProjectReplace] = useState<boolean>(false);
   const [pendingProjectReplace, setPendingProjectReplace] = useState<{
     titleEn: string;
     titleTr: string;
@@ -1229,6 +1251,42 @@ export function App() {
     () => countCellUsages(instances, cellLibrary),
     [instances, cellLibrary]
   );
+
+  // Detect active-PDK layer mismatches (unmapped GDS visual layers, missing layer definitions,
+  // or empty subcells left over from an unmapped PDK import) so the user always gets a clear
+  // actionable notice instead of wondering why pads/metals are missing!
+  const pdkLayerMismatchInfo = useMemo(() => {
+    const visualGdsLayers = new Set<string>();
+    const missingInPdkLayers = new Set<string>();
+    for (let i = 0; i < flattened.boxes.length; i++) {
+      const lid = flattened.boxes[i].layer;
+      if (String(lid).startsWith('custom_gds_')) {
+        visualGdsLayers.add(lid);
+      } else if (!tech.layers[lid]) {
+        missingInPdkLayers.add(lid);
+      }
+    }
+    const libValues = Object.values(cellLibrary);
+    let emptySubcells = 0;
+    for (let i = 0; i < libValues.length; i++) {
+      const c = libValues[i];
+      if (c.boxes.length === 0 && (c.instances?.length ?? 0) === 0) {
+        emptySubcells++;
+      }
+    }
+    const hasPartialOldSnapshot = libValues.length >= 5 && emptySubcells >= 3;
+    return {
+      visualGdsCount: visualGdsLayers.size,
+      missingLayerCount: missingInPdkLayers.size,
+      emptySubcellCount: emptySubcells,
+      hasMismatch:
+        visualGdsLayers.size > 0 || missingInPdkLayers.size > 0 || hasPartialOldSnapshot,
+    };
+  }, [flattened.boxes, tech.layers, cellLibrary]);
+
+  useEffect(() => {
+    setPdkMismatchDismissed(false);
+  }, [cellName, tech.id]);
 
   // Run Live Extraction & DRC whenever flattened geometry, tech, or language change
   const extraction = useMemo(
@@ -2540,7 +2598,10 @@ export function App() {
   /** Exact live circuit signature (all geometry, labels, subcells, Edit-in-Place defs, PDK & VDD).
    *  Any edit immediately invalidates stale SPICE Replay waveforms and .OP layout annotations! */
   const liveCircuitSignature = useMemo(() => {
-    let h = `${currentExampleId}|${cellName}|${tech.id}|${tech.prmFileName || ''}|${tech.lambdaUm}|${spiceOptions.vddVoltage}|B${boxes.length}|L${labels.length}|I${instances.length}|`;
+    const deckSig = tech.spiceDeckFiles
+      ? tech.spiceDeckFiles.map((f) => `${f.path}:${f.content.length}`).join(',')
+      : '';
+    let h = `${currentExampleId}|${cellName}|${tech.id}|${tech.prmFileName || ''}|${deckSig}|${tech.selectedSpiceCornerSection || ''}|${tech.selectedNmosModel || ''}|${tech.selectedPmosModel || ''}|${tech.lambdaUm}|${spiceOptions.vddVoltage}|B${boxes.length}|L${labels.length}|I${instances.length}|`;
     for (let i = 0; i < boxes.length; i++) {
       const b = boxes[i];
       h += `${b.layer}:${b.x1},${b.y1},${b.x2},${b.y2};`;
@@ -2571,6 +2632,10 @@ export function App() {
     cellName,
     tech.id,
     tech.prmFileName,
+    tech.spiceDeckFiles,
+    tech.selectedSpiceCornerSection,
+    tech.selectedNmosModel,
+    tech.selectedPmosModel,
     tech.lambdaUm,
     spiceOptions.vddVoltage,
     boxes,
@@ -4126,18 +4191,67 @@ export function App() {
     URL.revokeObjectURL(url);
   };
 
-  const handleExportGds = () => {
-    const res = exportGdsFile(cellName, boxes, labels, tech, instances, cellLibrary);
-    downloadBinaryFile(res.fileName, res.bytes);
-    const hierInfo =
-      res.subcellCount > 0
-        ? ` • ${res.subcellCount} subcell(s), ${res.instanceCount ?? res.subcellCount} SREF/AREF`
-        : '';
-    showStatusBanner(
-      lang === 'en'
-        ? `Exported ${res.fileName} (${res.polygonCount} polygons${hierInfo} • ${res.pdkMapName})`
-        : `${res.fileName} indirildi (${res.polygonCount} poligon${hierInfo} • ${res.pdkMapName})`
-    );
+  const handleExportGds = async (gzip = false) => {
+    if (gdsExportJob) return;
+    const safeName = (cellName || 'TOP_CELL').replace(/[^A-Za-z0-9_]/g, '_').toLowerCase();
+    const targetFileName = `${safeName}.gds${gzip ? '.gz' : ''}`;
+    setGdsExportJob({
+      fileName: targetFileName,
+      phase: 'export',
+      pct: 4,
+      shapeCount: 0,
+      gzip,
+    });
+    try {
+      const res = await gdsClient.exportGds(
+        {
+          cellName,
+          boxes,
+          labels,
+          tech,
+          instances,
+          cellLibrary,
+          gzip,
+        },
+        (ev) => {
+          setGdsExportJob({
+            fileName: targetFileName,
+            phase: ev.phase,
+            pct: ev.pct,
+            shapeCount: ev.shapeCount,
+            gzip,
+          });
+        }
+      );
+      setGdsExportJob(null);
+      downloadBinaryFile(res.fileName, res.bytes);
+      const sizeStr =
+        res.bytes.byteLength >= 1024 * 1024
+          ? `${(res.bytes.byteLength / (1024 * 1024)).toFixed(2)} MB`
+          : `${(res.bytes.byteLength / 1024).toFixed(1)} KB`;
+      const hierInfo =
+        res.subcellCount > 0
+          ? ` • ${res.subcellCount} subcell(s), ${res.instanceCount ?? res.subcellCount} SREF/AREF`
+          : '';
+      showStatusBanner(
+        lang === 'en'
+          ? `Exported ${res.fileName} (${sizeStr} • ${res.polygonCount.toLocaleString()} polygons${hierInfo} • ${res.pdkMapName})`
+          : `${res.fileName} indirildi (${sizeStr} • ${res.polygonCount.toLocaleString()} poligon${hierInfo} • ${res.pdkMapName})`
+      );
+    } catch (err) {
+      setGdsExportJob(null);
+      if (isGdsAbortedError(err)) {
+        showStatusBanner(
+          lang === 'en' ? 'GDSII export cancelled' : 'GDSII dışa aktarma iptal edildi'
+        );
+        return;
+      }
+      showStatusBanner(
+        lang === 'en'
+          ? `GDSII export failed: ${err instanceof Error ? err.message : String(err)}`
+          : `GDSII dışa aktarma hatası: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
   };
 
   const buildCurrentWorkspaceSnapshot = useCallback(
@@ -4215,6 +4329,7 @@ export function App() {
         diskHandle?: LocalDiskFileHandle | null;
         diskFileName?: string | null;
         silent?: boolean;
+        autoSaveAfterRestore?: boolean;
       }
     ) => {
       const nextCellName = proj.cellName || 'IMPORTED_CELL';
@@ -4226,7 +4341,7 @@ export function App() {
           ? normalizeTechFile(proj.customTech)
           : TECH_PRESETS.find((t) => t.id === proj.techId) ?? tech;
 
-      skipNextAutoSaveRef.current = true;
+      skipNextAutoSaveRef.current = !opts?.autoSaveAfterRestore;
       setActiveProjectId(nextProjId);
       setActiveProjectName(nextProjName);
       setActiveProjectCreatedAt(opts?.createdAt ?? proj.updatedAt ?? Date.now());
@@ -4238,6 +4353,17 @@ export function App() {
       setCellName(nextCellName);
       setCurrentExampleId(proj.currentExampleId || 'custom');
       setTech(resolvedTech);
+      const restoredCustomLayerIds = Object.keys(resolvedTech.layers || {}).filter(
+        (lid) => !(LAYER_ORDER as readonly string[]).includes(lid)
+      );
+      if (restoredCustomLayerIds.length > 0) {
+        setVisibleLayers((prev) => {
+          const next = { ...prev };
+          for (const lid of restoredCustomLayerIds) next[lid] = true;
+          return next;
+        });
+        setTertiaryLayersOpen(true);
+      }
       if (proj.spiceOptions) {
         setSpiceOptions(proj.spiceOptions);
       } else if (resolvedTech.defaultVdd) {
@@ -4271,42 +4397,57 @@ export function App() {
       }
 
       const flatImp = flattenHierarchy(nextBoxes, nextLabels, nextInsts, nextLib);
-      const extImp = extractLayout(flatImp.boxes, flatImp.labels, resolvedTech, lang);
-
-      const savedDraft = proj.schematicDraft as PersistedSchematicDraft | undefined;
-      if (
-        savedDraft &&
-        Array.isArray(savedDraft.comps) &&
-        Array.isArray(savedDraft.wires)
-      ) {
-        setPersistedSchematicDraft(savedDraft);
-        if (proj.refNetlistText) {
-          setRefNetlistText(proj.refNetlistText);
+      // Avoid running heavy synchronous extraction twice on large multi-thousand-polygon chips;
+      // the main memoized extraction pipeline already computes it once after state commit.
+      let mosCountForToast = 0;
+      if (flatImp.boxes.length <= 8000) {
+        const extImp = extractLayout(flatImp.boxes, flatImp.labels, resolvedTech, lang);
+        mosCountForToast = extImp.mosfets.length;
+        const savedDraft = proj.schematicDraft as PersistedSchematicDraft | undefined;
+        if (
+          savedDraft &&
+          Array.isArray(savedDraft.comps) &&
+          Array.isArray(savedDraft.wires)
+        ) {
+          setPersistedSchematicDraft(savedDraft);
+          if (proj.refNetlistText) {
+            setRefNetlistText(proj.refNetlistText);
+          } else if (extImp.mosfets.length > 0 || (extImp.passives?.length ?? 0) > 0) {
+            setRefNetlistText(buildReferenceNetlistFromExtraction(extImp, nextCellName));
+          }
         } else if (extImp.mosfets.length > 0 || (extImp.passives?.length ?? 0) > 0) {
-          setRefNetlistText(buildReferenceNetlistFromExtraction(extImp, nextCellName));
+          const syncedProj = syncPersistedSchematicDraft(
+            null,
+            nextCellName,
+            extImp.mosfets,
+            extImp.passives ?? [],
+            nextInsts.length > 0
+              ? {
+                  topBoxes: nextBoxes,
+                  topLabels: nextLabels,
+                  instances: nextInsts,
+                  cellLibrary: nextLib,
+                  extraction: extImp,
+                  tech: resolvedTech,
+                }
+              : undefined
+          );
+          setRefNetlistText(
+            proj.refNetlistText ||
+              syncedProj.hierarchicalSpice ||
+              buildReferenceNetlistFromExtraction(extImp, nextCellName)
+          );
+        } else {
+          setPersistedSchematicDraft({
+            cellName: nextCellName,
+            comps: [],
+            wires: [],
+            lastSyncedLayoutSignature: '',
+          });
+          setRefNetlistText(
+            proj.refNetlistText || '* Empty cell — add devices in Schematic or Layout\n'
+          );
         }
-      } else if (extImp.mosfets.length > 0 || (extImp.passives?.length ?? 0) > 0) {
-        const syncedProj = syncPersistedSchematicDraft(
-          null,
-          nextCellName,
-          extImp.mosfets,
-          extImp.passives ?? [],
-          nextInsts.length > 0
-            ? {
-                topBoxes: nextBoxes,
-                topLabels: nextLabels,
-                instances: nextInsts,
-                cellLibrary: nextLib,
-                extraction: extImp,
-                tech: resolvedTech,
-              }
-            : undefined
-        );
-        setRefNetlistText(
-          proj.refNetlistText ||
-            syncedProj.hierarchicalSpice ||
-            buildReferenceNetlistFromExtraction(extImp, nextCellName)
-        );
       } else {
         setPersistedSchematicDraft({
           cellName: nextCellName,
@@ -4315,29 +4456,101 @@ export function App() {
           lastSyncedLayoutSignature: '',
         });
         setRefNetlistText(
-          proj.refNetlistText || '* Empty cell — add devices in Schematic or Layout\n'
+          proj.refNetlistText || `* Large layout "${nextCellName}" (${flatImp.boxes.length.toLocaleString()} shapes)\n`
         );
       }
 
+      setDeferredLargeProject(null);
       setFitRequestKey((k) => k + 1);
       void setActiveWorkspaceProjectId(nextProjId);
 
       if (!opts?.silent) {
         showStatusBanner(
           lang === 'en'
-            ? `Opened project "${nextProjName}" (${extImp.mosfets.length} MOS, ${nextBoxes.length} shapes)`
-            : `"${nextProjName}" projesi açıldı (${extImp.mosfets.length} MOS, ${nextBoxes.length} şekil)`
+            ? `Opened project "${nextProjName}" (${mosCountForToast > 0 ? `${mosCountForToast} MOS, ` : ''}${flatImp.boxes.length.toLocaleString()} shapes)`
+            : `"${nextProjName}" projesi açıldı (${mosCountForToast > 0 ? `${mosCountForToast} MOS, ` : ''}${flatImp.boxes.length.toLocaleString()} şekil)`
         );
       }
     },
     [tech, lang, pushHistory, showStatusBanner]
   );
 
+  const nextPaintFrame = useCallback(
+    () =>
+      new Promise<void>((resolve) => {
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => resolve());
+        });
+      }),
+    []
+  );
+
+  /**
+   * Restores a saved or imported LayoutProject with a guaranteed visible `%` progress bar
+   * whenever the payload is non-trivial, yielding animation frames so the UI never freezes silently.
+   */
+  const runStagedProjectRestore = useCallback(
+    async (
+      proj: LayoutProject,
+      opts: Parameters<typeof restoreLayoutProjectPayload>[1],
+      label: string,
+      forceProgress = false
+    ) => {
+      const libBoxes = proj.cellLibrary
+        ? Object.values(proj.cellLibrary).reduce((s, c) => s + (c.boxes?.length ?? 0), 0)
+        : 0;
+      const estShapes = (proj.boxes?.length ?? 0) + libBoxes;
+      const isHeavy =
+        forceProgress || estShapes > 500 || (proj.instances?.length ?? 0) > 12;
+
+      if (!isHeavy) {
+        restoreLayoutProjectPayload(proj, opts);
+        return;
+      }
+
+      setWorkspaceProgress({
+        titleEn: `Loading "${label}"`,
+        titleTr: `"${label}" Yükleniyor`,
+        detailEn: `Preparing ${estShapes.toLocaleString()} stored shapes & hierarchy…`,
+        detailTr: `${estShapes.toLocaleString()} şekil ve hiyerarşi hazırlanıyor…`,
+        pct: 22,
+      });
+      await nextPaintFrame();
+
+      setWorkspaceProgress({
+        titleEn: `Loading "${label}"`,
+        titleTr: `"${label}" Yükleniyor`,
+        detailEn: 'Mounting layers, subcell instances & extraction…',
+        detailTr: 'Katmanlar, alt hücreler ve çıkarım yükleniyor…',
+        pct: 62,
+      });
+      await nextPaintFrame();
+
+      try {
+        restoreLayoutProjectPayload(proj, opts);
+        setWorkspaceProgress({
+          titleEn: `Loading "${label}"`,
+          titleTr: `"${label}" Yükleniyor`,
+          detailEn: 'Rendering canvas & fitting die…',
+          detailTr: 'Tuval çiziliyor ve ekrana sığdırılıyor…',
+          pct: 100,
+        });
+        await nextPaintFrame();
+        await new Promise<void>((r) => window.setTimeout(r, 140));
+      } finally {
+        setWorkspaceProgress(null);
+      }
+    },
+    [restoreLayoutProjectPayload, nextPaintFrame]
+  );
+
   // Startup Hydration: Restore last active project from browser IndexedDB (unless opening a #vlsi= share link)
+  // Guard: Large full-chip GDS imports (> 4,000 shapes) are NEVER auto-restored on boot so startup stays instant!
   useEffect(() => {
     let cancelled = false;
     const hasShareHash =
       typeof window !== 'undefined' && window.location.hash.includes('vlsi=');
+    const LARGE_AUTOLOAD_LIMIT = 4000;
 
     Promise.all([listWorkspaceProjects(), getActiveWorkspaceProjectId()]).then(
       ([storedList, storedActiveId]) => {
@@ -4349,16 +4562,32 @@ export function App() {
               ? storedList.find((p) => p.id === storedActiveId)
               : null) ?? storedList[0];
           if (target) {
-            restoreLayoutProjectPayload(target.payload, {
-              projectId: target.id,
-              projectName: target.name,
-              createdAt: target.createdAt,
-              updatedAt: target.updatedAt,
-              preserveUndo: false,
-              diskHandle: null,
-              diskFileName: null,
-              silent: true,
-            });
+            const libBoxes = target.payload.cellLibrary
+              ? Object.values(target.payload.cellLibrary).reduce(
+                  (sum, c) => sum + (c.boxes?.length ?? 0),
+                  0
+                )
+              : 0;
+            const estShapes = Math.max(
+              target.boxCount || 0,
+              (target.payload.boxes?.length ?? 0) + libBoxes
+            );
+            if (estShapes > LARGE_AUTOLOAD_LIMIT) {
+              // Skip heavy auto-load on boot; offer 1-click optional Resume instead!
+              setDeferredLargeProject(target);
+              skipNextAutoSaveRef.current = true;
+            } else {
+              restoreLayoutProjectPayload(target.payload, {
+                projectId: target.id,
+                projectName: target.name,
+                createdAt: target.createdAt,
+                updatedAt: target.updatedAt,
+                preserveUndo: false,
+                diskHandle: null,
+                diskFileName: null,
+                silent: true,
+              });
+            }
           }
         }
         workspaceHydratedRef.current = true;
@@ -4373,11 +4602,21 @@ export function App() {
   }, []);
 
   // Debounced IndexedDB Auto-Save whenever the active design changes (never blocks 60 FPS editing!)
+  // Guard: Skip automatic IndexedDB snapshots for massive imported GDS chips (> 6,000 shapes)
+  // so editing stays lag-free and next page reload stays instant.
   useEffect(() => {
     if (!workspaceHydratedRef.current) return;
     if (activeArenaChallengeId) return;
     if (skipNextAutoSaveRef.current) {
       skipNextAutoSaveRef.current = false;
+      return;
+    }
+
+    const totalMasterBoxes =
+      boxes.length +
+      Object.values(cellLibrary).reduce((sum, c) => sum + (c.boxes?.length ?? 0), 0);
+    if (totalMasterBoxes > 6000 || flattened.boxes.length > 6000) {
+      setProjectSaveStatus('idle');
       return;
     }
 
@@ -4402,6 +4641,7 @@ export function App() {
     labels,
     instances,
     cellLibrary,
+    flattened.boxes.length,
     cellName,
     tech,
     refNetlistText,
@@ -4773,30 +5013,65 @@ export function App() {
         setIsProjectsModalOpen(false);
         return;
       }
-      // Save active project cleanly before switching
-      if (workspaceProjects.some((p) => p.id === activeProjectId) || past.length > 0) {
-        const curRecord = buildCurrentWorkspaceSnapshot();
-        await saveWorkspaceProject(curRecord);
-        upsertWorkspaceProjectState(curRecord);
-      }
-      const target = await getWorkspaceProject(targetId);
-      if (!target) return;
-      restoreLayoutProjectPayload(target.payload, {
-        projectId: target.id,
-        projectName: target.name,
-        createdAt: target.createdAt,
-        updatedAt: target.updatedAt,
-        preserveUndo: false,
-      });
+      const meta = workspaceProjects.find((p) => p.id === targetId);
+      const label = meta?.name || meta?.cellName || 'Project';
+      const showProgressEarly =
+        (meta?.boxCount ?? 0) > 500 || (meta?.instanceCount ?? 0) > 12;
       setIsProjectsModalOpen(false);
+      if (showProgressEarly) {
+        setWorkspaceProgress({
+          titleEn: `Loading "${label}"`,
+          titleTr: `"${label}" Yükleniyor`,
+          detailEn: 'Reading saved workspace from browser storage…',
+          detailTr: 'Kayıtlı çalışma alanı tarayıcı belleğinden okunuyor…',
+          pct: 12,
+        });
+        await nextPaintFrame();
+      }
+      try {
+        // Save active project cleanly before switching (skip auto-saving giant >6k chips)
+        const curMasterBoxes =
+          boxes.length +
+          Object.values(cellLibrary).reduce((s, c) => s + (c.boxes?.length ?? 0), 0);
+        if (
+          curMasterBoxes <= 6000 &&
+          (workspaceProjects.some((p) => p.id === activeProjectId) || past.length > 0)
+        ) {
+          const curRecord = buildCurrentWorkspaceSnapshot();
+          await saveWorkspaceProject(curRecord);
+          upsertWorkspaceProjectState(curRecord);
+        }
+        const target = await getWorkspaceProject(targetId);
+        if (!target) {
+          setWorkspaceProgress(null);
+          return;
+        }
+        await runStagedProjectRestore(
+          target.payload,
+          {
+            projectId: target.id,
+            projectName: target.name,
+            createdAt: target.createdAt,
+            updatedAt: target.updatedAt,
+            preserveUndo: false,
+          },
+          target.name,
+          showProgressEarly
+        );
+      } catch {
+        setWorkspaceProgress(null);
+      }
     },
     [
       activeProjectId,
       workspaceProjects,
+      boxes.length,
+      cellLibrary,
       past.length,
       buildCurrentWorkspaceSnapshot,
       upsertWorkspaceProjectState,
-      restoreLayoutProjectPayload,
+      runStagedProjectRestore,
+      nextPaintFrame,
     ]
   );
 
@@ -5023,6 +5298,24 @@ export function App() {
     setPendingGdsImport(null);
     const hasHier = Boolean(imported.instances && imported.instances.length > 0);
     if (imported.boxes.length === 0 && !hasHier) return;
+    let effectiveTech = tech;
+    if (imported.extraTechLayers && Object.keys(imported.extraTechLayers).length > 0) {
+      const extra = imported.extraTechLayers;
+      effectiveTech = {
+        ...tech,
+        layers: {
+          ...tech.layers,
+          ...extra,
+        },
+      };
+      setTech(effectiveTech);
+      setVisibleLayers((prev) => {
+        const next = { ...prev };
+        for (const lid of Object.keys(extra)) next[lid] = true;
+        return next;
+      });
+      setTertiaryLayersOpen(true);
+    }
     setCellName(imported.cellName);
     setCurrentExampleId('custom');
     setEditStack([]);
@@ -5040,28 +5333,32 @@ export function App() {
       imported.instances ?? [],
       imported.cellLibrary ?? {}
     );
-    const extImp = extractLayout(flatImp.boxes, flatImp.labels, tech, lang);
-    if (extImp.mosfets.length > 0 || (extImp.passives?.length ?? 0) > 0) {
-      const syncedImp = syncPersistedSchematicDraft(
-        null,
-        imported.cellName,
-        extImp.mosfets,
-        extImp.passives ?? [],
-        hasHier
-          ? {
-              topBoxes: imported.boxes,
-              topLabels: imported.labels,
-              instances: imported.instances ?? [],
-              cellLibrary: imported.cellLibrary ?? {},
-              extraction: extImp,
-              tech,
-            }
-          : undefined
-      );
-      setRefNetlistText(
-        syncedImp.hierarchicalSpice ||
-          buildReferenceNetlistFromExtraction(extImp, imported.cellName)
-      );
+    // Avoid doubling extraction cost on large multi-thousand-polygon tape-out imports;
+    // the main memoized extraction pipeline already runs once after history commit.
+    if (flatImp.boxes.length <= 12000) {
+      const extImp = extractLayout(flatImp.boxes, flatImp.labels, effectiveTech, lang);
+      if (extImp.mosfets.length > 0 || (extImp.passives?.length ?? 0) > 0) {
+        const syncedImp = syncPersistedSchematicDraft(
+          null,
+          imported.cellName,
+          extImp.mosfets,
+          extImp.passives ?? [],
+          hasHier
+            ? {
+                topBoxes: imported.boxes,
+                topLabels: imported.labels,
+                instances: imported.instances ?? [],
+                cellLibrary: imported.cellLibrary ?? {},
+                extraction: extImp,
+                tech: effectiveTech,
+              }
+            : undefined
+        );
+        setRefNetlistText(
+          syncedImp.hierarchicalSpice ||
+            buildReferenceNetlistFromExtraction(extImp, imported.cellName)
+        );
+      }
     }
     if (hasHier) setLeftHierOpen(true);
     setHighlightedNetId(null);
@@ -5080,8 +5377,41 @@ export function App() {
   };
 
   const handleConfirmGdsImport = (imported: GdsImportResult) => {
+    const runMounted = () => {
+      const totalShapes = imported.importedPolygons;
+      if (totalShapes > 500 || (imported.instances?.length ?? 0) > 12) {
+        setPendingGdsImport(null);
+        setWorkspaceProgress({
+          titleEn: `Mounting "${imported.cellName}"`,
+          titleTr: `"${imported.cellName}" Çizime Yükleniyor`,
+          detailEn: `Applying ${totalShapes.toLocaleString()} polygons, visual layers & fitting die…`,
+          detailTr: `${totalShapes.toLocaleString()} poligon, katmanlar ve görünüm hazırlanıyor…`,
+          pct: 68,
+        });
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => {
+            try {
+              executeConfirmGdsImport(imported);
+              setWorkspaceProgress({
+                titleEn: `Mounting "${imported.cellName}"`,
+                titleTr: `"${imported.cellName}" Çizime Yükleniyor`,
+                detailEn: 'Rendering canvas & fitting die…',
+                detailTr: 'Tuval çiziliyor ve ekrana sığdırılıyor…',
+                pct: 96,
+              });
+              window.requestAnimationFrame(() => setWorkspaceProgress(null));
+            } catch {
+              setWorkspaceProgress(null);
+            }
+          });
+        });
+      } else {
+        executeConfirmGdsImport(imported);
+      }
+    };
+
     if (boxes.length === 0 && instances.length === 0) {
-      executeConfirmGdsImport(imported);
+      runMounted();
       return;
     }
     setPendingProjectReplace({
@@ -5172,18 +5502,19 @@ export function App() {
         'IMPORTED_CELL';
 
       const commitProj = () => {
-        restoreLayoutProjectPayload(proj, {
-          projectId: proj.projectId || generateProjectId(),
-          projectName: fallbackName,
-          preserveUndo: true,
-          diskHandle: diskHandle ?? null,
-          diskFileName: diskHandle ? fileName : null,
-        });
         setIsProjectsModalOpen(false);
-        // Persist imported project into IndexedDB immediately so it appears in My Projects
-        window.setTimeout(() => {
-          skipNextAutoSaveRef.current = false;
-        }, 0);
+        void runStagedProjectRestore(
+          proj,
+          {
+            projectId: proj.projectId || generateProjectId(),
+            projectName: fallbackName,
+            preserveUndo: true,
+            diskHandle: diskHandle ?? null,
+            diskFileName: diskHandle ? fileName : null,
+            autoSaveAfterRestore: true,
+          },
+          fallbackName
+        );
       };
 
       if (boxes.length === 0 && instances.length === 0) {
@@ -5232,29 +5563,69 @@ export function App() {
       if (
         lowerName.endsWith('.gds') ||
         lowerName.endsWith('.gds2') ||
-        lowerName.endsWith('.gdsii')
+        lowerName.endsWith('.gdsii') ||
+        lowerName.endsWith('.gds.gz') ||
+        lowerName.endsWith('.gds2.gz') ||
+        lowerName.endsWith('.gdsii.gz') ||
+        lowerName.endsWith('.gz')
       ) {
-        const reader = new FileReader();
-        reader.onload = () => {
-          try {
-            const buf = reader.result as ArrayBuffer;
-            setPendingGdsImport({ buffer: buf, fileName: file.name });
-          } catch {
-            alert(
-              lang === 'en'
-                ? 'Could not read binary GDSII file.'
-                : 'İkili GDSII (.gds) dosyası okunamadı.'
-            );
-          }
-        };
-        reader.readAsArrayBuffer(file);
+        // Open the streaming Web Worker import modal immediately (< 16 ms) with live % progress
+        setPendingGdsImport({
+          sessionId: `gds-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+          file,
+          fileName: file.name,
+        });
         return;
       }
 
+      const isLargeTextFile = file.size > 150_000;
+      const sizeMbLabel =
+        file.size >= 1024 * 1024
+          ? `${(file.size / (1024 * 1024)).toFixed(1)} MB`
+          : `${Math.max(1, Math.round(file.size / 1024))} KB`;
+      if (isLargeTextFile) {
+        setWorkspaceProgress({
+          titleEn: `Opening "${file.name}"`,
+          titleTr: `"${file.name}" Açılıyor`,
+          detailEn: `Reading file (${sizeMbLabel})…`,
+          detailTr: `Dosya okunuyor (${sizeMbLabel})…`,
+          pct: 8,
+        });
+      }
+
       const reader = new FileReader();
+      reader.onprogress = (ev) => {
+        if (!isLargeTextFile || !ev.lengthComputable || ev.total <= 0) return;
+        const pct = Math.min(72, 8 + Math.round((ev.loaded / ev.total) * 64));
+        setWorkspaceProgress({
+          titleEn: `Opening "${file.name}"`,
+          titleTr: `"${file.name}" Açılıyor`,
+          detailEn: `Reading ${(ev.loaded / (1024 * 1024)).toFixed(1)} / ${(ev.total / (1024 * 1024)).toFixed(1)} MB…`,
+          detailTr: `Okunuyor: ${(ev.loaded / (1024 * 1024)).toFixed(1)} / ${(ev.total / (1024 * 1024)).toFixed(1)} MB…`,
+          pct,
+        });
+      };
+      reader.onerror = () => {
+        if (isLargeTextFile) setWorkspaceProgress(null);
+      };
       reader.onload = () => {
         const text = String(reader.result || '');
-        void processImportedTextFile(file.name, text, null);
+        if (isLargeTextFile) {
+          setWorkspaceProgress({
+            titleEn: `Opening "${file.name}"`,
+            titleTr: `"${file.name}" Açılıyor`,
+            detailEn: 'Parsing layout geometry & structures…',
+            detailTr: 'Çizim geometrisi ve yapılar ayrıştırılıyor…',
+            pct: 84,
+          });
+          window.requestAnimationFrame(() => {
+            void processImportedTextFile(file.name, text, null).finally(() => {
+              setWorkspaceProgress(null);
+            });
+          });
+        } else {
+          void processImportedTextFile(file.name, text, null);
+        }
       };
       reader.readAsText(file);
     },
@@ -5269,15 +5640,27 @@ export function App() {
     try {
       const res = await openLocalDiskProjectFile();
       if (!res) return;
+      if (res.text.length > 150_000) {
+        setWorkspaceProgress({
+          titleEn: `Opening "${res.fileName}"`,
+          titleTr: `"${res.fileName}" Açılıyor`,
+          detailEn: 'Parsing saved project file…',
+          detailTr: 'Proje dosyası ayrıştırılıyor…',
+          pct: 55,
+        });
+        await nextPaintFrame();
+      }
       await processImportedTextFile(res.fileName, res.text, res.handle);
+      setWorkspaceProgress(null);
     } catch {
+      setWorkspaceProgress(null);
       showStatusBanner(
         lang === 'en'
           ? 'Could not open local disk file. Try Import instead.'
           : 'Yerel disk dosyası açılamadı. Bunun yerine İçe Aktar’ı deneyin.'
       );
     }
-  }, [lang, processImportedTextFile, showStatusBanner]);
+  }, [lang, processImportedTextFile, showStatusBanner, nextPaintFrame]);
 
   const handleImportProjectOrMag = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -5369,7 +5752,7 @@ export function App() {
       <input
         ref={fileInputRef}
         type="file"
-        accept=".gds,.gds2,.gdsii,.mag,.json"
+        accept=".gds,.gds2,.gdsii,.gds.gz,.gz,.mag,.json"
         onChange={handleImportProjectOrMag}
         className="hidden"
       />
@@ -6265,7 +6648,7 @@ export function App() {
                     type="button"
                     onClick={() => {
                       setIsFileMenuOpen(false);
-                      handleExportGds();
+                      void handleExportGds(false);
                     }}
                     className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center justify-between gap-2 text-slate-200 hover:text-white transition cursor-pointer"
                   >
@@ -6276,6 +6659,23 @@ export function App() {
                       </span>
                     </span>
                     <span className="font-mono text-[10px] text-slate-500">.gds</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsFileMenuOpen(false);
+                      void handleExportGds(true);
+                    }}
+                    className="w-full px-3 py-1.5 text-left hover:bg-slate-800 flex items-center justify-between gap-2 text-slate-200 hover:text-white transition cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <Download className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span className="font-medium">
+                        {lang === 'en' ? 'Export GDSII Compressed' : 'Sıkıştırılmış GDSII İndir'}
+                      </span>
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-500">.gds.gz</span>
                   </button>
 
                   <button
@@ -7515,6 +7915,168 @@ export function App() {
             <div className="absolute top-[94px] left-1/2 -translate-x-1/2 z-30 bg-slate-900/95 border border-sky-400/70 text-sky-100 px-4 py-1.5 rounded-full text-xs font-semibold shadow-2xl backdrop-blur-md flex items-center gap-2 max-w-[92%] truncate pointer-events-none vlsi-toast-in">
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               <span className="truncate">{statusBanner}</span>
+            </div>
+          )}
+
+          {/* Active-PDK Missing / Visual GDS Layer Notice (explains hidden pads/metals & 1-click + PDK / Re-Import) */}
+          {!deferredLargeProject && !pdkMismatchDismissed && pdkLayerMismatchInfo.hasMismatch && (
+            <div
+              data-testid="pdk-layer-mismatch-banner"
+              className="absolute top-[52px] left-1/2 -translate-x-1/2 z-30 max-w-[min(640px,calc(100%-1rem))] bg-slate-900/95 border border-amber-500/50 rounded-xl px-3 py-2 shadow-2xl backdrop-blur-md flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs text-slate-200 vlsi-toast-in"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span className="truncate">
+                  {pdkLayerMismatchInfo.visualGdsCount > 0
+                    ? lang === 'en'
+                      ? `Visual GDS mode: ${pdkLayerMismatchInfo.visualGdsCount} layer(s) not in "${tech.name}". Load PDK .tf/.layermap for exact DRC & SPICE.`
+                      : `Görsel GDS modu: ${pdkLayerMismatchInfo.visualGdsCount} katman "${tech.name}" PDK’sında yok. Gerçek DRC/SPICE için + PDK yükleyin.`
+                    : lang === 'en'
+                    ? `${
+                        pdkLayerMismatchInfo.missingLayerCount > 0
+                          ? `${pdkLayerMismatchInfo.missingLayerCount} layer(s)`
+                          : `${pdkLayerMismatchInfo.emptySubcellCount} subcell(s)`
+                      } don't match active PDK "${tech.name}" (pads/metals may be missing).`
+                    : `${
+                        pdkLayerMismatchInfo.missingLayerCount > 0
+                          ? `${pdkLayerMismatchInfo.missingLayerCount} katman`
+                          : `${pdkLayerMismatchInfo.emptySubcellCount} alt hücre`
+                      } aktif "${tech.name}" PDK’sı ile eşleşmiyor (pad/metaller eksik olabilir).`}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setIsTechModalOpen(true)}
+                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-sky-500/50 text-sky-300 font-semibold text-[11px] cursor-pointer whitespace-nowrap"
+                >
+                  + PDK
+                </button>
+                {pdkLayerMismatchInfo.visualGdsCount === 0 && (
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] cursor-pointer whitespace-nowrap"
+                  >
+                    {lang === 'en' ? 'Re-Import .gds' : '.gds Yeniden Aç'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setPdkMismatchDismissed(true)}
+                  className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 hover:text-white cursor-pointer"
+                  title={lang === 'en' ? 'Dismiss' : 'Kapat'}
+                  aria-label={lang === 'en' ? 'Dismiss' : 'Kapat'}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Instant-Startup Deferred Large Project Resume Pill (never auto-loads huge GDS chips on reload!) */}
+          {deferredLargeProject && (
+            <div
+              data-testid="deferred-large-project-banner"
+              className="absolute top-[52px] left-1/2 -translate-x-1/2 z-30 max-w-[min(560px,calc(100%-1rem))] bg-slate-900/95 border border-slate-700 rounded-xl px-3 py-2 shadow-2xl backdrop-blur-md flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs text-slate-200 vlsi-toast-in"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <FolderOpen className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                <span className="truncate">
+                  {lang === 'en'
+                    ? `Skipped heavy last chip "${deferredLargeProject.cellName}" (${deferredLargeProject.boxCount.toLocaleString()} shapes) for fast startup.`
+                    : `Hızlı açılış için büyük "${deferredLargeProject.cellName}" çipi (${deferredLargeProject.boxCount.toLocaleString()} şekil) otomatik yüklenmedi.`}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  data-testid="deferred-large-project-load-btn"
+                  onClick={() => {
+                    const target = deferredLargeProject;
+                    setDeferredLargeProject(null);
+                    void runStagedProjectRestore(
+                      target.payload,
+                      {
+                        projectId: target.id,
+                        projectName: target.name,
+                        createdAt: target.createdAt,
+                        updatedAt: target.updatedAt,
+                        preserveUndo: false,
+                        diskHandle: null,
+                        diskFileName: null,
+                        silent: false,
+                      },
+                      target.cellName || target.name,
+                      true
+                    );
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] cursor-pointer"
+                >
+                  {lang === 'en' ? 'Load Chip' : 'Çipi Yükle'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeferredLargeProject(null);
+                    void setActiveWorkspaceProjectId('');
+                  }}
+                  className="p-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 hover:text-white cursor-pointer"
+                  title={lang === 'en' ? 'Dismiss' : 'Kapat'}
+                  aria-label={lang === 'en' ? 'Dismiss' : 'Kapat'}
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Non-Blocking Background GDSII Export Progress Card */}
+          {gdsExportJob && (
+            <div
+              data-testid="gds-export-progress"
+              className="absolute bottom-4 left-1/2 -translate-x-1/2 sm:left-auto sm:translate-x-0 sm:right-4 z-30 w-[min(320px,calc(100%-1.5rem))] bg-slate-900/95 border border-slate-700 rounded-xl px-3.5 py-2.5 shadow-2xl backdrop-blur-md space-y-2 text-xs text-slate-200 vlsi-toast-in"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Loader2 className="w-3.5 h-3.5 text-emerald-400 animate-spin shrink-0" />
+                  <span className="font-semibold text-slate-100 truncate">
+                    {gdsExportJob.phase === 'compress'
+                      ? lang === 'en'
+                        ? 'Compressing .gds.gz…'
+                        : '.gds.gz sıkıştırılıyor…'
+                      : lang === 'en'
+                      ? `Exporting ${gdsExportJob.fileName}`
+                      : `${gdsExportJob.fileName} dışa aktarılıyor`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="font-mono font-bold text-emerald-300 tabular-nums">
+                    {Math.max(0, Math.min(100, Math.round(gdsExportJob.pct)))}%
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => gdsClient.cancel('User cancelled GDSII export')}
+                    className="p-1 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 hover:text-white cursor-pointer"
+                    title={lang === 'en' ? 'Cancel export' : 'Dışa aktarmayı iptal et'}
+                    aria-label={lang === 'en' ? 'Cancel export' : 'Dışa aktarmayı iptal et'}
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-emerald-500 transition-[width] duration-150 ease-out rounded-full"
+                  style={{ width: `${Math.max(4, Math.min(100, gdsExportJob.pct))}%` }}
+                />
+              </div>
+              {typeof gdsExportJob.shapeCount === 'number' && gdsExportJob.shapeCount > 0 && (
+                <div className="text-[11px] font-mono text-slate-400 tabular-nums">
+                  {gdsExportJob.shapeCount.toLocaleString()}{' '}
+                  {lang === 'en' ? 'polygons encoded' : 'poligon kodlandı'}
+                </div>
+              )}
             </div>
           )}
 
@@ -9744,7 +10306,7 @@ export function App() {
                     type="button"
                     onClick={() => {
                       setIsMobileMenuOpen(false);
-                      handleExportGds();
+                      void handleExportGds(false);
                     }}
                     className="flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-emerald-300 font-semibold"
                   >
@@ -11850,6 +12412,8 @@ export function App() {
           pendingGdsImport ? (
             <GdsImportModal
               lang={lang}
+              sessionId={pendingGdsImport.sessionId}
+              file={pendingGdsImport.file}
               buffer={pendingGdsImport.buffer}
               fileName={pendingGdsImport.fileName}
               tech={tech}
@@ -12085,19 +12649,69 @@ export function App() {
         )}
       />
 
+      {/* ==================== GLOBAL WORKSPACE LOAD / MOUNT PROGRESS OVERLAY ==================== */}
+      {workspaceProgress && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Loading Workspace"
+          data-testid="workspace-load-progress-modal"
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+        >
+          <div className="w-full max-w-sm bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl overflow-hidden text-xs text-slate-200">
+            <div className="px-4 py-3 vlsi-chrome-header border-b border-slate-800 flex items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2 min-w-0">
+                <Loader2 className="w-4 h-4 text-emerald-400 animate-spin shrink-0" />
+                <span className="text-xs sm:text-sm font-bold text-white truncate">
+                  {lang === 'en' ? workspaceProgress.titleEn : workspaceProgress.titleTr}
+                </span>
+              </div>
+              <span
+                data-testid="workspace-load-progress-pct"
+                className="font-mono text-sm font-bold text-emerald-300 tabular-nums shrink-0"
+              >
+                {Math.max(0, Math.min(100, Math.round(workspaceProgress.pct)))}%
+              </span>
+            </div>
+            <div className="p-4 space-y-2.5">
+              <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden border border-slate-700/70">
+                <div
+                  className="h-full bg-emerald-500 transition-[width] duration-150 ease-out rounded-full"
+                  style={{ width: `${Math.max(4, Math.min(100, workspaceProgress.pct))}%` }}
+                />
+              </div>
+              {(workspaceProgress.detailEn || workspaceProgress.detailTr) && (
+                <p className="text-[11px] text-slate-400 font-mono tabular-nums truncate">
+                  {lang === 'en' ? workspaceProgress.detailEn : workspaceProgress.detailTr}
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ==================== UNIFIED PROJECT OVERWRITE CONFIRMATION MODAL ==================== */}
       {pendingProjectReplace && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Confirm Project Replace"
           data-testid="project-overwrite-confirm-modal"
           className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 backdrop-blur-sm p-4"
           onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setPendingProjectReplace(null);
+            if (!isApplyingProjectReplace && e.target === e.currentTarget) {
+              setPendingProjectReplace(null);
+            }
           }}
         >
           <div className="w-full max-w-md bg-slate-900 border border-amber-500/60 rounded-2xl shadow-2xl overflow-hidden text-xs text-slate-200">
-            <div className="px-5 py-3.5 bg-slate-950 border-b border-slate-800 flex items-center gap-2.5">
+            <div className="px-5 py-3.5 vlsi-chrome-header border-b border-slate-800 flex items-center gap-2.5">
               <div className="w-8 h-8 rounded-lg bg-amber-500/20 border border-amber-400/40 flex items-center justify-center shrink-0">
-                <AlertTriangle className="w-4 h-4 text-amber-300" />
+                {isApplyingProjectReplace ? (
+                  <Loader2 className="w-4 h-4 text-amber-300 animate-spin" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-amber-300" />
+                )}
               </div>
               <div className="min-w-0">
                 <h3 className="text-sm font-bold text-white">
@@ -12108,50 +12722,83 @@ export function App() {
                 </p>
               </div>
             </div>
-            <div className="p-4 space-y-2.5">
-              <p className="text-slate-300 leading-relaxed">
-                {lang === 'en' ? pendingProjectReplace.bodyEn : pendingProjectReplace.bodyTr}
-              </p>
-              {pendingProjectReplace.onAltEco && (
-                <button
-                  data-testid="project-overwrite-alt-eco-btn"
-                  onClick={() => {
-                    const alt = pendingProjectReplace.onAltEco!;
-                    setPendingProjectReplace(null);
-                    alt();
-                  }}
-                  className="w-full py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center justify-center gap-1.5 shadow transition"
-                >
-                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                  <span>
-                    {lang === 'en'
-                      ? pendingProjectReplace.altEcoEn
-                      : pendingProjectReplace.altEcoTr}
-                  </span>
-                </button>
+            <div className="p-4 space-y-3">
+              {isApplyingProjectReplace ? (
+                <div data-testid="project-overwrite-progress" className="space-y-2.5 py-1">
+                  <div className="flex items-center justify-between gap-2 text-xs text-slate-200">
+                    <span className="font-semibold">
+                      {lang === 'en'
+                        ? 'Mounting layout geometry, layers & fitting die…'
+                        : 'Çizim geometrisi, katmanlar ve görünüm yükleniyor…'}
+                    </span>
+                    <span className="font-mono text-xs font-bold text-amber-300 tabular-nums shrink-0">
+                      72%
+                    </span>
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-slate-800 overflow-hidden border border-slate-700/70">
+                    <div className="h-full w-3/4 bg-amber-400 rounded-full transition-[width] duration-150" />
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <p className="text-slate-300 leading-relaxed">
+                    {lang === 'en' ? pendingProjectReplace.bodyEn : pendingProjectReplace.bodyTr}
+                  </p>
+                  {pendingProjectReplace.onAltEco && (
+                    <button
+                      type="button"
+                      data-testid="project-overwrite-alt-eco-btn"
+                      onClick={() => {
+                        const alt = pendingProjectReplace.onAltEco!;
+                        setPendingProjectReplace(null);
+                        alt();
+                      }}
+                      className="w-full py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center justify-center gap-1.5 shadow transition cursor-pointer"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        {lang === 'en'
+                          ? pendingProjectReplace.altEcoEn
+                          : pendingProjectReplace.altEcoTr}
+                      </span>
+                    </button>
+                  )}
+                  <div className="flex items-center justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      data-testid="project-overwrite-cancel-btn"
+                      onClick={() => setPendingProjectReplace(null)}
+                      className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold transition cursor-pointer"
+                    >
+                      {lang === 'en' ? 'Cancel' : 'İptal'}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="project-overwrite-confirm-btn"
+                      onClick={() => {
+                        const fn = pendingProjectReplace.onConfirm;
+                        setIsApplyingProjectReplace(true);
+                        // Paint the live progress bar first, then commit layout state on next frame
+                        window.requestAnimationFrame(() => {
+                          window.requestAnimationFrame(() => {
+                            try {
+                              fn();
+                            } finally {
+                              setIsApplyingProjectReplace(false);
+                              setPendingProjectReplace(null);
+                            }
+                          });
+                        });
+                      }}
+                      className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold shadow transition cursor-pointer"
+                    >
+                      {lang === 'en'
+                        ? pendingProjectReplace.confirmEn
+                        : pendingProjectReplace.confirmTr}
+                    </button>
+                  </div>
+                </>
               )}
-              <div className="flex items-center justify-end gap-2 pt-1">
-                <button
-                  data-testid="project-overwrite-cancel-btn"
-                  onClick={() => setPendingProjectReplace(null)}
-                  className="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold transition"
-                >
-                  {lang === 'en' ? 'Cancel' : 'İptal'}
-                </button>
-                <button
-                  data-testid="project-overwrite-confirm-btn"
-                  onClick={() => {
-                    const fn = pendingProjectReplace.onConfirm;
-                    setPendingProjectReplace(null);
-                    fn();
-                  }}
-                  className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold shadow transition"
-                >
-                  {lang === 'en'
-                    ? pendingProjectReplace.confirmEn
-                    : pendingProjectReplace.confirmTr}
-                </button>
-              </div>
             </div>
           </div>
         </div>

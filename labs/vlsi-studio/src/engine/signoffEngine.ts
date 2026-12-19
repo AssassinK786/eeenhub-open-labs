@@ -224,12 +224,15 @@ export function runSignoffSuite(
     contactBoxes.some((cb) => rectsStrictlyOverlap(tb, cb))
   );
 
-  // Connected components for N-Well islands
+  // Connected components for N-Well islands (sweep-line sorted by x1: O(N log N) instead of O(N^2)!)
+  nwellBoxes.sort((a, b) => a.x1 - b.x1);
   const nwParent = nwellBoxes.map((_, i) => i);
   const findNw = (i: number): number => (nwParent[i] === i ? i : (nwParent[i] = findNw(nwParent[i])));
   for (let i = 0; i < nwellBoxes.length; i++) {
+    const a = nwellBoxes[i];
     for (let j = i + 1; j < nwellBoxes.length; j++) {
-      if (rectsOverlapOrTouch(nwellBoxes[i], nwellBoxes[j])) {
+      if (nwellBoxes[j].x1 > a.x2) break;
+      if (a.y1 <= nwellBoxes[j].y2 && a.y2 >= nwellBoxes[j].y1) {
         nwParent[findNw(i)] = findNw(j);
       }
     }
@@ -242,13 +245,16 @@ export function runSignoffSuite(
     nwellIslandsByRoot.set(r, arr);
   }
 
-  // Connected components for Deep N-Well (isolated P-Well) islands
+  // Connected components for Deep N-Well (isolated P-Well) islands (sweep-line O(N log N))
+  dnwellBoxes.sort((a, b) => a.x1 - b.x1);
   const dnwParent = dnwellBoxes.map((_, i) => i);
   const findDnw = (i: number): number =>
     dnwParent[i] === i ? i : (dnwParent[i] = findDnw(dnwParent[i]));
   for (let i = 0; i < dnwellBoxes.length; i++) {
+    const a = dnwellBoxes[i];
     for (let j = i + 1; j < dnwellBoxes.length; j++) {
-      if (rectsOverlapOrTouch(dnwellBoxes[i], dnwellBoxes[j])) {
+      if (dnwellBoxes[j].x1 > a.x2) break;
+      if (a.y1 <= dnwellBoxes[j].y2 && a.y2 >= dnwellBoxes[j].y1) {
         dnwParent[findDnw(i)] = findDnw(j);
       }
     }
@@ -426,8 +432,12 @@ export function runSignoffSuite(
 
     const spanW = Math.max(12, maxX - minX);
     const spanH = Math.max(12, maxY - minY);
-    const tileW = Math.max(16, Math.min(40, Math.ceil(spanW / Math.max(2, Math.min(8, Math.round(spanW / 24))))));
-    const tileH = Math.max(16, Math.min(40, Math.ceil(spanH / Math.max(2, Math.min(8, Math.round(spanH / 24))))));
+    // Keep CMP density window grid bounded to <= 8x8 tiles even on 1.5 mm+ full-chip dies!
+    // (Previously clamping tileW <= 40 created 504x504 = 254,016 tiles/layer = 1.5M sweep-lines!)
+    const cols = Math.max(2, Math.min(8, Math.round(spanW / 24)));
+    const rows = Math.max(2, Math.min(8, Math.round(spanH / 24)));
+    const tileW = Math.max(16, Math.ceil(spanW / cols));
+    const tileH = Math.max(16, Math.ceil(spanH / rows));
     const dieWin: Rect = { x1: minX, y1: minY, x2: maxX, y2: maxY };
     const dieArea = Math.max(1, (maxX - minX) * (maxY - minY));
 

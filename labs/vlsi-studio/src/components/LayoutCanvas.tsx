@@ -10690,10 +10690,14 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
             {layoutDieBounds ? (
               <>
                 <span className="text-slate-100 font-semibold whitespace-nowrap">
-                  {diePhysicalW}×{diePhysicalH} µm
+                  {Number(diePhysicalW) >= 1000 || Number(diePhysicalH) >= 1000
+                    ? `${(Number(diePhysicalW) / 1000).toFixed(2)}×${(Number(diePhysicalH) / 1000).toFixed(2)} mm`
+                    : `${diePhysicalW}×${diePhysicalH} µm`}
                 </span>
-                <span className="text-slate-600">·</span>
-                <span className="text-slate-400 whitespace-nowrap">1λ={lambdaNm}nm</span>
+                <span className="hidden 2xl:inline text-slate-600">·</span>
+                <span className="hidden 2xl:inline text-slate-400 whitespace-nowrap">
+                  1λ={lambdaNm}nm
+                </span>
               </>
             ) : (
               <span className="text-slate-300 whitespace-nowrap">

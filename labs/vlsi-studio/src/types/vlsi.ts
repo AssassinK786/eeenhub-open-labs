@@ -371,6 +371,8 @@ export interface TechLayerDef {
   purpose?: string;
   /** True for non-drawing auxiliary foundry layers (.pin, .label, .text, .fill, .opc, .obs, .nofill) preserved for GDSII & search without cluttering the core palette */
   isAuxiliary?: boolean;
+  /** Optional display packet name from a standard .tf techDisplays() table for display.drf color/stipple binding */
+  drfPacketName?: string;
   enDescription: string;
   description: string;
 }
@@ -383,8 +385,10 @@ export interface TechImportResult {
     | 'tech-lef'
     | 'stream-layermap'
     | 'sexp-tf'
+    | 'display-drf'
     | 'magic-tech'
     | 'spice-model'
+    | 'pdk-bundle'
     | 'json';
   matchedCoreCount: number;
   addedDrawingCount: number;
@@ -427,6 +431,13 @@ export interface SpiceModelCard {
   cgdo: string;
 }
 
+export interface PdkSpiceSourceFile {
+  /** Normalized virtual filename or relative path inside the PDK bundle (e.g. "toplevel.lib", "models/mos.l", "models.scs") */
+  path: string;
+  /** Raw SPICE or Spectre model file contents */
+  content: string;
+}
+
 export interface TechFile {
   id: string;
   name: string;
@@ -437,10 +448,18 @@ export interface TechFile {
   maxMetalLayers?: number;
   defaultVdd?: number;
   prmFileName?: string;
-  /** True when a user explicitly uploaded/imported a custom SPICE PDK deck (.lib/.prm/.spice) */
+  /** True when a user explicitly uploaded/imported a custom SPICE PDK deck (.lib/.prm/.spice/.scs) */
   isCustom?: boolean;
   /** Optional verbatim SPICE .MODEL cards from a .prm / .mod / .lib file (e.g. sky130.prm BSIM3v3) */
   rawSpiceModels?: string;
+  /** Optional multi-file SPICE / Spectre PDK deck bundle mounted into ngspice MEMFS for cross-file .lib / .include resolution */
+  spiceDeckFiles?: PdkSpiceSourceFile[];
+  /** Optional user-selected .lib / section corner name (e.g. "tt", "tt_mm", "core_tt") overriding auto corner detection */
+  selectedSpiceCornerSection?: string;
+  /** Optional user-selected NMOS .model or .subckt device name from an uploaded PDK deck */
+  selectedNmosModel?: string;
+  /** Optional user-selected PMOS .model or .subckt device name from an uploaded PDK deck */
+  selectedPmosModel?: string;
   enDescription: string;
   description: string;
   layers: Record<LayerId, TechLayerDef>;

@@ -4,6 +4,7 @@ import {
   Cpu,
   Download,
   Layers,
+  Loader2,
   MousePointerClick,
   Plus,
   Trash2,
@@ -20,7 +21,7 @@ import {
   TechFile,
 } from '../types/vlsi';
 import { importMagicMagFile } from '../engine/spiceExporter';
-import { importGdsFile } from '../engine/gdsExporter';
+import { gdsClient, isGdsAbortedError } from '../engine/gdsClient';
 import { computeBoxesBounds } from '../engine/layoutEditUtils';
 
 interface SubcircuitLibraryModalProps {
@@ -106,6 +107,10 @@ export const SubcircuitLibraryModal: React.FC<SubcircuitLibraryModalProps> = ({
 }) => {
   const [saveName, setSaveName] = useState<string>(currentCellName || 'MY_SUBCELL');
   const [importError, setImportError] = useState<string | null>(null);
+  const [subcellProgress, setSubcellProgress] = useState<{
+    pct: number;
+    label: string;
+  } | null>(null);
   const [activeTab, setActiveTab] = useState<'all' | 'builtin' | 'custom'>('all');
 
   const handleImportSubcircuitFile = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -151,32 +156,81 @@ export const SubcircuitLibraryModal: React.FC<SubcircuitLibraryModalProps> = ({
     if (
       lowerName.endsWith('.gds') ||
       lowerName.endsWith('.gds2') ||
-      lowerName.endsWith('.gdsii')
+      lowerName.endsWith('.gdsii') ||
+      lowerName.endsWith('.gds.gz') ||
+      lowerName.endsWith('.gds2.gz') ||
+      lowerName.endsWith('.gdsii.gz') ||
+      lowerName.endsWith('.gz')
     ) {
-      const reader = new FileReader();
-      reader.onload = () => {
+      const sid = `subcell-gds-${Date.now().toString(36)}`;
+      setSubcellProgress({
+        pct: 5,
+        label: lang === 'en' ? `Streaming ${file.name}…` : `${file.name} okunuyor…`,
+      });
+      void (async () => {
         try {
-          const buf = reader.result as ArrayBuffer;
-          const baseName = file.name
-            .replace(/\.(gds|gds2|gdsii)$/i, '')
-            .toUpperCase();
-          const imported = importGdsFile(buf, tech, baseName || 'GDS_SUBCELL');
+          await gdsClient.loadAndInspect(
+            { sessionId: sid, file, fileName: file.name, tech },
+            (ev) =>
+              setSubcellProgress({
+                pct: Math.round(ev.pct * 0.6),
+                label:
+                  lang === 'en'
+                    ? `Parsing ${file.name}…`
+                    : `${file.name} ayrıştırılıyor…`,
+              })
+          );
+          const imported = await gdsClient.importCached(
+            {
+              sessionId: sid,
+              tech,
+              options: { maxBoxes: 5000, normalizeOrigin: true, preserveHierarchy: false },
+            },
+            (ev) =>
+              setSubcellProgress({
+                pct: 60 + Math.round(ev.pct * 0.4),
+                label:
+                  lang === 'en'
+                    ? `Importing ${file.name}…`
+                    : `${file.name} içe aktarılıyor…`,
+              })
+          );
+          gdsClient.release(sid);
+          setSubcellProgress(null);
           finishImport(imported.cellName, imported.boxes, imported.labels);
-        } catch {
+        } catch (err) {
+          gdsClient.release(sid);
+          setSubcellProgress(null);
+          if (isGdsAbortedError(err)) return;
           setImportError(
             lang === 'en'
-              ? 'Could not parse binary GDSII (.gds) file.'
-              : 'İkili GDSII (.gds) dosyası okunamadı.'
+              ? 'Could not parse binary GDSII (.gds / .gds.gz) file.'
+              : 'İkili GDSII (.gds / .gds.gz) dosyası okunamadı.'
           );
         }
-      };
-      reader.readAsArrayBuffer(file);
+      })();
       e.target.value = '';
       return;
     }
 
+    const showTextBar = file.size > 100_000;
+    if (showTextBar) {
+      setSubcellProgress({
+        pct: 10,
+        label: lang === 'en' ? `Reading ${file.name}…` : `${file.name} okunuyor…`,
+      });
+    }
     const reader = new FileReader();
+    reader.onprogress = (ev) => {
+      if (!showTextBar || !ev.lengthComputable || ev.total <= 0) return;
+      setSubcellProgress({
+        pct: Math.min(85, 10 + Math.round((ev.loaded / ev.total) * 75)),
+        label: lang === 'en' ? `Reading ${file.name}…` : `${file.name} okunuyor…`,
+      });
+    };
+    reader.onerror = () => setSubcellProgress(null);
     reader.onload = () => {
+      setSubcellProgress(null);
       const text = String(reader.result || '');
       let boxes: LayoutBox[] = [];
       let labels: LayoutLabel[] = [];
@@ -329,7 +383,7 @@ export const SubcircuitLibraryModal: React.FC<SubcircuitLibraryModalProps> = ({
               </span>
               <input
                 type="file"
-                accept=".gds,.gds2,.gdsii,.mag,.json"
+                accept=".gds,.gds2,.gdsii,.gds.gz,.gz,.mag,.json"
                 onChange={handleImportSubcircuitFile}
                 className="hidden"
               />
@@ -357,6 +411,29 @@ export const SubcircuitLibraryModal: React.FC<SubcircuitLibraryModalProps> = ({
               </button>
             </div>
           </div>
+
+          {subcellProgress && (
+            <div
+              data-testid="subcell-import-progress"
+              className="px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-200">
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <Loader2 className="w-3.5 h-3.5 text-emerald-400 animate-spin shrink-0" />
+                  <span className="truncate font-medium">{subcellProgress.label}</span>
+                </span>
+                <span className="font-mono font-bold text-emerald-300 tabular-nums shrink-0">
+                  {subcellProgress.pct}%
+                </span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-emerald-500 transition-[width] duration-150 ease-out rounded-full"
+                  style={{ width: `${Math.max(4, Math.min(100, subcellProgress.pct))}%` }}
+                />
+              </div>
+            </div>
+          )}
 
           {importError && (
             <div className="px-3 py-1.5 rounded-lg bg-rose-950/70 border border-rose-500/50 text-rose-200 text-[11px]">

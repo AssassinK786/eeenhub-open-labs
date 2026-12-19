@@ -569,7 +569,7 @@ export function parseProjectJsonText(text: string): ParsedProjectImport | null {
           bundle: {
             format: WORKSPACE_BUNDLE_FORMAT,
             exportedAt: typeof parsed.exportedAt === 'number' ? parsed.exportedAt : Date.now(),
-            appVersion: typeof parsed.appVersion === 'string' ? parsed.appVersion : '1.9.6',
+            appVersion: typeof parsed.appVersion === 'string' ? parsed.appVersion : '1.9.7',
             projects: validProjects,
           },
         };

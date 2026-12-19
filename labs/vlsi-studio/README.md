@@ -1,4 +1,4 @@
-# VLSI Studio (`v1.9.6`)
+# VLSI Studio (`v1.9.7`)
 
 Part of **[EEENHUB Open Web Labs](https://github.com/baykalsarioglu/eeenhub-open-labs)** — developed at the **Department of Electrical & Electronics Engineering, Istanbul Bilgi University** ([eeenhub.com/vlsi](https://eeenhub.com/vlsi/)).
 
@@ -13,7 +13,12 @@ npm run verify:all  # Run 10,200+ workflow, chaos, tapeout, hierarchy, PCell, re
 npm run build       # Typecheck & build static bundle into dist/
 ```
 
-## Key Highlights (`v1.9.6`)
+## Key Highlights (`v1.9.7`)
+
+- **70–100+ MB Streaming Web-Worker GDSII (`.gds` / `.gds.gz`), Clean-Room Multi-File PDK Stack & Zero-Freeze Large-Die UX (`v1.9.7`):**
+  - **High-Speed Streaming GDSII Engine:** Web-Worker `File.stream()` GDSII & gzip `.gds.gz` parser/exporter with compact `Int32RectStore`, `O(unique_cells)` DAG inspection, fair water-filling + 64-bin log-area structural priority (preserving bond pads, power rings, ESD blocks, and core hierarchy on multi-million-polygon dies), automatic visual rendering for unmapped GDS layers, and an active-PDK layer mismatch banner (`+ PDK` / `Re-Import .gds`).
+  - **Clean-Room Multi-File PDK Importer:** Drop or select `.tf` + `display.drf` + `.layermap`/`.map` + nested `.lib`/`.l`/`.inc`/`.scs` (BSIM3/BSIM4/PSP103 multi-bin) decks together strictly in local browser memory with live `ngspice-46` MEMFS mounting (`97/97` PDK & 70.8 MiB GDS stress tests PASS).
+  - **77× Faster Large-Die Sign-Off & Universal `%` Progress Bars:** Fixed millimeter-die low-zoom frustum culling and CMP tile density overhead (`5,570 ms → 72 ms`), added non-blocking instant startup with 1-click `Load Chip` for `>4,000`-shape saved layouts, and wired live `%` progress bars across every large file/project load, restore, PDK bundle upload, and GDS export.
 
 - **Live 3D SPICE Replay inside 3D Silicon Explorer & Multi-File Verilog / `` `include `` RTL Support (`v1.9.6`):**
   - **60 FPS Live 3D SPICE Replay (`3D Walk` / `P`):** Walk directly inside live BSIM4.8 `.TRAN` waveforms on your 3D CMOS die! A zero-rebuild WebGL2 `2048×8` GPU palette texture colors every M1–M6 metal bridge, poly gate, diffusion, and tungsten via at 60 FPS while chunky 3D glowing carrier capsules stream along conducting MOSFET channels, camera-local active metal traces, and vertical via shafts — complete with an `I_DD(t)` sparkline dock, `⚡ Peak I` jump, live standing-wire `V(t)` / CPU Assembly cycle HUD, a no-simulation `Open Sim (.TRAN)` hint, and zero-overlap desktop & mobile (`390×844`) replay controls.
