@@ -1,5 +1,13 @@
 import React, { useMemo, useState } from 'react';
-import { Language, LayerId, PdkSpiceSourceFile, TechFile, TechLayerRole } from '../types/vlsi';
+import {
+  Language,
+  LayerId,
+  PdkBundleIntakeReport,
+  PdkIntakeSkippedEntry,
+  PdkSpiceSourceFile,
+  TechFile,
+  TechLayerRole,
+} from '../types/vlsi';
 import {
   applySelectedPdkModelToTech,
   createCustomLayerDef,
@@ -16,7 +24,148 @@ import {
   TECH_PRESETS,
 } from '../data/defaultTech';
 import { inspectUserPdkDeck, normalizePdkVirtualPath } from '../engine/userPdkSpiceAdapter';
-import { AlertTriangle, CheckCircle2, Download, Upload, X, Check, FileCode, Sliders, Cpu, Plus, Trash2, Search, Loader2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  FolderOpen,
+  Info,
+  Upload,
+  X,
+  Check,
+  FileCode,
+  Sliders,
+  Cpu,
+  Plus,
+  Trash2,
+  Search,
+  Loader2,
+} from 'lucide-react';
+
+const MAX_PDK_TEXT_FILE_BYTES = 20 * 1024 * 1024; // 20 MB per plain-text PDK file
+
+/** Fast pre-read filter so dropping an entire multi-GB PDK folder never reads binaries/PDFs/cell-views into RAM! */
+function preFilterPdkFile(
+  relPath: string,
+  sizeBytes: number
+): PdkIntakeSkippedEntry | null {
+  const leaf = relPath.split(/[/\\]/).pop() || relPath;
+  const low = leaf.toLowerCase();
+  if (sizeBytes > MAX_PDK_TEXT_FILE_BYTES) {
+    return {
+      name: relPath,
+      category: 'oversized',
+      reasonEn: `Skipped large file (${(sizeBytes / (1024 * 1024)).toFixed(1)} MB > 20 MB limit)`,
+      reasonTr: `Büyük dosya atlandı (${(sizeBytes / (1024 * 1024)).toFixed(1)} MB > 20 MB sınırı)`,
+    };
+  }
+  if (
+    /\.(pdf|doc|docx|xls|xlsx|ppt|pptx|png|jpg|jpeg|gif|svg|bmp|desc|html|htm|md|list|log|rpt)$/i.test(low) ||
+    /^(readme|release_notes?|history|changelog|check[_.]?list|version_mapping|libraries\.list)$/i.test(low.replace(/\.txt$/i, ''))
+  ) {
+    return {
+      name: relPath,
+      category: 'doc',
+      reasonEn: 'Documentation / report (not needed for layout or simulation)',
+      reasonTr: 'Doküman / rapor (çizim veya simülasyon için gerekmez)',
+    };
+  }
+  if (
+    /\.(oa|cdb|db|gds|gds2|oas|zip|gz|tgz|tar|bz2|xz|7z|so|dll|exe|bin|il|ile|cxt|tcl|sh|csh|bash|py|pl|rb|v|sv|vhd|vhdl|sdf|spef|edif|rsf|cdslck|tag)$/i.test(low) ||
+    /(?:^|[/\\])(?:layout|schematic|symbol|auCdl|spectre_state)[/\\]/i.test(relPath)
+  ) {
+    return {
+      name: relPath,
+      category: 'binary',
+      reasonEn: 'EDA database, script, or archive (auto-skipped)',
+      reasonTr: 'EDA veritabanı, betik veya arşiv (otomatik atlandı)',
+    };
+  }
+  return null;
+}
+
+interface WebkitEntryLike {
+  isFile: boolean;
+  isDirectory: boolean;
+  name: string;
+  fullPath?: string;
+  file?: (cb: (f: File) => void, err?: (e: unknown) => void) => void;
+  createReader?: () => {
+    readEntries: (cb: (entries: WebkitEntryLike[]) => void, err?: (e: unknown) => void) => void;
+  };
+}
+
+/** Recursively collects files from a dropped folder or multi-file selection via webkitGetAsEntry. */
+async function collectDroppedFiles(
+  dataTransfer: DataTransfer
+): Promise<Array<{ file: File; relPath: string }>> {
+  const items = dataTransfer.items;
+  const results: Array<{ file: File; relPath: string }> = [];
+  const MAX_SCAN_FILES = 4000;
+
+  if (items && items.length > 0 && typeof (items[0] as unknown as { webkitGetAsEntry?: () => WebkitEntryLike | null }).webkitGetAsEntry === 'function') {
+    const readDirAll = (reader: { readEntries: (cb: (e: WebkitEntryLike[]) => void, err?: (e: unknown) => void) => void }) =>
+      new Promise<WebkitEntryLike[]>((resolve) => {
+        const acc: WebkitEntryLike[] = [];
+        const pump = () => {
+          reader.readEntries(
+            (batch) => {
+              if (!batch || batch.length === 0) resolve(acc);
+              else {
+                acc.push(...batch);
+                if (acc.length > MAX_SCAN_FILES) resolve(acc);
+                else pump();
+              }
+            },
+            () => resolve(acc)
+          );
+        };
+        pump();
+      });
+
+    const walk = async (entry: WebkitEntryLike, prefix: string, depth: number) => {
+      if (results.length >= MAX_SCAN_FILES || depth > 8) return;
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isFile && entry.file) {
+        const f = await new Promise<File | null>((resolve) => {
+          entry.file!(
+            (file) => resolve(file),
+            () => resolve(null)
+          );
+        });
+        if (f) results.push({ file: f, relPath: rel });
+      } else if (entry.isDirectory && entry.createReader) {
+        // Skip known pure-documentation / binary cell-view directories early for instant scanning!
+        if (/^(?:\.git|doc|docs|manual|pdf|manuals|pcell_skill|verilog|vhdl|oa_views)$/i.test(entry.name)) {
+          return;
+        }
+        const children = await readDirAll(entry.createReader());
+        for (const ch of children) {
+          if (results.length >= MAX_SCAN_FILES) break;
+          await walk(ch, rel, depth + 1);
+        }
+      }
+    };
+
+    const roots: WebkitEntryLike[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const entry = (items[i] as unknown as { webkitGetAsEntry?: () => WebkitEntryLike | null }).webkitGetAsEntry?.();
+      if (entry) roots.push(entry);
+    }
+    if (roots.length > 0) {
+      for (const r of roots) await walk(r, '', 0);
+      return results;
+    }
+  }
+
+  for (const f of Array.from(dataTransfer.files || [])) {
+    const rel = (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
+    results.push({ file: f, relPath: rel });
+  }
+  return results;
+}
 
 interface TechFileModalProps {
   lang: Language;
@@ -38,6 +187,9 @@ export const TechFileModal: React.FC<TechFileModalProps> = ({
     'layers' | 'drc' | 'models' | 'magic_raw'
   >('layers');
   const [importStatus, setImportStatus] = useState<string | null>(null);
+  const [intakeReport, setIntakeReport] = useState<PdkBundleIntakeReport | null>(null);
+  const [showUsedFiles, setShowUsedFiles] = useState<boolean>(false);
+  const [showSkippedFiles, setShowSkippedFiles] = useState<boolean>(false);
   const [pdkLoadProgress, setPdkLoadProgress] = useState<{
     pct: number;
     labelEn: string;
@@ -62,6 +214,7 @@ export const TechFileModal: React.FC<TechFileModalProps> = ({
     const found = TECH_PRESETS.find((p) => p.id === presetId);
     if (found) {
       setDraft(normalizeTechFile(JSON.parse(JSON.stringify(found)) as TechFile));
+      setIntakeReport(null);
       setImportStatus(
         lang === 'en'
           ? `Loaded preset "${found.name}".`
@@ -84,6 +237,9 @@ export const TechFileModal: React.FC<TechFileModalProps> = ({
   ) => {
     setDraft((prev) => ({
       ...prev,
+      ...(field === 'minWidthLambda' || field === 'minSpacingLambda'
+        ? { drcRuleSource: 'user-edited' as const }
+        : {}),
       layers: {
         ...prev.layers,
         [layerId]: {
@@ -144,24 +300,32 @@ export const TechFileModal: React.FC<TechFileModalProps> = ({
     });
   };
 
-  const ingestPdkFileList = async (fileList: FileList | File[]) => {
-    const arr = Array.from(fileList);
-    if (arr.length === 0) return;
-    const totalBytes = arr.reduce((sum, f) => sum + (f.size || 0), 0);
+  const ingestPdkEntries = async (entries: Array<{ file: File; relPath: string }>) => {
+    if (entries.length === 0) return;
+
+    const preSkipped: PdkIntakeSkippedEntry[] = [];
+    const readableEntries: Array<{ file: File; relPath: string }> = [];
+    for (const item of entries) {
+      const skip = preFilterPdkFile(item.relPath, item.file.size || 0);
+      if (skip) preSkipped.push(skip);
+      else readableEntries.push(item);
+    }
+
+    const totalBytes = readableEntries.reduce((sum, f) => sum + (f.file.size || 0), 0);
     let completedBytes = 0;
-    const showBar = totalBytes > 80_000 || arr.length > 2;
+    const showBar = totalBytes > 80_000 || entries.length > 3;
 
     try {
       if (showBar) {
         setPdkLoadProgress({
           pct: 6,
-          labelEn: `Reading ${arr.length} PDK file(s)…`,
-          labelTr: `${arr.length} PDK dosyası okunuyor…`,
+          labelEn: `Scanning ${entries.length} file(s) (${readableEntries.length} text candidates, ${preSkipped.length} binaries/docs auto-skipped)…`,
+          labelTr: `${entries.length} dosya taranıyor (${readableEntries.length} metin adayı, ${preSkipped.length} ikili/doküman otomatik atlandı)…`,
         });
       }
       const readAll: Array<{ name: string; content: string }> = [];
-      for (let i = 0; i < arr.length; i++) {
-        const file = arr[i];
+      for (let i = 0; i < readableEntries.length; i++) {
+        const { file, relPath } = readableEntries[i];
         const content = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
           reader.onprogress = (ev) => {
@@ -169,8 +333,8 @@ export const TechFileModal: React.FC<TechFileModalProps> = ({
             const pct = Math.min(76, 6 + Math.round(((completedBytes + ev.loaded) / totalBytes) * 70));
             setPdkLoadProgress({
               pct,
-              labelEn: `Reading ${file.name} (${i + 1}/${arr.length})…`,
-              labelTr: `${file.name} okunuyor (${i + 1}/${arr.length})…`,
+              labelEn: `Reading ${file.name} (${i + 1}/${readableEntries.length})…`,
+              labelTr: `${file.name} okunuyor (${i + 1}/${readableEntries.length})…`,
             });
           };
           reader.onload = () => resolve(String(reader.result || ''));
@@ -178,29 +342,30 @@ export const TechFileModal: React.FC<TechFileModalProps> = ({
           reader.readAsText(file);
         });
         completedBytes += file.size || 0;
-        const rel =
-          (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
-          file.name;
-        readAll.push({ name: rel || file.name, content });
+        readAll.push({ name: relPath || file.name, content });
       }
       if (showBar) {
         setPdkLoadProgress({
           pct: 84,
-          labelEn: 'Parsing PDK layers, design rules & SPICE / .scs decks…',
-          labelTr: 'PDK katmanları, tasarım kuralları ve SPICE / .scs modelleri ayrıştırılıyor…',
+          labelEn: 'Auto-detecting PDK layers, DRC rules & SPICE / .scs models…',
+          labelTr: 'PDK katmanları, DRC kuralları ve SPICE / .scs modelleri otomatik tanınıyor…',
         });
         await new Promise<void>((r) => window.requestAnimationFrame(() => r()));
       }
-      const res = parseTechFileBundleDetailed(readAll, draft);
+      const res = parseTechFileBundleDetailed(readAll, draft, preSkipped);
       setDraft(res.tech);
+      setIntakeReport(res.intakeReport ?? null);
+      setShowUsedFiles((res.intakeReport?.usedFiles.length ?? 0) <= 6);
+      setShowSkippedFiles(false);
       setLayerSearch('');
       setShowAuxLayers(false);
       setActiveSpiceFileIdx(0);
       setImportStatus(lang === 'en' ? res.summaryEn : res.summaryTr);
       if (
         res.format === 'spice-model' ||
-        (res.format === 'pdk-bundle' &&
-          readAll.every((f) => /\.(lib|l|inc|spice|sp|prm|mod|mdl|scs)$/i.test(f.name)))
+        (res.intakeReport &&
+          res.intakeReport.usedFiles.length > 0 &&
+          res.intakeReport.usedFiles.every((u) => u.role === 'spice'))
       ) {
         setActiveTab('models');
       }
@@ -213,6 +378,14 @@ export const TechFileModal: React.FC<TechFileModalProps> = ({
     } finally {
       setPdkLoadProgress(null);
     }
+  };
+
+  const ingestPdkFileList = async (fileList: FileList | File[]) => {
+    const arr = Array.from(fileList).map((file) => ({
+      file,
+      relPath: (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name,
+    }));
+    await ingestPdkEntries(arr);
   };
 
   const handleFileImport = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -318,9 +491,9 @@ export const TechFileModal: React.FC<TechFileModalProps> = ({
       onDrop={(e) => {
         e.preventDefault();
         setIsDraggingPdk(false);
-        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-          void ingestPdkFileList(e.dataTransfer.files);
-        }
+        void collectDroppedFiles(e.dataTransfer).then((entries) => {
+          if (entries.length > 0) void ingestPdkEntries(entries);
+        });
       }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-2 sm:p-4"
     >
@@ -440,20 +613,41 @@ export const TechFileModal: React.FC<TechFileModalProps> = ({
 
           <div className="flex items-center gap-2 flex-wrap">
             <label
+              data-testid="pdk-import-folder-label"
+              className="cursor-pointer inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-950/70 hover:bg-emerald-900/70 border border-emerald-500/55 text-xs font-semibold text-emerald-300"
+              title={
+                lang === 'en'
+                  ? 'Select an entire PDK folder — VLSI Studio auto-picks the right layer map, DRC rules & SPICE files!'
+                  : 'Tüm PDK klasörünü seçin — VLSI Studio doğru katman haritası, DRC kuralları ve SPICE dosyalarını otomatik ayıklar!'
+              }
+            >
+              <FolderOpen className="w-3.5 h-3.5 text-emerald-400" />
+              <span>
+                {lang === 'en' ? 'Select PDK Folder' : 'PDK Klasörü Seç'}
+              </span>
+              <input
+                type="file"
+                multiple
+                {...({ webkitdirectory: '', directory: '' } as Record<string, string>)}
+                data-testid="pdk-import-folder-input"
+                onChange={handleFileImport}
+                className="hidden"
+              />
+            </label>
+            <label
               data-testid="pdk-import-multi-label"
               className="cursor-pointer inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800/85 hover:bg-slate-700 border border-sky-500/50 text-xs font-semibold text-sky-300"
             >
               <Upload className="w-3.5 h-3.5 text-sky-400" />
               <span>
                 {lang === 'en'
-                  ? 'Import PDK Files (Multi)'
-                  : 'PDK Dosyaları Yükle (Çoklu)'}
+                  ? 'Import Files'
+                  : 'Dosya Seç'}
               </span>
               <input
                 type="file"
                 multiple
                 data-testid="pdk-import-file-input"
-                accept=".lyp,.lyt,.tlef,.lef,.layermap,.map,.tf,.drf,.tech,.prm,.mod,.sp,.spice,.lib,.l,.inc,.mdl,.scs,.xml,.json,.txt"
                 onChange={handleFileImport}
                 className="hidden"
               />
@@ -487,12 +681,22 @@ export const TechFileModal: React.FC<TechFileModalProps> = ({
           </div>
         </div>
 
-        <div className="px-4 sm:px-5 py-1.5 bg-emerald-950/50 border-b border-emerald-800/50 text-[11px] text-emerald-200 flex items-center justify-between gap-2 flex-wrap shrink-0">
-          <span>
-            {lang === 'en'
-              ? 'Built-in profiles are 100% Open-Source (Sky130A, GF180MCU, IHP SG13G2, FreePDK45, SCMOS). Any multi-file .lib/.l/.inc/.scs/.tf/.drf/.tlef/.layermap PDK you import stays strictly local in browser memory.'
-              : 'Yerleşik profiller %100 Açık Kaynaktır (Sky130A, GF180MCU, IHP SG13G2, FreePDK45, SCMOS). Yüklediğiniz çok dosyalı .lib/.l/.inc/.scs/.tf/.drf/.tlef/.layermap PDK dosyaları yalnızca tarayıcı belleğinde yerel kalır.'}
-          </span>
+        <div className="px-4 sm:px-5 py-2 bg-emerald-950/45 border-b border-emerald-800/50 text-[11px] text-emerald-100/95 space-y-1 shrink-0">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 leading-snug">
+            <span className="font-bold text-emerald-300">
+              {lang === 'en'
+                ? 'Zero-config PDK Drop (Folder or Multi-File):'
+                : 'Otomatik PDK Tanıma (Klasör veya Çoklu Dosya):'}
+            </span>
+            <span>
+              {lang === 'en'
+                ? 'Drag an entire PDK folder or Ctrl+A all files here — VLSI Studio automatically selects the right layer map, colors, DRC rules & SPICE models, skips binaries/docs, and tells you if anything is missing.'
+                : 'Tüm PDK klasörünü sürükleyip bırakın veya Ctrl+A ile hepsini seçin — VLSI Studio doğru katman haritası, renkler, DRC kuralları ve SPICE modellerini otomatik seçer, gereksiz/ikili dosyaları eler ve eksikleri bildirir.'}
+            </span>
+          </div>
+          <div className="text-[10.5px] text-emerald-200/80 font-mono">
+            .tf / techfile · display.drf · stream.map · .cal / .drc / .rul · .tlef / .lef · .lyp · .tech · .lib / .mdl / .l / .scs
+          </div>
         </div>
 
         {pdkLoadProgress && (
@@ -520,13 +724,192 @@ export const TechFileModal: React.FC<TechFileModalProps> = ({
           </div>
         )}
 
-        {importStatus && (
+        {intakeReport ? (
           <div
-            data-testid="pdk-import-status"
-            className="px-4 sm:px-5 py-1.5 bg-sky-950/60 border-b border-sky-800/60 text-xs text-sky-300 shrink-0"
+            data-testid="pdk-intake-report"
+            className="px-4 sm:px-5 py-2.5 bg-slate-950/90 border-b border-slate-800 space-y-2 text-[11px] shrink-0 max-h-[220px] overflow-y-auto"
           >
-            {importStatus}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="px-2 py-0.5 rounded-md bg-sky-500/20 border border-sky-400/40 text-sky-200 font-bold text-[10.5px]">
+                  {lang === 'en' ? intakeReport.ecosystemLabelEn : intakeReport.ecosystemLabelTr}
+                </span>
+                <span className="text-slate-400 font-mono text-[10px]">
+                  {lang === 'en'
+                    ? `${intakeReport.totalInputFiles} scanned → ${intakeReport.usedFiles.length} used · ${intakeReport.skippedFiles.length} skipped`
+                    : `${intakeReport.totalInputFiles} tarandı → ${intakeReport.usedFiles.length} kullanıldı · ${intakeReport.skippedFiles.length} atlandı`}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 flex-wrap text-[10px] font-semibold">
+                <span
+                  className={`px-1.5 py-0.5 rounded border ${
+                    intakeReport.ready.layers
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                  }`}
+                >
+                  {intakeReport.ready.layers ? '✓' : '!'} {lang === 'en' ? 'Layers' : 'Katman'}
+                </span>
+                <span
+                  className={`px-1.5 py-0.5 rounded border ${
+                    intakeReport.ready.colors
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-slate-800 border-slate-700 text-slate-400'
+                  }`}
+                >
+                  {intakeReport.ready.colors ? '✓' : '·'} {lang === 'en' ? 'Colors' : 'Renk'}
+                </span>
+                <span
+                  className={`px-1.5 py-0.5 rounded border ${
+                    intakeReport.ready.drc
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-sky-500/15 border-sky-500/40 text-sky-200'
+                  }`}
+                >
+                  {intakeReport.ready.drc
+                    ? lang === 'en'
+                      ? '✓ Foundry DRC'
+                      : '✓ Dökümhane DRC'
+                    : lang === 'en'
+                    ? '~ Generic λ DRC'
+                    : '~ Genel λ DRC'}
+                </span>
+                <span
+                  className={`px-1.5 py-0.5 rounded border ${
+                    intakeReport.ready.spice
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                  }`}
+                >
+                  {intakeReport.ready.spice
+                    ? '✓ SPICE'
+                    : lang === 'en'
+                    ? '~ Built-in SPICE'
+                    : '~ Yerleşik SPICE'}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {intakeReport.usedFiles.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowUsedFiles((v) => !v)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-950/70 border border-emerald-700/50 text-emerald-200 hover:bg-emerald-900/60 text-[10.5px] font-semibold cursor-pointer"
+                >
+                  {showUsedFiles ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+                  <span>
+                    {lang === 'en'
+                      ? `Accepted & Used (${intakeReport.usedFiles.length})`
+                      : `Kabul Edilen & Kullanılan (${intakeReport.usedFiles.length})`}
+                  </span>
+                </button>
+              )}
+              {intakeReport.skippedFiles.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowSkippedFiles((v) => !v)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 border border-slate-700 text-slate-300 hover:text-white text-[10.5px] font-semibold cursor-pointer"
+                >
+                  {showSkippedFiles ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+                  <span>
+                    {lang === 'en'
+                      ? `Auto-Skipped / Not Needed (${intakeReport.skippedFiles.length})`
+                      : `Otomatik Elenen / Gereksiz (${intakeReport.skippedFiles.length})`}
+                  </span>
+                </button>
+              )}
+            </div>
+
+            {showUsedFiles && intakeReport.usedFiles.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 pt-0.5">
+                {intakeReport.usedFiles.slice(0, 24).map((uf, i) => (
+                  <div
+                    key={`${uf.name}-${i}`}
+                    className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-emerald-950/35 border border-emerald-800/40 text-[10.5px]"
+                  >
+                    <span className="truncate font-mono text-emerald-200" title={uf.name}>
+                      ✓ {uf.name.split(/[/\\]/).pop()}
+                    </span>
+                    <span className="text-[10px] text-slate-400 shrink-0 truncate max-w-[165px]">
+                      {uf.formatLabel} · {lang === 'en' ? uf.detailEn : uf.detailTr}
+                    </span>
+                  </div>
+                ))}
+                {intakeReport.usedFiles.length > 24 && (
+                  <div className="text-[10px] text-slate-400 px-2 py-0.5">
+                    +{intakeReport.usedFiles.length - 24} {lang === 'en' ? 'more model/config files' : 'dosya daha'}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {showSkippedFiles && intakeReport.skippedFiles.length > 0 && (
+              <div className="space-y-1 pt-0.5">
+                {intakeReport.skippedFiles.slice(0, 20).map((sf, i) => (
+                  <div
+                    key={`${sf.name}-${i}`}
+                    className="flex items-center justify-between gap-2 px-2 py-0.5 rounded bg-slate-900/90 border border-slate-800 text-[10px]"
+                  >
+                    <span className="truncate font-mono text-slate-400" title={sf.name}>
+                      × {sf.name.split(/[/\\]/).pop()}
+                    </span>
+                    <span className="text-slate-500 shrink-0 truncate max-w-[260px]">
+                      {lang === 'en' ? sf.reasonEn : sf.reasonTr}
+                    </span>
+                  </div>
+                ))}
+                {intakeReport.skippedFiles.length > 20 && (
+                  <div className="text-[10px] text-slate-500 px-2">
+                    +{intakeReport.skippedFiles.length - 20}{' '}
+                    {lang === 'en' ? 'more auto-skipped files' : 'otomatik atlanan dosya daha'}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {intakeReport.guidance.length > 0 && (
+              <div className="space-y-1 pt-0.5">
+                {intakeReport.guidance.map((g, idx) => (
+                  <div
+                    key={`${g.code}-${idx}`}
+                    className={`flex items-start gap-1.5 px-2 py-1 rounded border text-[10.5px] leading-snug ${
+                      g.severity === 'warning'
+                        ? 'bg-amber-950/45 border-amber-700/50 text-amber-200'
+                        : 'bg-sky-950/40 border-sky-800/50 text-sky-200'
+                    }`}
+                  >
+                    {g.severity === 'warning' ? (
+                      <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                    ) : (
+                      <Info className="w-3.5 h-3.5 text-sky-400 shrink-0 mt-0.5" />
+                    )}
+                    <span>{lang === 'en' ? g.msgEn : g.msgTr}</span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
+        ) : (
+          <>
+            {importStatus && (
+              <div
+                data-testid="pdk-import-status"
+                className="px-4 sm:px-5 py-1.5 bg-sky-950/60 border-b border-sky-800/60 text-xs text-sky-300 shrink-0"
+              >
+                {importStatus}
+              </div>
+            )}
+            {draft.isCustom &&
+              !draft.rawSpiceModels &&
+              !(draft.spiceDeckFiles && draft.spiceDeckFiles.length > 0) && (
+                <div className="px-4 sm:px-5 py-1.5 bg-amber-950/45 border-b border-amber-700/50 text-[11px] text-amber-200 shrink-0">
+                  {lang === 'en'
+                    ? 'Tip: Layer stack loaded, no SPICE model files yet — drop .lib/.mdl, .l, or .scs files for foundry transistor simulation (otherwise calibrated BSIM4.8.2 is used).'
+                    : 'İpucu: Katman haritası yüklendi, henüz SPICE model dosyası yok — gerçek transistör simülasyonu için .lib/.mdl, .l veya .scs dosyalarını da bırakabilirsiniz (eklemezseniz yerleşik BSIM4.8.2 kullanılır).'}
+                </div>
+              )}
+          </>
         )}
 
         {/* Navigation Tabs */}
@@ -1245,7 +1628,6 @@ export const TechFileModal: React.FC<TechFileModalProps> = ({
                       <input
                         type="file"
                         multiple
-                        accept=".lib,.l,.inc,.sp,.spice,.prm,.mod,.mdl,.scs,.txt"
                         onChange={handleFileImport}
                         className="hidden"
                       />

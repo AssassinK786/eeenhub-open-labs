@@ -1785,8 +1785,9 @@ export function analyzeHierarchicalSchematic(
         const cleanName = (c.name || `M${mosCount}`).replace(/[^A-Za-z0-9_]/g, '') || `M${mosCount}`;
         const mId = cleanName.toUpperCase().startsWith('M') ? cleanName : `M${cleanName}`;
         checkUnique(mId);
+        const modelToken = (c.pdkModel || '').trim() || c.kind.toUpperCase();
         lines.push(
-          `${mId} ${dN} ${gN} ${sN} ${bN} ${c.kind.toUpperCase()} W=${wL} L=${lL}${m > 1 ? ` M=${m}` : ''}`
+          `${mId} ${dN} ${gN} ${sN} ${bN} ${modelToken} W=${wL} L=${lL}${m > 1 ? ` M=${m}` : ''}`
         );
         if (collectErc) {
           for (const [term, n] of [
@@ -2019,8 +2020,9 @@ export function analyzeHierarchicalSchematic(
         const lL = Math.max(2, Math.round(c.lLambda ?? 2));
         const m = Math.max(1, Math.round(c.mult ?? 1));
         const mId = allocFlatDev('M', c.name || `M${flatMosCount}`, instPath);
+        const modelToken = (c.pdkModel || '').trim() || c.kind.toUpperCase();
         flatLines.push(
-          `${mId} ${dN} ${gN} ${sN} ${bN} ${c.kind.toUpperCase()} W=${wL} L=${lL}${m > 1 ? ` M=${m}` : ''}`
+          `${mId} ${dN} ${gN} ${sN} ${bN} ${modelToken} W=${wL} L=${lL}${m > 1 ? ` M=${m}` : ''}`
         );
       } else if (c.kind === 'res') {
         flatPassiveCount++;

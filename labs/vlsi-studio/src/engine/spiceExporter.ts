@@ -58,30 +58,308 @@ function formatSpiceNode(raw: string, useGndName: boolean): string {
   return (raw || '0').trim().replace(/\s+/g, '_');
 }
 
-function findExtractionNetAtPoint(
-  x: number,
-  y: number,
-  layer: LayerId,
-  extraction: ExtractionResult
-): string | null {
-  let layerHit: string | null = null;
-  let condHit: string | null = null;
-  for (const net of extraction.nets) {
-    for (const t of net.tiles) {
-      if (x >= t.x1 - 0.5 && x <= t.x2 + 0.5 && y >= t.y1 - 0.5 && y <= t.y2 + 0.5) {
-        const nm = net.name;
-        if (t.layer === layer) {
-          layerHit = nm;
-          break;
-        }
-        if (t.layer !== 'nwell' && !condHit) {
-          condHit = nm;
+interface IndexedTileEntry {
+  netName: string;
+  layer: LayerId;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+class PointTileIndex {
+  private readonly items: IndexedTileEntry[] = [];
+  private readonly originX: number;
+  private readonly originY: number;
+  private readonly cellSize: number;
+  private readonly buckets = new Map<number, number[]>();
+  private readonly globals: number[] = [];
+
+  constructor(extraction: ExtractionResult) {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let ni = 0; ni < extraction.nets.length; ni++) {
+      const net = extraction.nets[ni];
+      const nm = net.name;
+      for (let ti = 0; ti < net.tiles.length; ti++) {
+        const t = net.tiles[ti];
+        if (t.x1 < minX) minX = t.x1;
+        if (t.y1 < minY) minY = t.y1;
+        if (t.x2 > maxX) maxX = t.x2;
+        if (t.y2 > maxY) maxY = t.y2;
+        this.items.push({ netName: nm, layer: t.layer, x1: t.x1, y1: t.y1, x2: t.x2, y2: t.y2 });
+      }
+    }
+    if (this.items.length === 0) {
+      this.originX = 0;
+      this.originY = 0;
+      this.cellSize = 32;
+      return;
+    }
+    this.originX = minX;
+    this.originY = minY;
+    const span = Math.max(32, maxX - minX, maxY - minY);
+    const divs = Math.min(256, Math.max(32, Math.round(Math.sqrt(this.items.length) * 1.5)));
+    this.cellSize = Math.max(8, Math.round(span / divs));
+
+    for (let i = 0; i < this.items.length; i++) {
+      const t = this.items[i];
+      const bx1 = Math.floor((t.x1 - 0.5 - this.originX) / this.cellSize);
+      const bx2 = Math.floor((t.x2 + 0.5 - this.originX) / this.cellSize);
+      const by1 = Math.floor((t.y1 - 0.5 - this.originY) / this.cellSize);
+      const by2 = Math.floor((t.y2 + 0.5 - this.originY) / this.cellSize);
+      if ((bx2 - bx1 + 1) * (by2 - by1 + 1) > 256) {
+        this.globals.push(i);
+        continue;
+      }
+      for (let bx = bx1; bx <= bx2; bx++) {
+        const rowBase = (bx + 65536) * 131072;
+        for (let by = by1; by <= by2; by++) {
+          const k = rowBase + (by + 65536);
+          let arr = this.buckets.get(k);
+          if (!arr) {
+            arr = [];
+            this.buckets.set(k, arr);
+          }
+          arr.push(i);
         }
       }
     }
-    if (layerHit) return layerHit;
   }
-  return condHit;
+
+  findAtPoint(x: number, y: number, layer: LayerId): string | null {
+    if (this.items.length === 0) return null;
+    let condHit: string | null = null;
+    const bx = Math.floor((x - this.originX) / this.cellSize);
+    const by = Math.floor((y - this.originY) / this.cellSize);
+    const list = this.buckets.get((bx + 65536) * 131072 + (by + 65536));
+    if (list) {
+      for (let i = 0; i < list.length; i++) {
+        const t = this.items[list[i]];
+        if (x >= t.x1 - 0.5 && x <= t.x2 + 0.5 && y >= t.y1 - 0.5 && y <= t.y2 + 0.5) {
+          if (t.layer === layer) return t.netName;
+          if (t.layer !== 'nwell' && !condHit) condHit = t.netName;
+        }
+      }
+    }
+    for (let i = 0; i < this.globals.length; i++) {
+      const t = this.items[this.globals[i]];
+      if (x >= t.x1 - 0.5 && x <= t.x2 + 0.5 && y >= t.y1 - 0.5 && y <= t.y2 + 0.5) {
+        if (t.layer === layer) return t.netName;
+        if (t.layer !== 'nwell' && !condHit) condHit = t.netName;
+      }
+    }
+    return condHit;
+  }
+}
+
+interface NormLayerBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+class LayerBoxOverlapIndex {
+  private readonly boxes: NormLayerBox[];
+  private readonly originX: number;
+  private readonly originY: number;
+  private readonly cellSize: number;
+  private readonly buckets = new Map<number, number[]>();
+  private readonly globals: number[] = [];
+
+  constructor(boxes: NormLayerBox[]) {
+    this.boxes = boxes;
+    if (boxes.length === 0) {
+      this.originX = 0;
+      this.originY = 0;
+      this.cellSize = 32;
+      return;
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < boxes.length; i++) {
+      const b = boxes[i];
+      if (b.x1 < minX) minX = b.x1;
+      if (b.y1 < minY) minY = b.y1;
+      if (b.x2 > maxX) maxX = b.x2;
+      if (b.y2 > maxY) maxY = b.y2;
+    }
+    this.originX = minX;
+    this.originY = minY;
+    const span = Math.max(32, maxX - minX, maxY - minY);
+    const divs = Math.min(256, Math.max(32, Math.round(Math.sqrt(boxes.length) * 1.5)));
+    this.cellSize = Math.max(8, Math.round(span / divs));
+    for (let i = 0; i < boxes.length; i++) {
+      const b = boxes[i];
+      const bx1 = Math.floor((b.x1 - this.originX) / this.cellSize);
+      const bx2 = Math.floor((b.x2 - this.originX) / this.cellSize);
+      const by1 = Math.floor((b.y1 - this.originY) / this.cellSize);
+      const by2 = Math.floor((b.y2 - this.originY) / this.cellSize);
+      if ((bx2 - bx1 + 1) * (by2 - by1 + 1) > 256) {
+        this.globals.push(i);
+        continue;
+      }
+      for (let bx = bx1; bx <= bx2; bx++) {
+        const rowBase = (bx + 65536) * 131072;
+        for (let by = by1; by <= by2; by++) {
+          const k = rowBase + (by + 65536);
+          let arr = this.buckets.get(k);
+          if (!arr) {
+            arr = [];
+            this.buckets.set(k, arr);
+          }
+          arr.push(i);
+        }
+      }
+    }
+  }
+
+  hasOverlap(t: NormLayerBox): boolean {
+    if (this.boxes.length === 0) return false;
+    for (let i = 0; i < this.globals.length; i++) {
+      const tb = this.boxes[this.globals[i]];
+      if (
+        Math.min(t.x2, tb.x2) > Math.max(t.x1, tb.x1) - 0.05 &&
+        Math.min(t.y2, tb.y2) > Math.max(t.y1, tb.y1) - 0.05
+      ) {
+        return true;
+      }
+    }
+    const bx1 = Math.floor((t.x1 - 0.05 - this.originX) / this.cellSize);
+    const bx2 = Math.floor((t.x2 + 0.05 - this.originX) / this.cellSize);
+    const by1 = Math.floor((t.y1 - 0.05 - this.originY) / this.cellSize);
+    const by2 = Math.floor((t.y2 + 0.05 - this.originY) / this.cellSize);
+    if ((bx2 - bx1 + 1) * (by2 - by1 + 1) > 1024) {
+      for (let i = 0; i < this.boxes.length; i++) {
+        const tb = this.boxes[i];
+        if (
+          Math.min(t.x2, tb.x2) > Math.max(t.x1, tb.x1) - 0.05 &&
+          Math.min(t.y2, tb.y2) > Math.max(t.y1, tb.y1) - 0.05
+        ) {
+          return true;
+        }
+      }
+      return false;
+    }
+    for (let bx = bx1; bx <= bx2; bx++) {
+      const rowBase = (bx + 65536) * 131072;
+      for (let by = by1; by <= by2; by++) {
+        const list = this.buckets.get(rowBase + (by + 65536));
+        if (!list) continue;
+        for (let i = 0; i < list.length; i++) {
+          const tb = this.boxes[list[i]];
+          if (
+            Math.min(t.x2, tb.x2) > Math.max(t.x1, tb.x1) - 0.05 &&
+            Math.min(t.y2, tb.y2) > Math.max(t.y1, tb.y1) - 0.05
+          ) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+}
+
+class MosCenterSpatialMap<T> {
+  private readonly cellSize = 4;
+  private readonly buckets = new Map<number, Array<{ cx: number; cy: number; item: T }>>();
+
+  add(cx: number, cy: number, item: T): void {
+    const bx = Math.floor(cx / this.cellSize);
+    const by = Math.floor(cy / this.cellSize);
+    const k = (bx + 524288) * 1048576 + (by + 524288);
+    let arr = this.buckets.get(k);
+    if (!arr) {
+      arr = [];
+      this.buckets.set(k, arr);
+    }
+    arr.push({ cx, cy, item });
+  }
+
+  findNear(cx: number, cy: number, tol = 0.6): T | undefined {
+    const bx1 = Math.floor((cx - tol) / this.cellSize);
+    const bx2 = Math.floor((cx + tol) / this.cellSize);
+    const by1 = Math.floor((cy - tol) / this.cellSize);
+    const by2 = Math.floor((cy + tol) / this.cellSize);
+    for (let bx = bx1; bx <= bx2; bx++) {
+      const rowBase = (bx + 524288) * 1048576;
+      for (let by = by1; by <= by2; by++) {
+        const list = this.buckets.get(rowBase + (by + 524288));
+        if (!list) continue;
+        for (let i = 0; i < list.length; i++) {
+          const p = list[i];
+          if (Math.abs(p.cx - cx) <= tol && Math.abs(p.cy - cy) <= tol) return p.item;
+        }
+      }
+    }
+    return undefined;
+  }
+}
+
+interface ParentSpatialLookup {
+  tileIndex: PointTileIndex;
+  netByNormName: Map<string, ExtractionResult['nets'][number]>;
+  instancesByCellId: Map<string, CellInstance[]>;
+  boxIndexByLayer: Map<LayerId, LayerBoxOverlapIndex>;
+  mosByCenter: MosCenterSpatialMap<ExtractedMosfet>;
+}
+
+function buildParentSpatialLookup(
+  parentBoxes: LayoutBox[],
+  parentInstances: CellInstance[],
+  parentExtraction: ExtractionResult
+): ParentSpatialLookup {
+  const tileIndex = new PointTileIndex(parentExtraction);
+  const netByNormName = new Map<string, ExtractionResult['nets'][number]>();
+  for (let i = 0; i < parentExtraction.nets.length; i++) {
+    const n = parentExtraction.nets[i];
+    netByNormName.set(normNetName(n.name), n);
+  }
+  const instancesByCellId = new Map<string, CellInstance[]>();
+  for (let i = 0; i < parentInstances.length; i++) {
+    const inst = parentInstances[i];
+    let arr = instancesByCellId.get(inst.cellId);
+    if (!arr) {
+      arr = [];
+      instancesByCellId.set(inst.cellId, arr);
+    }
+    arr.push(inst);
+  }
+  const boxesByLayer = new Map<LayerId, NormLayerBox[]>();
+  for (let i = 0; i < parentBoxes.length; i++) {
+    const b = parentBoxes[i];
+    let arr = boxesByLayer.get(b.layer);
+    if (!arr) {
+      arr = [];
+      boxesByLayer.set(b.layer, arr);
+    }
+    arr.push({
+      x1: Math.min(b.x1, b.x2),
+      y1: Math.min(b.y1, b.y2),
+      x2: Math.max(b.x1, b.x2),
+      y2: Math.max(b.y1, b.y2),
+    });
+  }
+  const boxIndexByLayer = new Map<LayerId, LayerBoxOverlapIndex>();
+  for (const [lyr, list] of boxesByLayer.entries()) {
+    boxIndexByLayer.set(lyr, new LayerBoxOverlapIndex(list));
+  }
+  const mosByCenter = new MosCenterSpatialMap<ExtractedMosfet>();
+  for (let i = 0; i < parentExtraction.mosfets.length; i++) {
+    const m = parentExtraction.mosfets[i];
+    mosByCenter.add(
+      (m.channelBbox.x1 + m.channelBbox.x2) / 2,
+      (m.channelBbox.y1 + m.channelBbox.y2) / 2,
+      m
+    );
+  }
+  return { tileIndex, netByNormName, instancesByCellId, boxIndexByLayer, mosByCenter };
 }
 
 function appendMosfetSpiceLines(
@@ -155,10 +433,11 @@ function compileHierarchicalLayoutSpice(
 ): HierarchicalSpiceBuild | null {
   if (topInstances.length === 0) return null;
 
-  const compiledByCellId = new Map<string, CompiledLayoutSubckt>();
+  const compiledByCellId = new Map<string, CompiledLayoutSubckt | null>();
   const orderedSubckts: CompiledLayoutSubckt[] = [];
   const usedSubcktNames = new Set<string>();
   const localBoundsCache = new Map<string, { x1: number; y1: number; x2: number; y2: number }>();
+  const topLookup = buildParentSpatialLookup(topBoxes, topInstances, topExtraction);
 
   const getLocalBounds = (cid: string) => {
     let b = localBoundsCache.get(cid);
@@ -184,41 +463,32 @@ function compileHierarchicalLayoutSpice(
     localX: number,
     localY: number,
     layer: LayerId,
-    parentBoxes: LayoutBox[],
-    parentInstances: CellInstance[],
-    parentExtraction: ExtractionResult
+    parentLookup: ParentSpatialLookup
   ): { isExternal: boolean; worldNet: string | null } => {
-    const insts = parentInstances.filter((i) => i.cellId === cid);
-    if (insts.length === 0) return { isExternal: false, worldNet: null };
+    const insts = parentLookup.instancesByCellId.get(cid);
+    if (!insts || insts.length === 0) return { isExternal: false, worldNet: null };
     const localB = getLocalBounds(cid);
-    const parentNetMap = new Map<string, ExtractionResult['nets'][number]>();
-    for (const n of parentExtraction.nets) parentNetMap.set(normNetName(n.name), n);
-    const normParentBoxes = parentBoxes.map((b) => ({
-      layer: b.layer,
-      x1: Math.min(b.x1, b.x2),
-      y1: Math.min(b.y1, b.y2),
-      x2: Math.max(b.x1, b.x2),
-      y2: Math.max(b.y1, b.y2),
-    }));
 
-    for (const inst of insts) {
+    for (let ii = 0; ii < insts.length; ii++) {
+      const inst = insts[ii];
       const cols = Math.max(1, inst.cols ?? 1);
       const rows = Math.max(1, inst.rows ?? 1);
       for (let r = 0; r < rows; r++) {
         for (let c = 0; c < cols; c++) {
           const xf = buildInstanceTransform(inst, c, r);
           const wPt = transformPoint(localX, localY, xf);
-          const resolvedRaw = findExtractionNetAtPoint(wPt.x, wPt.y, layer, parentExtraction);
+          const resolvedRaw = parentLookup.tileIndex.findAtPoint(wPt.x, wPt.y, layer);
           if (!resolvedRaw) continue;
           const resolvedNorm = normNetName(resolvedRaw);
           const myPrefix = `${normNetName(cols * rows > 1 ? `${inst.name}_${c}_${r}` : inst.name)}:`;
           if (!resolvedNorm.includes(':') || !resolvedNorm.startsWith(myPrefix)) {
             return { isExternal: true, worldNet: resolvedRaw };
           }
-          const netObj = parentNetMap.get(resolvedNorm);
+          const netObj = parentLookup.netByNormName.get(resolvedNorm);
           if (netObj) {
             const tileB = transformRect(localB, xf);
-            for (const t of netObj.tiles) {
+            for (let ti = 0; ti < netObj.tiles.length; ti++) {
+              const t = netObj.tiles[ti];
               if (t.layer === 'nwell') continue;
               if (
                 t.x1 < tileB.x1 - 0.1 ||
@@ -228,14 +498,9 @@ function compileHierarchicalLayoutSpice(
               ) {
                 return { isExternal: true, worldNet: resolvedRaw };
               }
-              for (const tb of normParentBoxes) {
-                if (
-                  tb.layer === t.layer &&
-                  Math.min(t.x2, tb.x2) > Math.max(t.x1, tb.x1) - 0.05 &&
-                  Math.min(t.y2, tb.y2) > Math.max(t.y1, tb.y1) - 0.05
-                ) {
-                  return { isExternal: true, worldNet: resolvedRaw };
-                }
+              const boxIdx = parentLookup.boxIndexByLayer.get(t.layer);
+              if (boxIdx && boxIdx.hasOverlap(t)) {
+                return { isExternal: true, worldNet: resolvedRaw };
               }
             }
           }
@@ -247,15 +512,16 @@ function compileHierarchicalLayoutSpice(
 
   const compileMaster = (
     cid: string,
-    parentBoxes: LayoutBox[],
-    parentInstances: CellInstance[],
-    parentExtraction: ExtractionResult,
+    parentLookup: ParentSpatialLookup,
     visiting: Set<string>
   ): CompiledLayoutSubckt | null => {
-    if (compiledByCellId.has(cid)) return compiledByCellId.get(cid)!;
+    if (compiledByCellId.has(cid)) return compiledByCellId.get(cid) ?? null;
     if (visiting.has(cid)) return null;
     const def = cellLibrary[cid];
-    if (!def || isPrimitivePcellDef(def)) return null;
+    if (!def || isPrimitivePcellDef(def)) {
+      compiledByCellId.set(cid, null);
+      return null;
+    }
 
     const nextVis = new Set(visiting);
     nextVis.add(cid);
@@ -264,57 +530,62 @@ function compileHierarchicalLayoutSpice(
     const subExt = extractLayout(subFlat.boxes, subFlat.labels, tech, lang);
     const subMosCount = subExt.mosfets.length;
     const subPasCount = subExt.passives?.length ?? 0;
-    if (subMosCount + subPasCount < 2 && subMosCount < 1) return null;
-    if (subMosCount === 0 && subPasCount <= 1) return null;
+    if ((subMosCount + subPasCount < 2 && subMosCount < 1) || (subMosCount === 0 && subPasCount <= 1)) {
+      compiledByCellId.set(cid, null);
+      return null;
+    }
 
     // 1. Recursively compile nested child masters FIRST (strict post-order!)
     const childInstances = def.instances ?? [];
+    const subLookup =
+      childInstances.length > 0
+        ? buildParentSpatialLookup(def.boxes, childInstances, subExt)
+        : null;
     const promotedChildIds = new Set<string>();
-    const childWorldMosCenters: Array<{ cx: number; cy: number }> = [];
+    const childWorldMosCenters = new MosCenterSpatialMap<true>();
     const childPrivateNets = new Set<string>();
     const childCallLines: string[] = [];
     const usedChildInstNames = new Set<string>();
 
-    for (const ci of childInstances) {
-      const childSub = compileMaster(ci.cellId, def.boxes, childInstances, subExt, nextVis);
-      if (!childSub) continue;
-      promotedChildIds.add(ci.id);
-      const cols = Math.max(1, ci.cols ?? 1);
-      const rows = Math.max(1, ci.rows ?? 1);
-      for (let r = 0; r < rows; r++) {
-        for (let c = 0; c < cols; c++) {
-          const xf = buildInstanceTransform(ci, c, r);
-          for (const mc of childSub.localMosCenters) {
-            const wMc = transformPoint(mc.cx, mc.cy, xf);
-            childWorldMosCenters.push({ cx: wMc.x, cy: wMc.y });
-          }
-          const tileTag = cols * rows > 1 ? `${ci.name}_${r}_${c}` : ci.name;
-          const cleanInstBase = sanitizeSpiceSubcktName(tileTag, `U${childCallLines.length + 1}`);
-          const xBase = cleanInstBase.startsWith('X') ? cleanInstBase : `X${cleanInstBase}`;
-          let xName = xBase;
-          let dup = 2;
-          while (usedChildInstNames.has(xName)) xName = `${xBase}_${dup++}`;
-          usedChildInstNames.add(xName);
+    if (subLookup) {
+      for (const ci of childInstances) {
+        const childSub = compileMaster(ci.cellId, subLookup, nextVis);
+        if (!childSub) continue;
+        promotedChildIds.add(ci.id);
+        const cols = Math.max(1, ci.cols ?? 1);
+        const rows = Math.max(1, ci.rows ?? 1);
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            const xf = buildInstanceTransform(ci, c, r);
+            for (const mc of childSub.localMosCenters) {
+              const wMc = transformPoint(mc.cx, mc.cy, xf);
+              childWorldMosCenters.add(wMc.x, wMc.y, true);
+            }
+            const tileTag = cols * rows > 1 ? `${ci.name}_${r}_${c}` : ci.name;
+            const cleanInstBase = sanitizeSpiceSubcktName(tileTag, `U${childCallLines.length + 1}`);
+            const xBase = cleanInstBase.startsWith('X') ? cleanInstBase : `X${cleanInstBase}`;
+            let xName = xBase;
+            let dup = 2;
+            while (usedChildInstNames.has(xName)) xName = `${xBase}_${dup++}`;
+            usedChildInstNames.add(xName);
 
-          const actualPorts: string[] = [];
-          for (const p of childSub.ports) {
-            const anchor = childSub.pinAnchors.get(p);
-            let resolved = anchor
-              ? findExtractionNetAtPoint(
-                  transformPoint(anchor.x, anchor.y, xf).x,
-                  transformPoint(anchor.x, anchor.y, xf).y,
-                  anchor.layer,
-                  subExt
-                )
-              : null;
-            if (!resolved) resolved = p;
-            actualPorts.push(formatSpiceNode(resolved, true));
-          }
-          childCallLines.push(`${xName} ${actualPorts.join(' ')} ${childSub.subcktName}`);
+            const actualPorts: string[] = [];
+            for (const p of childSub.ports) {
+              const anchor = childSub.pinAnchors.get(p);
+              let resolved: string | null = null;
+              if (anchor) {
+                const wPt = transformPoint(anchor.x, anchor.y, xf);
+                resolved = subLookup.tileIndex.findAtPoint(wPt.x, wPt.y, anchor.layer);
+              }
+              if (!resolved) resolved = p;
+              actualPorts.push(formatSpiceNode(resolved, true));
+            }
+            childCallLines.push(`${xName} ${actualPorts.join(' ')} ${childSub.subcktName}`);
 
-          const instPrefixNorm = `${normNetName(cols * rows > 1 ? `${ci.name}_${c}_${r}` : ci.name)}:`;
-          for (const pn of childSub.privateInternalNets) {
-            childPrivateNets.add(`${instPrefixNorm}${pn}`);
+            const instPrefixNorm = `${normNetName(cols * rows > 1 ? `${ci.name}_${c}_${r}` : ci.name)}:`;
+            for (const pn of childSub.privateInternalNets) {
+              childPrivateNets.add(`${instPrefixNorm}${pn}`);
+            }
           }
         }
       }
@@ -326,7 +597,7 @@ function compileHierarchicalLayoutSpice(
     const existingSubNamedNets = new Set(
       subExt.nets.map((n) => normNetName(n.name)).filter((nm) => nm && !/^N\d+$/i.test(nm))
     );
-    const instsOfCell = parentInstances.filter((i) => i.cellId === cid);
+    const instsOfCell = parentLookup.instancesByCellId.get(cid) ?? [];
     if (instsOfCell.length > 0) {
       for (const sNet of subExt.nets) {
         const sName = normNetName(sNet.name);
@@ -347,7 +618,7 @@ function compileHierarchicalLayoutSpice(
           for (let r = 0; r < rows; r++) {
             for (let c = 0; c < cols; c++) {
               const wPt = transformPoint(px, py, buildInstanceTransform(inst, c, r));
-              const wNet = findExtractionNetAtPoint(wPt.x, wPt.y, probeTile.layer, parentExtraction);
+              const wNet = parentLookup.tileIndex.findAtPoint(wPt.x, wPt.y, probeTile.layer);
               if (wNet) worldHits.push(normNetName(wNet));
             }
           }
@@ -385,11 +656,7 @@ function compileHierarchicalLayoutSpice(
         const lcx = (m.channelBbox.x1 + m.channelBbox.x2) / 2;
         const lcy = (m.channelBbox.y1 + m.channelBbox.y2) / 2;
         const wPt = transformPoint(lcx, lcy, firstInstXf);
-        const topMatch = parentExtraction.mosfets.find((tm) => {
-          const tcx = (tm.channelBbox.x1 + tm.channelBbox.x2) / 2;
-          const tcy = (tm.channelBbox.y1 + tm.channelBbox.y2) / 2;
-          return Math.abs(tcx - wPt.x) <= 0.6 && Math.abs(tcy - wPt.y) <= 0.6;
-        });
+        const topMatch = parentLookup.mosByCenter.findNear(wPt.x, wPt.y, 0.6);
         if (topMatch && (isVddToken(topMatch.bulkNet) || isGndToken(topMatch.bulkNet))) {
           bulk = isVddToken(topMatch.bulkNet) ? 'VDD' : 'GND';
         }
@@ -476,16 +743,18 @@ function compileHierarchicalLayoutSpice(
 
       const isPureIn = consumed.has(pName) && !driven.has(pName);
       const isPureOut = driven.has(pName) && !consumed.has(pName) && (degMap.get(pName) ?? 0) >= 1 && !/^(N_INT_|N\d+$|U\d+_|MID|INT)/i.test(pName);
-      const extProbe = probeExternalConnection(cid, lbl.x, lbl.y, lbl.layer, parentBoxes, parentInstances, parentExtraction);
       const deg = degMap.get(pName) ?? 0;
-      const isInternalMid =
+      const mayBeInternal =
         !isPureIn &&
         !isPureOut &&
-        !extProbe.isExternal &&
         ((/^(N_INT_|N\d+$|U\d+_|MID|INT)/i.test(pName)) ||
           (driven.has(pName) &&
             (consumed.has(pName) || deg >= 2) &&
             !/^(IN|VIN|VIP|INN|INP|OUT|VOUT|IOUT|IREF|VBIAS|IBIAS|TAIL|SRC|A|B|C|D|Y|Z|CLK|EN|RST|BL|BLB|WL)\d*$/i.test(pName)));
+      const extProbe = mayBeInternal
+        ? probeExternalConnection(cid, lbl.x, lbl.y, lbl.layer, parentLookup)
+        : { isExternal: false, worldNet: null };
+      const isInternalMid = mayBeInternal && !extProbe.isExternal;
 
       if (!isInternalMid) {
         addPort(pName, { x: lbl.x, y: lbl.y, layer: lbl.layer });
@@ -504,11 +773,15 @@ function compileHierarchicalLayoutSpice(
       if (!probeTile) continue;
       const px = Math.round((probeTile.x1 + probeTile.x2) / 2);
       const py = Math.round((probeTile.y1 + probeTile.y2) / 2);
-      const extProbe = probeExternalConnection(cid, px, py, probeTile.layer, parentBoxes, parentInstances, parentExtraction);
       const isPureIn = consumed.has(mapped) && !driven.has(mapped);
       const isPureOut = driven.has(mapped) && !consumed.has(mapped) && !/^(N_INT_|U\d+_)/i.test(mapped);
-      if (extProbe.isExternal || isPureIn || (isPureOut && !/^N\d+$/i.test(mapped))) {
+      if (isPureIn || (isPureOut && !/^N\d+$/i.test(mapped))) {
         addPort(mapped, { x: px, y: py, layer: probeTile.layer });
+      } else {
+        const extProbe = probeExternalConnection(cid, px, py, probeTile.layer, parentLookup);
+        if (extProbe.isExternal) {
+          addPort(mapped, { x: px, y: py, layer: probeTile.layer });
+        }
       }
     }
 
@@ -572,7 +845,7 @@ function compileHierarchicalLayoutSpice(
     const localOwnMosfets = enrichedMosfets.filter((m) => {
       const cx = (m.channelBbox.x1 + m.channelBbox.x2) / 2;
       const cy = (m.channelBbox.y1 + m.channelBbox.y2) / 2;
-      return !childWorldMosCenters.some((p) => Math.abs(p.cx - cx) <= 0.6 && Math.abs(p.cy - cy) <= 0.6);
+      return !childWorldMosCenters.findNear(cx, cy, 0.6);
     });
     const promotedChildGroupIds = new Set(Array.from(promotedChildIds).map((id) => `hier:${id}`));
     const localOwnPassives = enrichedPassives.filter(
@@ -649,13 +922,13 @@ function compileHierarchicalLayoutSpice(
 
   // Compile every top-level referenced master cell
   for (const inst of topInstances) {
-    compileMaster(inst.cellId, topBoxes, topInstances, topExtraction, new Set<string>());
+    compileMaster(inst.cellId, topLookup, new Set<string>());
   }
   if (orderedSubckts.length === 0) return null;
 
   // Build top-level instance call list & track owned MOSFETs / passives / private nets
   const promotedTopInstIds = new Set<string>();
-  const promotedWorldMosCenters: Array<{ cx: number; cy: number }> = [];
+  const promotedWorldMosCenters = new MosCenterSpatialMap<true>();
   const privateTopNetNames = new Set<string>();
   const pendingCalls: Array<{ xName: string; sub: CompiledLayoutSubckt; rawActuals: string[] }> = [];
   const usedTopXNames = new Set<string>();
@@ -671,7 +944,7 @@ function compileHierarchicalLayoutSpice(
         const xf = buildInstanceTransform(inst, c, r);
         for (const mc of sub.localMosCenters) {
           const wMc = transformPoint(mc.cx, mc.cy, xf);
-          promotedWorldMosCenters.push({ cx: wMc.x, cy: wMc.y });
+          promotedWorldMosCenters.add(wMc.x, wMc.y, true);
         }
 
         const tileTag = cols * rows > 1 ? `${inst.name}_${r}_${c}` : inst.name;
@@ -685,14 +958,11 @@ function compileHierarchicalLayoutSpice(
         const rawActuals: string[] = [];
         for (const p of sub.ports) {
           const anchor = sub.pinAnchors.get(p);
-          let resolved = anchor
-            ? findExtractionNetAtPoint(
-                transformPoint(anchor.x, anchor.y, xf).x,
-                transformPoint(anchor.x, anchor.y, xf).y,
-                anchor.layer,
-                topExtraction
-              )
-            : null;
+          let resolved: string | null = null;
+          if (anchor) {
+            const wPt = transformPoint(anchor.x, anchor.y, xf);
+            resolved = topLookup.tileIndex.findAtPoint(wPt.x, wPt.y, anchor.layer);
+          }
           if (!resolved) resolved = p;
           rawActuals.push(resolved);
         }
@@ -711,7 +981,7 @@ function compileHierarchicalLayoutSpice(
   const looseMosfets = topExtraction.mosfets.filter((m) => {
     const cx = (m.channelBbox.x1 + m.channelBbox.x2) / 2;
     const cy = (m.channelBbox.y1 + m.channelBbox.y2) / 2;
-    return !promotedWorldMosCenters.some((p) => Math.abs(p.cx - cx) <= 0.6 && Math.abs(p.cy - cy) <= 0.6);
+    return !promotedWorldMosCenters.findNear(cx, cy, 0.6);
   });
   const promotedHierGroupIds = new Set(Array.from(promotedTopInstIds).map((id) => `hier:${id}`));
   const loosePassives = (topExtraction.passives ?? []).filter(

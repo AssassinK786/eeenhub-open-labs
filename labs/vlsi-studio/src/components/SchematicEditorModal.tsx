@@ -44,6 +44,7 @@ import {
   solveCapacitorGeometry,
   solveResistorGeometry,
 } from '../data/pdkDeviceCatalog';
+import { inspectUserPdkDeck } from '../engine/userPdkSpiceAdapter';
 import {
   AutoLayoutSummary,
   CompKind,
@@ -5455,6 +5456,69 @@ export const SchematicEditorModal: React.FC<SchematicEditorModalProps> = ({
                     </label>
                   )}
                 </div>
+
+                {/* Per-Transistor PDK Model Selector (allows mixing Core + IO / RVT + LVT + HVT in one schematic!) */}
+                {(selectedComp.kind === 'nmos' || selectedComp.kind === 'pmos') && (() => {
+                  const deckReport = inspectUserPdkDeck(tech);
+                  const modelList =
+                    selectedComp.kind === 'nmos'
+                      ? deckReport.nmosModels
+                      : deckReport.pmosModels;
+                  const defaultModel =
+                    selectedComp.kind === 'nmos'
+                      ? tech.models.nmos.modelName || 'NMOS'
+                      : tech.models.pmos.modelName || 'PMOS';
+                  const curVal = selectedComp.pdkModel || '';
+                  if (!deckReport.hasCustomDeck || modelList.length <= 1) {
+                    return (
+                      <div className="pt-1 border-t border-slate-800 flex items-center justify-between text-[11px] font-mono text-slate-400">
+                        <span>{lang === 'en' ? 'PDK Model:' : 'PDK Modeli:'}</span>
+                        <span className="text-emerald-300 font-semibold truncate ml-2">
+                          {curVal || defaultModel}
+                        </span>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="space-y-1 pt-1 border-t border-slate-800">
+                      <label className="space-y-0.5 block">
+                        <span className="text-[11px] text-emerald-300 font-semibold">
+                          {lang === 'en'
+                            ? `PDK ${selectedComp.kind.toUpperCase()} Model Variant`
+                            : `PDK ${selectedComp.kind.toUpperCase()} Model Varyantı`}
+                        </span>
+                        <select
+                          data-testid="schematic-mos-pdk-model-select"
+                          value={curVal}
+                          onChange={(e) =>
+                            commitChange(
+                              comps.map((c) =>
+                                c.id === selectedComp.id
+                                  ? { ...c, pdkModel: e.target.value || undefined }
+                                  : c
+                              ),
+                              wires
+                            )
+                          }
+                          className="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-[11px] font-mono text-white"
+                        >
+                          <option value="">
+                            {lang === 'en'
+                              ? `Default (${defaultModel})`
+                              : `Varsayılan (${defaultModel})`}
+                          </option>
+                          {modelList.map((dm) => (
+                            <option key={dm.name} value={dm.name}>
+                              {dm.name}
+                              {dm.vth0 !== undefined ? ` (Vth0=${dm.vth0}V)` : ''}
+                              {dm.minLUm ? ` [L≥${dm.minLUm}µm]` : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                  );
+                })()}
 
                 {/* Real Open-Source PDK Device Model Selector & Live Physical Geometry Calculation for R / C! */}
                 {selectedComp.kind === 'res' && (() => {

@@ -315,6 +315,19 @@ export function getGdsLayerMapForTech(tech: TechFile): {
     ? { mapName: 'IHP 130nm (SG13G2)', map: { ...IHP_SG13G2_GDS_MAP } }
     : { mapName: 'Generic SCMOS / FreePDK', map: { ...GENERIC_SCMOS_GDS_MAP } };
 
+  // Collect every GDS stream (layer:datatype) explicitly declared by this TechFile so stale
+  // generic fallback entries on unmatched built-in layers can NEVER hijack real PDK layers!
+  const explicitStreams = new Set<string>();
+  const explicitLayerIds = new Set<string>();
+  for (const lid of Object.keys(tech.layers || {})) {
+    const lDef = tech.layers[lid];
+    if (lDef && typeof lDef.gdsLayer === 'number') {
+      const dt = lDef.gdsDatatype ?? base.map[lid]?.datatype ?? 0;
+      explicitStreams.add(`${lDef.gdsLayer}:${dt}`);
+      explicitLayerIds.add(lid);
+    }
+  }
+
   // Merge per-layer custom GDS stream overrides & arbitrary custom/KLayout .lyp layers!
   const merged: Record<string, GdsLayerSpec> = { ...base.map };
   let fallbackStream = 200;
@@ -328,18 +341,48 @@ export function getGdsLayerMapForTech(tech: TechFile): {
       const streamChanged =
         existing && (existing.layer !== lDef.gdsLayer || existing.datatype !== targetDt);
       if (streamChanged || !existing) hasImportedOverrides = true;
+      const explicitImplant =
+        typeof lDef.implantGdsLayer === 'number'
+          ? {
+              implantLayer: lDef.implantGdsLayer,
+              implantDatatype: lDef.implantGdsDatatype ?? 0,
+              implantEncloseLambda: 1,
+            }
+          : {};
+      const explicitText =
+        typeof lDef.textGdsLayer === 'number'
+          ? {
+              textLayer: lDef.textGdsLayer,
+              textDatatype: lDef.textGdsDatatype ?? 0,
+            }
+          : {};
       merged[lid] = streamChanged
-        ? { layer: lDef.gdsLayer, datatype: targetDt }
+        ? { layer: lDef.gdsLayer, datatype: targetDt, ...explicitImplant, ...explicitText }
         : {
             ...(existing || {}),
             layer: lDef.gdsLayer,
             datatype: targetDt,
+            ...explicitImplant,
+            ...explicitText,
           };
     } else if (!merged[lid]) {
       merged[lid] = { layer: fallbackStream++, datatype: 0 };
       hasImportedOverrides = true;
     }
   }
+
+  // Anti-collision guard: remove unmapped base fallback entries whose stream number collides
+  // with any explicitly declared PDK layer (e.g. generic nwell 1/0 colliding with PDK DIFF 1/0).
+  if (explicitLayerIds.size >= 4) {
+    for (const lid of Object.keys(merged)) {
+      if (explicitLayerIds.has(lid)) continue;
+      const spec = merged[lid];
+      if (spec && explicitStreams.has(`${spec.layer}:${spec.datatype}`)) {
+        delete merged[lid];
+      }
+    }
+  }
+
   return {
     mapName: hasImportedOverrides && tech.name ? tech.name : base.mapName,
     map: merged,
@@ -1762,11 +1805,11 @@ export function inspectGdsStream(
   const nImp = map.ndiff;
   const pImp = map.pdiff;
   const nImpPacked =
-    nImp.implantLayer !== undefined && nImp.implantDatatype !== undefined
+    nImp && nImp.implantLayer !== undefined && nImp.implantDatatype !== undefined
       ? packLayerDt(nImp.implantLayer, nImp.implantDatatype)
       : -1;
   const pImpPacked =
-    pImp.implantLayer !== undefined && pImp.implantDatatype !== undefined
+    pImp && pImp.implantLayer !== undefined && pImp.implantDatatype !== undefined
       ? packLayerDt(pImp.implantLayer, pImp.implantDatatype)
       : -1;
 
@@ -1900,18 +1943,24 @@ export function importGdsStream(
   const pImpSpec = bestMap.pdiff;
   const nwSpec = bestMap.nwell;
   const nImpPacked =
-    nImpSpec.implantLayer !== undefined && nImpSpec.implantDatatype !== undefined
+    nImpSpec && nImpSpec.implantLayer !== undefined && nImpSpec.implantDatatype !== undefined
       ? packLayerDt(nImpSpec.implantLayer, nImpSpec.implantDatatype)
       : -1;
   const pImpPacked =
-    pImpSpec.implantLayer !== undefined && pImpSpec.implantDatatype !== undefined
+    pImpSpec && pImpSpec.implantLayer !== undefined && pImpSpec.implantDatatype !== undefined
       ? packLayerDt(pImpSpec.implantLayer, pImpSpec.implantDatatype)
       : -1;
-  const nwPacked = packLayerDt(nwSpec.layer, nwSpec.datatype);
+  const nwPacked = nwSpec ? packLayerDt(nwSpec.layer, nwSpec.datatype) : -1;
 
   const matchesByPacked = new Map<number, LayerId[]>();
   const textExactByPacked = new Map<number, LayerId>();
   const textByLayer = new Map<number, LayerId>();
+  const CONDUCTING_TEXT_TARGETS = new Set<string>([
+    'metal1', 'metal2', 'metal3', 'metal4', 'metal5', 'metal6',
+    'poly', 'ndiff', 'pdiff', 'ntap', 'ptap', 'nwell',
+  ]);
+  // Pass 1: register drawing map AND explicit textLayer/textDatatype mappings FIRST so dedicated
+  // text streams (e.g. M1_CAD.TEXT) always win over unrelated custom drawing layers sharing the same number.
   for (const [lid, spec] of Object.entries(bestMap) as Array<[LayerId, GdsLayerSpec]>) {
     const pk = packLayerDt(spec.layer, spec.datatype);
     const arr = matchesByPacked.get(pk);
@@ -1923,9 +1972,27 @@ export function importGdsStream(
       if (!textExactByPacked.has(tpk)) textExactByPacked.set(tpk, lid);
       if (!textByLayer.has(spec.textLayer)) textByLayer.set(spec.textLayer, lid);
     }
+  }
+  // Pass 2: conducting drawing layers as text targets (handles same-layer pin text like metal1 46/0)
+  for (const [lid, spec] of Object.entries(bestMap) as Array<[LayerId, GdsLayerSpec]>) {
+    if (!CONDUCTING_TEXT_TARGETS.has(lid)) continue;
+    const pk = packLayerDt(spec.layer, spec.datatype);
     if (!textExactByPacked.has(pk)) textExactByPacked.set(pk, lid);
     if (!textByLayer.has(spec.layer)) textByLayer.set(spec.layer, lid);
   }
+  // Pass 3: remaining custom/auxiliary layers only if not already claimed by a conducting layer
+  for (const [lid, spec] of Object.entries(bestMap) as Array<[LayerId, GdsLayerSpec]>) {
+    const pk = packLayerDt(spec.layer, spec.datatype);
+    if (!textExactByPacked.has(pk)) textExactByPacked.set(pk, lid);
+    if (!textByLayer.has(spec.layer)) textByLayer.set(spec.layer, lid);
+  }
+
+  /** Filters CAD schematic-instance annotations (e.g. "/M1", "/M25", "/I3") that are never electrical ports. */
+  const isCadAnnotationText = (raw: string): boolean => {
+    const trimmed = raw.trim();
+    if (!trimmed) return true;
+    return /^\/[A-Za-z][A-Za-z0-9_[\]<>.-]*$/.test(trimmed);
+  };
 
   // Classify each packed key into: fixed LayerId, 'ambiguous' (needs implant/nwell), visual custom, or null (skip)
   const includeVisual = Boolean(options.includeUnmappedAsVisual);
@@ -2283,13 +2350,15 @@ export function importGdsStream(
       const cellQuota = quotaByCell.get(st.name) ?? 0;
       if (cellQuota <= 0 || rectCount === 0) {
         totalSkipped += rectCount;
-        const sLabels: LayoutLabel[] = st.texts.map((t, i) => ({
-          id: `${idPrefix}-l-${i}`,
-          text: t.text,
-          x: dbToLambda(t.x),
-          y: dbToLambda(t.y),
-          layer: resolveTextLayer(t),
-        }));
+        const sLabels: LayoutLabel[] = st.texts
+          .filter((t) => !isCadAnnotationText(t.text))
+          .map((t, i) => ({
+            id: `${idPrefix}-l-${i}`,
+            text: t.text,
+            x: dbToLambda(t.x),
+            y: dbToLambda(t.y),
+            layer: resolveTextLayer(t),
+          }));
         processedStructs++;
         return { sBoxes: [], sLabels };
       }
@@ -2656,19 +2725,26 @@ export function importGdsStream(
     }
 
     // 2. Transform TEXT elements (capped to prevent pathological pin-text floods)
-    for (let i = 0; i < st.texts.length && flatTexts.length < maxTexts; i++) {
-      const t = st.texts[i];
-      const wx = isIdentity ? t.x : Math.round(a * t.x + b * t.y + tx);
-      const wy = isIdentity ? t.y : Math.round(c * t.x + d * t.y + ty);
-      flatTexts.push({
-        layer: t.layer,
-        texttype: t.texttype,
-        x: wx,
-        y: wy,
-        text: t.text,
-        groupId: gId,
-        groupName: gName,
-      });
+    //    Standard flat LVS/DRC semantics: when the top target cell explicitly defines its own
+    //    electrical port TEXT records, omit internal subcell TEXT records (depth > 0) so subcell
+    //    IN/OUT/A/B/Y pins never falsely collide across connected gates!
+    const topHasElectricalTexts = topStruct.texts.some((t) => !isCadAnnotationText(t.text));
+    if (depth === 0 || !topHasElectricalTexts) {
+      for (let i = 0; i < st.texts.length && flatTexts.length < maxTexts; i++) {
+        const t = st.texts[i];
+        if (isCadAnnotationText(t.text)) continue;
+        const wx = isIdentity ? t.x : Math.round(a * t.x + b * t.y + tx);
+        const wy = isIdentity ? t.y : Math.round(c * t.x + d * t.y + ty);
+        flatTexts.push({
+          layer: t.layer,
+          texttype: t.texttype,
+          x: wx,
+          y: wy,
+          text: t.text,
+          groupId: gId,
+          groupName: gName,
+        });
+      }
     }
 
     if (keepRects.count >= maxBoxes) return;
@@ -2957,6 +3033,157 @@ export async function decompressGdsBufferIfGzip(
   }
   onProgress({ phase: 'decompress', pct: 100, bytesDone: totalIn, bytesTotal: totalIn });
   return merged.buffer;
+}
+
+/**
+ * Checks whether an ArrayBuffer starts with PKZIP magic bytes (`50 4B 03 04`).
+ */
+export function isZipBuffer(buf: ArrayBuffer): boolean {
+  if (buf.byteLength < 4) return false;
+  const u8 = new Uint8Array(buf, 0, 4);
+  return u8[0] === 0x50 && u8[1] === 0x4b && u8[2] === 0x03 && u8[3] === 0x04;
+}
+
+/**
+ * Extracts the largest `.gds` / `.gds2` / `.gdsii` entry from a PKZIP (`.gds.zip`) archive
+ * using native `DecompressionStream('deflate-raw')` (zero external dependencies) with live `%` progress.
+ */
+export async function extractGdsFromZipBuffer(
+  buf: ArrayBuffer,
+  onProgress?: GdsProgressCallback
+): Promise<{ buffer: ArrayBuffer; entryName: string }> {
+  const bytes = new Uint8Array(buf);
+  const dv = new DataView(buf);
+  const len = bytes.byteLength;
+
+  // Locate End of Central Directory (EOCD: 0x06054b50) scanning backward up to 65 KB
+  const minEocd = Math.max(0, len - 65557);
+  let eocdPos = -1;
+  for (let i = len - 22; i >= minEocd; i--) {
+    if (
+      bytes[i] === 0x50 &&
+      bytes[i + 1] === 0x4b &&
+      bytes[i + 2] === 0x05 &&
+      bytes[i + 3] === 0x06
+    ) {
+      eocdPos = i;
+      break;
+    }
+  }
+  if (eocdPos < 0) {
+    throw new Error('Invalid ZIP archive: End of Central Directory record not found.');
+  }
+
+  const cdEntries = dv.getUint16(eocdPos + 10, true);
+  const cdOffset = dv.getUint32(eocdPos + 16, true);
+  const dec = new TextDecoder('utf-8');
+
+  interface ZipEntry {
+    name: string;
+    method: number;
+    compSize: number;
+    uncompSize: number;
+    localOffset: number;
+  }
+
+  const entries: ZipEntry[] = [];
+  let ptr = cdOffset;
+  for (let e = 0; e < cdEntries && ptr + 46 <= len; e++) {
+    if (dv.getUint32(ptr, true) !== 0x02014b50) break;
+    const method = dv.getUint16(ptr + 10, true);
+    const compSize = dv.getUint32(ptr + 20, true);
+    const uncompSize = dv.getUint32(ptr + 24, true);
+    const nameLen = dv.getUint16(ptr + 28, true);
+    const extraLen = dv.getUint16(ptr + 30, true);
+    const commentLen = dv.getUint16(ptr + 32, true);
+    const localOffset = dv.getUint32(ptr + 42, true);
+    const name = dec.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLen));
+    if (!name.endsWith('/') && uncompSize > 0) {
+      entries.push({ name, method, compSize, uncompSize, localOffset });
+    }
+    ptr += 46 + nameLen + extraLen + commentLen;
+  }
+
+  // Prefer the largest .gds/.gds2/.gdsii entry (excluding macOS __MACOSX metadata)
+  const gdsEntries = entries
+    .filter((e) => !e.name.startsWith('__MACOSX/') && /\.(gds2?|gdsii)$/i.test(e.name))
+    .sort((a, b) => b.uncompSize - a.uncompSize);
+  const chosen =
+    gdsEntries[0] ||
+    entries.filter((e) => !e.name.startsWith('__MACOSX/')).sort((a, b) => b.uncompSize - a.uncompSize)[0];
+
+  if (!chosen) {
+    throw new Error('ZIP archive does not contain a readable GDSII (.gds) file.');
+  }
+
+  const lh = chosen.localOffset;
+  if (lh + 30 > len || dv.getUint32(lh, true) !== 0x04034b50) {
+    throw new Error(`ZIP entry "${chosen.name}" has an invalid local header.`);
+  }
+  const lhNameLen = dv.getUint16(lh + 26, true);
+  const lhExtraLen = dv.getUint16(lh + 28, true);
+  const dataStart = lh + 30 + lhNameLen + lhExtraLen;
+  const dataEnd = Math.min(len, dataStart + chosen.compSize);
+  const payload = bytes.subarray(dataStart, dataEnd);
+
+  if (chosen.method === 0) {
+    // Stored (uncompressed)
+    onProgress?.({ phase: 'decompress', pct: 100, bytesDone: payload.byteLength, bytesTotal: payload.byteLength });
+    return { buffer: payload.slice().buffer, entryName: chosen.name };
+  }
+  if (chosen.method !== 8) {
+    throw new Error(`Unsupported ZIP compression method (${chosen.method}) for "${chosen.name}".`);
+  }
+  if (typeof DecompressionStream === 'undefined') {
+    throw new Error('ZIP decompression (DecompressionStream) is not supported in this browser.');
+  }
+
+  const totalIn = payload.byteLength;
+  onProgress?.({ phase: 'decompress', pct: 0, bytesDone: 0, bytesTotal: totalIn });
+  const ds = new DecompressionStream('deflate-raw');
+  const writer = ds.writable.getWriter();
+  const reader = ds.readable.getReader();
+
+  const CHUNK = 262_144;
+  const chunks: Uint8Array[] = [];
+  let outLen = 0;
+
+  const writePromise = (async () => {
+    let off = 0;
+    let lastPct = -1;
+    while (off < totalIn) {
+      const end = Math.min(totalIn, off + CHUNK);
+      await writer.write(payload.subarray(off, end));
+      off = end;
+      const pct = Math.min(99, Math.round((off / Math.max(1, totalIn)) * 100));
+      if (pct !== lastPct) {
+        lastPct = pct;
+        onProgress?.({ phase: 'decompress', pct, bytesDone: off, bytesTotal: totalIn });
+      }
+    }
+    await writer.close();
+  })();
+
+  const readPromise = (async () => {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        outLen += value.byteLength;
+      }
+    }
+  })();
+
+  await Promise.all([writePromise, readPromise]);
+  const merged = new Uint8Array(outLen);
+  let pos = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    merged.set(chunks[i], pos);
+    pos += chunks[i].byteLength;
+  }
+  onProgress?.({ phase: 'decompress', pct: 100, bytesDone: totalIn, bytesTotal: totalIn });
+  return { buffer: merged.buffer, entryName: chosen.name };
 }
 
 /**

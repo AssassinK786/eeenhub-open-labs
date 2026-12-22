@@ -529,6 +529,20 @@ interface MappedMosDevice {
   prefix: 'M' | 'X';
   probeTarget: string | null; // e.g. 'm1' or 'm.xm1.msky130_fd_pr__nfet_01v8'
   isLegacyLevel123: boolean;
+  modelLevel?: number;
+}
+
+/** Resolves the exact per-transistor PDK binding (honoring explicit mos.modelName for mixed-Vt / Core+IO decks). */
+function resolveMosBindingForDevice(
+  mos: ExtractedMosfet,
+  deckPlan?: UserPdkDeckPlan
+): ResolvedDeviceBinding | undefined {
+  if (!deckPlan) return undefined;
+  const reqLow = (mos.modelName || '').trim().toLowerCase();
+  if (reqLow && deckPlan.mosBindingsByName && deckPlan.mosBindingsByName[reqLow]) {
+    return deckPlan.mosBindingsByName[reqLow];
+  }
+  return mos.type === 'nmos' ? deckPlan.nmosBinding : deckPlan.pmosBinding;
 }
 
 /** Ensures MOSFET device name starts with 'm' (or 'x' for .subckt) and tracks exact ngspice probe target. */
@@ -538,11 +552,7 @@ function buildMosDeviceMap(
 ): MappedMosDevice[] {
   const used = new Set<string>();
   return mosfets.map((mos, idx) => {
-    const binding: ResolvedDeviceBinding | undefined = deckPlan
-      ? mos.type === 'nmos'
-        ? deckPlan.nmosBinding
-        : deckPlan.pmosBinding
-      : undefined;
+    const binding: ResolvedDeviceBinding | undefined = resolveMosBindingForDevice(mos, deckPlan);
     const prefix: 'M' | 'X' = binding?.prefix ?? 'M';
     const lead = prefix.toLowerCase();
 
@@ -578,6 +588,7 @@ function buildMosDeviceMap(
       prefix,
       probeTarget,
       isLegacyLevel123: Boolean(binding?.isLegacyLevel123),
+      modelLevel: binding?.modelLevel,
     };
   });
 }
@@ -634,6 +645,8 @@ function buildNgspiceCircuitBody(params: {
   useKlu?: boolean;
   tranMethod?: 'trap' | 'gear';
   forceFallbackBsim4?: boolean;
+  /** Disable user PDK passive .subckt instantiation (keep real PDK MOSFET models while using physical R/C primitives). */
+  disablePassiveSubckts?: boolean;
   /** Omit V_SUP_VDD when caller drives VDD directly (e.g., VDD DC sweep or AC PSRR) to prevent parallel-Vsource KVL singularity. */
   omitDefaultVddSource?: boolean;
 }): CircuitBodyResult {
@@ -653,6 +666,7 @@ function buildNgspiceCircuitBody(params: {
     useKlu = true,
     tranMethod,
     forceFallbackBsim4 = false,
+    disablePassiveSubckts = false,
     omitDefaultVddSource = false,
   } = params;
 
@@ -695,11 +709,21 @@ function buildNgspiceCircuitBody(params: {
     else extraP.push(mn);
   }
 
-  const effectiveTech = forceFallbackBsim4 ? { ...tech, rawSpiceModels: undefined } : tech;
-  const deckPlan = resolveSpiceModelDeckPlan(effectiveTech, corner, {
-    nmos: extraN,
-    pmos: extraP,
-  });
+  const effectiveTech = forceFallbackBsim4
+    ? { ...tech, rawSpiceModels: undefined, spiceDeckFiles: undefined }
+    : tech;
+  const requestedMosModels = mosfets
+    .map((m) => (m.modelName || '').trim())
+    .filter((n) => n.length > 0);
+  const requestedPassiveModels = disablePassiveSubckts
+    ? []
+    : passives.map((p) => (p.pdkModel || '').trim()).filter((n) => n.length > 0);
+  const deckPlan = resolveSpiceModelDeckPlan(
+    effectiveTech,
+    corner,
+    { nmos: extraN, pmos: extraP },
+    { mos: requestedMosModels, passives: requestedPassiveModels }
+  );
   const mosMap = buildMosDeviceMap(mosfets, deckPlan);
 
   const lines: string[] = [];
@@ -739,7 +763,7 @@ function buildNgspiceCircuitBody(params: {
   if (mosMap.length > 0) {
     lines.push(`* --- MOSFETs (${deckPlan.deckLabel}) ---`);
     for (const { mos, spiceName, modelName } of mosMap) {
-      const bind = mos.type === 'nmos' ? deckPlan.nmosBinding : deckPlan.pmosBinding;
+      const bind = resolveMosBindingForDevice(mos, deckPlan) || (mos.type === 'nmos' ? deckPlan.nmosBinding : deckPlan.pmosBinding);
       const d = mapNode(mos.drainNet);
       const g = mapNode(mos.gateNet);
       const s = mapNode(mos.sourceNet);
@@ -766,8 +790,14 @@ function buildNgspiceCircuitBody(params: {
       const asP = Math.max(0.01, mos.asUm2);
       const pdU = Math.max(0.2, mos.pdUm);
       const psU = Math.max(0.2, mos.psUm);
+      const extraSubcktNodes =
+        bind.prefix === 'X' && bind.portCount === 5
+          ? ' 0'
+          : bind.prefix === 'X' && bind.portCount === 6
+          ? ` ${vddSpiceNode} 0`
+          : '';
       lines.push(
-        `${spiceName} ${d} ${g} ${s} ${b} ${modelName} W=${wUm.toFixed(4)}u L=${lUm.toFixed(4)}u AD=${adP.toFixed(4)}p AS=${asP.toFixed(4)}p PD=${pdU.toFixed(4)}u PS=${psU.toFixed(4)}u`
+        `${spiceName} ${d} ${g} ${s} ${b}${extraSubcktNodes} ${modelName} W=${wUm.toFixed(4)}u L=${lUm.toFixed(4)}u AD=${adP.toFixed(4)}p AS=${asP.toFixed(4)}p PD=${pdU.toFixed(4)}u PS=${psU.toFixed(4)}u`
       );
     }
   }
@@ -827,6 +857,45 @@ function buildNgspiceCircuitBody(params: {
         if (a === b) return;
         markActive(a, p.kind === 'res');
         markActive(b, p.kind === 'res');
+        const pdkBind =
+          !disablePassiveSubckts && deckPlan.usesUserDeck && p.pdkModel
+            ? deckPlan.passiveBindingsByName?.[p.pdkModel.trim().toLowerCase()]
+            : undefined;
+        if (pdkBind && pdkBind.prefix === 'X' && pdkBind.kind === p.kind) {
+          const thirdNode =
+            pdkBind.portCount === 3
+              ? pdkBind.thirdPortTie === 'vdd'
+                ? ` ${vddSpiceNode}`
+                : ' 0'
+              : '';
+          let geomParams = '';
+          if (p.kind === 'res') {
+            const wUm = Math.max(0.4, Math.min(200, p.wUm ?? 1.0));
+            const rsh = pdkBind.sheetResOhmPerSq ?? 300;
+            const estLUm = Math.max(0.5, ((p.valueSi || 1000) / Math.max(1, rsh)) * wUm);
+            const lUm = Math.max(0.5, Math.min(2000, p.lUm && p.lUm > wUm ? p.lUm : estLUm));
+            geomParams =
+              pdkBind.paramStyle === 'wrlr'
+                ? ` wr=${wUm.toFixed(3)}u lr=${lUm.toFixed(3)}u`
+                : pdkBind.paramStyle === 'wl'
+                ? ` w=${wUm.toFixed(3)}u l=${lUm.toFixed(3)}u`
+                : '';
+          } else {
+            const areaCap = pdkBind.areaCapFfPerUm2 ?? 1.5;
+            const targetAreaUm2 = Math.max(4, ((p.valueSi || 50e-15) * 1e15) / Math.max(0.1, areaCap));
+            const sideUm = Math.max(2, Math.sqrt(targetAreaUm2));
+            const wUm = Math.max(2, Math.min(500, p.wUm ?? sideUm));
+            const lUm = Math.max(2, Math.min(500, p.lUm ?? sideUm));
+            geomParams =
+              pdkBind.paramStyle === 'wrlr'
+                ? ` wr=${wUm.toFixed(3)}u lr=${lUm.toFixed(3)}u`
+                : pdkBind.paramStyle === 'wl'
+                ? ` w=${wUm.toFixed(3)}u l=${lUm.toFixed(3)}u`
+                : '';
+          }
+          lines.push(`X_LAY_${idx + 1} ${a} ${b}${thirdNode} ${pdkBind.targetName}${geomParams}`);
+          return;
+        }
         if (p.kind === 'res') {
           const val = Math.max(1, p.valueSi || 1000);
           lines.push(`R_LAY_${idx + 1} ${a} ${b} ${val.toPrecision(5)}`);
@@ -955,13 +1024,20 @@ function buildNgspiceCircuitBody(params: {
  */
 function buildMosOpPrintCmds(body: CircuitBodyResult, nets: ExtractedNet[]): string[] {
   const cmds: string[] = ['print i(v_sup_vdd)'];
-  const nodeExprs = nets
-    .filter((n) => {
-      if (n.isGround) return false;
-      const sn = body.netToSpice[n.name];
-      return Boolean(sn && sn !== '0' && body.activeCircuitSpiceNodes.has(sn.toLowerCase()));
-    })
-    .map((n) => `v(${body.netToSpice[n.name].toLowerCase()})`);
+  const activeNetPool = nets.filter((n) => {
+    if (n.isGround) return false;
+    const sn = body.netToSpice[n.name];
+    return Boolean(sn && sn !== '0' && body.activeCircuitSpiceNodes.has(sn.toLowerCase()));
+  });
+  const opNodeNets =
+    activeNetPool.length > 300
+      ? [
+          ...activeNetPool.filter((n) => n.isSupply || n.isLabeled),
+          ...activeNetPool.filter((n) => !n.isSupply && !n.isLabeled && n.connectedTerminals.length > 0),
+          ...activeNetPool.filter((n) => !n.isSupply && !n.isLabeled && n.connectedTerminals.length === 0),
+        ].slice(0, 300)
+      : activeNetPool;
+  const nodeExprs = opNodeNets.map((n) => `v(${body.netToSpice[n.name].toLowerCase()})`);
   for (let i = 0; i < nodeExprs.length; i += 10) {
     cmds.push(`print ${nodeExprs.slice(i, i + 10).join(' ')}`);
   }
@@ -973,7 +1049,8 @@ function buildMosOpPrintCmds(body: CircuitBodyResult, nets: ExtractedNet[]): str
   const bsim3CapExprs: string[] = [];
   const legacyVonExprs: string[] = [];
 
-  for (const item of body.mosMap) {
+  const mosToQuery = body.mosMap.length > 250 ? body.mosMap.slice(0, 250) : body.mosMap;
+  for (const item of mosToQuery) {
     if (!item.probeTarget) continue;
     const p = item.probeTarget;
     coreExprs.push(`@${p}[id]`, `@${p}[gm]`, `@${p}[gds]`, `@${p}[vdsat]`);
@@ -983,7 +1060,10 @@ function buildMosOpPrintCmds(body: CircuitBodyResult, nets: ExtractedNet[]): str
     } else {
       vthExprs.push(`@${p}[vth]`);
       cggExprs.push(`@${p}[cgg]`);
-      if (body.deckPlan.usesUserDeck) {
+      const lvl = item.modelLevel;
+      const isKnownBsim4 = lvl === 14 || lvl === 54;
+      const isKnownBsim3 = lvl === 8 || lvl === 49;
+      if (body.deckPlan.usesUserDeck && !isKnownBsim4 && !isKnownBsim3) {
         bsim3CapExprs.push(`@${p}[cggb]`, `@${p}[cgdb]`, `@${p}[cgsb]`);
         legacyVonExprs.push(`@${p}[von]`);
       }
@@ -1186,7 +1266,7 @@ function parseDcOpFromScalars(
 async function executeWithDeckSafetyNet(
   factory: NgspiceFactory,
   tech: TechFile,
-  buildAttempt: (forceFallbackBsim4: boolean) => {
+  buildAttempt: (forceFallbackBsim4: boolean, disablePassiveSubckts?: boolean) => {
     body: CircuitBodyResult;
     netlist: string;
   },
@@ -1201,7 +1281,7 @@ async function executeWithDeckSafetyNet(
   warningEn?: string;
   warningTr?: string;
 }> {
-  const first = buildAttempt(false);
+  const first = buildAttempt(false, false);
   const run1 = await executeNgspiceResilient(factory, first.netlist, outputFiles, {
     virtualFiles: first.body.deckPlan.virtualFiles,
     isTransient: opts.isTransient,
@@ -1212,8 +1292,41 @@ async function executeWithDeckSafetyNet(
     first.body.deckPlan.usesUserDeck &&
     !hasExpectedOutputs(run1.exec, outputFiles, Boolean(opts.requireScalars))
   ) {
+    // Tier 1.5: If passive PDK .subckt (X_LAY_*) caused the failure, retry keeping REAL PDK MOSFET models
+    // while using physical geometric R/C primitives for passives!
+    if (first.netlist.includes('X_LAY_')) {
+      const mid = buildAttempt(false, true);
+      const runMid = await executeNgspiceResilient(factory, mid.netlist, outputFiles, {
+        virtualFiles: mid.body.deckPlan.virtualFiles,
+        isTransient: opts.isTransient,
+        requireScalars: opts.requireScalars,
+      });
+      if (hasExpectedOutputs(runMid.exec, outputFiles, Boolean(opts.requireScalars))) {
+        return {
+          body: mid.body,
+          exec: {
+            ...runMid.exec,
+            solveMs: Number((run1.exec.solveMs + runMid.exec.solveMs).toFixed(1)),
+          },
+          finalNetlist: runMid.finalNetlist,
+          engineLabel: resolveActiveEngineLabel(
+            mid.body.deckPlan,
+            runMid.usedSparseFallback,
+            opts.isNoise
+          ),
+          deckLabel: mid.body.deckPlan.deckLabel,
+          warningEn:
+            mid.body.deckPlan.warningEn ||
+            'MOSFETs simulated with uploaded PDK models; passive .subckt fell back to physical geometric R/C.',
+          warningTr:
+            mid.body.deckPlan.warningTr ||
+            'MOSFET’ler yüklenen PDK modelleriyle simüle edildi; pasif .subckt için fiziksel geometrik R/C kullanıldı.',
+        };
+      }
+    }
+
     const reason = summarizeNgspiceError(run1.exec.stderr, run1.exec.status);
-    const fb = buildAttempt(true);
+    const fb = buildAttempt(true, true);
     const run2 = await executeNgspiceResilient(factory, fb.netlist, outputFiles, {
       virtualFiles: fb.body.deckPlan.virtualFiles,
       isTransient: opts.isTransient,
@@ -1284,7 +1397,7 @@ export async function runNgspiceDcOp(
   const ran = await executeWithDeckSafetyNet(
     factory,
     tech,
-    (forceFallbackBsim4) => {
+    (forceFallbackBsim4, disablePassiveSubckts = false) => {
       const body = buildNgspiceCircuitBody({
         mosfets,
         nets,
@@ -1300,6 +1413,7 @@ export async function runNgspiceDcOp(
         tempC,
         useKlu: true,
         forceFallbackBsim4,
+        disablePassiveSubckts,
       });
 
       const srcLines: string[] = [];
@@ -1415,7 +1529,7 @@ export async function runNgspiceDcSweep(
   const ran = await executeWithDeckSafetyNet(
     factory,
     tech,
-    (forceFallbackBsim4) => {
+    (forceFallbackBsim4, disablePassiveSubckts = false) => {
       const body = buildNgspiceCircuitBody({
         mosfets,
         nets,
@@ -1431,6 +1545,7 @@ export async function runNgspiceDcSweep(
         tempC,
         useKlu: true,
         forceFallbackBsim4,
+        disablePassiveSubckts,
         omitDefaultVddSource: sweepsVdd,
       });
 
@@ -1647,7 +1762,7 @@ export async function runNgspiceAcBode(
     const ran = await executeWithDeckSafetyNet(
       factory,
       tech,
-      (forceFallbackBsim4) => {
+      (forceFallbackBsim4, disablePassiveSubckts = false) => {
         const body = buildNgspiceCircuitBody({
           mosfets,
           nets,
@@ -1667,6 +1782,7 @@ export async function runNgspiceAcBode(
           tempC,
           useKlu: true,
           forceFallbackBsim4,
+        disablePassiveSubckts,
           omitDefaultVddSource: acDrivesVdd,
         });
 
@@ -1940,12 +2056,13 @@ export async function runNgspiceTransient(
   const ran = await executeWithDeckSafetyNet(
     factory,
     tech,
-    (forceFallbackBsim4) => {
+    (forceFallbackBsim4, disablePassiveSubckts = false) => {
+      const netNameSet = new Set(nets.map((n) => n.name));
       const stimulusPinList = Array.from(
         new Set([...classified.inputNets, ...Object.keys(config.pinStimuli || {})])
       ).filter(
         (nm) =>
-          nets.some((n) => n.name === nm) &&
+          netNameSet.has(nm) &&
           config.pinStimuli?.[nm]?.kind !== 'none'
       );
 
@@ -1955,7 +2072,7 @@ export async function runNgspiceTransient(
         const already = mergedCurrentSources.some(
           (c) => c.node.toUpperCase() === nm.toUpperCase()
         );
-        if (!already && nets.some((n) => n.name === nm)) {
+        if (!already && netNameSet.has(nm)) {
           mergedCurrentSources.push({
             node: nm,
             currentAmps: Math.max(0, stimCfg.currentUa ?? 40) * 1e-6,
@@ -1987,16 +2104,19 @@ export async function runNgspiceTransient(
         useKlu: true,
         tranMethod: config.integrationMethod === 'backward_euler' ? 'gear' : 'trap',
         forceFallbackBsim4,
+        disablePassiveSubckts,
       });
 
       const srcLines: string[] = [];
       let sIdx = 1;
+      let autoClockCount = 0;
 
       stimulusPinList.forEach((inNet, idx) => {
         const sn = body.netToSpice[inNet] ?? sanitizeSpiceNode(inNet);
         if (sn === '0' || sn === body.vddSpiceNode) return;
         if (fbNodeLower && sn.toLowerCase() === fbNodeLower) return;
 
+        const hasExplicitStim = Boolean(config.pinStimuli?.[inNet]);
         const stim: PinStimulusConfig = config.pinStimuli?.[inNet] ?? {
           kind: config.inputModes?.[inNet] ?? 'clock',
         };
@@ -2049,11 +2169,18 @@ export async function runNgspiceTransient(
             `${name} ${sn} 0 PWL(0 ${vHigh.toFixed(5)} ${tdNs.toFixed(4)}n ${vHigh.toFixed(5)} ${(tdNs + edgeNs).toFixed(4)}n ${vLow.toFixed(5)} ${(config.durationNs * 1.2).toFixed(4)}n ${vLow.toFixed(5)})`
           );
         } else {
-          // Full SPICE PULSE(V1 V2 TD TR TF PW PER) for both clock & invert_clock!
-          const p = resolvePulseParams(stim, idx, vdd, config.basePeriodNs, trNs);
-          srcLines.push(
-            `${name} ${sn} 0 PULSE(${p.v1.toFixed(5)} ${p.v2.toFixed(5)} ${p.tdNs.toFixed(4)}n ${p.trNs.toFixed(4)}n ${p.tfNs.toFixed(4)}n ${p.pwNs.toFixed(4)}n ${p.perNs.toFixed(4)}n)`
-          );
+          // On huge full-chip imports with 100s of unclaimed floating inputs, cap auto-toggling
+          // PULSE clocks at 64 and tie remaining unclaimed pins cleanly to 0V DC (never breaks small/medium circuits!)
+          if (!hasExplicitStim && inNet !== primaryIn && autoClockCount >= 64) {
+            srcLines.push(`${name} ${sn} 0 DC 0`);
+          } else {
+            autoClockCount++;
+            // Full SPICE PULSE(V1 V2 TD TR TF PW PER) for both clock & invert_clock!
+            const p = resolvePulseParams(stim, idx, vdd, config.basePeriodNs, trNs);
+            srcLines.push(
+              `${name} ${sn} 0 PULSE(${p.v1.toFixed(5)} ${p.v2.toFixed(5)} ${p.tdNs.toFixed(4)}n ${p.trNs.toFixed(4)}n ${p.tfNs.toFixed(4)}n ${p.pwNs.toFixed(4)}n ${p.perNs.toFixed(4)}n)`
+            );
+          }
         }
       });
 
@@ -2074,11 +2201,35 @@ export async function runNgspiceTransient(
         }
       }
 
-      trackedNets = nets.filter((n) => {
+      const activeTrackedPool = nets.filter((n) => {
         if (n.isGround) return false;
         const sn = body.netToSpice[n.name];
         return Boolean(sn && sn !== '0' && body.activeCircuitSpiceNodes.has(sn.toLowerCase()));
       });
+      if (activeTrackedPool.length <= 256) {
+        trackedNets = activeTrackedPool;
+      } else {
+        const stimSet = new Set(stimulusPinList);
+        const outSet = new Set(classified.outputNets);
+        const prioritized: ExtractedNet[] = [];
+        const picked = new Set<string>();
+        const pushIf = (pred: (n: ExtractedNet) => boolean) => {
+          for (let i = 0; i < activeTrackedPool.length && prioritized.length < 256; i++) {
+            const n = activeTrackedPool[i];
+            if (!picked.has(n.name) && pred(n)) {
+              picked.add(n.name);
+              prioritized.push(n);
+            }
+          }
+        };
+        pushIf((n) => n.name === primaryIn || n.name === primaryOut || n.isSupply);
+        pushIf((n) => outSet.has(n.name) || Boolean(config.pinStimuli?.[n.name]));
+        pushIf((n) => stimSet.has(n.name) && n.isLabeled);
+        pushIf((n) => n.isLabeled);
+        pushIf((n) => stimSet.has(n.name));
+        pushIf(() => true);
+        trackedNets = prioritized;
+      }
       const wrExprs = [
         ...trackedNets.map((n) => `v(${body.netToSpice[n.name].toLowerCase()})`),
         'i(v_sup_vdd)',
@@ -2408,7 +2559,7 @@ export async function runNgspiceNoise(
     const ran = await executeWithDeckSafetyNet(
       factory,
       tech,
-      (forceFallbackBsim4) => {
+      (forceFallbackBsim4, disablePassiveSubckts = false) => {
         const body = buildNgspiceCircuitBody({
           mosfets,
           nets,
@@ -2424,6 +2575,7 @@ export async function runNgspiceNoise(
           tempC,
           useKlu: false, // IMPORTANT: ngspice-46 requires SPARSE 1.3 for .noise analysis!
           forceFallbackBsim4,
+        disablePassiveSubckts,
           omitDefaultVddSource:
             sourceResOhm <= 0.01 &&
             sanitizeSpiceNode(port1).toLowerCase() ===
@@ -2653,7 +2805,9 @@ export async function runNgspiceGmIdSweep(
   const stepV = Math.max(0.015, (vddV - 0.05) / 68);
 
   const buildGmIdDeck = (forceFallbackBsim4: boolean) => {
-    const effectiveTech = forceFallbackBsim4 ? { ...tech, rawSpiceModels: undefined } : tech;
+    const effectiveTech = forceFallbackBsim4
+    ? { ...tech, rawSpiceModels: undefined, spiceDeckFiles: undefined }
+    : tech;
     const deckPlan = resolveSpiceModelDeckPlan(effectiveTech, corner);
     const nBind = deckPlan.nmosBinding;
     const pBind = deckPlan.pmosBinding;
@@ -2715,13 +2869,13 @@ export async function runNgspiceGmIdSweep(
       '',
       '* Reference NMOS (Source=0, Drain=+Vds, Gate=+vg_abs)',
       `V_DN dn 0 DC ${vdsV.toFixed(4)}`,
-      `${nInst} dn vg_abs 0 0 ${nBind.targetName} W=${wRefUm.toFixed(2)}u L=${lUm.toFixed(4)}u AD=4p AS=4p PD=22u PS=22u`,
+      `${nInst} dn vg_abs 0 0${nBind.prefix === 'X' && nBind.portCount === 5 ? ' 0' : nBind.prefix === 'X' && nBind.portCount === 6 ? ' sp 0' : ''} ${nBind.targetName} W=${wRefUm.toFixed(2)}u L=${lUm.toFixed(4)}u AD=4p AS=4p PD=22u PS=22u`,
       '',
       '* Reference PMOS (Source=Vdd, Drain=Vdd-Vds, Gate=Vdd-vg_abs)',
       `V_SP sp 0 DC ${vddV.toFixed(4)}`,
       `V_DP dp 0 DC ${(vddV - vdsV).toFixed(4)}`,
       `E_GP gp 0 VALUE = { ${vddV.toFixed(4)} - V(vg_abs) }`,
-      `${pInst} dp gp sp sp ${pBind.targetName} W=${wRefUm.toFixed(2)}u L=${lUm.toFixed(4)}u AD=4p AS=4p PD=22u PS=22u`,
+      `${pInst} dp gp sp sp${pBind.prefix === 'X' && pBind.portCount === 5 ? ' 0' : pBind.prefix === 'X' && pBind.portCount === 6 ? ' sp 0' : ''} ${pBind.targetName} W=${wRefUm.toFixed(2)}u L=${lUm.toFixed(4)}u AD=4p AS=4p PD=22u PS=22u`,
       '',
       '.control',
       `save ${[...nExprs, ...pExprs].join(' ')}`,
@@ -3343,7 +3497,7 @@ export async function runNgspiceMonteCarlo(
     return executeWithDeckSafetyNet(
       factory,
       tech,
-      (forceFallbackBsim4) => {
+      (forceFallbackBsim4, disablePassiveSubckts = false) => {
         const mcMnaOpts: AnalogMnaOptions = {
           ...(mnaOpts || {}),
           feedbackPair:
@@ -3375,6 +3529,7 @@ export async function runNgspiceMonteCarlo(
           tempC,
           useKlu: true,
           forceFallbackBsim4,
+        disablePassiveSubckts,
           omitDefaultVddSource:
             mode !== 'diff_offset' &&
             sanitizeSpiceNode(sweepInput).toLowerCase() ===
@@ -3634,7 +3789,7 @@ export async function runNgspiceRfNetwork(
     const ran = await executeWithDeckSafetyNet(
       factory,
       tech,
-      (forceFallbackBsim4) => {
+      (forceFallbackBsim4, disablePassiveSubckts = false) => {
         const body = buildNgspiceCircuitBody({
           mosfets,
           nets,
@@ -3650,6 +3805,7 @@ export async function runNgspiceRfNetwork(
           tempC,
           useKlu: true,
           forceFallbackBsim4,
+        disablePassiveSubckts,
           omitDefaultVddSource:
             sanitizeSpiceNode(port1).toLowerCase() ===
             sanitizeSpiceNode(findVddNetName(nets, mosfets)).toLowerCase(),

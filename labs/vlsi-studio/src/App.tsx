@@ -103,6 +103,7 @@ import {
 import { CrossSectionDrawer } from './components/CrossSectionDrawer';
 import { WhatsNewModal, WhatsNewToast } from './components/WhatsNewModal';
 import { ChunkErrorBoundary } from './components/ChunkErrorBoundary';
+import { inspectUserPdkDeck } from './engine/userPdkSpiceAdapter';
 
 // Code-split heavy on-demand modals & SPICE simulator tab so initial layout boot stays fast & lean
 const loadTechFileModal = () =>
@@ -1234,6 +1235,43 @@ export function App() {
     useScaleOption: false,
   });
   const [copiedSpice, setCopiedSpice] = useState(false);
+  const [showFullSpiceNetlist, setShowFullSpiceNetlist] = useState(false);
+
+  const activePdkDeckReport = useMemo(() => inspectUserPdkDeck(tech), [tech]);
+
+  const handleAssignMosfetPdkModel = useCallback(
+    (
+      mosType: 'nmos' | 'pmos',
+      channelBbox: { x1: number; y1: number; x2: number; y2: number },
+      nextModelName: string
+    ) => {
+      const trimmed = nextModelName.trim();
+      const targetDiffLayer = mosType === 'pmos' ? 'pdiff' : 'ndiff';
+      let changed = false;
+      const nextBoxes = activeBoxes.map((b) => {
+        if (b.layer !== targetDiffLayer) return b;
+        const bx1 = Math.min(b.x1, b.x2);
+        const bx2 = Math.max(b.x1, b.x2);
+        const by1 = Math.min(b.y1, b.y2);
+        const by2 = Math.max(b.y1, b.y2);
+        const overlaps =
+          Math.min(bx2, channelBbox.x2) > Math.max(bx1, channelBbox.x1) &&
+          Math.min(by2, channelBbox.y2) > Math.max(by1, channelBbox.y1);
+        if (!overlaps) return b;
+        changed = true;
+        if (!trimmed) {
+          const copy = { ...b };
+          delete copy.pdkModelName;
+          return copy;
+        }
+        return { ...b, pdkModelName: trimmed };
+      });
+      if (changed) {
+        pushHistory(nextBoxes, activeLabels);
+      }
+    },
+    [activeBoxes, activeLabels, pushHistory]
+  );
 
   // Flatten True Hierarchy (TOP + all SREF/AREF instances) for Live Extraction, DRC, Sign-Off, LVS, SPICE, Sim & 3D!
   const flattened = useMemo(
@@ -1274,7 +1312,11 @@ export function App() {
         emptySubcells++;
       }
     }
-    const hasPartialOldSnapshot = libValues.length >= 5 && emptySubcells >= 3;
+    const hasPartialOldSnapshot =
+      !tech.isCustom &&
+      libValues.length >= 5 &&
+      emptySubcells >= 3 &&
+      emptySubcells / libValues.length >= 0.3;
     return {
       visualGdsCount: visualGdsLayers.size,
       missingLayerCount: missingInPdkLayers.size,
@@ -1282,7 +1324,7 @@ export function App() {
       hasMismatch:
         visualGdsLayers.size > 0 || missingInPdkLayers.size > 0 || hasPartialOldSnapshot,
     };
-  }, [flattened.boxes, tech.layers, cellLibrary]);
+  }, [flattened.boxes, tech.layers, tech.isCustom, cellLibrary]);
 
   useEffect(() => {
     setPdkMismatchDismissed(false);
@@ -2509,28 +2551,32 @@ export function App() {
     };
   }, [showStatusBanner]);
 
-  // Generate Live SPICE Netlist (preserving Layout SREF/AREF subcells as genuine `.subckt` + `X...` calls!)
-  const spiceNetlist = useMemo(
-    () =>
-      generateSpiceNetlist(
-        extraction,
-        tech,
-        {
-          ...spiceOptions,
-          cellName,
-        },
-        lang,
-        instances.length > 0
-          ? {
-              topBoxes: boxes,
-              topLabels: labels,
-              instances,
-              cellLibrary,
-            }
-          : undefined
-      ),
-    [extraction, tech, spiceOptions, cellName, lang, boxes, labels, instances, cellLibrary]
-  );
+  // Generate Live SPICE Netlist lazily when the SPICE Export tab is visible
+  // (preserving Layout SREF/AREF subcells as genuine `.subckt` + `X...` calls!)
+  const spiceNetlist = useMemo(() => {
+    if (rightTab !== 'spice' || spiceSubTab !== 'export') return '';
+    return generateSpiceNetlist(
+      extraction,
+      tech,
+      {
+        ...spiceOptions,
+        cellName,
+      },
+      lang,
+      instances.length > 0
+        ? {
+            topBoxes: boxes,
+            topLabels: labels,
+            instances,
+            cellLibrary,
+          }
+        : undefined
+    );
+  }, [rightTab, spiceSubTab, extraction, tech, spiceOptions, cellName, lang, boxes, labels, instances, cellLibrary]);
+
+  useEffect(() => {
+    setShowFullSpiceNetlist(false);
+  }, [cellName, extraction]);
 
   // Quick DC Logic Simulation & Shannon Switch View (1937) state
   const [simInputMap, setSimInputMap] = useState<Record<string, boolean>>({
@@ -5567,7 +5613,11 @@ export function App() {
         lowerName.endsWith('.gds.gz') ||
         lowerName.endsWith('.gds2.gz') ||
         lowerName.endsWith('.gdsii.gz') ||
-        lowerName.endsWith('.gz')
+        lowerName.endsWith('.gz') ||
+        lowerName.endsWith('.gds.zip') ||
+        lowerName.endsWith('.gds2.zip') ||
+        lowerName.endsWith('.gdsii.zip') ||
+        lowerName.endsWith('.zip')
       ) {
         // Open the streaming Web Worker import modal immediately (< 16 ms) with live % progress
         setPendingGdsImport({
@@ -5743,7 +5793,7 @@ export function App() {
                 : 'Açmak İçin Proje veya Maske Dosyasını Bırakın'}
             </div>
             <div className="text-xs font-mono text-slate-300">
-              .vlsi.json · .vlsi-workspace.json · .gds · .mag
+              .vlsi.json · .vlsi-workspace.json · .gds · .gds.gz · .gds.zip · .mag
             </div>
           </div>
         </div>
@@ -5752,7 +5802,7 @@ export function App() {
       <input
         ref={fileInputRef}
         type="file"
-        accept=".gds,.gds2,.gdsii,.gds.gz,.gz,.mag,.json"
+        accept=".gds,.gds2,.gdsii,.gds.gz,.gz,.gds.zip,.zip,.mag,.json"
         onChange={handleImportProjectOrMag}
         className="hidden"
       />
@@ -7057,13 +7107,13 @@ export function App() {
           {/* Prominent Live PDK Switcher Card (Always Visible in the Layout Window!) */}
           <div className="p-2.5 border-b border-slate-800 bg-slate-950/60 space-y-1.5 shrink-0">
             <div className="flex items-center justify-between">
-              <span className="text-[10px] font-bold uppercase tracking-wider text-sky-400 flex items-center gap-1">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-sky-400 flex items-center gap-1">
                 <Cpu className="w-3 h-3" />
                 <span>{lang === 'en' ? 'Active PDK' : 'Aktif PDK'}</span>
               </span>
               <button
                 onClick={() => setIsTechModalOpen(true)}
-                className="text-[10px] font-semibold text-slate-400 hover:text-sky-300 flex items-center gap-0.5"
+                className="text-[11px] font-semibold text-slate-400 hover:text-sky-300 flex items-center gap-0.5"
                 title={
                   lang === 'en'
                     ? 'Edit DRC Rules, Lambda Scale & SPICE Models'
@@ -7093,7 +7143,7 @@ export function App() {
                 </option>
               )}
             </select>
-            <div className="grid grid-cols-3 gap-1 pt-0.5 text-[10px] font-mono tabular-nums">
+            <div className="grid grid-cols-3 gap-1 pt-0.5 text-[11px] font-mono tabular-nums">
               <div className="rounded-md bg-slate-900/90 border border-slate-800 px-1.5 py-0.5 text-center text-slate-300 truncate">
                 1λ={Math.round(tech.lambdaUm * 1000)}nm
               </div>
@@ -7127,7 +7177,7 @@ export function App() {
                 {lang === 'en' ? 'Show All' : 'Tümü'}
               </button>
             ) : (
-              <span className="text-[10px] text-slate-500 font-mono shrink-0">
+              <span className="text-[11px] text-slate-400 font-mono shrink-0">
                 {Object.keys(tech.layers).length > LAYER_ORDER.length
                   ? `${Object.keys(tech.layers).length} PDK`
                   : '0-9, Q-O'}
@@ -7527,7 +7577,7 @@ export function App() {
                 <span className="font-semibold text-sky-300 truncate">
                   {getLayerDisplayName(actDef, lang)}
                 </span>
-                <span className="font-mono text-[10.5px] text-amber-300 shrink-0 ml-1 tabular-nums">
+                <span className="font-mono text-[11px] text-amber-300 shrink-0 ml-1 tabular-nums">
                   min {actDef.minWidthLambda}λ (
                   {(actDef.minWidthLambda * tech.lambdaUm).toFixed(2)}µm)
                 </span>
@@ -7541,7 +7591,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setLeftHierOpen((v) => !v)}
-                className="flex items-center gap-1 font-bold uppercase tracking-wider text-[10px] text-cyan-400 hover:text-cyan-300"
+                className="flex items-center gap-1 font-bold uppercase tracking-wider text-[11px] text-cyan-400 hover:text-cyan-300"
               >
                 {leftHierOpen || activeInstances.length > 0 ? (
                   <ChevronDown className="w-3 h-3" />
@@ -7674,7 +7724,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setLeftPortsOpen((v) => !v)}
-                className="flex items-center gap-1 font-bold uppercase tracking-wider text-[10px] text-sky-400 hover:text-sky-300 cursor-pointer"
+                className="flex items-center gap-1 font-bold uppercase tracking-wider text-[11px] text-sky-400 hover:text-sky-300 cursor-pointer"
               >
                 {leftPortsOpen ? (
                   <ChevronDown className="w-3 h-3" />
@@ -7689,7 +7739,7 @@ export function App() {
                 {schematicLabelStatus.unplaced.length > 0 && (
                   <span
                     data-testid="sidebar-unplaced-ports-badge"
-                    className="px-1.5 py-0.2 rounded-full bg-amber-500/20 border border-amber-400/50 text-amber-300 font-mono text-[9.5px] font-bold"
+                    className="px-1.5 py-0.2 rounded-full bg-amber-500/20 border border-amber-400/50 text-amber-300 font-mono text-[11px] font-bold"
                     title={
                       lang === 'en'
                         ? `${schematicLabelStatus.unplaced.length} schematic port(s) not yet placed on layout`
@@ -7702,7 +7752,7 @@ export function App() {
               </button>
               <button
                 onClick={() => setActiveTool('label')}
-                className="text-[10.5px] font-semibold text-sky-400 hover:underline"
+                className="text-[11px] font-semibold text-sky-400 hover:underline"
               >
                 {lang === 'en' ? '+ Add' : '+ Ekle'}
               </button>
@@ -7803,7 +7853,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setLeftOverlaysOpen((v) => !v)}
-              className="flex items-center gap-1 font-bold uppercase tracking-wider text-[10px] text-slate-400 hover:text-slate-200 w-full text-left cursor-pointer"
+              className="flex items-center gap-1 font-bold uppercase tracking-wider text-[11px] text-slate-400 hover:text-slate-200 w-full text-left cursor-pointer"
             >
               {leftOverlaysOpen ? (
                 <ChevronDown className="w-3 h-3" />
@@ -7928,9 +7978,13 @@ export function App() {
                 <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                 <span className="truncate">
                   {pdkLayerMismatchInfo.visualGdsCount > 0
-                    ? lang === 'en'
-                      ? `Visual GDS mode: ${pdkLayerMismatchInfo.visualGdsCount} layer(s) not in "${tech.name}". Load PDK .tf/.layermap for exact DRC & SPICE.`
-                      : `Görsel GDS modu: ${pdkLayerMismatchInfo.visualGdsCount} katman "${tech.name}" PDK’sında yok. Gerçek DRC/SPICE için + PDK yükleyin.`
+                    ? tech.isCustom
+                      ? lang === 'en'
+                        ? `Visual GDS mode: ${pdkLayerMismatchInfo.visualGdsCount} layer(s) were imported before "${tech.name}" was loaded. Click Re-Import .gds for real DRC & SPICE.`
+                        : `Görsel GDS modu: ${pdkLayerMismatchInfo.visualGdsCount} katman "${tech.name}" yüklenmeden önce içe aktarıldı. Gerçek DRC ve SPICE için .gds Yeniden Aç'a tıklayın.`
+                      : lang === 'en'
+                      ? `Visual GDS mode: ${pdkLayerMismatchInfo.visualGdsCount} layer(s) not in "${tech.name}". Load PDK bundle via + PDK, then click Re-Import .gds.`
+                      : `Görsel GDS modu: ${pdkLayerMismatchInfo.visualGdsCount} katman "${tech.name}" PDK’sında yok. + PDK ile PDK yükleyip .gds Yeniden Aç'a tıklayın.`
                     : lang === 'en'
                     ? `${
                         pdkLayerMismatchInfo.missingLayerCount > 0
@@ -7952,15 +8006,13 @@ export function App() {
                 >
                   + PDK
                 </button>
-                {pdkLayerMismatchInfo.visualGdsCount === 0 && (
-                  <button
-                    type="button"
-                    onClick={() => fileInputRef.current?.click()}
-                    className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] cursor-pointer whitespace-nowrap"
-                  >
-                    {lang === 'en' ? 'Re-Import .gds' : '.gds Yeniden Aç'}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-[11px] cursor-pointer whitespace-nowrap"
+                >
+                  {lang === 'en' ? 'Re-Import .gds' : '.gds Yeniden Aç'}
+                </button>
                 <button
                   type="button"
                   onClick={() => setPdkMismatchDismissed(true)}
@@ -11091,7 +11143,7 @@ export function App() {
 
               {/* Live SPICE Code Area */}
               <div className="flex-1 flex flex-col min-h-0 rounded-xl border border-slate-800 bg-slate-950 overflow-hidden">
-                <div className="flex items-center justify-between px-3 py-1.5 bg-slate-900/75 border-b border-slate-800 text-[11px] text-slate-400 shrink-0">
+                <div className="flex items-center justify-between px-3 py-1.5 bg-slate-900/75 border-b border-slate-800 text-xs text-slate-400 shrink-0">
                   <span className="font-semibold text-slate-300 flex items-center gap-1.5">
                     <span>
                       {lang === 'en'
@@ -11112,8 +11164,26 @@ export function App() {
                   </span>
                 </div>
                 <pre className="flex-1 p-3 text-xs font-mono text-emerald-300 overflow-auto leading-relaxed select-text">
-                  {spiceNetlist}
+                  {!showFullSpiceNetlist && spiceNetlist.length > 120_000
+                    ? `${spiceNetlist.slice(0, 120_000)}\n\n* ... (${(spiceNetlist.length / 1024).toFixed(0)} KB total — truncated preview for smooth scrolling; Copy / .cir / .spice export the full netlist) ...`
+                    : spiceNetlist}
                 </pre>
+                {!showFullSpiceNetlist && spiceNetlist.length > 120_000 && (
+                  <div className="px-3 py-1.5 bg-slate-900/90 border-t border-slate-800 flex items-center justify-between text-[11px] shrink-0">
+                    <span className="text-slate-400">
+                      {lang === 'en'
+                        ? `Showing first 120 KB of ${(spiceNetlist.length / 1024).toFixed(0)} KB`
+                        : `Toplam ${(spiceNetlist.length / 1024).toFixed(0)} KB netlistin ilk 120 KB bölümü gösteriliyor`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowFullSpiceNetlist(true)}
+                      className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-300 font-semibold cursor-pointer"
+                    >
+                      {lang === 'en' ? 'Show Full Netlist' : 'Tamamını Göster'}
+                    </button>
+                  </div>
+                )}
               </div>
                 </div>
               )}
@@ -11170,11 +11240,27 @@ export function App() {
                     </div>
                   ) : (
                     <>
+                      <div className="px-2.5 py-1.5 rounded-lg bg-slate-900/75 border border-slate-800 text-[11px] text-slate-400 flex items-center justify-between gap-2">
+                        <span>
+                          {lang === 'en'
+                            ? 'Click any transistor to zoom straight to it in full LOD 0 detail.'
+                            : 'Herhangi bir transistöre tıklayarak doğrudan LOD 0 detayda üzerine odaklanın.'}
+                        </span>
+                      </div>
                       {extraction.mosfets.slice(0, 120).map((m) => (
                         <div
                           key={m.id}
                           onMouseEnter={() => setHighlightedMosfetId(m.id)}
                           onMouseLeave={() => setHighlightedMosfetId(null)}
+                          onClick={() => {
+                            setHighlightedMosfetId(m.id);
+                            triggerFocusRect(m.channelBbox);
+                          }}
+                          title={
+                            lang === 'en'
+                              ? `Click to zoom to ${m.id} (${m.type.toUpperCase()}) in LOD 0`
+                              : `${m.id} (${m.type.toUpperCase()}) üzerine LOD 0 yakınlaşmak için tıklayın`
+                          }
                           className={`p-2.5 rounded-lg border transition cursor-pointer ${
                             highlightedMosfetId === m.id
                               ? 'bg-slate-800 border-sky-400'
@@ -11182,35 +11268,76 @@ export function App() {
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2 mb-1.5">
-                            <span
-                              className={`px-1.5 py-0.5 rounded text-[11px] font-mono font-semibold ${
-                                m.type === 'nmos'
-                                  ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35'
-                                  : 'bg-amber-500/15 text-amber-300 border border-amber-500/35'
-                              }`}
-                            >
-                              {m.id} · {m.type.toUpperCase()}
-                            </span>
-                            <span className="font-mono text-[11px] font-semibold text-slate-200 tabular-nums">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[11px] font-mono font-semibold shrink-0 ${
+                                  m.type === 'nmos'
+                                    ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35'
+                                    : 'bg-amber-500/15 text-amber-300 border border-amber-500/35'
+                                }`}
+                              >
+                                {m.id} · {m.type.toUpperCase()}
+                              </span>
+                              <span
+                                className="px-1.5 py-0.5 rounded text-[11px] font-mono bg-slate-900 text-sky-300 border border-slate-700/80 truncate"
+                                title={m.modelName}
+                              >
+                                {m.modelName}
+                              </span>
+                            </div>
+                            <span className="font-mono text-[11px] font-semibold text-slate-200 tabular-nums shrink-0">
                               W/L {m.wUm}µm / {m.lUm}µm
                             </span>
                           </div>
 
+                          {activePdkDeckReport.hasCustomDeck &&
+                            (m.type === 'nmos'
+                              ? activePdkDeckReport.nmosModels.length
+                              : activePdkDeckReport.pmosModels.length) > 1 && (
+                              <div
+                                className="mb-1.5 flex items-center gap-1.5"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <span className="text-[11px] text-slate-400 font-semibold shrink-0">
+                                  {lang === 'en' ? 'PDK Model:' : 'PDK Modeli:'}
+                                </span>
+                                <select
+                                  data-testid={`circuit-mos-model-${m.id}`}
+                                  value={m.modelName}
+                                  onChange={(e) =>
+                                    handleAssignMosfetPdkModel(m.type, m.channelBbox, e.target.value)
+                                  }
+                                  className="flex-1 min-w-0 bg-slate-900 border border-slate-700 hover:border-sky-500/70 rounded px-1.5 py-0.5 text-[11px] font-mono text-sky-200 focus:outline-none focus:border-sky-400"
+                                >
+                                  {(m.type === 'nmos'
+                                    ? activePdkDeckReport.nmosModels
+                                    : activePdkDeckReport.pmosModels
+                                  ).map((dm) => (
+                                    <option key={dm.name} value={dm.name} className="bg-slate-900 text-slate-100">
+                                      {dm.name}
+                                      {dm.vth0 !== undefined ? ` (Vt ${dm.vth0}V)` : ''}
+                                      {dm.minLUm ? ` [L≥${dm.minLUm}µm]` : ''}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
+
                           <div className="grid grid-cols-4 gap-1 text-[11px] bg-slate-900/90 p-1.5 rounded border border-slate-800 mb-1.5 font-mono">
                             <div>
-                              <span className="text-slate-500 block text-[10px]">D</span>
+                              <span className="text-slate-400 block text-[11px]">D</span>
                               <span className="text-sky-300 font-semibold truncate block">{m.drainNet}</span>
                             </div>
                             <div>
-                              <span className="text-slate-500 block text-[10px]">G</span>
+                              <span className="text-slate-400 block text-[11px]">G</span>
                               <span className="text-rose-300 font-semibold truncate block">{m.gateNet}</span>
                             </div>
                             <div>
-                              <span className="text-slate-500 block text-[10px]">S</span>
+                              <span className="text-slate-400 block text-[11px]">S</span>
                               <span className="text-emerald-300 font-semibold truncate block">{m.sourceNet}</span>
                             </div>
                             <div>
-                              <span className="text-slate-500 block text-[10px]">B</span>
+                              <span className="text-slate-400 block text-[11px]">B</span>
                               <span className="text-amber-300 font-semibold truncate block">{m.bulkNet}</span>
                             </div>
                           </div>
@@ -11445,6 +11572,32 @@ export function App() {
                 />
               ) : (
                 <div className="flex-1 overflow-y-auto p-3.5 space-y-2.5">
+                  {tech.drcRuleSource === 'generic-fallback' && (
+                    <div
+                      data-testid="drc-generic-fallback-banner"
+                      className="p-2.5 rounded-xl bg-sky-950/45 border border-sky-500/45 text-[11px] text-sky-100 space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-sky-300">
+                          {lang === 'en'
+                            ? 'Generic λ DRC Rules Active (Layer Map Only)'
+                            : 'Genel λ DRC Kuralları Aktif (Yalnızca Katman Haritası)'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setIsTechModalOpen(true)}
+                          className="px-2 py-0.5 rounded-md bg-sky-600/80 hover:bg-sky-500 text-white text-[10px] font-bold shrink-0 cursor-pointer"
+                        >
+                          {lang === 'en' ? '+ Add DRC Deck' : '+ DRC Dosyası Ekle'}
+                        </button>
+                      </div>
+                      <p className="text-[10.5px] text-slate-300 leading-snug">
+                        {lang === 'en'
+                          ? 'Imported .tf / stream.map defines GDS layers only (no DRC rule deck). Quantization-safe generic λ rules are applied; drop a .drc/.cal, .rul, or .tlef in + PDK for exact rules.'
+                          : 'Yüklenen .tf / stream.map yalnızca GDS katmanlarını tanımlar (DRC kural dosyası içermez). Güvenli genel λ kuralları uygulanıyor; kesin kurallar için + PDK içine .drc/.cal, .rul veya .tlef bırakabilirsiniz.'}
+                      </p>
+                    </div>
+                  )}
                   {extraction.drcViolations.length === 0 ? (
                     <div className="space-y-2.5">
                       {signoffHardErrorCount > 0 ? (
@@ -11916,7 +12069,7 @@ export function App() {
                   : 'drc'
               );
             }}
-            className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md font-mono tabular-nums text-[10.5px] font-semibold whitespace-nowrap cursor-pointer transition ${
+            className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md font-mono tabular-nums text-[11px] font-semibold whitespace-nowrap cursor-pointer transition ${
               extraction.drcViolations.length === 0 && signoffHardErrorCount === 0
                 ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 hover:bg-emerald-500/25'
                 : 'bg-red-500/20 text-red-300 border border-red-500/40 animate-pulse'
@@ -11952,7 +12105,7 @@ export function App() {
                   setDrcSubTab('signoff');
                   if (signoffHardErrorCount > 0) setSignoffHeatmapMode('latchup');
                 }}
-                className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md font-mono tabular-nums text-[10.5px] font-semibold whitespace-nowrap cursor-pointer transition ${
+                className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md font-mono tabular-nums text-[11px] font-semibold whitespace-nowrap cursor-pointer transition ${
                   signoffHardErrorCount > 0
                     ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40 animate-pulse'
                     : 'bg-amber-500/15 text-amber-200 border border-amber-500/40 hover:bg-amber-500/25'
@@ -11980,7 +12133,7 @@ export function App() {
               setIsRightPanelOpen(true);
               setRightTab('lvs');
             }}
-            className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md font-mono tabular-nums text-[10.5px] font-semibold whitespace-nowrap cursor-pointer transition ${
+            className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md font-mono tabular-nums text-[11px] font-semibold whitespace-nowrap cursor-pointer transition ${
               lvsReport.status === 'pass'
                 ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 hover:bg-emerald-500/25'
                 : lvsReport.status === 'fail'
@@ -12005,7 +12158,7 @@ export function App() {
           {flylines.length > 0 && (
             <button
               onClick={() => setShowFlylines((v) => !v)}
-              className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md font-mono tabular-nums text-[10.5px] font-semibold whitespace-nowrap cursor-pointer border transition ${
+              className={`flex items-center gap-1 px-1.5 py-0.5 rounded-md font-mono tabular-nums text-[11px] font-semibold whitespace-nowrap cursor-pointer border transition ${
                 showFlylines
                   ? 'bg-amber-500/15 text-amber-200 border-amber-400/50'
                   : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-amber-200'
@@ -12028,7 +12181,7 @@ export function App() {
             data-testid="statusbar-project-btn"
             onPointerEnter={() => prefetchChunk(loadProjectsModal)}
             onClick={() => setIsProjectsModalOpen(true)}
-            className="hidden md:inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded hover:bg-slate-800/90 text-[10.5px] font-mono text-slate-300 hover:text-white whitespace-nowrap cursor-pointer transition min-w-0 max-w-[190px]"
+            className="hidden md:inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded hover:bg-slate-800/90 text-[11px] font-mono text-slate-300 hover:text-white whitespace-nowrap cursor-pointer transition min-w-0 max-w-[190px]"
             title={
               lang === 'en'
                 ? 'Projects & Local Auto-Save (Ctrl+S to save, Ctrl+Shift+P to switch)'
@@ -12057,14 +12210,14 @@ export function App() {
         </div>
 
         <div className="flex items-center gap-2.5 shrink-0 font-mono whitespace-nowrap">
-          <span className="text-[10px] text-slate-400 hidden lg:inline">
+          <span className="text-[11px] text-slate-400 hidden lg:inline">
             EEENHUB Open Web Labs · Istanbul Bilgi University · Apache-2.0
           </span>
           <a
             href={GITHUB_REPO_URL}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1 text-[10.5px] font-bold text-sky-400 hover:underline transition"
+            className="inline-flex items-center gap-1 text-[11px] font-bold text-sky-400 hover:underline transition"
             title="EEENHUB Open Labs on GitHub (Apache-2.0)"
           >
             <Github className="w-3 h-3" />
@@ -12075,7 +12228,7 @@ export function App() {
             href="../em/"
             target="_blank"
             rel="noopener noreferrer"
-            className="hidden xl:inline text-[10.5px] font-semibold text-rose-300 hover:text-rose-200 transition"
+            className="hidden xl:inline text-[11px] font-semibold text-rose-300 hover:text-rose-200 transition"
             title="EEENHUB EM Studio (2D/3D FDTD)"
           >
             EM ↗
@@ -12084,7 +12237,7 @@ export function App() {
             href="../fem/"
             target="_blank"
             rel="noopener noreferrer"
-            className="hidden xl:inline text-[10.5px] font-semibold text-emerald-300 hover:text-emerald-200 transition"
+            className="hidden xl:inline text-[11px] font-semibold text-emerald-300 hover:text-emerald-200 transition"
             title="EEENHUB FEM Studio (2D/3D Multiphysics & MEMS)"
           >
             FEM ↗

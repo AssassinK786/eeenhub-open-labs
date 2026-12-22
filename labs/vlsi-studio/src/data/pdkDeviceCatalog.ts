@@ -1,4 +1,5 @@
 import { TechFile } from '../types/vlsi';
+import { inspectUserPdkDeck } from '../engine/userPdkSpiceAdapter';
 
 export interface PdkResistorModel {
   id: string;
@@ -269,6 +270,93 @@ export function getPdkPassiveCatalog(tech: TechFile): PdkPassiveCatalog {
         },
       ],
     };
+  }
+
+  // Dynamic User-Uploaded Custom PDK Deck Catalog (populates real resistors & MIM/MOM caps from loaded SPICE/.scs!)
+  const hasCustomSpiceDeck = Boolean(tech.rawSpiceModels || (tech.spiceDeckFiles && tech.spiceDeckFiles.length > 0));
+  if (hasCustomSpiceDeck) {
+    const deckReport = inspectUserPdkDeck(tech);
+    if (deckReport.resistorModels.length > 0 || deckReport.capacitorModels.length > 0) {
+      const basePolyRsh = Math.max(8, tech.layers.poly.sheetResOhmPerSq || 25);
+      const minWUm = Math.max(0.18, tech.layers.poly.minWidthLambda * tech.lambdaUm);
+
+      const userResistors: PdkResistorModel[] = deckReport.resistorModels.slice(0, 8).map((rm) => {
+        const low = rm.name.toLowerCase();
+        const isXHigh = /hr|1k|2k|3k|xhigh|high_po|urpm/i.test(low) || (rm.sheetResOhmPerSq ?? 0) >= 800;
+        const isUnsal = isXHigh || /npo|ppo|unsal|sab|rppd|high/i.test(low) || (rm.sheetResOhmPerSq ?? 0) >= 120;
+        const rsh =
+          rm.sheetResOhmPerSq ??
+          (isXHigh ? 1000 : rm.subtype === 'nwell_res' ? 900 : isUnsal ? 300 : rm.subtype === 'diff_res' ? 80 : basePolyRsh);
+        const layer: PdkResistorModel['layer'] =
+          rm.subtype === 'nwell_res' ? 'nwell' : rm.subtype === 'diff_res' ? 'ndiff' : 'poly';
+        return {
+          id: `pdk_res_${low}`,
+          pdkModelName: rm.name,
+          displayName: `${rm.name} (${Math.round(rsh)} Ω/□)`,
+          layer,
+          markerLayer: isXHigh ? 'res_xhigh' : isUnsal ? 'res_high' : undefined,
+          sheetResOhmPerSq: rsh,
+          contactResOhm: isXHigh ? 30 : 18,
+          minWidthUm: minWUm,
+          maxRecommendedOhm: Math.max(2000, Math.round(rsh * 150)),
+          notes: `Loaded PDK ${rm.format === 'subckt' ? '.subckt' : '.model'} (${rm.sourceFile})`,
+        };
+      });
+
+      const userCaps: PdkCapacitorModel[] = deckReport.capacitorModels.slice(0, 6).map((cm) => {
+        const isMom = cm.subtype === 'mom';
+        const areaCap = cm.areaCapFfPerUm2 ?? (isMom ? 1.0 : 1.5);
+        const perimCap = cm.perimCapFfPerUm ?? (isMom ? 0.045 : 0.16);
+        return {
+          id: `pdk_cap_${cm.name.toLowerCase()}`,
+          pdkModelName: cm.name,
+          displayName: `${cm.name} (${areaCap.toFixed(2)} fF/µm²)`,
+          topology: isMom ? 'mom' : 'mim',
+          areaCapFfPerUm2: areaCap,
+          perimCapFfPerUm: perimCap,
+          ...(isMom ? { momMetalLevels: Math.min(3, Math.max(2, (tech.maxMetalLayers ?? 5) - 1)) } : {}),
+          notes: `Loaded PDK ${cm.format === 'subckt' ? '.subckt' : '.model'} (${cm.sourceFile})`,
+        };
+      });
+
+      const fallbackRes: PdkResistorModel[] =
+        userResistors.length > 0
+          ? userResistors
+          : [
+              {
+                id: 'gen_res_hipoly',
+                pdkModelName: 'res_high_poly',
+                displayName: 'High-R Poly · SalBlock (300 Ω/□)',
+                layer: 'poly',
+                markerLayer: 'res_high',
+                sheetResOhmPerSq: 300,
+                contactResOhm: 22,
+                minWidthUm: minWUm,
+                maxRecommendedOhm: 25000,
+                notes: 'Unsalicided high-R polysilicon resistor.',
+              },
+            ];
+      const fallbackCaps: PdkCapacitorModel[] =
+        userCaps.length > 0
+          ? userCaps
+          : [
+              {
+                id: 'gen_cap_mim',
+                pdkModelName: 'cap_mim_m3',
+                displayName: 'MIM Cap M3–M4 (1.8 fF/µm²)',
+                topology: 'mim',
+                areaCapFfPerUm2: 1.8,
+                perimCapFfPerUm: 0.16,
+                notes: 'Parallel-plate metal-insulator-metal capacitor.',
+              },
+            ];
+
+      return {
+        pdkLabel: tech.name,
+        resistors: fallbackRes,
+        capacitors: fallbackCaps,
+      };
+    }
   }
 
   // FreePDK45 & Generic Educational SCMOS decks

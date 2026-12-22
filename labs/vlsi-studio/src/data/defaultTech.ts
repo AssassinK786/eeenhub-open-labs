@@ -3,6 +3,11 @@ import {
   Language,
   LayerId,
   LayerPattern,
+  PdkBundleIntakeReport,
+  PdkEcosystemId,
+  PdkIntakeFileEntry,
+  PdkIntakeGuidanceItem,
+  PdkIntakeSkippedEntry,
   PdkSpiceSourceFile,
   PrimaryLayerId,
   SecondaryLayerId,
@@ -188,7 +193,14 @@ export function normalizeTechFile(raw: TechFile): TechFile {
   for (const lid of LAYER_ORDER) {
     const defBase = baseLayers[lid] ?? BASE_LAYERS[lid];
     const existing = raw.layers?.[lid];
-    mergedLayers[lid] = existing ? { ...defBase, ...existing } : JSON.parse(JSON.stringify(defBase));
+    if (existing) {
+      const baseClean = preset
+        ? defBase
+        : { ...defBase, gdsLayer: undefined, gdsDatatype: undefined, pdkLayerName: undefined };
+      mergedLayers[lid] = { ...baseClean, ...existing };
+    } else {
+      mergedLayers[lid] = JSON.parse(JSON.stringify(defBase));
+    }
   }
   if (raw.layers) {
     for (const lid of Object.keys(raw.layers)) {
@@ -1604,15 +1616,20 @@ export const TECH_PRESETS: TechFile[] = [
 // ============================================================================
 
 const AUXILIARY_PURPOSE_RE =
-  /^(pin|label|lbl|text|txt|net|fill|filler|nofill|fillopc|viafill|viafillopc|obs|lefobs|blk|block|blockage|opc|iopc|lvs|drc|mask|maskadd|maskdrop|dummy|slit|slot|norcx|short|err|error|check|probe|port|comment|doc|info|debug|pass|fail|violation|rule|case|lefpin|spnet|via_pin|res|cap|hv|marker)$/i;
+  /^(pin|label|lbl|text|txt|net|fill|filler|nofill|fillopc|viafill|viafillopc|obs|lefobs|blk|block|blockage|opc|iopc|lvs|drc|mask|maskadd|maskdrop|dummy|odummy|slit|slot|norcx|short|err|error|check|probe|prob|port|comment|doc|info|debug|pass|fail|violation|rule|case|lefpin|spnet|via_pin|res|cap|hv|marker|bdoma)$/i;
+
+const AUXILIARY_PURPOSE_SUBSTR_RE =
+  /(?:dummy|odummy|fill|opc|slot|slit|block|symbol|probe|bdoma|^size\d+$|^m\dp\dvto\dp\dv$|(?:^|_)mk$|(?:frame|bound|macro|pad)mk$)/i;
 
 const PHYSICAL_RECOGNITION_MK_RE =
   /^(ind_mk|res_mk|mim_l_mk|cap_mk|esd_mk|bjt_mk|diode_mk|hv_mk|mos_mk|fuse_mk|polyres|salblock)$/i;
 
-/** Canonical name -> built-in layer ID map spanning Sky130A, GF180MCU, IHP SG13G2, FreePDK45, ASAP7, GT2N, SCMOS */
+/** Canonical name -> built-in layer ID map spanning open-source & industry-standard PDK naming conventions */
 const CANONICAL_BUILTIN_ALIAS_MAP: Record<string, BuiltinLayerId> = {
   // Tier 1: Core CMOS FEOL & BEOL
   nwell: 'nwell',
+  nwel: 'nwell',
+  nwl: 'nwell',
   nw: 'nwell',
   well: 'nwell',
   allnwell: 'nwell',
@@ -1732,7 +1749,10 @@ const CANONICAL_BUILTIN_ALIAS_MAP: Record<string, BuiltinLayerId> = {
   allm6: 'metal6',
   // Tier 2: Secondary Device, Implant & Analog Masks
   dnwell: 'dnwell',
+  dnwel: 'dnwell',
+  dnwl: 'dnwell',
   dnw: 'dnwell',
+  deepnw: 'dnwell',
   nbulay: 'dnwell',
   deepnwell: 'dnwell',
   deep_nwell: 'dnwell',
@@ -1869,12 +1889,17 @@ function parseFoundryLayerIdentity(
 
   let isAuxiliary = false;
   if (!isSpecialBuiltin) {
-    if (purpLower && AUXILIARY_PURPOSE_RE.test(purpLower)) {
+    if (
+      purpLower &&
+      (AUXILIARY_PURPOSE_RE.test(purpLower) ||
+        AUXILIARY_PURPOSE_SUBSTR_RE.test(purpLower) ||
+        (purpLower === 'rf' && /^(?:m|me|mt|met|metal|v|vi|va|via)\d+$/i.test(baseLower)))
+    ) {
       isAuxiliary = true;
     } else if (purpLower === 'boundary' && baseLower !== 'prboundary') {
       isAuxiliary = true;
     } else if (
-      gdsDatatype === 222 || // GF180 DRC verification marker datatype
+      gdsDatatype === 222 || // DRC verification marker datatype
       (/(?:_mk|_txt|_lbl|_pin|_obs|_blk|_fill|_nofill|_drc|_lvs|_opc)$/i.test(baseLower) &&
         !PHYSICAL_RECOGNITION_MK_RE.test(baseLower)) ||
       /^(pass|fail|violation|polygon|rule_txt|case_txt)_mk$/i.test(baseLower) ||
@@ -1935,7 +1960,8 @@ function classifyCustomLayerRoleAndTier(
     ? 'res_marker'
     : /(?:cap|mim|cmim|cmm|ctm|mmc)/i.test(lower)
     ? 'cap_dielectric'
-    : /(?:well|bulay|iso|dnw|pwell|lvpwell|sub)/i.test(lower)
+    : /^(?:pwell|pwel|pw|lvpwell|twel|twell|dnw|dnwell|nwell|nwel|substrate)$/i.test(lower) ||
+      /(?:well|wel|bulay|iso|dnw|sub)/i.test(lower)
     ? 'well'
     : /(?:pad|passiv|glass|cbm|cb2?|pv|bump|ubm)/i.test(lower)
     ? 'passivation'
@@ -2178,6 +2204,200 @@ function upsertFoundryLayer(
 }
 
 /**
+ * Finalizes an imported foundry layer stack (.tf / .layermap / .lyp):
+ *  1. Clears stale base-preset GDS numbers on built-in layers not matched by the imported PDK
+ *  2. Auto-wires single-active-layer + dual-implant processes (e.g. DIFF/OD/AA + NPLUS/PPLUS)
+ *     so ndiff, pdiff, ntap, ptap share the active GDS stream with exact N/P implant masks
+ *  3. Bumps `maxMetalLayers` dynamically for advanced-node M7..M12 BEOL stacks
+ */
+function finalizeImportedFoundryStack(
+  updated: TechFile,
+  matchedBuiltins: Set<string>,
+  clearUnmatchedBaseGds = true
+): void {
+  // 1. Clear stale base-preset GDS metadata on unmatched built-in layers so old preset numbers
+  //    (e.g. 65/20, 79/20) never leak into an unrelated custom PDK!
+  if (clearUnmatchedBaseGds && matchedBuiltins.size >= 4) {
+    for (const lid of Object.keys(updated.layers)) {
+      if (!BUILTIN_LAYER_SET.has(lid) || matchedBuiltins.has(lid)) continue;
+      const cur = updated.layers[lid];
+      if (!cur) continue;
+      updated.layers[lid] = {
+        ...cur,
+        pdkLayerName: undefined,
+        gdsLayer: undefined,
+        gdsDatatype: undefined,
+        implantGdsLayer: undefined,
+        implantGdsDatatype: undefined,
+        textGdsLayer: undefined,
+        textGdsDatatype: undefined,
+        drfPacketName: undefined,
+      };
+    }
+  }
+
+  // 2. Auto-wire unified active diffusion + N/P implant masks when PDK defines one active layer
+  const ndiffDef = updated.layers.ndiff;
+  const pdiffDef = updated.layers.pdiff;
+  if (
+    ndiffDef &&
+    typeof ndiffDef.gdsLayer === 'number' &&
+    (!pdiffDef || typeof pdiffDef.gdsLayer !== 'number' || !matchedBuiltins.has('pdiff'))
+  ) {
+    const findImplant = (rx: RegExp) => {
+      let best: { layer: number; datatype: number; base: string; rank: number } | null = null;
+      for (const l of Object.values(updated.layers)) {
+        if (!l || l.isAuxiliary || typeof l.gdsLayer !== 'number') continue;
+        const base = (l.pdkLayerName || l.name || l.id).split('.')[0].trim();
+        if (!rx.test(base)) continue;
+        const purp = (l.purpose || 'drawing').toLowerCase();
+        const isDraw = purp === 'drawing' || purp === 'drw' || purp === 'dg';
+        const rank = (isDraw ? 0 : 100) + (l.gdsDatatype ?? 0);
+        if (!best || rank < best.rank) {
+          best = { layer: l.gdsLayer, datatype: l.gdsDatatype ?? 0, base, rank };
+        }
+      }
+      return best;
+    };
+
+    const nImp = findImplant(/^(?:nplus|nimp|np|nsdm|sn|nselect|nsel|nact|n_plus|n_imp)$/i);
+    const pImp = findImplant(/^(?:pplus|pimp|pp|psdm|sp|pselect|psel|pact|p_plus|p_imp)$/i);
+    const activeLayer = ndiffDef.gdsLayer;
+    const activeDt = ndiffDef.gdsDatatype ?? 0;
+    const activeBase = (ndiffDef.pdkLayerName || 'DIFF').split('.')[0];
+
+    if (nImp) {
+      updated.layers.ndiff = {
+        ...ndiffDef,
+        implantGdsLayer: nImp.layer,
+        implantGdsDatatype: nImp.datatype,
+      };
+    }
+    if (pdiffDef) {
+      updated.layers.pdiff = {
+        ...pdiffDef,
+        gdsLayer: activeLayer,
+        gdsDatatype: activeDt,
+        pdkLayerName: pImp ? `${activeBase}+${pImp.base}` : ndiffDef.pdkLayerName,
+        ...(pImp ? { implantGdsLayer: pImp.layer, implantGdsDatatype: pImp.datatype } : {}),
+      };
+    }
+    if (updated.layers.ntap && (!matchedBuiltins.has('ntap') || typeof updated.layers.ntap.gdsLayer !== 'number')) {
+      updated.layers.ntap = {
+        ...updated.layers.ntap,
+        gdsLayer: activeLayer,
+        gdsDatatype: activeDt,
+        pdkLayerName: nImp ? `${activeBase}+${nImp.base}` : ndiffDef.pdkLayerName,
+        ...(nImp ? { implantGdsLayer: nImp.layer, implantGdsDatatype: nImp.datatype } : {}),
+      };
+    }
+    if (updated.layers.ptap && (!matchedBuiltins.has('ptap') || typeof updated.layers.ptap.gdsLayer !== 'number')) {
+      updated.layers.ptap = {
+        ...updated.layers.ptap,
+        gdsLayer: activeLayer,
+        gdsDatatype: activeDt,
+        pdkLayerName: pImp ? `${activeBase}+${pImp.base}` : ndiffDef.pdkLayerName,
+        ...(pImp ? { implantGdsLayer: pImp.layer, implantGdsDatatype: pImp.datatype } : {}),
+      };
+    }
+  }
+
+  // 3. Dynamically bump maxMetalLayers when PDK defines M7..M15 drawing metals
+  let highestMetal = updated.maxMetalLayers ?? 4;
+  for (const l of Object.values(updated.layers)) {
+    if (!l || l.isAuxiliary || l.role !== 'metal') continue;
+    const base = (l.pdkLayerName || l.name || l.id).split('.')[0].trim();
+    const m = base.match(/^(?:metal|met|me|mt|m)(\d+)$/i);
+    if (m) {
+      const idx = parseInt(m[1], 10);
+      if (Number.isFinite(idx) && idx >= 2 && idx <= 15 && idx > highestMetal) {
+        highestMetal = idx;
+      }
+    }
+  }
+  updated.maxMetalLayers = highestMetal;
+
+  // 4. Auto-wire foundry text/label/pin auxiliary streams onto conducting built-in layers
+  //    (e.g. M1_CAD.TEXT, PO1_CAD.TEXT, met1.label, metal1.pin) so GDS TEXT records attach
+  //    to their exact conductor rather than colliding custom layers or falling back top-down!
+  const textCandidates = new Map<string, { layer: number; datatype: number; rank: number }>();
+  for (const l of Object.values(updated.layers)) {
+    if (!l || typeof l.gdsLayer !== 'number') continue;
+    const rawPdk = (l.pdkLayerName || l.name || l.id).trim();
+    const parts = rawPdk.split('.');
+    const base = (parts[0] || '').trim().toLowerCase();
+    const purp = (l.purpose || parts[1] || '').trim().toLowerCase();
+    const isTextLikePurpose = /^(?:text|txt|label|lbl|pin|port|net)$/.test(purp);
+    const isTextLikeName = /(?:^|_)(?:text|txt|label|lbl|pin)$/.test(base);
+    if (!l.isAuxiliary && !isTextLikePurpose && !isTextLikeName) continue;
+    if (!isTextLikePurpose && !isTextLikeName) continue;
+
+    let targetBuiltin: string | null = null;
+    const metalM = base.match(/^(?:metal|met|me|mt|m)([1-6])(?:_cad|_txt|_text|_pin|_lbl|_label)?$/);
+    if (metalM) {
+      targetBuiltin = `metal${metalM[1]}`;
+    } else if (/^(?:poly|poly1|po|po1|pc|gatpoly)(?:_cad|_txt|_text|_pin|_lbl|_label)?$/.test(base)) {
+      targetBuiltin = 'poly';
+    }
+    if (!targetBuiltin || !updated.layers[targetBuiltin]) continue;
+
+    // Prefer explicit text/label over pin/port, and lower datatype when tied
+    const rank =
+      (/^(?:text|txt|label|lbl)$/.test(purp) ? 0 : 10) +
+      (base.includes('_cad') ? 0 : 1) +
+      (l.gdsDatatype ?? 0) * 0.001;
+    const prev = textCandidates.get(targetBuiltin);
+    if (!prev || rank < prev.rank) {
+      textCandidates.set(targetBuiltin, {
+        layer: l.gdsLayer,
+        datatype: l.gdsDatatype ?? 0,
+        rank,
+      });
+    }
+  }
+  for (const [lid, tc] of textCandidates.entries()) {
+    updated.layers[lid] = {
+      ...updated.layers[lid],
+      textGdsLayer: tc.layer,
+      textGdsDatatype: tc.datatype,
+    };
+  }
+
+  // 5. Quantization-safe generic DRC floor when an imported layer stack (.tf/.layermap/.lyp)
+  //    did NOT supply explicit foundry DRC rules: real commercial processes legally draw
+  //    sub-3λ active/metal widths (e.g. 2.2λ–2.7λ) that integer-λ GDS snapping rounds to 2λ,
+  //    so inherited educational 3λ/4λ/5λ defaults would otherwise flood clean tape-outs with false errors.
+  if (updated.drcRuleSource === 'generic-fallback') {
+    const genericMaxMinW: Record<string, number> = {
+      nwell: 6,
+      ndiff: 2,
+      pdiff: 2,
+      ntap: 2,
+      ptap: 2,
+      poly: 2,
+      contact: 2,
+      metal1: 2,
+      via1: 2,
+      metal2: 2,
+      via2: 2,
+      metal3: 2,
+      via3: 2,
+      metal4: 2,
+      via4: 2,
+      metal5: 3,
+      via5: 2,
+      metal6: 3,
+    };
+    for (const [lid, capW] of Object.entries(genericMaxMinW)) {
+      const cur = updated.layers[lid];
+      if (cur && cur.minWidthLambda > capW) {
+        updated.layers[lid] = { ...cur, minWidthLambda: capW };
+      }
+    }
+  }
+}
+
+/**
  * Parses a standard KLayout Layer Properties (.lyp) XML file from ANY open or custom PDK
  * (Sky130A, GF180MCU, IHP SG13G2, FreePDK45, ASAP7, GT2N, or custom foundry decks):
  * - Stack-based XML parser supporting nested <group-members><properties>...</properties></group-members>.
@@ -2282,6 +2502,9 @@ export function parseKLayoutLypXml(
     else if (res === 'auxiliary') addedAuxiliaryCount++;
     else if (res === 'matched') matchedCount++;
   }
+
+  updated.drcRuleSource = 'generic-fallback';
+  finalizeImportedFoundryStack(updated, alreadyMatchedBuiltinIds, true);
 
   const addedCustomCount = addedDrawingCount + addedAuxiliaryCount;
   const slug = fileName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
@@ -2515,6 +2738,9 @@ function parseTechLef(
     }
   }
 
+  if (updatedRulesCount > 0) {
+    updated.drcRuleSource = 'imported-pdk';
+  }
   updated.id = `imported_${fileName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'lef'}`;
   updated.name = `${fileName} (LEF: ${matchedCoreCount + addedDrawingCount} layers)`;
   return {
@@ -2537,11 +2763,14 @@ function parseTechLef(
 function parseStreamLayerMap(
   content: string,
   baseTech: TechFile,
-  fileName: string
+  fileName: string,
+  preserveCustomLayers = false
 ): TechImportResult {
   const updated = normalizeTechFile(JSON.parse(JSON.stringify(baseTech)) as TechFile);
-  for (const lid of Object.keys(updated.layers)) {
-    if (!BUILTIN_LAYER_SET.has(lid)) delete updated.layers[lid];
+  if (!preserveCustomLayers) {
+    for (const lid of Object.keys(updated.layers)) {
+      if (!BUILTIN_LAYER_SET.has(lid)) delete updated.layers[lid];
+    }
   }
 
   interface MapRow {
@@ -2642,6 +2871,11 @@ function parseStreamLayerMap(
     else if (res === 'auxiliary') addedAuxiliaryCount++;
     else if (res === 'matched') matchedCoreCount++;
   }
+
+  if (!preserveCustomLayers || updated.drcRuleSource !== 'imported-pdk') {
+    updated.drcRuleSource = 'generic-fallback';
+  }
+  finalizeImportedFoundryStack(updated, alreadyMatched, !preserveCustomLayers);
 
   updated.id = `imported_${fileName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'map'}`;
   updated.name = `${fileName} (${matchedCoreCount + addedDrawingCount + addedAuxiliaryCount} layers)`;
@@ -3033,6 +3267,7 @@ function parseSexpTechFile(
   }
 
   // 3. Parse physical minWidth / minSpacing / minSameNetSpacing / minEnclosure / minExtension rules
+  let explicitDrcRulesCount = 0;
   const ruleRe = /\(\s*(minWidth|minSpacing|minSameNetSpacing|minEnclosure|minExtension|minEndCap)\s+"?([A-Za-z0-9_.-]+)"?(?:\s+"?([A-Za-z0-9_.-]+)"?)?\s+([0-9.eE+-]+)\s*\)/gi;
   let rm: RegExpExecArray | null;
   while ((rm = ruleRe.exec(noComments)) !== null) {
@@ -3047,25 +3282,39 @@ function parseSexpTechFile(
     if (kind === 'minwidth' && id1 && updated.layers[id1]) {
       updated.layers[id1].minWidthLambda = valLambda;
       updatedRulesCount++;
+      explicitDrcRulesCount++;
     } else if ((kind === 'minspacing' || kind === 'minsamenetspacing') && id1 && updated.layers[id1] && (!id2 || id1 === id2)) {
       updated.layers[id1].minSpacingLambda = valLambda;
       updatedRulesCount++;
+      explicitDrcRulesCount++;
     } else if (kind === 'minenclosure' && id1 && id2) {
       if (id1 === 'nwell' && id2 === 'pdiff') {
         updated.drcRules.nwellEnclosurePdiffLambda = valLambda;
         updatedRulesCount++;
+        explicitDrcRulesCount++;
       } else if (id1 === 'metal1' && id2 === 'contact') {
         updated.drcRules.contactEnclosureMetal1Lambda = valLambda;
         updatedRulesCount++;
+        explicitDrcRulesCount++;
       } else if ((id1 === 'ndiff' || id1 === 'pdiff') && id2 === 'contact') {
         updated.drcRules.contactEnclosureDiffLambda = valLambda;
         updatedRulesCount++;
+        explicitDrcRulesCount++;
       }
     } else if ((kind === 'minextension' || kind === 'minendcap') && id1 === 'poly') {
       updated.drcRules.polyOverhangDiffLambda = valLambda;
       updatedRulesCount++;
+      explicitDrcRulesCount++;
     }
   }
+
+  if (explicitDrcRulesCount > 0) {
+    updated.drcRuleSource = 'imported-pdk';
+  } else if (!preserveCustomLayers || updated.drcRuleSource !== 'imported-pdk') {
+    updated.drcRuleSource = 'generic-fallback';
+  }
+
+  finalizeImportedFoundryStack(updated, alreadyMatched, !preserveCustomLayers);
 
   updated.id = `imported_${fileName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'map'}`;
   updated.name = `${fileName} (${matchedCoreCount + addedDrawingCount + addedAuxiliaryCount} layers)`;
@@ -3078,6 +3327,366 @@ function parseSexpTechFile(
     updatedRulesCount,
     summaryEn: `Imported S-Expr Tech File "${fileName}": matched ${matchedCoreCount} core layers + added ${addedDrawingCount} drawing & ${addedAuxiliaryCount} auxiliary layers (${updatedRulesCount} rules${drf ? ', display.drf colors applied' : ''}).`,
     summaryTr: `Teknoloji Dosyası (.tf) "${fileName}" okundu: ${matchedCoreCount} temel katman + ${addedDrawingCount} çizim ve ${addedAuxiliaryCount} yardımcı katman (${updatedRulesCount} kural${drf ? ', display.drf renkleri uygulandı' : ''}).`,
+  };
+}
+
+/**
+ * Detects standard SVRF rule & layer-map decks (.cal, .drc, .svrf, or extensionless).
+ */
+export function isSvrfRuleContent(trimmed: string, fileName = ''): boolean {
+  if (/^\s*LAYER\s+MAP\s+\d+\s+(?:DATATYPE|TEXTTYPE)\s+\d+\s+\d+/im.test(trimmed)) return true;
+  if (
+    /\b(?:LAYOUT\s+SYSTEM\s+(?:GDSII|OASIS)|DRC\s+RESULTS\s+DATABASE|DRC\s+SUMMARY\s+REPORT|LAYOUT\s+TOP\s+LAYER)\b/i.test(trimmed)
+  ) {
+    return true;
+  }
+  if (
+    /^\s*LAYER\s+[A-Za-z_][A-Za-z0-9_]*\s+\d+/im.test(trimmed) &&
+    /\b(?:INTERNAL|INT|EXTERNAL|EXT|ENCLOSURE|ENC|TEXT\s+LAYER)\b/i.test(trimmed)
+  ) {
+    return true;
+  }
+  if (
+    /\.(cal|svrf|drc)$/i.test(fileName) &&
+    /\b(?:INTERNAL|INT|EXTERNAL|EXT|ENCLOSURE|ENC)\s+[A-Za-z_][A-Za-z0-9_]*\s*</i.test(trimmed)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Detects S-expression DRC rule decks (.rul) by standard drcExtractRules / drc() syntax.
+ */
+export function isRulDrcContent(trimmed: string, fileName = ''): boolean {
+  if (/\bdrcExtractRules\s*\(/i.test(trimmed)) return true;
+  if (
+    /\.rul$/i.test(fileName) &&
+    /\bdrc\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s+(?:width|sep|enc)\s*</i.test(trimmed)
+  ) {
+    return true;
+  }
+  return /\bdrc\s*\(\s*[A-Za-z_][A-Za-z0-9_]*\s+(?:width|sep)\s*<\s*[0-9.]+/i.test(trimmed);
+}
+
+/**
+ * Quantization-safe µm → λ converter for physical DRC rules: exact integer multiples (e.g. 2.0λ, 3.0λ)
+ * stay exact while fractional-λ foundry rules (e.g. 2.55λ) floor safely so integer-λ GDS snapping never
+ * false-flags DRC-clean silicon.
+ */
+function umRuleToSafeLambda(valUm: number, lambdaUm: number): number {
+  if (!Number.isFinite(valUm) || valUm <= 0 || lambdaUm <= 0) return 1;
+  return Math.max(1, Math.floor(valUm / lambdaUm + 0.15));
+}
+
+/**
+ * Universal clean-room SVRF rule-deck parser:
+ * Extracts LAYER MAP / LAYER stream tables, TEXT LAYER attachments, and single-layer
+ * INT/INTERNAL (minWidth), EXT/EXTERNAL (minSpacing), and ENC/ENCLOSURE physical DRC rules.
+ */
+export function parseSvrfRuleDeck(
+  content: string,
+  baseTech: TechFile,
+  fileName = 'foundry.cal',
+  preserveCustomLayers = false
+): TechImportResult {
+  const updated = normalizeTechFile(JSON.parse(JSON.stringify(baseTech)) as TechFile);
+  // Strip C/SVRF block and line comments cleanly
+  const noComments = content
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/[^\r\n]*/g, '');
+
+  let matchedCoreCount = 0;
+  let addedDrawingCount = 0;
+  let addedAuxiliaryCount = 0;
+  let updatedRulesCount = 0;
+  let explicitDrcRulesCount = 0;
+
+  // 1. Parse LAYER MAP <gdsL> (DATATYPE|TEXTTYPE) <gdsDt> <internalNum>
+  const mapByInternal = new Map<number, { gdsLayer: number; gdsDatatype: number; isText: boolean }>();
+  const layerMapRe = /^\s*LAYER\s+MAP\s+(\d+)\s+(DATATYPE|TEXTTYPE)\s+(\d+)\s+(\d+)\b/gim;
+  let lm: RegExpExecArray | null;
+  while ((lm = layerMapRe.exec(noComments)) !== null) {
+    const gdsLayer = parseInt(lm[1], 10);
+    const isText = lm[2].toUpperCase() === 'TEXTTYPE';
+    const gdsDatatype = parseInt(lm[3], 10);
+    const internalId = parseInt(lm[4], 10);
+    if (Number.isFinite(gdsLayer) && Number.isFinite(gdsDatatype) && Number.isFinite(internalId)) {
+      mapByInternal.set(internalId, { gdsLayer, gdsDatatype, isText });
+    }
+  }
+
+  // 2. Parse LAYER <name> <num> [num2 ...]
+  const layerDeclRe = /^\s*LAYER\s+([A-Za-z][A-Za-z0-9_.-]*)\s+(\d+)\b/gim;
+  const svrfLayerRows: Array<{ name: string; gdsLayer: number; gdsDatatype: number; isText: boolean }> = [];
+  let ld: RegExpExecArray | null;
+  while ((ld = layerDeclRe.exec(noComments)) !== null) {
+    const name = ld[1].trim();
+    if (/^(?:MAP|DIRECTORY|RESOLUTION)$/i.test(name)) continue;
+    const rawNum = parseInt(ld[2], 10);
+    if (!Number.isFinite(rawNum)) continue;
+    const mapped = mapByInternal.get(rawNum);
+    svrfLayerRows.push({
+      name,
+      gdsLayer: mapped ? mapped.gdsLayer : rawNum,
+      gdsDatatype: mapped ? mapped.gdsDatatype : 0,
+      isText: mapped ? mapped.isText : /(?:^|_)(?:text|txt|lbl|label|pin)$/i.test(name),
+    });
+  }
+
+  if (svrfLayerRows.length > 0) {
+    const alreadyMatched = new Set<string>();
+    const seen = new Set<string>();
+    if (preserveCustomLayers) {
+      for (const lid of Object.keys(updated.layers)) {
+        if (BUILTIN_LAYER_SET.has(lid) && typeof updated.layers[lid]?.gdsLayer === 'number') {
+          alreadyMatched.add(lid);
+        }
+      }
+    }
+    const nextCustomZ = { value: Object.keys(updated.layers).length };
+    const claimed = new Set<number>();
+
+    for (let i = 0; i < svrfLayerRows.length; i++) {
+      const r = svrfLayerRows[i];
+      const purp = r.isText ? 'text' : 'drawing';
+      const idInfo = parseFoundryLayerIdentity(r.name, '', r.gdsLayer, r.gdsDatatype, purp);
+      if (matchCanonicalBuiltinLayer(idInfo, alreadyMatched)) {
+        const res = upsertFoundryLayer(updated, alreadyMatched, seen, {
+          rawName: r.name,
+          explicitPurpose: purp,
+          gdsLayer: r.gdsLayer,
+          gdsDatatype: r.gdsDatatype,
+          nextCustomZ,
+        });
+        if (res === 'matched') {
+          matchedCoreCount++;
+          claimed.add(i);
+        }
+      }
+    }
+    for (let i = 0; i < svrfLayerRows.length; i++) {
+      if (claimed.has(i)) continue;
+      const r = svrfLayerRows[i];
+      const purp = r.isText ? 'text' : 'drawing';
+      const res = upsertFoundryLayer(updated, alreadyMatched, seen, {
+        rawName: r.name,
+        explicitPurpose: purp,
+        gdsLayer: r.gdsLayer,
+        gdsDatatype: r.gdsDatatype,
+        nextCustomZ,
+      });
+      if (res === 'drawing') addedDrawingCount++;
+      else if (res === 'auxiliary') addedAuxiliaryCount++;
+      else if (res === 'matched') matchedCoreCount++;
+    }
+    finalizeImportedFoundryStack(updated, alreadyMatched, !preserveCustomLayers && matchedCoreCount >= 4);
+  }
+
+  // 3. Parse single-layer INT/INTERNAL (minWidth), EXT/EXTERNAL (minSpacing), ENC/ENCLOSURE rules
+  const resolveSvrfCanonical = (raw: string): string | undefined => {
+    const clean = raw.trim().toLowerCase();
+    if (CANONICAL_BUILTIN_ALIAS_MAP[clean]) return CANONICAL_BUILTIN_ALIAS_MAP[clean];
+    const stripped = clean.replace(/_(?:drw|drawing|all|core|logic|18|1v8|33|3v3|dig|ana)$/i, '');
+    if (CANONICAL_BUILTIN_ALIAS_MAP[stripped]) return CANONICAL_BUILTIN_ALIAS_MAP[stripped];
+    return updated.layers[clean] ? clean : undefined;
+  };
+
+  // Ignore tiny off-grid/notch/sliver checks (< 1.4*lambdaUm) so only genuine minimum width/spacing rules apply
+  const minPlausibleUm = Math.max(0.015, updated.lambdaUm * 1.4);
+
+  const minWidthByLayer = new Map<string, number>();
+  const intRe = /\b(?:INT|INTERNAL)\s+([A-Za-z][A-Za-z0-9_]*)\s*<\s*([0-9]+(?:\.[0-9]+)?)\b/gi;
+  let im: RegExpExecArray | null;
+  while ((im = intRe.exec(noComments)) !== null) {
+    const cid = resolveSvrfCanonical(im[1]);
+    const valUm = parseFloat(im[2]);
+    if (!cid || !updated.layers[cid] || !Number.isFinite(valUm) || valUm < minPlausibleUm || valUm > 5.0) continue;
+    const prev = minWidthByLayer.get(cid);
+    if (prev === undefined || valUm < prev) minWidthByLayer.set(cid, valUm);
+  }
+
+  const minSpaceByLayer = new Map<string, number>();
+  const extRe = /\b(?:EXT|EXTERNAL)\s+([A-Za-z][A-Za-z0-9_]*)\s*<\s*([0-9]+(?:\.[0-9]+)?)\b/gi;
+  let em: RegExpExecArray | null;
+  while ((em = extRe.exec(noComments)) !== null) {
+    const cid = resolveSvrfCanonical(em[1]);
+    const valUm = parseFloat(em[2]);
+    if (!cid || !updated.layers[cid] || !Number.isFinite(valUm) || valUm < minPlausibleUm || valUm > 5.0) continue;
+    const prev = minSpaceByLayer.get(cid);
+    if (prev === undefined || valUm < prev) minSpaceByLayer.set(cid, valUm);
+  }
+
+  for (const [cid, valUm] of minWidthByLayer.entries()) {
+    updated.layers[cid].minWidthLambda = umRuleToSafeLambda(valUm, updated.lambdaUm);
+    updatedRulesCount++;
+    explicitDrcRulesCount++;
+  }
+  for (const [cid, valUm] of minSpaceByLayer.entries()) {
+    updated.layers[cid].minSpacingLambda = umRuleToSafeLambda(valUm, updated.lambdaUm);
+    updatedRulesCount++;
+    explicitDrcRulesCount++;
+  }
+
+  const encRe = /\b(?:ENC|ENCLOSURE)\s+([A-Za-z][A-Za-z0-9_]*)\s+([A-Za-z][A-Za-z0-9_]*)\s*<\s*([0-9]+(?:\.[0-9]+)?)\b/gi;
+  let cm: RegExpExecArray | null;
+  let bestNwEnc: number | undefined;
+  let bestM1ContEnc: number | undefined;
+  let bestDiffContEnc: number | undefined;
+  while ((cm = encRe.exec(noComments)) !== null) {
+    const id1 = resolveSvrfCanonical(cm[1]);
+    const id2 = resolveSvrfCanonical(cm[2]);
+    const valUm = parseFloat(cm[3]);
+    if (!id1 || !id2 || !Number.isFinite(valUm) || valUm < 0.005 || valUm > 3.0) continue;
+    if ((id1 === 'pdiff' && id2 === 'nwell') || (id1 === 'nwell' && id2 === 'pdiff')) {
+      if (bestNwEnc === undefined || valUm < bestNwEnc) bestNwEnc = valUm;
+    } else if ((id1 === 'contact' && id2 === 'metal1') || (id1 === 'metal1' && id2 === 'contact')) {
+      if (bestM1ContEnc === undefined || valUm < bestM1ContEnc) bestM1ContEnc = valUm;
+    } else if (
+      (id1 === 'contact' && (id2 === 'ndiff' || id2 === 'pdiff')) ||
+      ((id1 === 'ndiff' || id1 === 'pdiff') && id2 === 'contact')
+    ) {
+      if (bestDiffContEnc === undefined || valUm < bestDiffContEnc) bestDiffContEnc = valUm;
+    }
+  }
+  if (bestNwEnc !== undefined) {
+    updated.drcRules.nwellEnclosurePdiffLambda = umRuleToSafeLambda(bestNwEnc, updated.lambdaUm);
+    updatedRulesCount++;
+    explicitDrcRulesCount++;
+  }
+  if (bestM1ContEnc !== undefined) {
+    updated.drcRules.contactEnclosureMetal1Lambda = umRuleToSafeLambda(bestM1ContEnc, updated.lambdaUm);
+    updatedRulesCount++;
+    explicitDrcRulesCount++;
+  }
+  if (bestDiffContEnc !== undefined) {
+    updated.drcRules.contactEnclosureDiffLambda = umRuleToSafeLambda(bestDiffContEnc, updated.lambdaUm);
+    updatedRulesCount++;
+    explicitDrcRulesCount++;
+  }
+
+  if (explicitDrcRulesCount > 0) {
+    updated.drcRuleSource = 'imported-pdk';
+  } else if (!preserveCustomLayers && svrfLayerRows.length > 0 && updated.drcRuleSource !== 'imported-pdk') {
+    updated.drcRuleSource = 'generic-fallback';
+  }
+
+  if (!preserveCustomLayers && svrfLayerRows.length > 0) {
+    updated.id = `imported_${fileName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'svrf'}`;
+    updated.name = `${fileName} (SVRF · ${matchedCoreCount + addedDrawingCount + addedAuxiliaryCount} layers)`;
+  }
+
+  return {
+    tech: updated,
+    format: 'svrf-drc',
+    matchedCoreCount,
+    addedDrawingCount,
+    addedAuxiliaryCount,
+    updatedRulesCount,
+    summaryEn: `Imported SVRF Deck "${fileName}": ${explicitDrcRulesCount} physical DRC rule(s)${svrfLayerRows.length > 0 ? ` & ${matchedCoreCount} core + ${addedDrawingCount + addedAuxiliaryCount} extra layers` : ''}.`,
+    summaryTr: `SVRF Kural Dosyası "${fileName}" okundu: ${explicitDrcRulesCount} fiziksel DRC kuralı${svrfLayerRows.length > 0 ? ` ve ${matchedCoreCount} temel + ${addedDrawingCount + addedAuxiliaryCount} ek katman` : ''}.`,
+  };
+}
+
+/**
+ * Universal clean-room S-expression (.rul) DRC rule parser:
+ * Extracts drc( <layer> width < val ), drc( <layer> sep < val ), and drc( <outer> <inner> enc < val ).
+ */
+export function parseRulDrcDeck(
+  content: string,
+  baseTech: TechFile,
+  fileName = 'foundry.rul'
+): TechImportResult {
+  const updated = normalizeTechFile(JSON.parse(JSON.stringify(baseTech)) as TechFile);
+  const noComments = content.replace(/;[^\r\n]*/g, '');
+
+  const resolveRulCanonical = (raw: string): string | undefined => {
+    const clean = raw.trim().toLowerCase();
+    if (CANONICAL_BUILTIN_ALIAS_MAP[clean]) return CANONICAL_BUILTIN_ALIAS_MAP[clean];
+    const stripped = clean.replace(/_(?:drw|drawing|all|core|logic|1|18|33|dig|ana)$/i, '');
+    if (CANONICAL_BUILTIN_ALIAS_MAP[stripped]) return CANONICAL_BUILTIN_ALIAS_MAP[stripped];
+    return updated.layers[clean] ? clean : undefined;
+  };
+
+  const minPlausibleUm = Math.max(0.015, updated.lambdaUm * 1.4);
+  const minWidthByLayer = new Map<string, number>();
+  const minSpaceByLayer = new Map<string, number>();
+  const widthRe = /\bdrc\s*\(\s*([A-Za-z][A-Za-z0-9_]*)\s+width\s*<\s*([0-9]+(?:\.[0-9]+)?)\b/gi;
+  let wm: RegExpExecArray | null;
+  while ((wm = widthRe.exec(noComments)) !== null) {
+    const cid = resolveRulCanonical(wm[1]);
+    const valUm = parseFloat(wm[2]);
+    if (!cid || !updated.layers[cid] || !Number.isFinite(valUm) || valUm < minPlausibleUm || valUm > 5.0) continue;
+    const prev = minWidthByLayer.get(cid);
+    if (prev === undefined || valUm < prev) minWidthByLayer.set(cid, valUm);
+  }
+  const sepRe = /\bdrc\s*\(\s*([A-Za-z][A-Za-z0-9_]*)\s+sep\s*<\s*([0-9]+(?:\.[0-9]+)?)\b/gi;
+  let sm: RegExpExecArray | null;
+  while ((sm = sepRe.exec(noComments)) !== null) {
+    const cid = resolveRulCanonical(sm[1]);
+    const valUm = parseFloat(sm[2]);
+    if (!cid || !updated.layers[cid] || !Number.isFinite(valUm) || valUm < minPlausibleUm || valUm > 5.0) continue;
+    const prev = minSpaceByLayer.get(cid);
+    if (prev === undefined || valUm < prev) minSpaceByLayer.set(cid, valUm);
+  }
+
+  let updatedRulesCount = 0;
+  for (const [cid, valUm] of minWidthByLayer.entries()) {
+    updated.layers[cid].minWidthLambda = umRuleToSafeLambda(valUm, updated.lambdaUm);
+    updatedRulesCount++;
+  }
+  for (const [cid, valUm] of minSpaceByLayer.entries()) {
+    updated.layers[cid].minSpacingLambda = umRuleToSafeLambda(valUm, updated.lambdaUm);
+    updatedRulesCount++;
+  }
+
+  const encRe = /\bdrc\s*\(\s*([A-Za-z][A-Za-z0-9_]*)\s+([A-Za-z][A-Za-z0-9_]*)\s+enc\s*<\s*([0-9]+(?:\.[0-9]+)?)\b/gi;
+  let em: RegExpExecArray | null;
+  let bestNwEnc: number | undefined;
+  let bestM1ContEnc: number | undefined;
+  let bestDiffContEnc: number | undefined;
+  while ((em = encRe.exec(noComments)) !== null) {
+    const id1 = resolveRulCanonical(em[1]);
+    const id2 = resolveRulCanonical(em[2]);
+    const valUm = parseFloat(em[3]);
+    if (!id1 || !id2 || !Number.isFinite(valUm) || valUm < 0.005 || valUm > 3.0) continue;
+    if ((id1 === 'nwell' && id2 === 'pdiff') || (id1 === 'pdiff' && id2 === 'nwell')) {
+      if (bestNwEnc === undefined || valUm < bestNwEnc) bestNwEnc = valUm;
+    } else if ((id1 === 'metal1' && id2 === 'contact') || (id1 === 'contact' && id2 === 'metal1')) {
+      if (bestM1ContEnc === undefined || valUm < bestM1ContEnc) bestM1ContEnc = valUm;
+    } else if (
+      ((id1 === 'ndiff' || id1 === 'pdiff') && id2 === 'contact') ||
+      (id1 === 'contact' && (id2 === 'ndiff' || id2 === 'pdiff'))
+    ) {
+      if (bestDiffContEnc === undefined || valUm < bestDiffContEnc) bestDiffContEnc = valUm;
+    }
+  }
+  if (bestNwEnc !== undefined) {
+    updated.drcRules.nwellEnclosurePdiffLambda = umRuleToSafeLambda(bestNwEnc, updated.lambdaUm);
+    updatedRulesCount++;
+  }
+  if (bestM1ContEnc !== undefined) {
+    updated.drcRules.contactEnclosureMetal1Lambda = umRuleToSafeLambda(bestM1ContEnc, updated.lambdaUm);
+    updatedRulesCount++;
+  }
+  if (bestDiffContEnc !== undefined) {
+    updated.drcRules.contactEnclosureDiffLambda = umRuleToSafeLambda(bestDiffContEnc, updated.lambdaUm);
+    updatedRulesCount++;
+  }
+
+  if (updatedRulesCount > 0) {
+    updated.drcRuleSource = 'imported-pdk';
+  }
+
+  return {
+    tech: updated,
+    format: 'rul-drc',
+    matchedCoreCount: 0,
+    addedDrawingCount: 0,
+    addedAuxiliaryCount: 0,
+    updatedRulesCount,
+    summaryEn: `Imported DRC Rule Deck "${fileName}": applied ${updatedRulesCount} physical design rule(s).`,
+    summaryTr: `DRC Kural Dosyası "${fileName}" okundu: ${updatedRulesCount} fiziksel tasarım kuralı uygulandı.`,
   };
 }
 
@@ -3191,9 +3800,20 @@ export function parseTechFileDetailed(
     return parseSexpTechFile(trimmed, baseTech, fileName);
   }
 
-  // 6. Universal Stream Layer Map (.layermap / .map)
+  // 5C. Standard SVRF Layer Map & DRC Rule Deck (.cal / .drc / .svrf)
+  if (isSvrfRuleContent(trimmed, fileName)) {
+    return parseSvrfRuleDeck(trimmed, baseTech, fileName, false);
+  }
+
+  // 5D. Standard S-Expr DRC Rule Deck (.rul)
+  if (isRulDrcContent(trimmed, fileName)) {
+    return parseRulDrcDeck(trimmed, baseTech, fileName);
+  }
+
+  // 6. Universal Stream Layer Map (.layermap / .map / stream.map_*)
   if (
     /\.(layermap|map)$/i.test(fileName) ||
+    /(?:^|[/\\])stream\.map(?:[_.-][A-Za-z0-9_.-]+)?$/i.test(fileName) ||
     (/^(?:[A-Za-z0-9_./-]+\s+[A-Za-z0-9_,./-]+\s+\d+\s+\d+\s*)$/m.test(trimmed) &&
       !/^\s*(tech|planes|types|drc|extract|cifoutput)\b/m.test(trimmed) &&
       !/\.model\s+/i.test(trimmed))
@@ -3201,12 +3821,12 @@ export function parseTechFileDetailed(
     return parseStreamLayerMap(trimmed, baseTech, fileName);
   }
 
-  // 7. SPICE or Spectre MOSFET Model / Corner Library (.prm / .lib / .l / .inc / .spice / .sp / .mod / .mdl / .scs)
+  // 7. SPICE / .scs MOSFET Model / Corner Library (.prm / .lib / .l / .inc / .spice / .sp / .mod / .mdl / .scs)
   if (
     /\.model\s+/i.test(trimmed) ||
     isSpectreModelSyntax(trimmed, fileName) ||
     (/\.(lib|subckt|param|include|inc)\s+/i.test(trimmed) &&
-      /\.(lib|l|inc|spice|sp|prm|mod|mdl|scs|txt)$/i.test(fileName))
+      /\.(lib|l|inc|spice|sp|prm|mod|mdl|scs|eldo|pm3|txt|\d+)$/i.test(fileName))
   ) {
     const updated: TechFile = normalizeTechFile(JSON.parse(JSON.stringify(baseTech)) as TechFile);
     const normPath = normalizePdkVirtualPath(fileName);
@@ -3603,6 +4223,9 @@ export function parseTechFileDetailed(
     }
   }
 
+  if (updatedRulesCount > 0) {
+    updated.drcRuleSource = 'imported-pdk';
+  }
   updated.name = `${fileName} (Magic .tech)`;
   return {
     tech: updated,
@@ -3668,62 +4291,237 @@ export function applySelectedPdkModelToTech(
   return next;
 }
 
-function classifyPdkBundleFile(
-  fileName: string,
-  content: string
-): 'drf' | 'stack' | 'rules' | 'spice' {
+type BundleFileClass =
+  | { kind: 'drf'; formatLabel: string }
+  | { kind: 'stack'; subKind: 'tf' | 'stream-map' | 'lyp' | 'lyt' | 'json' | 'svrf-layers'; formatLabel: string }
+  | { kind: 'rules'; subKind: 'tlef' | 'svrf-drc' | 'rul-drc' | 'magic-tech'; formatLabel: string }
+  | { kind: 'spice'; subKind: 'spice-std' | 'scs-model' | 'spice-alt'; formatLabel: string }
+  | { kind: 'skip'; category: PdkIntakeSkippedEntry['category']; reasonEn: string; reasonTr: string };
+
+function inspectBundleCandidateFile(fileName: string, content: string): BundleFileClass {
+  const leaf = fileName.split(/[/\\]/).pop() || fileName;
+  const low = leaf.toLowerCase();
+
+  // 1. Reject binary / non-UTF8 content cleanly
+  const sample = content.slice(0, 4096);
+  if (sample.includes('\0')) {
+    return {
+      kind: 'skip',
+      category: 'binary',
+      reasonEn: 'Binary / compiled file (not a plain-text PDK config)',
+      reasonTr: 'İkili / derlenmiş dosya (düz metin PDK yapılandırması değil)',
+    };
+  }
   const trimmed = content.trim();
-  const low = fileName.toLowerCase();
+  if (!trimmed) {
+    return {
+      kind: 'skip',
+      category: 'unsupported',
+      reasonEn: 'Empty file',
+      reasonTr: 'Boş dosya',
+    };
+  }
+
+  // 2. Reject known non-PDK documentation, scripts, databases, and netlists by extension/name
+  if (
+    /\.(pdf|doc|docx|xls|xlsx|ppt|pptx|png|jpg|jpeg|gif|svg|bmp|zip|gz|tgz|tar|bz2|xz|7z|oa|cdb|db|gds|gds2|oas|so|dll|exe|bin|il|ile|cxt|tcl|sh|csh|bash|py|pl|rb|v|sv|vhd|vhdl|sdf|spef|edif|desc|html|htm|md|rsf|list|log|rpt)$/i.test(low) ||
+    /^(readme|release_notes?|history|changelog|check[_.]?list|version_mapping|libraries\.list)$/i.test(low.replace(/\.txt$/i, ''))
+  ) {
+    const isDoc = /\.(pdf|doc|docx|xls|xlsx|ppt|pptx|desc|html|htm|md|list|log|rpt)$/i.test(low) || /^(readme|release_notes?|history|changelog|check[_.]?list|version_mapping)/i.test(low);
+    return {
+      kind: 'skip',
+      category: isDoc ? 'doc' : 'unsupported',
+      reasonEn: isDoc ? 'Documentation / release note (not needed for layout/sim)' : 'Tool script / database file (not needed in browser)',
+      reasonTr: isDoc ? 'Doküman / sürüm notu (çizim/simülasyon için gerekmez)' : 'Araç betiği / veritabanı dosyası (tarayıcıda gerekmez)',
+    };
+  }
+
+  // 3. Reject encrypted foundry model/rule decks that have zero readable definitions
+  const looksEncrypted =
+    /(?:^\s*\.prot(?:ect)?\b|pragma\s+protect\s+begin|begin_protected|\*+\s*ENCRYPTED)/im.test(trimmed.slice(0, 8192)) &&
+    !/^\s*\.model\s+\S+\s+(?:nmos|pmos)\b/im.test(trimmed) &&
+    !/^\s*model\s+\S+\s+(?:bsim|mos|psp)/im.test(trimmed);
+  if (looksEncrypted) {
+    return {
+      kind: 'skip',
+      category: 'encrypted',
+      reasonEn: 'Encrypted foundry file (cannot be parsed in open browser simulator)',
+      reasonTr: 'Şifrelenmiş dökümhane dosyası (tarayıcı simülatöründe çözülemez)',
+    };
+  }
+
+  // 4. Display Resource File (.drf)
   if (
     /\.drf$/i.test(low) ||
     /\b(drDefineColor|drDefinePacket|drDefineStipple)\s*\(/i.test(trimmed)
   ) {
-    return 'drf';
+    return { kind: 'drf', formatLabel: 'Display Resource (.drf)' };
   }
+
+  // 5. JSON TechFile
+  if (trimmed.startsWith('{') && /"layers"\s*:|"lambdaUm"\s*:|"drcRules"\s*:/i.test(trimmed.slice(0, 4096))) {
+    return { kind: 'stack', subKind: 'json', formatLabel: 'VLSI Studio JSON' };
+  }
+
+  // 6. KLayout .lyp / .lyt
+  if (/<layer-properties\b/i.test(trimmed) || (/<properties\b/i.test(trimmed) && /<source>/i.test(trimmed))) {
+    return { kind: 'stack', subKind: 'lyp', formatLabel: 'KLayout (.lyp)' };
+  }
+  if (/<technology\b/i.test(trimmed) && /<dbu>/i.test(trimmed)) {
+    return { kind: 'stack', subKind: 'lyt', formatLabel: 'KLayout Tech (.lyt)' };
+  }
+
+  // 7. Tech LEF (.tlef / .lef)
   if (
-    /\.(lyp|lyt|layermap|map|json)$/i.test(low) ||
-    /<layer-properties\b/i.test(trimmed) ||
-    (/<technology\b/i.test(trimmed) && /<dbu>/i.test(trimmed)) ||
-    trimmed.startsWith('{')
+    /\.(tlef|lef)$/i.test(low) ||
+    /\bLAYER\s+\S+[\s\S]{0,200}\bTYPE\s+(ROUTING|CUT|MASTERSLICE)\b/i.test(trimmed)
   ) {
-    return 'stack';
+    return { kind: 'rules', subKind: 'tlef', formatLabel: 'Tech LEF (.tlef)' };
   }
+
+  // 8. S-Expression Tech File (.tf / techfile*)
   if (
     /\.tf$/i.test(low) ||
+    /^techfile(?:[_.-][A-Za-z0-9_.-]+)?$/i.test(low) ||
     /\b(techLayers|streamLayers|techDisplays|layerRules|physicalRules|spacingRules|orderedSpacingRules)\s*\(/i.test(trimmed)
   ) {
-    return 'stack';
+    return { kind: 'stack', subKind: 'tf', formatLabel: 'Tech File (.tf)' };
   }
+
+  // 9. Standard SVRF (split layer-map-only vs DRC rules deck!)
+  if (isSvrfRuleContent(trimmed, fileName)) {
+    const hasDrcOps = /\b(?:INT|INTERNAL|EXT|EXTERNAL|ENC|ENCLOSURE)\s+[A-Za-z_][A-Za-z0-9_]*\s*</i.test(trimmed);
+    if (hasDrcOps) {
+      return { kind: 'rules', subKind: 'svrf-drc', formatLabel: 'SVRF DRC Deck' };
+    }
+    return { kind: 'stack', subKind: 'svrf-layers', formatLabel: 'SVRF Layer Map (.cal)' };
+  }
+
+  // 10. S-Expr DRC Rule Deck (.rul)
+  if (isRulDrcContent(trimmed, fileName)) {
+    return { kind: 'rules', subKind: 'rul-drc', formatLabel: 'DRC Rule Deck (.rul)' };
+  }
+
+  // 11. Universal Stream Layer Map (.layermap / .map / stream.map_*)
   if (
-    /\.(tlef|lef|tech)$/i.test(low) ||
-    /\bLAYER\s+\S+[\s\S]{0,200}\bTYPE\s+(ROUTING|CUT|MASTERSLICE)\b/i.test(trimmed) ||
-    /^\s*(planes|cifoutput|extract)\s*$/m.test(trimmed)
+    /\.(layermap|map)$/i.test(low) ||
+    /^stream\.map(?:[_.-][A-Za-z0-9_.-]+)?$/i.test(low) ||
+    (/^(?:[A-Za-z0-9_./-]+\s+[A-Za-z0-9_,./-]+\s+\d+\s+\d+\s*)$/m.test(trimmed) &&
+      !/^\s*(tech|planes|types|drc|extract|cifoutput)\b/m.test(trimmed) &&
+      !/\.model\s+/i.test(trimmed))
   ) {
-    return 'rules';
+    // Guard against non-stream model.map / lookup tables that lack valid layer-map 4-col rows
+    const validRows = (trimmed.match(/^[A-Za-z0-9_./-]+\s+[A-Za-z0-9_,./-]+\s+\d+\s+\d+\s*$/gm) || []).length;
+    if (validRows >= 3) {
+      return { kind: 'stack', subKind: 'stream-map', formatLabel: 'Stream Map (.map)' };
+    }
+    return {
+      kind: 'skip',
+      category: 'unsupported',
+      reasonEn: 'Not a 4-column GDS stream layer map',
+      reasonTr: '4 sütunlu GDS katman haritası değil',
+    };
   }
+
+  // 12. Magic VLSI .tech
   if (
-    /\.(lib|l|inc|spice|sp|prm|mod|mdl|scs)$/i.test(low) ||
+    /\.tech$/i.test(low) ||
+    (/^\s*(planes|cifoutput|extract)\s*$/m.test(trimmed) && /^\s*tech\s*$/m.test(trimmed))
+  ) {
+    return { kind: 'rules', subKind: 'magic-tech', formatLabel: 'Magic (.tech)' };
+  }
+
+  // 13. SPICE / .scs Models
+  const isAltSpiceExt = /\.eldo$/i.test(low) || /[/\\]eldo[/\\]/i.test(fileName);
+  const isScsModel = /\.scs$/i.test(low) || isSpectreModelSyntax(trimmed, fileName);
+  if (
+    isScsModel ||
     /\.model\s+/i.test(trimmed) ||
-    isSpectreModelSyntax(trimmed, fileName) ||
-    /^\s*\.(lib|subckt|param|include|inc)\s+/im.test(trimmed)
+    (/\.(lib|l|inc|spice|sp|prm|mod|mdl|eldo|pm3)$/i.test(low) &&
+      /^\s*\.(lib|subckt|param|include|inc|model|option)/im.test(trimmed))
   ) {
-    return 'spice';
+    return {
+      kind: 'spice',
+      subKind: isScsModel ? 'scs-model' : isAltSpiceExt ? 'spice-alt' : 'spice-std',
+      formatLabel: isScsModel ? 'Model Deck (.scs)' : isAltSpiceExt ? 'Alt SPICE Model' : 'SPICE Model Deck',
+    };
   }
-  return 'rules';
+
+  return {
+    kind: 'skip',
+    category: 'unsupported',
+    reasonEn: 'Unrecognized file format (not a layer map, DRC rule deck, or SPICE model)',
+    reasonTr: 'Tanınmayan dosya biçimi (katman haritası, DRC kuralı veya SPICE modeli değil)',
+  };
+}
+
+/** Scores metal-stack variants like 1P9M > 1P8M > 1P6M > 1P3M, preferring thicker top metal & OA techfiles. */
+function scoreMetalStackVariant(fileName: string, contentLength: number): number {
+  const low = fileName.toLowerCase();
+  let score = 0;
+  const mMatch = low.match(/1p(\d+)m|\b(\d+)m\b/);
+  if (mMatch) {
+    const mCnt = parseInt(mMatch[1] || mMatch[2], 10);
+    if (Number.isFinite(mCnt)) score += mCnt * 100;
+  }
+  const kMatch = low.match(/(\d+)k\b/);
+  if (kMatch) score += parseInt(kMatch[1], 10);
+  if (/oa/i.test(low)) score += 15;
+  if (/logo|slot|dummy|memory|fuse|boac|esd|pad|ant/i.test(low)) score -= 500;
+  score += Math.min(20, Math.floor(contentLength / 10000));
+  return score;
+}
+
+function inferNodeLambdaFromNames(namesJoined: string): { lambdaUm: number; defaultVdd: number } | null {
+  if (/(?:^|[^0-9])28n|28nm|(?:_|core)28(?:\b|_|\.)/i.test(namesJoined)) return { lambdaUm: 0.015, defaultVdd: 0.9 };
+  if (/(?:^|[^0-9])40n|40nm|(?:_|core)40(?:\b|_|\.)/i.test(namesJoined)) return { lambdaUm: 0.02, defaultVdd: 1.1 };
+  if (/(?:^|[^0-9])55n|55nm|65n|65nm|(?:_|n|l|core)(?:55|65)(?:\b|_|\.)/i.test(namesJoined)) return { lambdaUm: 0.035, defaultVdd: 1.2 };
+  if (/(?:^|[^0-9])90n|90nm|(?:_|core)90(?:\b|_|\.)/i.test(namesJoined)) return { lambdaUm: 0.05, defaultVdd: 1.2 };
+  if (/(?:^|[^0-9])110n|110nm|(?:_|l|core)110(?:\b|_|\.)/i.test(namesJoined)) return { lambdaUm: 0.055, defaultVdd: 1.2 };
+  if (/(?:^|[^0-9])130n|130nm|0\.13|(?:_|core)130(?:\b|_|\.)/i.test(namesJoined)) return { lambdaUm: 0.075, defaultVdd: 1.5 };
+  if (/(?:^|[^0-9])0\.18|180n|180nm|180(?=\b|_|\.)/i.test(namesJoined)) return { lambdaUm: 0.09, defaultVdd: 1.8 };
+  if (/(?:^|[^0-9])0\.25|250n|250nm|250(?=\b|_|\.)/i.test(namesJoined)) return { lambdaUm: 0.125, defaultVdd: 2.5 };
+  return null;
 }
 
 /**
- * Multi-file Pro PDK bundle importer: accepts any mix of layer/stack files (.lyp, .lyt,
- * .layermap, .tf), rules/parasitic files (.tlef, .lef, .tech), and multi-file SPICE/Spectre
- * model libraries (.lib, .l, .inc, .prm, .mod, .sp, .scs), applying them in deterministic
- * merge order so cross-file `.lib`/`.include` chains and combined LEF+layermap+SPICE stacks work cleanly!
+ * Multi-file & Whole-Folder Pro PDK bundle importer:
+ * Accepts individual files OR an entire dropped PDK folder (.tf, .drf, stream.map, SVRF .cal/.drc,
+ * .rul, .tlef/.lef, .lyp/.lyt, .tech, SPICE/.scs). Automatically separates valid PDK files from
+ * binaries/docs/encrypted files, resolves multi-stack variants (e.g. 1P6M over 1P3M) and
+ * duplicate simulator model mirrors, and returns a full PdkBundleIntakeReport for max user guidance!
  */
 export function parseTechFileBundleDetailed(
   files: Array<{ name: string; content: string }>,
-  baseTech: TechFile
+  baseTech: TechFile,
+  preSkipped: PdkIntakeSkippedEntry[] = []
 ): TechImportResult {
   const valid = files.filter((f) => f && f.name && typeof f.content === 'string');
+  const skippedFiles: PdkIntakeSkippedEntry[] = [...preSkipped];
+
   if (valid.length === 0) {
+    const emptyReport: PdkBundleIntakeReport = {
+      ecosystem: 'generic-pdk',
+      ecosystemLabelEn: 'No Compatible PDK Files Found',
+      ecosystemLabelTr: 'Uyumlu PDK Dosyası Bulunamadı',
+      totalInputFiles: preSkipped.length,
+      usedFiles: [],
+      skippedFiles,
+      guidance: [
+        {
+          severity: 'warning',
+          code: 'no_valid_files',
+          msgEn: 'None of the dropped files were plain-text PDK files (.tf, .drf, stream.map, .lyp, .tlef, .cal/.drc, .rul, or SPICE .lib/.mdl/.l/.scs).',
+          msgTr: 'Bırakılan dosyalar arasında düz metin PDK dosyası (.tf, .drf, stream.map, .lyp, .tlef, .cal/.drc, .rul veya SPICE .lib/.mdl/.l/.scs) bulunamadı.',
+        },
+      ],
+      ready: {
+        layers: Object.keys(baseTech.layers || {}).length > 26,
+        colors: false,
+        drc: baseTech.drcRuleSource === 'imported-pdk',
+        spice: Boolean(baseTech.rawSpiceModels || baseTech.spiceDeckFiles?.length),
+      },
+    };
     return {
       tech: baseTech,
       format: 'pdk-bundle',
@@ -3733,28 +4531,160 @@ export function parseTechFileBundleDetailed(
       updatedRulesCount: 0,
       summaryEn: 'No readable PDK files selected.',
       summaryTr: 'Okunabilir PDK dosyası seçilmedi.',
+      intakeReport: emptyReport,
     };
   }
-  if (valid.length === 1) {
-    return parseTechFileDetailed(valid[0].content, baseTech, valid[0].name);
-  }
 
-  const drfFiles: Array<{ name: string; content: string }> = [];
-  const stackFiles: Array<{ name: string; content: string }> = [];
-  const rulesFiles: Array<{ name: string; content: string }> = [];
-  const spiceFiles: Array<{ name: string; content: string }> = [];
+  interface ClassifiedInput {
+    name: string;
+    content: string;
+    cls: Exclude<BundleFileClass, { kind: 'skip' }>;
+  }
+  const drfFiles: ClassifiedInput[] = [];
+  const rawStackFiles: ClassifiedInput[] = [];
+  const rawRulesFiles: ClassifiedInput[] = [];
+  const rawSpiceFiles: ClassifiedInput[] = [];
 
   for (const f of valid) {
-    const cls = classifyPdkBundleFile(f.name, f.content);
-    if (cls === 'drf') drfFiles.push(f);
-    else if (cls === 'stack') stackFiles.push(f);
-    else if (cls === 'rules') rulesFiles.push(f);
-    else spiceFiles.push(f);
+    const cls = inspectBundleCandidateFile(f.name, f.content);
+    if (cls.kind === 'skip') {
+      skippedFiles.push({
+        name: f.name,
+        category: cls.category,
+        reasonEn: cls.reasonEn,
+        reasonTr: cls.reasonTr,
+      });
+    } else if (cls.kind === 'drf') {
+      drfFiles.push({ ...f, cls });
+    } else if (cls.kind === 'stack') {
+      rawStackFiles.push({ ...f, cls });
+    } else if (cls.kind === 'rules') {
+      rawRulesFiles.push({ ...f, cls });
+    } else {
+      rawSpiceFiles.push({ ...f, cls });
+    }
   }
 
-  // Pre-parse any bundled display.drf color/stipple packets so .tf techDisplays() binds them live!
+  // Smart Variant Deduplication #1: when a dropped folder contains many metal-stack variants
+  // (e.g. techfile_1P3M..techfile_1P6M or stream.map_1P3M..1P6M), keep the top-ranked stack per subKind!
+  const stackFiles: ClassifiedInput[] = [];
+  const stackBySubKind = new Map<string, ClassifiedInput[]>();
+  for (const sf of rawStackFiles) {
+    const sk = sf.cls.kind === 'stack' ? sf.cls.subKind : 'other';
+    const arr = stackBySubKind.get(sk) || [];
+    arr.push(sf);
+    stackBySubKind.set(sk, arr);
+  }
+  // Ensure deterministic order: tf first, then stream-map, then lyp/lyt/json, then svrf-layers
+  for (const sk of ['tf', 'stream-map', 'lyp', 'lyt', 'json', 'svrf-layers']) {
+    const list = stackBySubKind.get(sk);
+    if (!list || list.length === 0) continue;
+    if (list.length === 1) {
+      stackFiles.push(list[0]);
+      continue;
+    }
+    const sorted = [...list].sort(
+      (a, b) => scoreMetalStackVariant(b.name, b.content.length) - scoreMetalStackVariant(a.name, a.content.length)
+    );
+    // Keep the top-ranked variant; keep a second .tf ONLY if it's a pure rules-only companion (like generic180_rules.tf)
+    stackFiles.push(sorted[0]);
+    for (let i = 1; i < sorted.length; i++) {
+      const cand = sorted[i];
+      const isPureRulesCompanion =
+        sk === 'tf' &&
+        !/streamLayers\s*\(/i.test(cand.content) &&
+        /\b(physicalRules|spacingRules|orderedSpacingRules)\s*\(/i.test(cand.content);
+      if (isPureRulesCompanion) {
+        stackFiles.push(cand);
+      } else {
+        const winLeaf = sorted[0].name.split(/[/\\]/).pop() || sorted[0].name;
+        skippedFiles.push({
+          name: cand.name,
+          category: 'alternate-variant',
+          reasonEn: `Alternate stack variant (auto-selected "${winLeaf}")`,
+          reasonTr: `Alternatif metal katman varyantı ("${winLeaf}" otomatik seçildi)`,
+        });
+      }
+    }
+  }
+
+  // Smart Variant Deduplication #2: multiple SVRF / .rul DRC decks in a dropped folder
+  const rulesFiles: ClassifiedInput[] = [];
+  const rulesBySubKind = new Map<string, ClassifiedInput[]>();
+  for (const rf of rawRulesFiles) {
+    const sk = rf.cls.kind === 'rules' ? rf.cls.subKind : 'other';
+    const arr = rulesBySubKind.get(sk) || [];
+    arr.push(rf);
+    rulesBySubKind.set(sk, arr);
+  }
+  for (const [sk, list] of rulesBySubKind.entries()) {
+    if (list.length <= 1 || sk === 'tlef' || sk === 'magic-tech') {
+      rulesFiles.push(...list);
+      continue;
+    }
+    const sorted = [...list].sort(
+      (a, b) => scoreMetalStackVariant(b.name, b.content.length) - scoreMetalStackVariant(a.name, a.content.length)
+    );
+    rulesFiles.push(sorted[0]);
+    const winLeaf = sorted[0].name.split(/[/\\]/).pop() || sorted[0].name;
+    for (let i = 1; i < sorted.length; i++) {
+      skippedFiles.push({
+        name: sorted[i].name,
+        category: 'alternate-variant',
+        reasonEn: `Alternate/auxiliary DRC deck (auto-selected "${winLeaf}")`,
+        reasonTr: `Alternatif/yardımcı DRC dosyası ("${winLeaf}" otomatik seçildi)`,
+      });
+    }
+  }
+
+  // Smart Variant Deduplication #3: when a dropped PDK folder includes BOTH native SPICE (.lib/.mdl/.l)
+  // and mirror .scs / alternate model folders, prefer native SPICE (fastest in ngspice) and explain cleanly!
+  let spiceFiles: ClassifiedInput[] = rawSpiceFiles;
+  const stdSpiceSet = rawSpiceFiles.filter((f) => f.cls.kind === 'spice' && f.cls.subKind === 'spice-std');
+  const scsSet = rawSpiceFiles.filter((f) => f.cls.kind === 'spice' && f.cls.subKind === 'scs-model');
+  const altSpiceSet = rawSpiceFiles.filter((f) => f.cls.kind === 'spice' && f.cls.subKind === 'spice-alt');
+  if (stdSpiceSet.length > 0 && (scsSet.length > 0 || altSpiceSet.length > 0)) {
+    const stdHasMos = stdSpiceSet.some((f) => /\.model\s+\S+\s+(?:nmos|pmos)\b/i.test(f.content));
+    if (stdHasMos) {
+      spiceFiles = stdSpiceSet;
+      for (const alt of [...scsSet, ...altSpiceSet]) {
+        skippedFiles.push({
+          name: alt.name,
+          category: 'alternate-variant',
+          reasonEn: `${alt.cls.formatLabel} mirror skipped (native SPICE models already selected)`,
+          reasonTr: `${alt.cls.formatLabel} kopyası atlandı (yerel SPICE modelleri zaten seçildi)`,
+        });
+      }
+    }
+  } else if (scsSet.length > 0 && altSpiceSet.length > 0) {
+    spiceFiles = scsSet;
+    for (const alt of altSpiceSet) {
+      skippedFiles.push({
+        name: alt.name,
+        category: 'alternate-variant',
+        reasonEn: 'Alternate SPICE mirror skipped (.scs models already selected)',
+        reasonTr: 'Alternatif SPICE kopyası atlandı (.scs modelleri zaten seçildi)',
+      });
+    }
+  }
+
+  const usedFiles: PdkIntakeFileEntry[] = [];
+
+  // Pre-parse any bundled display.drf color/stipple packets (deduplicating identical mirror copies)
   let mergedDrf: ParsedDisplayDrf | undefined;
+  const seenDrfSigs = new Set<string>();
   for (const df of drfFiles) {
+    const sig = `${df.content.length}:${df.content.slice(0, 256)}:${df.content.slice(-256)}`;
+    if (seenDrfSigs.has(sig)) {
+      skippedFiles.push({
+        name: df.name,
+        category: 'alternate-variant',
+        reasonEn: 'Duplicate display.drf copy (already loaded)',
+        reasonTr: 'Yinelenen display.drf kopyası (zaten yüklendi)',
+      });
+      continue;
+    }
+    seenDrfSigs.add(sig);
     const parsed = parseDisplayDrf(df.content);
     if (!mergedDrf) {
       mergedDrf = parsed;
@@ -3764,6 +4694,13 @@ export function parseTechFileBundleDetailed(
         packets: { ...mergedDrf.packets, ...parsed.packets },
       };
     }
+    usedFiles.push({
+      name: df.name,
+      role: 'drf',
+      formatLabel: df.cls.formatLabel,
+      detailEn: `${Object.keys(parsed.packets).length} packets · ${Object.keys(parsed.colors).length} palette colors`,
+      detailTr: `${Object.keys(parsed.packets).length} stil paketi · ${Object.keys(parsed.colors).length} renk`,
+    });
   }
 
   let curTech = normalizeTechFile(JSON.parse(JSON.stringify(baseTech)) as TechFile);
@@ -3772,58 +4709,119 @@ export function parseTechFileBundleDetailed(
   let addedAuxiliaryCount = 0;
   let updatedRulesCount = 0;
   let hasAppliedStack = false;
+  let singleFormat: TechImportResult['format'] = 'pdk-bundle';
 
-  // 1. Apply layer stack / GDS map / .tf files first (injecting mergedDrf colors directly into .tf!)
+  // Infer node lambda early from filenames when starting from a built-in preset so DRC µm→λ conversion is exact!
+  const allSelectedNames = [...stackFiles, ...rulesFiles, ...spiceFiles].map((f) => f.name).join(' ');
+  const inferredNode = !baseTech.isCustom ? inferNodeLambdaFromNames(allSelectedNames) : null;
+  if (inferredNode && stackFiles.length + rulesFiles.length > 0) {
+    curTech.lambdaUm = inferredNode.lambdaUm;
+    curTech.defaultVdd = inferredNode.defaultVdd;
+  }
+
+  // 1. Apply layer stack / GDS map / .tf / SVRF layer files first (injecting mergedDrf colors directly into .tf!)
   for (const sf of stackFiles) {
     const trimmed = sf.content.trim();
-    const isSexpTf =
-      /\.tf$/i.test(sf.name) ||
-      /\b(techLayers|streamLayers|techDisplays|layerRules|physicalRules|spacingRules|orderedSpacingRules)\s*\(/i.test(trimmed);
-    const res = isSexpTf
-      ? parseSexpTechFile(trimmed, curTech, sf.name, hasAppliedStack, mergedDrf)
-      : parseTechFileDetailed(sf.content, curTech, sf.name);
+    const sk = sf.cls.kind === 'stack' ? sf.cls.subKind : 'stream-map';
+    const res =
+      sk === 'tf'
+        ? parseSexpTechFile(trimmed, curTech, sf.name, hasAppliedStack, mergedDrf)
+        : sk === 'stream-map'
+        ? parseStreamLayerMap(sf.content, curTech, sf.name, hasAppliedStack)
+        : sk === 'svrf-layers'
+        ? parseSvrfRuleDeck(trimmed, curTech, sf.name, hasAppliedStack)
+        : parseTechFileDetailed(sf.content, curTech, sf.name);
     curTech = res.tech;
+    singleFormat = res.format;
     matchedCoreCount += res.matchedCoreCount;
     addedDrawingCount += res.addedDrawingCount;
     addedAuxiliaryCount += res.addedAuxiliaryCount;
     updatedRulesCount += res.updatedRulesCount;
     hasAppliedStack = true;
+    usedFiles.push({
+      name: sf.name,
+      role: 'stack',
+      formatLabel: sf.cls.formatLabel,
+      detailEn: `${res.matchedCoreCount} core + ${res.addedDrawingCount + res.addedAuxiliaryCount} extra layers`,
+      detailTr: `${res.matchedCoreCount} temel + ${res.addedDrawingCount + res.addedAuxiliaryCount} ek katman`,
+    });
   }
 
-  // 1B. If display.drf was included alongside layermap/.lyp (or standalone with models), apply colors now!
+  // Re-run unified active/implant, text-layer, & maxMetalLayers finalization across merged stack files
+  if (hasAppliedStack) {
+    const matchedIds = new Set<string>();
+    for (const lid of Object.keys(curTech.layers)) {
+      if (BUILTIN_LAYER_SET.has(lid) && typeof curTech.layers[lid]?.gdsLayer === 'number') {
+        matchedIds.add(lid);
+      }
+    }
+    finalizeImportedFoundryStack(curTech, matchedIds, false);
+    if (!baseTech.isCustom && inferredNode && !stackFiles.some((sf) => /\(\s*"?lambda"?\s+[0-9.]+/i.test(sf.content))) {
+      curTech.lambdaUm = inferredNode.lambdaUm;
+      curTech.defaultVdd = inferredNode.defaultVdd;
+    }
+  }
+
+  // 1B. If display.drf was included alongside layermap/.lyp (or standalone), apply colors now!
   if (mergedDrf) {
     const drfRes = applyDisplayDrfToTech(mergedDrf, curTech, drfFiles[0].name);
     curTech = drfRes.tech;
+    if (usedFiles.length === 1) singleFormat = 'display-drf';
     updatedRulesCount += drfRes.updatedRulesCount;
   }
 
-  // 2. Merge physical rule / LEF / Magic .tech files on top of the stack
+  // 2. Merge physical rule / SVRF / .rul / LEF / Magic .tech files on top of the stack
   for (const rf of rulesFiles) {
-    const res = parseTechFileDetailed(rf.content, curTech, rf.name);
+    const sk = rf.cls.kind === 'rules' ? rf.cls.subKind : 'tlef';
+    const res =
+      sk === 'svrf-drc'
+        ? parseSvrfRuleDeck(rf.content, curTech, rf.name, hasAppliedStack)
+        : sk === 'rul-drc'
+        ? parseRulDrcDeck(rf.content, curTech, rf.name)
+        : parseTechFileDetailed(rf.content, curTech, rf.name);
     curTech = res.tech;
+    if (usedFiles.length === 0) singleFormat = res.format;
     matchedCoreCount = Math.max(matchedCoreCount, res.matchedCoreCount);
     addedDrawingCount += res.addedDrawingCount;
     updatedRulesCount += res.updatedRulesCount;
+    usedFiles.push({
+      name: rf.name,
+      role: 'drc',
+      formatLabel: rf.cls.formatLabel,
+      detailEn: `${res.updatedRulesCount} physical rule(s) applied`,
+      detailTr: `${res.updatedRulesCount} fiziksel kural uygulandı`,
+    });
   }
 
-  // 3. Bundle all SPICE / Spectre model files together so cross-file .lib / .include resolves in MEMFS
+  // 3. Bundle all SPICE / .scs model files together so cross-file .lib / .include resolves in MEMFS
   if (spiceFiles.length > 0) {
-    // Sort entry wrapper libraries (files with .lib / include calls) ahead of pure leaf model files
     const sortedSpice = [...spiceFiles].sort((a, b) => {
       const score = (c: string) =>
         (/^\s*\.lib\s+\S+\s*$/im.test(c) || /^\s*section\s+\S+/im.test(c) ? 2 : 0) +
         (/^\s*\.(?:lib|include|inc)\s+['"]?\S+['"]?/im.test(c) || /^\s*include\s+/im.test(c) ? 3 : 0);
       return score(b.content) - score(a.content);
     });
-    // Reset stale custom spiceDeckFiles only when uploading a multi-file SPICE set alongside stack files,
-    // otherwise merge cleanly into any existing custom SPICE deck so missing companion files can be appended!
     if (stackFiles.length > 0 && curTech.isCustom) {
       curTech.spiceDeckFiles = [];
     }
     for (const mf of sortedSpice) {
       const res = parseTechFileDetailed(mf.content, curTech, mf.name);
       curTech = res.tech;
+      if (usedFiles.length === 0) singleFormat = res.format;
       updatedRulesCount += res.updatedRulesCount;
+      usedFiles.push({
+        name: mf.name,
+        role: 'spice',
+        formatLabel: mf.cls.formatLabel,
+        detailEn:
+          mf.cls.kind === 'spice' && mf.cls.subKind === 'scs-model'
+            ? '.scs → ngspice transpiled'
+            : 'Mounted in ngspice deck',
+        detailTr:
+          mf.cls.kind === 'spice' && mf.cls.subKind === 'scs-model'
+            ? '.scs → ngspice dönüştürüldü'
+            : 'ngspice paketine eklendi',
+      });
     }
     const report = inspectUserPdkDeck(curTech);
     if (!baseTech.isCustom && stackFiles.length === 0) {
@@ -3855,21 +4853,131 @@ export function parseTechFileBundleDetailed(
       }
     }
     curTech = applySelectedPdkModelToTech(curTech, {
-      cornerSection: curTech.selectedSpiceCornerSection || report.recommendedCorner,
-      nmosModel: curTech.selectedNmosModel || report.recommendedNmos,
-      pmosModel: curTech.selectedPmosModel || report.recommendedPmos,
+      cornerSection: report.recommendedCorner || curTech.selectedSpiceCornerSection,
+      nmosModel: report.recommendedNmos || curTech.selectedNmosModel,
+      pmosModel: report.recommendedPmos || curTech.selectedPmosModel,
     });
   }
 
+  // 4. Detect PDK Format Family & Build Actionable Intake Guidance Report (100% vendor-neutral)
+  const hasTf = stackFiles.some((f) => f.cls.kind === 'stack' && f.cls.subKind === 'tf');
+  const hasDrf = drfFiles.length > 0;
+  const hasStreamMap = stackFiles.some((f) => f.cls.kind === 'stack' && f.cls.subKind === 'stream-map');
+  const hasSvrf =
+    rulesFiles.some((f) => f.cls.kind === 'rules' && f.cls.subKind === 'svrf-drc') ||
+    stackFiles.some((f) => f.cls.kind === 'stack' && f.cls.subKind === 'svrf-layers');
+  const hasRul = rulesFiles.some((f) => f.cls.kind === 'rules' && f.cls.subKind === 'rul-drc');
+  const hasKlayout = stackFiles.some((f) => f.cls.kind === 'stack' && (f.cls.subKind === 'lyp' || f.cls.subKind === 'lyt'));
+  const hasLef = rulesFiles.some((f) => f.cls.kind === 'rules' && f.cls.subKind === 'tlef');
+  const hasMagic = rulesFiles.some((f) => f.cls.kind === 'rules' && f.cls.subKind === 'magic-tech');
+
+  let ecosystem: PdkEcosystemId = 'generic-pdk';
+  let ecosystemLabelEn = 'Custom Foundry PDK';
+  let ecosystemLabelTr = 'Özel Foundry PDK';
+  if ((hasTf || hasDrf) && hasSvrf) {
+    ecosystem = 'oa-techfile';
+    ecosystemLabelEn = 'Techfile PDK + SVRF Rules (.tf / .drf / .cal)';
+    ecosystemLabelTr = 'Techfile PDK + SVRF Kuralları (.tf / .drf / .cal)';
+  } else if (hasTf || hasDrf || (hasStreamMap && !hasSvrf && !hasKlayout)) {
+    ecosystem = 'oa-techfile';
+    ecosystemLabelEn = 'Standard Techfile PDK (.tf / .drf / stream.map)';
+    ecosystemLabelTr = 'Standart Techfile PDK (.tf / .drf / stream.map)';
+  } else if (hasSvrf) {
+    ecosystem = 'svrf-rules';
+    ecosystemLabelEn = 'SVRF Rule & Layer Deck (.cal / .drc)';
+    ecosystemLabelTr = 'SVRF Kural & Katman Paketi (.cal / .drc)';
+  } else if (hasRul) {
+    ecosystem = 'rul-rules';
+    ecosystemLabelEn = 'DRC Rule Deck (.rul)';
+    ecosystemLabelTr = 'DRC Kural Paketi (.rul)';
+  } else if (hasKlayout) {
+    ecosystem = 'klayout';
+    ecosystemLabelEn = 'KLayout Open-PDK (.lyp / .lyt)';
+    ecosystemLabelTr = 'KLayout Açık-PDK (.lyp / .lyt)';
+  } else if (hasLef) {
+    ecosystem = 'tech-lef';
+    ecosystemLabelEn = 'Standard Tech LEF (.tlef / .lef)';
+    ecosystemLabelTr = 'Standart Tech LEF (.tlef / .lef)';
+  } else if (hasMagic) {
+    ecosystem = 'magic';
+    ecosystemLabelEn = 'Magic VLSI Technology (.tech)';
+    ecosystemLabelTr = 'Magic VLSI Teknoloji (.tech)';
+  } else if (spiceFiles.length > 0) {
+    ecosystem = 'spice-models';
+    ecosystemLabelEn = 'SPICE / .scs Model Library';
+    ecosystemLabelTr = 'SPICE / .scs Model Kütüphanesi';
+  }
+
   const report = inspectUserPdkDeck(curTech);
+  const ready = {
+    layers: hasAppliedStack || Object.keys(curTech.layers || {}).length > 26,
+    colors: hasDrf || hasKlayout,
+    drc: curTech.drcRuleSource === 'imported-pdk',
+    spice: Boolean(curTech.rawSpiceModels || (curTech.spiceDeckFiles?.length ?? 0) > 0),
+  };
+
+  const guidance: PdkIntakeGuidanceItem[] = [];
+  if (!ready.layers) {
+    guidance.push({
+      severity: 'warning',
+      code: 'missing_layers',
+      msgEn: 'No GDS layer map found yet — drop .tf, stream.map, .lyp, or .cal if you will import a .gds chip.',
+      msgTr: 'Henüz GDS katman haritası yok — bir .gds çip dosyası açacaksanız .tf, stream.map, .lyp veya .cal dosyasını da bırakın.',
+    });
+  }
+  if (!ready.spice) {
+    guidance.push({
+      severity: 'info',
+      code: 'missing_spice',
+      msgEn: 'No SPICE / .scs model files included — calibrated built-in BSIM4 will be used until you add .lib/.mdl, .l, or .scs.',
+      msgTr: 'SPICE / .scs model dosyası seçilmedi — .lib/.mdl, .l veya .scs ekleyene kadar yerleşik kalibre BSIM4 kullanılacak.',
+    });
+  }
+  if (ready.layers && !ready.drc) {
+    guidance.push({
+      severity: 'info',
+      code: 'generic_drc',
+      msgEn: 'No DRC rule file found (.tf/.map defines layers only) — quantization-safe generic λ DRC rules are active. Drop a .drc/.cal, .rul, or .tlef for exact rules.',
+      msgTr: 'DRC kural dosyası bulunamadı (.tf/.map yalnızca katmanları tanımlar) — güvenli genel λ DRC kuralları aktif. Kesin kurallar için .drc/.cal, .rul veya .tlef bırakabilirsiniz.',
+    });
+  }
+  if (report.missingIncludes.length > 0) {
+    guidance.push({
+      severity: 'warning',
+      code: 'missing_includes',
+      msgEn: `SPICE deck references missing include file(s): ${report.missingIncludes.slice(0, 4).join(', ')} — drop them here so ngspice can resolve them.`,
+      msgTr: `SPICE paketi eksik include dosyası istiyor: ${report.missingIncludes.slice(0, 4).join(', ')} — ngspice'ın bulabilmesi için bu dosyaları da bırakın.`,
+    });
+  }
+  const encryptedCount = skippedFiles.filter((s) => s.category === 'encrypted').length;
+  if (encryptedCount > 0) {
+    guidance.push({
+      severity: 'warning',
+      code: 'encrypted_skipped',
+      msgEn: `Skipped ${encryptedCount} encrypted file(s) — only plain-text SPICE / .scs decks can run in browser ngspice.`,
+      msgTr: `${encryptedCount} şifrelenmiş dosya atlandı — tarayıcı ngspice simülatörü yalnızca düz metin SPICE / .scs modellerini çalıştırabilir.`,
+    });
+  }
+
+  const intakeReport: PdkBundleIntakeReport = {
+    ecosystem,
+    ecosystemLabelEn,
+    ecosystemLabelTr,
+    totalInputFiles: valid.length + preSkipped.length,
+    usedFiles,
+    skippedFiles,
+    guidance,
+    ready,
+  };
+
   const partsEn: string[] = [];
   const partsTr: string[] = [];
   if (stackFiles.length + rulesFiles.length + drfFiles.length > 0) {
     partsEn.push(
-      `${stackFiles.length + rulesFiles.length + drfFiles.length} tech/layer/drf file(s) (${matchedCoreCount} core, ${updatedRulesCount} rules)`
+      `${stackFiles.length + rulesFiles.length + drfFiles.length} tech/layer/DRC file(s) (${matchedCoreCount} core, ${updatedRulesCount} rules)`
     );
     partsTr.push(
-      `${stackFiles.length + rulesFiles.length + drfFiles.length} teknoloji/katman/drf dosyası (${matchedCoreCount} temel, ${updatedRulesCount} kural)`
+      `${stackFiles.length + rulesFiles.length + drfFiles.length} teknoloji/katman/DRC dosyası (${matchedCoreCount} temel, ${updatedRulesCount} kural)`
     );
   }
   if (spiceFiles.length > 0) {
@@ -3880,20 +4988,36 @@ export function parseTechFileBundleDetailed(
       `${spiceFiles.length} model dosyası: ${report.nmosModels.length} NMOS, ${report.pmosModels.length} PMOS${report.cornerSections.length > 0 ? `, ${report.cornerSections.length} köşe` : ''}`
     );
   }
+  if (skippedFiles.length > 0) {
+    partsEn.push(`${skippedFiles.length} auto-skipped`);
+    partsTr.push(`${skippedFiles.length} otomatik atlandı`);
+  }
   if (report.missingIncludes.length > 0) {
     partsEn.push(`missing include: ${report.missingIncludes.slice(0, 3).join(', ')}`);
     partsTr.push(`eksik include: ${report.missingIncludes.slice(0, 3).join(', ')}`);
   }
 
+  const finalFormat: TechImportResult['format'] =
+    usedFiles.length === 1 && preSkipped.length === 0 && skippedFiles.length === 0
+      ? singleFormat
+      : 'pdk-bundle';
+
   return {
     tech: curTech,
-    format: 'pdk-bundle',
+    format: finalFormat,
     matchedCoreCount,
     addedDrawingCount,
     addedAuxiliaryCount,
     updatedRulesCount,
-    summaryEn: `Imported Pro PDK bundle (${valid.length} files): ${partsEn.join(' · ')}.`,
-    summaryTr: `Pro PDK paketi yüklendi (${valid.length} dosya): ${partsTr.join(' · ')}.`,
+    summaryEn:
+      usedFiles.length > 0
+        ? `${ecosystemLabelEn}: used ${usedFiles.length} file(s)${partsEn.length > 0 ? ` — ${partsEn.join(' · ')}` : ''}.`
+        : 'No compatible PDK files found in selection.',
+    summaryTr:
+      usedFiles.length > 0
+        ? `${ecosystemLabelTr}: ${usedFiles.length} dosya kullanıldı${partsTr.length > 0 ? ` — ${partsTr.join(' · ')}` : ''}.`
+        : 'Seçilen dosyalar arasında uyumlu PDK dosyası bulunamadı.',
+    intakeReport,
   };
 }
 

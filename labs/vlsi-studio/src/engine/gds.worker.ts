@@ -9,6 +9,7 @@ import {
   compressGdsBufferToGzip,
   decompressGdsBufferIfGzip,
   exportGdsFile,
+  extractGdsFromZipBuffer,
   GdsExportResult,
   GdsImportOptions,
   GdsImportResult,
@@ -17,6 +18,7 @@ import {
   importGdsStream,
   inspectGdsStream,
   isGzipBuffer,
+  isZipBuffer,
   ParsedGdsStream,
   parseGdsStream,
 } from './gdsExporter';
@@ -68,8 +70,8 @@ let cachedParsed: ParsedGdsStream | null = null;
 function stripGdsExt(fileName: string): string {
   return (
     fileName
-      .replace(/\.(gds2?|gdsii)(\.gz)?$/i, '')
-      .replace(/\.gz$/i, '')
+      .replace(/\.(gds2?|gdsii)(\.(gz|zip))?$/i, '')
+      .replace(/\.(gz|zip)$/i, '')
       .replace(/[^A-Za-z0-9_]/g, '_') || 'GDS_CELL'
   );
 }
@@ -194,7 +196,9 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
       }
 
       const wasGzip = isGzipBuffer(rawBuf);
+      const wasZip = !wasGzip && isZipBuffer(rawBuf);
       let gdsBuf = rawBuf;
+      let effectiveName = msg.fileName;
       if (wasGzip) {
         gdsBuf = await decompressGdsBufferIfGzip(rawBuf, (ev) => {
           postProgress(msg.id, {
@@ -205,12 +209,23 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
         });
         // Release compressed buffer immediately to minimize peak memory on 70-100MB files
         rawBuf = new ArrayBuffer(0);
+      } else if (wasZip) {
+        const extracted = await extractGdsFromZipBuffer(rawBuf, (ev) => {
+          postProgress(msg.id, {
+            ...ev,
+            phase: 'decompress',
+            pct: 20 + Math.round((ev.pct / 100) * 24),
+          });
+        });
+        gdsBuf = extracted.buffer;
+        effectiveName = extracted.entryName || msg.fileName;
+        rawBuf = new ArrayBuffer(0);
       }
 
       const uncompressedByteLength = gdsBuf.byteLength;
-      const parseStartPct = wasGzip ? 44 : 20;
+      const parseStartPct = wasGzip || wasZip ? 44 : 20;
       const parseSpanPct = 92 - parseStartPct;
-      const baseName = stripGdsExt(msg.fileName);
+      const baseName = stripGdsExt(effectiveName);
 
       const parsed = parseGdsStream(gdsBuf, baseName, (ev) => {
         postProgress(msg.id, {
@@ -242,7 +257,7 @@ self.onmessage = async (e: MessageEvent<WorkerRequest>) => {
         inspect,
         fileByteLength: fileSize,
         uncompressedByteLength,
-        wasGzip,
+        wasGzip: wasGzip || wasZip,
         parseMs: Math.round(performance.now() - tStart),
       });
       return;

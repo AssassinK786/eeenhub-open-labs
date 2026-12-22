@@ -39,13 +39,169 @@ const CORE_CONDUCTING_LAYER_SET = new Set<string>([
   'metal6',
 ]);
 
-/** Resolves authentic LV vs Thick-Oxide HV/I/O PDK MOSFET model name from physical hv_ox mask overlap */
+/**
+ * Lightweight zero-string-allocation 2D spatial hash grid for O(1) amortized
+ * rectangle/point queries across multi-ten-thousand polygon tape-out layouts.
+ */
+class SpatialRectGrid<T extends Rect> {
+  private readonly items: T[];
+  private readonly originX: number;
+  private readonly originY: number;
+  private readonly cellSize: number;
+  private readonly buckets = new Map<number, number[]>();
+  private readonly globals: number[] = [];
+  private readonly stamps: Int32Array;
+  private stampSeq = 0;
+
+  constructor(items: T[], customCellSize?: number) {
+    this.items = items;
+    this.stamps = new Int32Array(items.length);
+    if (items.length === 0) {
+      this.originX = 0;
+      this.originY = 0;
+      this.cellSize = 32;
+      return;
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < items.length; i++) {
+      const r = items[i];
+      if (r.x1 < minX) minX = r.x1;
+      if (r.y1 < minY) minY = r.y1;
+      if (r.x2 > maxX) maxX = r.x2;
+      if (r.y2 > maxY) maxY = r.y2;
+    }
+    this.originX = minX;
+    this.originY = minY;
+    const span = Math.max(32, maxX - minX, maxY - minY);
+    const divs = Math.min(256, Math.max(32, Math.round(Math.sqrt(items.length) * 1.5)));
+    this.cellSize = Math.max(8, customCellSize ?? Math.round(span / divs));
+
+    for (let i = 0; i < items.length; i++) {
+      const r = items[i];
+      const bx1 = Math.floor((r.x1 - this.originX) / this.cellSize);
+      const bx2 = Math.floor((r.x2 - this.originX) / this.cellSize);
+      const by1 = Math.floor((r.y1 - this.originY) / this.cellSize);
+      const by2 = Math.floor((r.y2 - this.originY) / this.cellSize);
+      if ((bx2 - bx1 + 1) * (by2 - by1 + 1) > 256) {
+        this.globals.push(i);
+        continue;
+      }
+      for (let bx = bx1; bx <= bx2; bx++) {
+        const rowBase = (bx + 65536) * 131072;
+        for (let by = by1; by <= by2; by++) {
+          const k = rowBase + (by + 65536);
+          let list = this.buckets.get(k);
+          if (!list) {
+            list = [];
+            this.buckets.set(k, list);
+          }
+          list.push(i);
+        }
+      }
+    }
+  }
+
+  queryIndices(r: Rect, pad = 0): number[] {
+    if (this.items.length === 0) return [];
+    let seq = ++this.stampSeq;
+    if (seq >= 0x7fffffff) {
+      this.stamps.fill(0);
+      this.stampSeq = 1;
+      seq = 1;
+    }
+    const out: number[] = [];
+    const stamps = this.stamps;
+    const globals = this.globals;
+    for (let i = 0; i < globals.length; i++) {
+      const id = globals[i];
+      if (stamps[id] !== seq) {
+        stamps[id] = seq;
+        out.push(id);
+      }
+    }
+    const bx1 = Math.floor((r.x1 - pad - this.originX) / this.cellSize);
+    const bx2 = Math.floor((r.x2 + pad - this.originX) / this.cellSize);
+    const by1 = Math.floor((r.y1 - pad - this.originY) / this.cellSize);
+    const by2 = Math.floor((r.y2 + pad - this.originY) / this.cellSize);
+    // Guard against huge query boxes spanning tens of thousands of empty cells
+    if ((bx2 - bx1 + 1) * (by2 - by1 + 1) > 2048) {
+      for (let i = 0; i < this.items.length; i++) {
+        if (stamps[i] !== seq) {
+          stamps[i] = seq;
+          out.push(i);
+        }
+      }
+      return out;
+    }
+    for (let bx = bx1; bx <= bx2; bx++) {
+      const rowBase = (bx + 65536) * 131072;
+      for (let by = by1; by <= by2; by++) {
+        const list = this.buckets.get(rowBase + (by + 65536));
+        if (!list) continue;
+        for (let i = 0; i < list.length; i++) {
+          const id = list[i];
+          if (stamps[id] !== seq) {
+            stamps[id] = seq;
+            out.push(id);
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  hasMatch(r: Rect, pred: (item: T, idx: number) => boolean, pad = 0): boolean {
+    const cands = this.queryIndices(r, pad);
+    for (let i = 0; i < cands.length; i++) {
+      const idx = cands[i];
+      if (pred(this.items[idx], idx)) return true;
+    }
+    return false;
+  }
+
+  findMatch(r: Rect, pred: (item: T, idx: number) => boolean, pad = 0): T | undefined {
+    const cands = this.queryIndices(r, pad);
+    for (let i = 0; i < cands.length; i++) {
+      const idx = cands[i];
+      const item = this.items[idx];
+      if (pred(item, idx)) return item;
+    }
+    return undefined;
+  }
+}
+
+/** Resolves explicit per-transistor PDK model tag (on active ndiff/pdiff, safe for shared-poly CMOS gates!) > HV thick-oxide mask > active PDK default MOSFET model */
 function resolveMosfetModelName(
   type: 'nmos' | 'pmos',
   channelBbox: Rect,
   hvOxBoxes: LayoutBox[],
-  tech: TechFile
+  tech: TechFile,
+  taggedActiveBoxes?: LayoutBox[]
 ): string {
+  if (taggedActiveBoxes && taggedActiveBoxes.length > 0) {
+    const targetDiffLayer = type === 'pmos' ? 'pdiff' : 'ndiff';
+    // Priority 1: polarity-specific active diffusion box (never collides across shared vertical poly!)
+    const diffTagged = taggedActiveBoxes.find(
+      (ab) =>
+        ab.layer === targetDiffLayer &&
+        ab.pdkModelName &&
+        Math.min(channelBbox.x2, ab.x2) > Math.max(channelBbox.x1, ab.x1) &&
+        Math.min(channelBbox.y2, ab.y2) > Math.max(channelBbox.y1, ab.y1)
+    );
+    if (diffTagged?.pdkModelName) return diffTagged.pdkModelName;
+    // Priority 2: legacy poly-tagged box (only if it matches polarity or no diff tag exists)
+    const polyTagged = taggedActiveBoxes.find(
+      (pb) =>
+        pb.layer === 'poly' &&
+        pb.pdkModelName &&
+        Math.min(channelBbox.x2, pb.x2) > Math.max(channelBbox.x1, pb.x1) &&
+        Math.min(channelBbox.y2, pb.y2) > Math.max(channelBbox.y1, pb.y1)
+    );
+    if (polyTagged?.pdkModelName) return polyTagged.pdkModelName;
+  }
   const base = type === 'nmos' ? tech.models.nmos.modelName : tech.models.pmos.modelName;
   if (hvOxBoxes.length === 0) return base;
   const isHv = hvOxBoxes.some(
@@ -224,8 +380,15 @@ function buildSubstrateTapDrcErrors(
     Math.min(a.x2, b.x2) > Math.max(a.x1, b.x1) &&
     Math.min(a.y2, b.y2) > Math.max(a.y1, b.y1);
 
-  const pointInAnyRect = (x: number, y: number, rects: Rect[]) =>
-    rects.some((r) => x >= r.x1 && x <= r.x2 && y >= r.y1 && y <= r.y2);
+  const nwellGrid = new SpatialRectGrid(nwellBoxes);
+  const dnwellGrid = new SpatialRectGrid(dnwellBoxes);
+  const contactGrid = new SpatialRectGrid(contactBoxes);
+
+  const pointInAnyNwell = (x: number, y: number) =>
+    nwellGrid.hasMatch(
+      { x1: x, y1: y, x2: x, y2: y },
+      (r) => x >= r.x1 && x <= r.x2 && y >= r.y1 && y <= r.y2
+    );
 
   const isCoveredByNwell = (tb: Rect): boolean => {
     if (nwellBoxes.length === 0) return false;
@@ -234,11 +397,11 @@ function buildSubstrateTapDrcErrors(
     const cx = (tb.x1 + tb.x2) / 2;
     const cy = (tb.y1 + tb.y2) / 2;
     return (
-      pointInAnyRect(cx, cy, nwellBoxes) &&
-      pointInAnyRect(tb.x1 + epsX, tb.y1 + epsY, nwellBoxes) &&
-      pointInAnyRect(tb.x2 - epsX, tb.y1 + epsY, nwellBoxes) &&
-      pointInAnyRect(tb.x1 + epsX, tb.y2 - epsY, nwellBoxes) &&
-      pointInAnyRect(tb.x2 - epsX, tb.y2 - epsY, nwellBoxes)
+      pointInAnyNwell(cx, cy) &&
+      pointInAnyNwell(tb.x1 + epsX, tb.y1 + epsY) &&
+      pointInAnyNwell(tb.x2 - epsX, tb.y1 + epsY) &&
+      pointInAnyNwell(tb.x1 + epsX, tb.y2 - epsY) &&
+      pointInAnyNwell(tb.x2 - epsX, tb.y2 - epsY)
     );
   };
 
@@ -272,7 +435,7 @@ function buildSubstrateTapDrcErrors(
   // 2. Geometric Polarity Check: P-Tap MUST lie outside N-Well (never inside an N-Well!)
   let ptapInCount = 0;
   for (const tb of ptapBoxes) {
-    const insideNw = nwellBoxes.some((nw) => overlapsStrict(tb, nw));
+    const insideNw = nwellGrid.hasMatch(tb, (nw) => overlapsStrict(tb, nw));
     if (insideNw) {
       if (ptapInCount < 20) {
         violations.push({
@@ -294,7 +457,7 @@ function buildSubstrateTapDrcErrors(
     }
   }
 
-  // Build fast tap-tile lookup tables from extracted nets
+  // Build fast spatially-indexed tap-tile lookup tables from extracted nets
   const ptapTiles: Array<{ net: ExtractedNet; x1: number; y1: number; x2: number; y2: number }> = [];
   const ntapTiles: Array<{ net: ExtractedNet; x1: number; y1: number; x2: number; y2: number }> = [];
   for (const net of nets) {
@@ -303,6 +466,8 @@ function buildSubstrateTapDrcErrors(
       else if (t.layer === 'ntap') ntapTiles.push({ net, x1: t.x1, y1: t.y1, x2: t.x2, y2: t.y2 });
     }
   }
+  const ptapTileGrid = new SpatialRectGrid(ptapTiles);
+  const ntapTileGrid = new SpatialRectGrid(ntapTiles);
 
   const baseToken = (raw: string) => raw.split(':').pop()!.split('#')[0].trim();
   const isGroundLike = (net: ExtractedNet) =>
@@ -320,12 +485,10 @@ function buildSubstrateTapDrcErrors(
 
   const findTapNet = (
     tb: Rect,
-    tiles: Array<{ net: ExtractedNet; x1: number; y1: number; x2: number; y2: number }>
+    tileGrid: SpatialRectGrid<{ net: ExtractedNet; x1: number; y1: number; x2: number; y2: number }>
   ): ExtractedNet | null => {
-    for (const t of tiles) {
-      if (overlapsStrict(tb, t)) return t.net;
-    }
-    return null;
+    const hit = tileGrid.findMatch(tb, (t) => overlapsStrict(tb, t));
+    return hit ? hit.net : null;
   };
 
   const mergeBbox = (a: Rect | undefined, b: Rect): Rect =>
@@ -343,12 +506,12 @@ function buildSubstrateTapDrcErrors(
   let globalGroundTapNet: ExtractedNet | null = null;
 
   for (const tb of ptapBoxes) {
-    if (nwellBoxes.some((nw) => overlapsStrict(tb, nw))) continue;
+    if (nwellGrid.hasMatch(tb, (nw) => overlapsStrict(tb, nw))) continue;
     // Skip isolated P-Well inside Triple-Well Deep N-Well (electrically isolated from global wafer substrate!)
-    if (dnwellBoxes.some((dw) => overlapsStrict(tb, dw))) continue;
-    const isContacted = contactBoxes.some((c) => overlapsStrict(c, tb));
+    if (dnwellGrid.hasMatch(tb, (dw) => overlapsStrict(tb, dw))) continue;
+    const isContacted = contactGrid.hasMatch(tb, (c) => overlapsStrict(c, tb));
     if (!isContacted) continue;
-    const net = findTapNet(tb, ptapTiles);
+    const net = findTapNet(tb, ptapTileGrid);
     if (!net) continue;
 
     if (isGroundLike(net)) {
@@ -401,9 +564,9 @@ function buildSubstrateTapDrcErrors(
   // 5. N-Well / N-Tap Wrong-Bias Check: Contacted N-Tap wired to GND -> Forward-Biased Well Diode & Latch-Up Short!
   const gndNtapByNet = new Map<string, { net: ExtractedNet; bbox: Rect }>();
   for (const tb of ntapBoxes) {
-    const isContacted = contactBoxes.some((c) => overlapsStrict(c, tb));
+    const isContacted = contactGrid.hasMatch(tb, (c) => overlapsStrict(c, tb));
     if (!isContacted) continue;
-    const net = findTapNet(tb, ntapTiles);
+    const net = findTapNet(tb, ntapTileGrid);
     if (!net || !isGroundLike(net)) continue;
     const existing = gndNtapByNet.get(net.id);
     gndNtapByNet.set(net.id, { net, bbox: mergeBbox(existing?.bbox, tb) });
@@ -457,11 +620,9 @@ function extractLayoutPassives(
   const passives: ExtractedPassive[] = [];
   if (boxes.length === 0) return passives;
 
-  // Build lightweight layer-indexed tile lookup for fast net resolution (carrying netId too!)
-  const tilesByLayer = new Map<
-    LayerId,
-    Array<{ x1: number; y1: number; x2: number; y2: number; netName: string; netId: string }>
-  >();
+  // Build spatially-indexed layer tile lookup for O(1) net resolution (carrying netId too!)
+  type IndexedNetTile = { x1: number; y1: number; x2: number; y2: number; netName: string; netId: string };
+  const tilesByLayer = new Map<LayerId, IndexedNetTile[]>();
   for (const net of nets) {
     for (const t of net.tiles) {
       let arr = tilesByLayer.get(t.layer);
@@ -472,6 +633,38 @@ function extractLayoutPassives(
       arr.push({ x1: t.x1, y1: t.y1, x2: t.x2, y2: t.y2, netName: net.name, netId: net.id });
     }
   }
+  const tileGridByLayer = new Map<LayerId, SpatialRectGrid<IndexedNetTile>>();
+  const getTileGrid = (lyr: LayerId): { list: IndexedNetTile[]; grid: SpatialRectGrid<IndexedNetTile> } | null => {
+    const list = tilesByLayer.get(lyr);
+    if (!list || list.length === 0) return null;
+    let grid = tileGridByLayer.get(lyr);
+    if (!grid) {
+      grid = new SpatialRectGrid(list);
+      tileGridByLayer.set(lyr, grid);
+    }
+    return { list, grid };
+  };
+
+  const boxesByLayer = new Map<LayerId, LayoutBox[]>();
+  for (const b of boxes) {
+    let arr = boxesByLayer.get(b.layer);
+    if (!arr) {
+      arr = [];
+      boxesByLayer.set(b.layer, arr);
+    }
+    arr.push(b);
+  }
+  const boxGridByLayer = new Map<LayerId, SpatialRectGrid<LayoutBox>>();
+  const getBoxGrid = (lyr: LayerId): { list: LayoutBox[]; grid: SpatialRectGrid<LayoutBox> } | null => {
+    const list = boxesByLayer.get(lyr);
+    if (!list || list.length === 0) return null;
+    let grid = boxGridByLayer.get(lyr);
+    if (!grid) {
+      grid = new SpatialRectGrid(list);
+      boxGridByLayer.set(lyr, grid);
+    }
+    return { list, grid };
+  };
 
   const rectsTouchOrOverlap = (a: Rect, b: Rect, pad = 0): boolean =>
     a.x1 - pad <= b.x2 &&
@@ -490,9 +683,12 @@ function extractLayoutPassives(
   ): Array<{ netName: string; netId: string; x1: number; y1: number; x2: number; y2: number; layer: LayerId }> => {
     const hits: Array<{ netName: string; netId: string; x1: number; y1: number; x2: number; y2: number; layer: LayerId }> = [];
     for (const lyr of layers) {
-      const tiles = tilesByLayer.get(lyr);
-      if (!tiles) continue;
-      for (const t of tiles) {
+      const entry = getTileGrid(lyr);
+      if (!entry) continue;
+      const { list, grid } = entry;
+      const cands = grid.queryIndices(r, 0);
+      for (let i = 0; i < cands.length; i++) {
+        const t = list[cands[i]];
         const hit = allowEdgeTouch
           ? rectsTouchOrOverlap(r, t, 0) &&
             (Math.min(r.x2, t.x2) - Math.max(r.x1, t.x1) > 0 ||
@@ -522,7 +718,8 @@ function extractLayoutPassives(
     return found;
   };
 
-  const contactBoxes = boxes.filter((b) => b.layer === 'contact');
+  const contactBoxes = boxesByLayer.get('contact') ?? [];
+  const contactGrid = new SpatialRectGrid(contactBoxes);
 
   const usedIds = new Set<string>();
   const allocPassiveId = (kind: 'res' | 'cap', groupName?: string, boxId?: string): string => {
@@ -620,7 +817,7 @@ function extractLayoutPassives(
         }
         const padBbox = computeBbox(pCluster);
         // Prefer the center of an actual contact cut inside this pad (sits right on the Metal1 terminal pad!)
-        const contHit = contactBoxes.find((cb) => rectsTouchOrOverlap(cb, padBbox, 1));
+        const contHit = contactGrid.findMatch(padBbox, (cb) => rectsTouchOrOverlap(cb, padBbox, 1), 1);
         const ax = contHit ? Math.round((contHit.x1 + contHit.x2) / 2) : Math.round((padBbox.x1 + padBbox.x2) / 2);
         const ay = contHit ? Math.round((contHit.y1 + contHit.y2) / 2) : Math.round((padBbox.y1 + padBbox.y2) / 2);
         termPads.push({
@@ -673,6 +870,8 @@ function extractLayoutPassives(
         valueText,
         valueSi,
         pdkModel: meta?.pdkModel,
+        wUm: Number(((resBbox.x2 - resBbox.x1) * tech.lambdaUm).toFixed(3)),
+        lUm: Number(((resBbox.y2 - resBbox.y1) * tech.lambdaUm).toFixed(3)),
         bbox: resBbox,
         groupId,
         groupName,
@@ -681,23 +880,32 @@ function extractLayoutPassives(
   }
 
   // Pass 1B: Pure Mask-Driven Resistors (Hand-drawn OR PCell poly/ndiff/pdiff/nwell covered by res_high / res_xhigh!)
-  const resMarkerBoxes = boxes.filter((b) => b.layer === 'res_high' || b.layer === 'res_xhigh');
+  const resMarkerBoxes = [
+    ...(boxesByLayer.get('res_high') ?? []),
+    ...(boxesByLayer.get('res_xhigh') ?? []),
+  ];
   if (resMarkerBoxes.length > 0) {
+    const resMarkerGrid = new SpatialRectGrid(resMarkerBoxes);
     const claimedBodyIds = new Set(resBoxes.map((b) => b.id));
     // Any res_high/res_xhigh marker already covering a Poly resistor (PCell or hand-drawn)
     // is a polysilicon resistor mask — never double-extract a phantom N-Well/Diff resistor underneath it!
-    const allPolyBoxes = boxes.filter((b) => b.layer === 'poly');
+    const polyGridEntry = getBoxGrid('poly');
     const polyMarkerIds = new Set<string>();
-    for (const mk of resMarkerBoxes) {
-      if (allPolyBoxes.some((pb) => rectsStrictOverlap(pb, mk))) {
-        polyMarkerIds.add(mk.id);
+    if (polyGridEntry) {
+      for (const mk of resMarkerBoxes) {
+        if (polyGridEntry.grid.hasMatch(mk, (pb) => rectsStrictOverlap(pb, mk))) {
+          polyMarkerIds.add(mk.id);
+        }
       }
     }
     const catalogRes = getPdkPassiveCatalog(tech).resistors;
     const bodyLayers: Array<'poly' | 'ndiff' | 'pdiff' | 'nwell'> = ['poly', 'ndiff', 'pdiff', 'nwell'];
-    const condPolyForMask = boxes.filter((b) => b.layer === 'poly' && !b.isResistorBody);
+    const condPolyForMask = (boxesByLayer.get('poly') ?? []).filter((b) => !b.isResistorBody);
+    const condPolyGrid = new SpatialRectGrid(condPolyForMask);
 
     for (const bodyLayer of bodyLayers) {
+      const layerBodies = boxesByLayer.get(bodyLayer);
+      if (!layerBodies || layerBodies.length === 0) continue;
       const segs: Array<{
         x1: number;
         y1: number;
@@ -708,9 +916,11 @@ function extractLayoutPassives(
         groupName?: string;
       }> = [];
 
-      for (const bb of boxes) {
-        if (bb.layer !== bodyLayer || claimedBodyIds.has(bb.id)) continue;
-        for (const mk of resMarkerBoxes) {
+      for (const bb of layerBodies) {
+        if (claimedBodyIds.has(bb.id)) continue;
+        const candMks = resMarkerGrid.queryIndices(bb, 0);
+        for (let mIdx = 0; mIdx < candMks.length; mIdx++) {
+          const mk = resMarkerBoxes[candMks[mIdx]];
           if (bodyLayer !== 'poly' && polyMarkerIds.has(mk.id)) continue;
           const ix1 = Math.max(bb.x1, mk.x1);
           const iy1 = Math.max(bb.y1, mk.y1);
@@ -720,7 +930,7 @@ function extractLayoutPassives(
           // Exclude diffusion regions that are MOSFET gates (poly overlaps diffusion)
           if (bodyLayer === 'ndiff' || bodyLayer === 'pdiff') {
             const ovRect = { x1: ix1, y1: iy1, x2: ix2, y2: iy2 };
-            if (condPolyForMask.some((pb) => rectsStrictOverlap(pb, ovRect))) continue;
+            if (condPolyGrid.hasMatch(ovRect, (pb) => rectsStrictOverlap(pb, ovRect))) continue;
           }
           segs.push({
             x1: ix1,
@@ -781,7 +991,7 @@ function extractLayoutPassives(
             }
           }
           const pb = computeBbox(pc);
-          const contHit = contactBoxes.find((cb) => rectsTouchOrOverlap(cb, pb, 2));
+          const contHit = contactGrid.findMatch(pb, (cb) => rectsTouchOrOverlap(cb, pb, 2), 2);
           pads.push({
             netName: pc[0].netName,
             netId: pc[0].netId,
@@ -911,6 +1121,8 @@ function extractLayoutPassives(
       valueText,
       valueSi,
       pdkModel: meta?.pdkModel,
+      wUm: Number(((Math.max(bot.x2, top.x2) - Math.min(bot.x1, top.x1)) * tech.lambdaUm).toFixed(3)),
+      lUm: Number(((Math.max(bot.y2, top.y2) - Math.min(bot.y1, top.y1)) * tech.lambdaUm).toFixed(3)),
       bbox: computeBbox([bot, top]),
       groupId,
       groupName,
@@ -939,22 +1151,27 @@ function extractLayoutPassives(
     for (const mk of mimMaskBoxes) {
       let matchedPair = false;
       for (const pair of metalPairs) {
-        const bots = boxes.filter(
-          (b) => b.layer === pair.bot && !claimedMimBoxIds.has(b.id) && rectsStrictOverlap(b, mk)
+        const botEntry = getBoxGrid(pair.bot);
+        const topEntry = getBoxGrid(pair.top);
+        if (!botEntry || !topEntry) continue;
+        const bot = botEntry.grid.findMatch(
+          mk,
+          (b) => !claimedMimBoxIds.has(b.id) && rectsStrictOverlap(b, mk)
         );
-        const tops = boxes.filter(
-          (b) => b.layer === pair.top && !claimedMimBoxIds.has(b.id) && rectsStrictOverlap(b, mk)
+        if (!bot) continue;
+        const top = topEntry.grid.findMatch(
+          mk,
+          (b) => !claimedMimBoxIds.has(b.id) && rectsStrictOverlap(b, mk)
         );
-        if (bots.length === 0 || tops.length === 0) continue;
-        const bot = bots[0];
-        const top = tops[0];
+        if (!top) continue;
         const ox1 = Math.max(mk.x1, bot.x1, top.x1);
         const oy1 = Math.max(mk.y1, bot.y1, top.y1);
         const ox2 = Math.min(mk.x2, bot.x2, top.x2);
         const oy2 = Math.min(mk.y2, bot.y2, top.y2);
         if (ox2 <= ox1 || oy2 <= oy1) continue;
         const ovRect: Rect = { x1: ox1, y1: oy1, x2: ox2, y2: oy2 };
-        if (boxes.some((v) => v.layer === pair.via && rectsStrictOverlap(v, ovRect))) continue;
+        const viaEntry = getBoxGrid(pair.via);
+        if (viaEntry && viaEntry.grid.hasMatch(ovRect, (v) => rectsStrictOverlap(v, ovRect))) continue;
 
         const netBotInfo = findNetInfoTouchingRect(bot, [pair.bot], false)[0];
         const netTopInfo = findNetInfoTouchingRect(top, [pair.top], false)[0];
@@ -1004,21 +1221,25 @@ function extractLayoutPassives(
   const mimBotLyr: LayerId = maxM >= 4 ? 'metal3' : 'metal2';
   const mimTopLyr: LayerId = maxM >= 4 ? 'metal4' : 'metal3';
   const mimViaLyr: LayerId = maxM >= 4 ? 'via3' : 'via2';
-  const viaBoxesForMim = boxes.filter((b) => b.layer === mimViaLyr);
-  const candBots = boxes.filter(
-    (b) => b.layer === mimBotLyr && !claimedMimBoxIds.has(b.id) && !b.passiveMeta
+  const viaBoxesForMim = boxesByLayer.get(mimViaLyr) ?? [];
+  const candBots = (boxesByLayer.get(mimBotLyr) ?? []).filter(
+    (b) => !claimedMimBoxIds.has(b.id) && !b.passiveMeta
   );
-  const candTops = boxes.filter(
-    (b) => b.layer === mimTopLyr && !claimedMimBoxIds.has(b.id) && !b.passiveMeta
+  const candTops = (boxesByLayer.get(mimTopLyr) ?? []).filter(
+    (b) => !claimedMimBoxIds.has(b.id) && !b.passiveMeta
   );
   if (candBots.length > 0 && candTops.length > 0) {
     const mimCatalogModel = getPdkPassiveCatalog(tech).capacitors.find((c) => c.topology === 'mim');
     const cArea = mimCatalogModel?.areaCapFfPerUm2 ?? 2.0;
     const cPerim = mimCatalogModel?.perimCapFfPerUm ?? 0.15;
+    const candBotGrid = new SpatialRectGrid(candBots);
+    const viaMimGrid = new SpatialRectGrid(viaBoxesForMim);
 
     for (const top of candTops) {
       if (claimedMimBoxIds.has(top.id)) continue;
-      for (const bot of candBots) {
+      const nearBots = candBotGrid.queryIndices(top, 0);
+      for (let bi = 0; bi < nearBots.length; bi++) {
+        const bot = candBots[nearBots[bi]];
         if (claimedMimBoxIds.has(bot.id)) continue;
         const ox1 = Math.max(top.x1, bot.x1);
         const oy1 = Math.max(top.y1, bot.y1);
@@ -1035,7 +1256,7 @@ function extractLayoutPassives(
           (bot.y2 >= top.y2 + 1 ? 1 : 0);
         if (enclosedSides < 3) continue;
         const ovRect: Rect = { x1: ox1, y1: oy1, x2: ox2, y2: oy2 };
-        if (viaBoxesForMim.some((v) => rectsStrictOverlap(v, ovRect))) continue;
+        if (viaMimGrid.hasMatch(ovRect, (v) => rectsStrictOverlap(v, ovRect))) continue;
         const netBotInfo = findNetInfoTouchingRect(bot, [mimBotLyr], false)[0];
         const netTopInfo = findNetInfoTouchingRect(top, [mimTopLyr], false)[0];
         if (!netBotInfo || !netTopInfo || netBotInfo.netName === netTopInfo.netName) continue;
@@ -1339,22 +1560,6 @@ function extractLayoutFastSpatial(
   const lambdaUm = tech.lambdaUm;
   const lambda2Um2 = lambdaUm * lambdaUm;
 
-  // Compute global bounds to pick an optimal spatial hash bucket size
-  let gMinX = Infinity;
-  let gMinY = Infinity;
-  let gMaxX = -Infinity;
-  let gMaxY = -Infinity;
-  for (const b of boxes) {
-    if (b.x1 < gMinX) gMinX = b.x1;
-    if (b.y1 < gMinY) gMinY = b.y1;
-    if (b.x2 > gMaxX) gMaxX = b.x2;
-    if (b.y2 > gMaxY) gMaxY = b.y2;
-  }
-  const span = Math.max(32, gMaxX - gMinX, gMaxY - gMinY);
-  const cellSize = Math.max(12, Math.round(span / 48));
-
-  const bucketKey = (bx: number, by: number) => `${bx},${by}`;
-
   interface SpatialPiece {
     idx: number;
     layer: CondLayer;
@@ -1365,64 +1570,6 @@ function extractLayoutFastSpatial(
     y2: number;
     isDummy?: boolean;
   }
-
-  const addToSpatial = (
-    map: Map<string, number[]>,
-    idx: number,
-    r: Rect,
-    pad = 0
-  ) => {
-    const bx1 = Math.floor((r.x1 - pad) / cellSize);
-    const bx2 = Math.floor((r.x2 + pad) / cellSize);
-    const by1 = Math.floor((r.y1 - pad) / cellSize);
-    const by2 = Math.floor((r.y2 + pad) / cellSize);
-    // Cap bucket coverage for gigantic global boxes (e.g. huge N-Well) to avoid flooding hash buckets
-    if ((bx2 - bx1 + 1) * (by2 - by1 + 1) > 400) {
-      let glob = map.get('GLOBAL');
-      if (!glob) {
-        glob = [];
-        map.set('GLOBAL', glob);
-      }
-      glob.push(idx);
-      return;
-    }
-    for (let bx = bx1; bx <= bx2; bx++) {
-      for (let by = by1; by <= by2; by++) {
-        const k = bucketKey(bx, by);
-        let list = map.get(k);
-        if (!list) {
-          list = [];
-          map.set(k, list);
-        }
-        list.push(idx);
-      }
-    }
-  };
-
-  const querySpatial = (
-    map: Map<string, number[]>,
-    r: Rect,
-    pad = 0
-  ): number[] => {
-    const seen = new Set<number>();
-    const glob = map.get('GLOBAL');
-    if (glob) {
-      for (const id of glob) seen.add(id);
-    }
-    const bx1 = Math.floor((r.x1 - pad) / cellSize);
-    const bx2 = Math.floor((r.x2 + pad) / cellSize);
-    const by1 = Math.floor((r.y1 - pad) / cellSize);
-    const by2 = Math.floor((r.y2 + pad) / cellSize);
-    for (let bx = bx1; bx <= bx2; bx++) {
-      for (let by = by1; by <= by2; by++) {
-        const list = map.get(bucketKey(bx, by));
-        if (list) {
-          for (const id of list) seen.add(id);
-        }
-      }
-    }
-    return Array.from(seen);
-  };
 
   const rectsOverlapStrict = (a: Rect, b: Rect) =>
     a.x1 < b.x2 && a.x2 > b.x1 && a.y1 < b.y2 && a.y2 > b.y1;
@@ -1437,35 +1584,65 @@ function extractLayoutFastSpatial(
       Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1) > 0);
 
   // 1. Index conductive poly boxes (excluding resistor bodies & res_high/res_xhigh masked regions!) to detect MOSFET channels
-  const resMarkerBoxes = boxes.filter((b) => b.layer === 'res_high' || b.layer === 'res_xhigh');
-  const hvOxBoxes = boxes.filter((b) => b.layer === 'hv_ox');
-  const subtractMarkers = (rect: Rect): Rect[] => {
-    if (resMarkerBoxes.length === 0) return [rect];
+  const resMarkerBoxes: LayoutBox[] = [];
+  const hvOxBoxes: LayoutBox[] = [];
+  const rawPolyBoxes: LayoutBox[] = [];
+  const nwellBoxes: LayoutBox[] = [];
+  for (let i = 0; i < boxes.length; i++) {
+    const b = boxes[i];
+    if (b.layer === 'res_high' || b.layer === 'res_xhigh') resMarkerBoxes.push(b);
+    else if (b.layer === 'hv_ox') hvOxBoxes.push(b);
+    else if (b.layer === 'poly') rawPolyBoxes.push(b);
+    else if (b.layer === 'nwell') nwellBoxes.push(b);
+  }
+  const resMarkerGrid = new SpatialRectGrid(resMarkerBoxes);
+  const rawPolyGrid = new SpatialRectGrid(rawPolyBoxes);
+  const hvOxGrid = new SpatialRectGrid(hvOxBoxes);
+
+  // Hoisted ONCE: only subtract res_high/res_xhigh markers from nwell that are NOT poly-resistor masks!
+  const nonPolyResMarkers: LayoutBox[] =
+    resMarkerBoxes.length > 0
+      ? resMarkerBoxes.filter(
+          (mk) => !rawPolyGrid.hasMatch(mk, (pb) => rectsOverlapStrict(pb, mk))
+        )
+      : [];
+  const nonPolyResMarkerGrid = new SpatialRectGrid(nonPolyResMarkers);
+
+  const subtractRectListSpatial = (
+    rect: Rect,
+    markers: LayoutBox[],
+    markerGrid: SpatialRectGrid<LayoutBox>
+  ): Rect[] => {
+    if (markers.length === 0) return [rect];
+    const candIdx = markerGrid.queryIndices(rect, 0);
+    if (candIdx.length === 0) return [rect];
     let out: Rect[] = [rect];
-    for (const mk of resMarkerBoxes) {
+    for (let i = 0; i < candIdx.length; i++) {
+      const mk = markers[candIdx[i]];
+      if (!rectsOverlapStrict(rect, mk)) continue;
       const next: Rect[] = [];
-      for (const r of out) next.push(...subtractRectFromRect(r, mk));
+      for (let j = 0; j < out.length; j++) next.push(...subtractRectFromRect(out[j], mk));
       out = next;
       if (out.length === 0) break;
     }
     return out;
   };
 
+  const subtractMarkers = (rect: Rect): Rect[] =>
+    subtractRectListSpatial(rect, resMarkerBoxes, resMarkerGrid);
+
   const polyBoxes: LayoutBox[] = [];
-  for (const b of boxes) {
-    if (b.layer === 'poly' && !b.isResistorBody) {
+  for (let i = 0; i < rawPolyBoxes.length; i++) {
+    const b = rawPolyBoxes[i];
+    if (!b.isResistorBody) {
       const parts = subtractMarkers(b);
       for (const p of parts) {
         polyBoxes.push({ ...b, x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2 });
       }
     }
   }
-  const polySpatial = new Map<string, number[]>();
-  polyBoxes.forEach((pb, i) => addToSpatial(polySpatial, i, pb));
-
-  const nwellBoxes = boxes.filter((b) => b.layer === 'nwell');
-  const nwellSpatial = new Map<string, number[]>();
-  nwellBoxes.forEach((nb, i) => addToSpatial(nwellSpatial, i, nb));
+  const polyGrid = new SpatialRectGrid(polyBoxes);
+  const nwellGrid = new SpatialRectGrid(nwellBoxes);
 
   interface RawChannel {
     type: 'nmos' | 'pmos';
@@ -1478,9 +1655,10 @@ function extractLayoutFastSpatial(
   for (const b of boxes) {
     if (!CORE_CONDUCTING_LAYER_SET.has(b.layer)) continue;
     if (b.layer === 'ndiff' || b.layer === 'pdiff') {
-      const candPolys = querySpatial(polySpatial, b);
+      const candPolys = polyGrid.queryIndices(b, 0);
       const cuts: Rect[] = [];
-      for (const pIdx of candPolys) {
+      for (let ci = 0; ci < candPolys.length; ci++) {
+        const pIdx = candPolys[ci];
         const pb = polyBoxes[pIdx];
         const ix1 = Math.max(b.x1, pb.x1);
         const iy1 = Math.max(b.y1, pb.y1);
@@ -1531,16 +1709,7 @@ function extractLayoutFastSpatial(
         });
       }
     } else if (b.layer === 'nwell') {
-      // Only subtract res_high/res_xhigh markers that are NOT poly-resistor masks sitting over field oxide
-      const nonPolyResMarkers = resMarkerBoxes.filter(
-        (mk) => !boxes.some((pb) => pb.layer === 'poly' && rectsOverlapStrict(pb, mk))
-      );
-      let nwParts: Rect[] = [b];
-      for (const mk of nonPolyResMarkers) {
-        const next: Rect[] = [];
-        for (const r of nwParts) next.push(...subtractRectFromRect(r, mk));
-        nwParts = next;
-      }
+      const nwParts = subtractRectListSpatial(b, nonPolyResMarkers, nonPolyResMarkerGrid);
       for (const r of nwParts) {
         pieces.push({
           idx: pieces.length,
@@ -1588,26 +1757,34 @@ function extractLayoutFastSpatial(
     if (ra !== rb) parent[rb] = ra;
   };
 
-  // Spatial index per CondLayer
-  const layerSpatial = new Map<CondLayer, Map<string, number[]>>();
-  for (const p of pieces) {
-    let sm = layerSpatial.get(p.layer);
-    if (!sm) {
-      sm = new Map<string, number[]>();
-      layerSpatial.set(p.layer, sm);
+  // Spatial index per CondLayer (pre-grouped pieces -> tight local grids!)
+  const piecesByLayer = new Map<CondLayer, SpatialPiece[]>();
+  for (let i = 0; i < pieces.length; i++) {
+    const p = pieces[i];
+    let arr = piecesByLayer.get(p.layer);
+    if (!arr) {
+      arr = [];
+      piecesByLayer.set(p.layer, arr);
     }
-    addToSpatial(sm, p.idx, p);
+    arr.push(p);
+  }
+  const layerSpatial = new Map<CondLayer, { list: SpatialPiece[]; grid: SpatialRectGrid<SpatialPiece> }>();
+  for (const [cl, list] of piecesByLayer.entries()) {
+    layerSpatial.set(cl, { list, grid: new SpatialRectGrid(list) });
   }
 
   // Connect same-layer touching/overlapping pieces
-  for (const p of pieces) {
-    const sm = layerSpatial.get(p.layer);
-    if (!sm) continue;
-    const cands = querySpatial(sm, p, 0);
-    for (const oIdx of cands) {
-      if (oIdx <= p.idx) continue;
-      if (rectsTouchOrOverlap(p, pieces[oIdx])) {
-        unionIdx(p.idx, oIdx);
+  for (const { list, grid } of layerSpatial.values()) {
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      const cands = grid.queryIndices(p, 0);
+      for (let ci = 0; ci < cands.length; ci++) {
+        const localIdx = cands[ci];
+        if (localIdx <= i) continue;
+        const other = list[localIdx];
+        if (rectsTouchOrOverlap(p, other)) {
+          unionIdx(p.idx, other.idx);
+        }
       }
     }
   }
@@ -1624,16 +1801,19 @@ function extractLayoutFastSpatial(
   ];
 
   for (const [viaLayer, targetLayers] of verticalLinks) {
-    const viaList = pieces.filter((p) => p.layer === viaLayer);
-    if (viaList.length === 0) continue;
-    for (const vp of viaList) {
-      for (const tl of targetLayers) {
-        const sm = layerSpatial.get(tl);
-        if (!sm) continue;
-        const cands = querySpatial(sm, vp, 0);
-        for (const tIdx of cands) {
-          if (rectsOverlapStrict(vp, pieces[tIdx])) {
-            unionIdx(vp.idx, tIdx);
+    const viaList = piecesByLayer.get(viaLayer);
+    if (!viaList || viaList.length === 0) continue;
+    for (let vi = 0; vi < viaList.length; vi++) {
+      const vp = viaList[vi];
+      for (let ti = 0; ti < targetLayers.length; ti++) {
+        const entry = layerSpatial.get(targetLayers[ti]);
+        if (!entry) continue;
+        const { list: tList, grid: tGrid } = entry;
+        const cands = tGrid.queryIndices(vp, 0);
+        for (let ci = 0; ci < cands.length; ci++) {
+          const tp = tList[cands[ci]];
+          if (rectsOverlapStrict(vp, tp)) {
+            unionIdx(vp.idx, tp.idx);
           }
         }
       }
@@ -1673,13 +1853,14 @@ function extractLayoutFastSpatial(
     ];
 
     for (const cl of searchOrder) {
-      const sm = layerSpatial.get(cl);
-      if (!sm) continue;
-      const cands = querySpatial(sm, ptRect, 0);
-      for (const idx of cands) {
-        const p = pieces[idx];
+      const entry = layerSpatial.get(cl);
+      if (!entry) continue;
+      const { list, grid } = entry;
+      const cands = grid.queryIndices(ptRect, 0);
+      for (let ci = 0; ci < cands.length; ci++) {
+        const p = list[cands[ci]];
         if (lbl.x >= p.x1 && lbl.x <= p.x2 && lbl.y >= p.y1 && lbl.y <= p.y2) {
-          matchedRoot = findRoot(idx);
+          matchedRoot = findRoot(p.idx);
           break;
         }
       }
@@ -1866,7 +2047,7 @@ function extractLayoutFastSpatial(
       const h = p.y2 - p.y1;
       const areaL2 = w * h;
       const perimL = 2 * (w + h);
-      const lDef = tech.layers[p.origLayer];
+      const lDef = getLayerDefSafe(tech, p.origLayer);
       const capFf =
         (areaL2 * lambda2Um2 * lDef.areaCapAfPerUm2 +
           perimL * lambdaUm * lDef.perimCapAfPerUm) /
@@ -1912,6 +2093,9 @@ function extractLayoutFastSpatial(
   const mosfets: ExtractedMosfet[] = [];
   const polySm = layerSpatial.get('poly');
   const nwSm = layerSpatial.get('nwell');
+  const taggedPolyFast = boxes.filter(
+    (b) => (b.layer === 'ndiff' || b.layer === 'pdiff' || b.layer === 'poly') && b.pdkModelName
+  );
 
   rawChannels.slice(0, 2000).forEach((ch, idx) => {
     const cb = ch.bbox;
@@ -1921,9 +2105,11 @@ function extractLayoutFastSpatial(
     // Find gate net from overlapping poly piece
     let gateNet = 'FLOATING_GATE';
     if (polySm) {
-      for (const pIdx of querySpatial(polySm, cb, 0)) {
-        if (rectsOverlapStrict(cb, pieces[pIdx])) {
-          gateNet = rootToNetName.get(findRoot(pIdx)) || gateNet;
+      const cands = polySm.grid.queryIndices(cb, 0);
+      for (let ci = 0; ci < cands.length; ci++) {
+        const pp = polySm.list[cands[ci]];
+        if (rectsOverlapStrict(cb, pp)) {
+          gateNet = rootToNetName.get(findRoot(pp.idx)) || gateNet;
           break;
         }
       }
@@ -1932,8 +2118,9 @@ function extractLayoutFastSpatial(
     // Find adjacent S/D pieces touching the channel edges
     const sdTouching: SpatialPiece[] = [];
     if (sdSm) {
-      for (const sIdx of querySpatial(sdSm, cb, 0)) {
-        const sp = pieces[sIdx];
+      const cands = sdSm.grid.queryIndices(cb, 0);
+      for (let ci = 0; ci < cands.length; ci++) {
+        const sp = sdSm.list[cands[ci]];
         if (rectsTouchOrOverlap(cb, sp)) {
           sdTouching.push(sp);
         }
@@ -1983,16 +2170,22 @@ function extractLayoutFastSpatial(
     // Determine Bulk net (N-Well for PMOS, Substrate 0 for NMOS)
     let bulkNet = ch.type === 'nmos' ? '0' : 'VDD';
     if (ch.type === 'pmos' && nwSm) {
-      for (const nwIdx of querySpatial(nwSm, cb, 0)) {
-        if (rectsOverlapStrict(cb, pieces[nwIdx])) {
-          bulkNet = rootToNetName.get(findRoot(nwIdx)) || 'VDD';
+      const cands = nwSm.grid.queryIndices(cb, 0);
+      for (let ci = 0; ci < cands.length; ci++) {
+        const nwp = nwSm.list[cands[ci]];
+        if (rectsOverlapStrict(cb, nwp)) {
+          bulkNet = rootToNetName.get(findRoot(nwp.idx)) || 'VDD';
           break;
         }
       }
     }
 
     const mId = `M${idx + 1}`;
-    const modelName = resolveMosfetModelName(ch.type, cb, hvOxBoxes, tech);
+    const nearbyHvOx =
+      hvOxBoxes.length > 0
+        ? hvOxGrid.queryIndices(cb, 0).map((hi) => hvOxBoxes[hi])
+        : hvOxBoxes;
+    const modelName = resolveMosfetModelName(ch.type, cb, nearbyHvOx, tech, taggedPolyFast);
 
     mosfets.push({
       id: mId,
@@ -2030,30 +2223,203 @@ function extractLayoutFastSpatial(
   });
 
   // 6. Fast essential DRC checks (capped at 100 violations for large GDS files)
+  //    Merged-polygon MIN_WIDTH: GDSII L/T/U/stepped BOUNDARY shapes are decomposed into abutting
+  //    scanline strips (e.g. 111λ×2λ + 111λ×2λ + 111λ×5λ = 111λ×9λ solid metal bus). Always verify
+  //    width against the union of touching/overlapping same-layer shapes before flagging MIN_WIDTH!
   const drcViolations: DrcViolation[] = [
     ...buildShortedLabelDrcErrors(shortedLabels, lang),
     ...buildSplitNetDrcWarnings(splitNets, lang),
   ];
-  for (const b of boxes) {
-    if (drcViolations.length >= 100) break;
+
+  const narrowCandidates: LayoutBox[] = [];
+  const layersWithNarrow = new Set<LayerId>();
+  for (let i = 0; i < boxes.length; i++) {
+    const b = boxes[i];
     const lDef = getLayerDefSafe(tech, b.layer);
-    const w = b.x2 - b.x1;
-    const h = b.y2 - b.y1;
-    if (lDef.minWidthLambda > 0 && (w < lDef.minWidthLambda || h < lDef.minWidthLambda)) {
-      drcViolations.push({
-        id: `drc-w-${drcViolations.length}`,
-        ruleCode: 'MIN_WIDTH',
-        title:
-          lang === 'en'
-            ? `${getLayerDisplayName(lDef, lang)} Minimum Width`
-            : `${getLayerDisplayName(lDef, lang)} Minimum Genişlik`,
-        message:
-          lang === 'en'
-            ? `${getLayerDisplayName(lDef, lang)} size (${w}λ×${h}λ) is below minimum width ${lDef.minWidthLambda}λ.`
-            : `${getLayerDisplayName(lDef, lang)} ölçüsü (${w}λ×${h}λ) minimum genişlik olan ${lDef.minWidthLambda}λ değerinden küçük.`,
-        severity: 'error',
-        bbox: { x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 },
-      });
+    if (lDef.minWidthLambda > 0 && (b.x2 - b.x1 < lDef.minWidthLambda || b.y2 - b.y1 < lDef.minWidthLambda)) {
+      narrowCandidates.push(b);
+      layersWithNarrow.add(b.layer);
+    }
+  }
+
+  if (narrowCandidates.length > 0) {
+    const isGenericFallbackRules = tech.drcRuleSource === 'generic-fallback';
+    const rawLayerGrids = new Map<LayerId, { list: LayoutBox[]; grid: SpatialRectGrid<LayoutBox> }>();
+    for (const lid of layersWithNarrow) {
+      const list: LayoutBox[] = [];
+      for (let i = 0; i < boxes.length; i++) {
+        if (boxes[i].layer === lid) list.push(boxes[i]);
+      }
+      rawLayerGrids.set(lid, { list, grid: new SpatialRectGrid(list) });
+    }
+
+    const boxesShareEdgeOrArea = (a: Rect, c: Rect): boolean => {
+      const ox = Math.min(a.x2, c.x2) - Math.max(a.x1, c.x1);
+      const oy = Math.min(a.y2, c.y2) - Math.max(a.y1, c.y1);
+      return ox >= 0 && oy >= 0 && (ox > 0 || oy > 0);
+    };
+
+    const reportedWidthKeys = new Set<string>();
+
+    for (let ci = 0; ci < narrowCandidates.length; ci++) {
+      if (drcViolations.length >= 100) break;
+      const b = narrowCandidates[ci];
+      const lDef = getLayerDefSafe(tech, b.layer);
+      const minW = lDef.minWidthLambda;
+      const rawW = b.x2 - b.x1;
+      const rawH = b.y2 - b.y1;
+      const entry = rawLayerGrids.get(b.layer)!;
+
+      // Gather touching/overlapping same-layer neighbors within 2 BFS hops (bounded for O(1) cost)
+      const padWin: Rect = {
+        x1: b.x1 - minW * 2,
+        y1: b.y1 - minW * 2,
+        x2: b.x2 + minW * 2,
+        y2: b.y2 + minW * 2,
+      };
+      const cluster: LayoutBox[] = [b];
+      const seenIds = new Set<string>([b.id]);
+      let frontier: LayoutBox[] = [b];
+      for (let hop = 0; hop < 2 && frontier.length > 0 && cluster.length < 64; hop++) {
+        const nextFrontier: LayoutBox[] = [];
+        for (let fi = 0; fi < frontier.length && cluster.length < 64; fi++) {
+          const cur = frontier[fi];
+          const nbrIdx = entry.grid.queryIndices(cur, 0);
+          for (let ni = 0; ni < nbrIdx.length && cluster.length < 64; ni++) {
+            const cand = entry.list[nbrIdx[ni]];
+            if (seenIds.has(cand.id)) continue;
+            if (!boxesShareEdgeOrArea(cur, cand)) continue;
+            if (cand.x2 <= padWin.x1 || cand.x1 >= padWin.x2 || cand.y2 <= padWin.y1 || cand.y1 >= padWin.y2) {
+              continue;
+            }
+            seenIds.add(cand.id);
+            cluster.push(cand);
+            nextFrontier.push(cand);
+          }
+        }
+        frontier = nextFrontier;
+      }
+
+      let failed = false;
+      let actualMinW = Math.min(rawW, rawH);
+
+      if (cluster.length === 1) {
+        // Isolated polygon: raw dimensions are exact
+        failed = true;
+      } else {
+        // Exact 2D local coordinate compression of clipped cluster inside [b - minW, b + minW]
+        const clipWin: Rect = {
+          x1: b.x1 - minW,
+          y1: b.y1 - minW,
+          x2: b.x2 + minW,
+          y2: b.y2 + minW,
+        };
+        const clipped: Rect[] = [];
+        const xSet = new Set<number>([b.x1, b.x2]);
+        const ySet = new Set<number>([b.y1, b.y2]);
+        for (let k = 0; k < cluster.length; k++) {
+          const r = cluster[k];
+          const rx1 = Math.max(clipWin.x1, r.x1);
+          const ry1 = Math.max(clipWin.y1, r.y1);
+          const rx2 = Math.min(clipWin.x2, r.x2);
+          const ry2 = Math.min(clipWin.y2, r.y2);
+          if (rx2 > rx1 && ry2 > ry1) {
+            clipped.push({ x1: rx1, y1: ry1, x2: rx2, y2: ry2 });
+            xSet.add(rx1);
+            xSet.add(rx2);
+            ySet.add(ry1);
+            ySet.add(ry2);
+          }
+        }
+        const lxs = Array.from(xSet).sort((u, v) => u - v);
+        const lys = Array.from(ySet).sort((u, v) => u - v);
+        const lnx = lxs.length - 1;
+        const lny = lys.length - 1;
+
+        if (lnx > 0 && lny > 0 && lnx * lny <= 16384) {
+          const grid = new Uint8Array(lnx * lny);
+          for (let k = 0; k < clipped.length; k++) {
+            const r = clipped[k];
+            for (let ix = 0; ix < lnx; ix++) {
+              if (lxs[ix] < r.x1 || lxs[ix + 1] > r.x2) continue;
+              const colOff = ix * lny;
+              for (let iy = 0; iy < lny; iy++) {
+                if (lys[iy] >= r.y1 && lys[iy + 1] <= r.y2) {
+                  grid[colOff + iy] = 1;
+                }
+              }
+            }
+          }
+
+          // Inspect only sub-tiles inside b
+          const bIxStart = lxs.indexOf(b.x1);
+          const bIxEnd = lxs.indexOf(b.x2);
+          const bIyStart = lys.indexOf(b.y1);
+          const bIyEnd = lys.indexOf(b.y2);
+          let worstSpan = Infinity;
+
+          for (let ix = bIxStart; ix < bIxEnd; ix++) {
+            const tileDx = lxs[ix + 1] - lxs[ix];
+            for (let iy = bIyStart; iy < bIyEnd; iy++) {
+              if (!grid[ix * lny + iy]) continue;
+              const tileDy = lys[iy + 1] - lys[iy];
+
+              let lI = ix;
+              while (lI > 0 && grid[(lI - 1) * lny + iy]) lI--;
+              let rI = ix;
+              while (rI + 1 < lnx && grid[(rI + 1) * lny + iy]) rI++;
+              const hSpan = lxs[rI + 1] - lxs[lI];
+
+              let bJ = iy;
+              while (bJ > 0 && grid[ix * lny + (bJ - 1)]) bJ--;
+              let tJ = iy;
+              while (tJ + 1 < lny && grid[ix * lny + (tJ + 1)]) tJ++;
+              const vSpan = lys[tJ + 1] - lys[bJ];
+
+              if (hSpan < minW || vSpan < minW) {
+                // On layer-only imported GDS stacks with integer-λ snapping, ignore <=1λ edge
+                // quantization jogs along wide (>= 2*minW) abutting polygons.
+                if (isGenericFallbackRules) {
+                  const isTinyQuantJogH = vSpan < minW && hSpan >= minW * 2 && tileDx <= 1;
+                  const isTinyQuantJogV = hSpan < minW && vSpan >= minW * 2 && tileDy <= 1;
+                  if (isTinyQuantJogH || isTinyQuantJogV) continue;
+                }
+                const localMin = Math.min(hSpan, vSpan);
+                if (localMin < worstSpan) worstSpan = localMin;
+                failed = true;
+              }
+            }
+          }
+
+          if (failed && Number.isFinite(worstSpan)) {
+            actualMinW = worstSpan;
+          }
+        }
+      }
+
+      if (failed) {
+        const dedupKey = `${b.layer}:${b.x1}:${b.y1}:${b.x2}:${b.y2}`;
+        if (reportedWidthKeys.has(dedupKey)) continue;
+        reportedWidthKeys.add(dedupKey);
+        const dimLabel =
+          cluster.length === 1
+            ? `${rawW}λ×${rawH}λ`
+            : `${actualMinW}λ (merged)`;
+        drcViolations.push({
+          id: `drc-w-${drcViolations.length}`,
+          ruleCode: 'MIN_WIDTH',
+          title:
+            lang === 'en'
+              ? `${getLayerDisplayName(lDef, lang)} Minimum Width`
+              : `${getLayerDisplayName(lDef, lang)} Minimum Genişlik`,
+          message:
+            lang === 'en'
+              ? `${getLayerDisplayName(lDef, lang)} size (${dimLabel}) is below minimum width ${minW}λ.`
+              : `${getLayerDisplayName(lDef, lang)} ölçüsü (${dimLabel}) minimum genişlik olan ${minW}λ değerinden küçük.`,
+          severity: 'error',
+          bbox: { x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 },
+        });
+      }
     }
   }
 
@@ -2061,8 +2427,8 @@ function extractLayoutFastSpatial(
   for (const m of mosfets) {
     if (drcViolations.length >= 100) break;
     if (m.type === 'pmos') {
-      const inNw = querySpatial(nwellSpatial, m.channelBbox, 0).some((nwIdx) =>
-        rectsOverlapStrict(m.channelBbox, nwellBoxes[nwIdx])
+      const inNw = nwellGrid.hasMatch(m.channelBbox, (nw) =>
+        rectsOverlapStrict(m.channelBbox, nw)
       );
       if (!inNw) {
         drcViolations.push({
@@ -2755,6 +3121,10 @@ export function extractLayout(
   // 7. Build final ExtractedMosfet list
   const mosfets: ExtractedMosfet[] = [];
   let mosCounter = 1;
+  const hvOxBoxesGrid = boxes.filter((b) => b.layer === 'hv_ox');
+  const taggedPolyGrid = boxes.filter(
+    (b) => (b.layer === 'ndiff' || b.layer === 'pdiff' || b.layer === 'poly') && b.pdkModelName
+  );
 
   const mosfetRoots: Array<{
     id: string;
@@ -2854,7 +3224,6 @@ export function extractLayout(
       gateRoot: rm.gateRoot,
       sourceRoot: sourceTerm?.netRoot,
     });
-    const hvOxBoxesGrid = boxes.filter((b) => b.layer === 'hv_ox');
     mosfets.push({
       id: mId,
       type: rm.type,
@@ -2862,7 +3231,8 @@ export function extractLayout(
         rm.type,
         { x1: minX, y1: minY, x2: maxX, y2: maxY },
         hvOxBoxesGrid,
-        tech
+        tech,
+        taggedPolyGrid
       ),
       drainNet,
       gateNet,

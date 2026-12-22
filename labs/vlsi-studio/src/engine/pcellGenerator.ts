@@ -276,12 +276,35 @@ class PCellBuilder {
       maxY = 10;
     }
 
+    const explicitMosModel =
+      pcellParams &&
+      (pcellParams.kind === 'mosfet' ||
+        pcellParams.kind === 'diff_pair' ||
+        pcellParams.kind === 'current_mirror') &&
+      pcellParams.pdkModelName
+        ? pcellParams.pdkModelName.trim()
+        : undefined;
+
+    const explicitMosLayer =
+      pcellParams &&
+      (pcellParams.kind === 'mosfet' ||
+        pcellParams.kind === 'diff_pair' ||
+        pcellParams.kind === 'current_mirror') &&
+      pcellParams.pdkModelName
+        ? pcellParams.mosType === 'pmos'
+          ? 'pdiff'
+          : 'ndiff'
+        : undefined;
+
     const normBoxes = this.boxes.map((b) => ({
       ...b,
       x1: b.x1 - minX,
       y1: b.y1 - minY,
       x2: b.x2 - minX,
       y2: b.y2 - minY,
+      ...(explicitMosModel && explicitMosLayer && b.layer === explicitMosLayer
+        ? { pdkModelName: explicitMosModel }
+        : {}),
     }));
     const normLabels = this.labels.map((l) => ({
       ...l,
@@ -643,17 +666,19 @@ export function generateMosfetPCell(
   const totalWLambda = W * fingers;
   const totalWUm = (totalWLambda * tech.lambdaUm).toFixed(2);
   const lUm = (L * tech.lambdaUm).toFixed(2);
+  const modelSuffix = params.pdkModelName ? `_${params.pdkModelName.replace(/[^A-Za-z0-9_]/g, '')}` : '';
   const cellName =
     params.instanceTag ||
-    `${params.mosType.toUpperCase()}_W${W}x${fingers}_L${L}`;
+    `${params.mosType.toUpperCase()}${modelSuffix}_W${W}x${fingers}_L${L}`;
 
   return b2.finalize(
     `pcell-${cellName.toLowerCase()}`,
     cellName,
-    `${params.mosType.toUpperCase()} PCell (W=${totalWUm}µm, L=${lUm}µm, NF=${fingers})`,
-    `${params.mosType.toUpperCase()} PCell (W=${totalWUm}µm, L=${lUm}µm, ${fingers} Parmak)`,
+    `${params.mosType.toUpperCase()}${params.pdkModelName ? ` · ${params.pdkModelName}` : ''} PCell (W=${totalWUm}µm, L=${lUm}µm, NF=${fingers})`,
+    `${params.mosType.toUpperCase()}${params.pdkModelName ? ` · ${params.pdkModelName}` : ''} PCell (W=${totalWUm}µm, L=${lUm}µm, ${fingers} Parmak)`,
     tech,
     [
+      ...(params.pdkModelName ? [{ label: 'PDK Model', value: params.pdkModelName }] : []),
       { label: 'Total W/L', value: `${totalWLambda}λ/${L}λ (${totalWUm}/${lUm}µm)` },
       { label: 'Fingers', value: `${fingers}${params.dummyGates ? ' + 2 Dummy' : ''}` },
       { label: 'Guard Ring', value: params.guardRing ? 'ON' : 'OFF' },

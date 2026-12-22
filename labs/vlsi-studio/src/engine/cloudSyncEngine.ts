@@ -752,7 +752,7 @@ function buildLocalFromRemotePayload(
   return buildStoredWorkspaceProject({
     id,
     name,
-    version: payload.version || '1.9.7',
+    version: payload.version || '1.9.8',
     cellName: payload.cellName || name.toUpperCase(),
     tech,
     boxes,

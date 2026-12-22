@@ -1629,7 +1629,8 @@ export function resolvePulseParams(
   const vHigh = cfg.vHighV ?? vdd;
   const v1 = isInv ? vHigh : vLow;
   const v2 = isInv ? vLow : vHigh;
-  const perNs = Math.max(0.05, cfg.periodNs ?? basePeriodNs * Math.pow(2, inputIdx));
+  const safePow = Math.min(12, Math.max(0, inputIdx));
+  const perNs = Math.max(0.05, cfg.periodNs ?? basePeriodNs * Math.pow(2, safePow));
   const trNs = Math.max(1e-4, cfg.risePs !== undefined ? cfg.risePs * 1e-3 : defaultRiseNs);
   const tfNs = Math.max(1e-4, cfg.fallPs !== undefined ? cfg.fallPs * 1e-3 : trNs);
   const defaultDelay = Number((perNs * 0.2).toFixed(4));

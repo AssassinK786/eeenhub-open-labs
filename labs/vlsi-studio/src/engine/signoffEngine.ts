@@ -29,13 +29,52 @@ function rectsStrictlyOverlap(a: Rect, b: Rect): boolean {
 }
 
 function isGroundNetName(raw: string): boolean {
-  const u = raw.trim().toUpperCase();
-  return u === '0' || u === 'GND' || u === 'VSS' || u === 'AVSS' || u === 'DVSS';
+  const leaf = raw.trim().split(':').pop()!.split('#')[0].replace(/!+$/, '').toUpperCase();
+  if (!leaf) return false;
+  if (
+    leaf === '0' ||
+    leaf === 'GND' ||
+    leaf === 'VSS' ||
+    leaf === 'AVSS' ||
+    leaf === 'DVSS' ||
+    leaf === 'VSSA' ||
+    leaf === 'VSSD' ||
+    leaf === 'AGND' ||
+    leaf === 'DGND' ||
+    leaf === 'VGND' ||
+    leaf === 'PGND' ||
+    leaf === 'GNDA' ||
+    leaf === 'GNDD'
+  ) {
+    return true;
+  }
+  return (
+    /(?:^|_)(?:GND|VSS|AVSS|DVSS|AGND|DGND|VGND)(?:\d*)$/.test(leaf) ||
+    /^(?:GND|VSS)_(?:SUB|CORE|IO|DIG|ANA|PAD|ESD|IN|OUT|A|D|0|1|2)\d*$/.test(leaf)
+  );
 }
 
 function isVddNetName(raw: string): boolean {
-  const u = raw.trim().toUpperCase();
-  return u === 'VDD' || u === 'VCC' || u === 'AVDD' || u === 'DVDD';
+  const leaf = raw.trim().split(':').pop()!.split('#')[0].replace(/!+$/, '').toUpperCase();
+  if (!leaf) return false;
+  if (
+    leaf === 'VDD' ||
+    leaf === 'VCC' ||
+    leaf === 'AVDD' ||
+    leaf === 'DVDD' ||
+    leaf === 'VDDA' ||
+    leaf === 'VDDD' ||
+    leaf === 'VPWR' ||
+    leaf === 'VDDIO' ||
+    leaf === 'VCCA' ||
+    leaf === 'VCCD'
+  ) {
+    return true;
+  }
+  return (
+    /(?:^|_)(?:VDD|VCC|AVDD|DVDD|VDDA|VDDD|VPWR)(?:\d*)$/.test(leaf) ||
+    /^(?:VDD|VCC)_(?:CORE|IO|DIG|ANA|PAD|ESD|IN|OUT|18|33|12|25|50|A|D|1|2)\d*$/.test(leaf)
+  );
 }
 
 export interface LatchupMosMetric {
@@ -569,10 +608,23 @@ export function runSignoffSuite(
     if (worstRatio <= 0) continue;
     if (worstRatio > maxObservedAntennaRatio) maxObservedAntennaRatio = worstRatio;
 
+    // Real CMOS wafer plasma-discharge physics: an active S/D diffusion junction (ndiff/pdiff
+    // driver output or reverse-biased antenna diode) already fabricated at M1 shunts upper-metal
+    // plasma charge safely into the well/substrate, raising the allowable PAR dramatically.
+    const diffAreaL2 =
+      (net.layerBreakdown.ndiff?.areaLambda2 ?? 0) +
+      (net.layerBreakdown.pdiff?.areaLambda2 ?? 0);
+    const diffAreaUm2 = diffAreaL2 * tech.lambdaUm * tech.lambdaUm;
+    const effectiveAntennaLimit =
+      diffAreaUm2 > 0
+        ? limits.antennaMaxRatio +
+          Math.round(4000 * diffAreaUm2 + 200 * (diffAreaUm2 / gateArea))
+        : limits.antennaMaxRatio;
+
     const status: 'pass' | 'warn' | 'fail' =
-      worstRatio > limits.antennaMaxRatio
+      worstRatio > effectiveAntennaLimit
         ? 'fail'
-        : worstRatio > limits.antennaMaxRatio * 0.65
+        : worstRatio > effectiveAntennaLimit * 0.65
         ? 'warn'
         : 'pass';
 
@@ -583,7 +635,7 @@ export function runSignoffSuite(
       maxLayer: worstLayer,
       metalAreaUm2: worstMetalArea,
       ratio: worstRatio,
-      limitRatio: limits.antennaMaxRatio,
+      limitRatio: effectiveAntennaLimit,
       status,
       bbox,
     });
@@ -600,8 +652,8 @@ export function runSignoffSuite(
             : `"${net.name}" Düğümünde Anten İhlali (${Math.round(worstRatio)}:1)`,
         message:
           lang === 'en'
-            ? `Net "${net.name}" has ${worstLayer.toUpperCase()} area ${worstMetalArea.toFixed(2)}µm² driving only ${gateArea.toFixed(4)}µm² of gate oxide (Ratio ${worstRatio.toFixed(0)}:1 > ${limits.antennaMaxRatio}:1).`
-            : `"${net.name}" düğümündeki ${worstLayer.toUpperCase()} alanı (${worstMetalArea.toFixed(2)}µm²) / kapı oksit alanı (${gateArea.toFixed(4)}µm²) oranı ${worstRatio.toFixed(0)}:1 (> ${limits.antennaMaxRatio}:1).`,
+            ? `Net "${net.name}" has ${worstLayer.toUpperCase()} area ${worstMetalArea.toFixed(2)}µm² driving only ${gateArea.toFixed(4)}µm² of gate oxide (Ratio ${worstRatio.toFixed(0)}:1 > ${effectiveAntennaLimit}:1).`
+            : `"${net.name}" düğümündeki ${worstLayer.toUpperCase()} alanı (${worstMetalArea.toFixed(2)}µm²) / kapı oksit alanı (${gateArea.toFixed(4)}µm²) oranı ${worstRatio.toFixed(0)}:1 (> ${effectiveAntennaLimit}:1).`,
         fixHint:
           lang === 'en'
             ? `Break the long ${worstLayer.toUpperCase()} run near the gate with an upper-layer Metal Jumper (via up & back down) or add a reverse-biased N+/P-Sub Antenna Diode.`

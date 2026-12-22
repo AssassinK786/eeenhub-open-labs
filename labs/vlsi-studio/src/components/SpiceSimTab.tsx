@@ -457,6 +457,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
   );
   const [showAllOpNodes, setShowAllOpNodes] = useState<boolean>(false);
   const [showAllOpMos, setShowAllOpMos] = useState<boolean>(false);
+  const [showAllDrivenPins, setShowAllDrivenPins] = useState<boolean>(false);
   const [integrationMethod, setIntegrationMethod] = useState<TranIntegrationMethod>('trapezoidal');
   const [tranRunNonce, setTranRunNonce] = useState<number>(0);
   const [isSimulatingTran, setIsSimulatingTran] = useState<boolean>(false);
@@ -655,6 +656,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     setStepPsChoice(analogPreset.kind === 'digital' && simMosfets.length <= 120 ? 2 : 'auto');
     setShowAllOpNodes(false);
     setShowAllOpMos(false);
+    setShowAllDrivenPins(false);
     const starterVec = generateDefaultVectorProgram(classified.inputNets, classified.outputNets);
     setVectorProgramText(starterVec.program);
     setVectorCycleNs(starterVec.cyclePeriodNs);
@@ -2335,6 +2337,57 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     [allProbeCandidates]
   );
 
+  const activeDrivenSet = useMemo(() => new Set(activeDrivenNets), [activeDrivenNets]);
+
+  // Bounded non-rail option list for `<select>` dropdowns so 8,000-net full chips never create 40,000 `<option>` DOM nodes!
+  const selectSignalCandidates = useMemo(() => {
+    const nonPwr = allProbeCandidates.filter((p) => p.role !== 'PWR');
+    if (nonPwr.length <= 200) return nonPwr;
+    const mustKeep = new Set(
+      [
+        activeTranInput,
+        activeTranOutput,
+        activeSweepInput,
+        activeDcOutput,
+        activeAcInput,
+        activeAcRefInput,
+        activeAcOutput,
+        ...probedNets,
+      ].filter(Boolean)
+    );
+    const out: typeof nonPwr = [];
+    const seen = new Set<string>();
+    for (const p of nonPwr) {
+      if (mustKeep.has(p.name) && !seen.has(p.name)) {
+        seen.add(p.name);
+        out.push(p);
+      }
+    }
+    for (const p of nonPwr) {
+      if (out.length >= 200) break;
+      if (!seen.has(p.name)) {
+        seen.add(p.name);
+        out.push(p);
+      }
+    }
+    return out;
+  }, [
+    allProbeCandidates,
+    activeTranInput,
+    activeTranOutput,
+    activeSweepInput,
+    activeDcOutput,
+    activeAcInput,
+    activeAcRefInput,
+    activeAcOutput,
+    probedNets,
+  ]);
+
+  const addableDriveCandidates = useMemo(
+    () => selectSignalCandidates.filter((p) => !activeDrivenSet.has(p.name)).slice(0, 150),
+    [selectSignalCandidates, activeDrivenSet]
+  );
+
   // Active traces plotted on the oscilloscope (driven directly by probedNets!)
   const visibleSignals = useMemo(() => {
     const valid = probedNets
@@ -3493,9 +3546,10 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
     const latestOp = simEngine === 'ngspice' ? ngAcResult?.opResult ?? ngOpResult : fastOpResult;
     const outDcV = latestOp?.nodeVoltages?.[activeAcOutput];
     const satOk = bsimSpec ? bsimSpec.satCount === bsimSpec.totalMos && bsimSpec.totalMos > 0 : null;
-    const addableNodes = allProbeCandidates.filter(
-      (p) => p.role !== 'PWR' && !acBiasPinList.includes(p.name)
-    );
+    const acBiasPinSet = new Set(acBiasPinList);
+    const addableNodes = selectSignalCandidates
+      .filter((p) => !acBiasPinSet.has(p.name))
+      .slice(0, 150);
     const isExpanded = alwaysExpanded || openAcBiasDrawer;
 
     return (
@@ -6054,13 +6108,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                             onChange={(e) => setSelectedTranInput(e.target.value)}
                             className="w-full bg-slate-800 border border-slate-700 rounded px-1.5 py-0.5 text-[10.5px] font-mono font-bold text-amber-300"
                           >
-                            {allProbeCandidates
-                              .filter((p) => p.role !== 'PWR')
-                              .map((p) => (
-                                <option key={p.name} value={p.name}>
-                                  {p.name} [{p.role}]
-                                </option>
-                              ))}
+                            {selectSignalCandidates.map((p) => (
+                              <option key={p.name} value={p.name}>
+                                {p.name} [{p.role}]
+                              </option>
+                            ))}
                           </select>
                         </label>
                         <label className="space-y-0.5">
@@ -6073,29 +6125,25 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                             onChange={(e) => setSelectedTranOutput(e.target.value)}
                             className="w-full bg-slate-800 border border-slate-700 rounded px-1.5 py-0.5 text-[10.5px] font-mono font-bold text-sky-300"
                           >
-                            {allProbeCandidates
-                              .filter((p) => p.role !== 'PWR')
-                              .map((p) => (
-                                <option key={p.name} value={p.name}>
-                                  {p.name} [{p.role}]
-                                </option>
-                              ))}
+                            {selectSignalCandidates.map((p) => (
+                              <option key={p.name} value={p.name}>
+                                {p.name} [{p.role}]
+                              </option>
+                            ))}
                           </select>
                         </label>
                       </div>
 
                       {/* Driven Pin Sources + Drive Any Custom Pin */}
-                      {allProbeCandidates.some((p) => p.role !== 'PWR') && (
+                      {selectSignalCandidates.length > 0 && (
                         <div className="space-y-1.5 pt-1 border-t border-slate-800/80">
                           <div className="flex items-center justify-between gap-2 flex-wrap">
                             <span className="text-[10px] font-semibold text-slate-400">
                               {lang === 'en'
-                                ? 'Driven Pin Sources:'
-                                : 'Sürülen Pin Kaynakları:'}
+                                ? `Driven Pin Sources (${activeDrivenNets.length}):`
+                                : `Sürülen Pin Kaynakları (${activeDrivenNets.length}):`}
                             </span>
-                            {allProbeCandidates.some(
-                              (p) => p.role !== 'PWR' && !activeDrivenNets.includes(p.name)
-                            ) && (
+                            {addableDriveCandidates.length > 0 && (
                               <select
                                 value=""
                                 data-testid="tran-add-drive-pin"
@@ -6107,13 +6155,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                                 <option value="">
                                   {lang === 'en' ? '+ Drive Pin…' : '+ Pin Sür…'}
                                 </option>
-                                {allProbeCandidates
-                                  .filter((p) => p.role !== 'PWR' && !activeDrivenNets.includes(p.name))
-                                  .map((p) => (
-                                    <option key={p.name} value={p.name}>
-                                      + {p.name} [{p.role}]
-                                    </option>
-                                  ))}
+                                {addableDriveCandidates.map((p) => (
+                                  <option key={p.name} value={p.name}>
+                                    + {p.name} [{p.role}]
+                                  </option>
+                                ))}
                               </select>
                             )}
                           </div>
@@ -6125,7 +6171,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                                   : 'Sürülen kaynak yok (tüm pinler Hi-Z). Kaynak bağlamak için "+ Pin Sür…" kullanın.'}
                               </div>
                             )}
-                            {activeDrivenNets.map((inName, pIdx) => {
+                            {(showAllDrivenPins ? activeDrivenNets : activeDrivenNets.slice(0, 24)).map((inName, pIdx) => {
                               const isFbLocked =
                                 unityGainFeedback && analogPreset.invFeedbackInput === inName;
                               const cfg: PinStimulusConfig = pinStimuli[inName] ?? { kind: 'clock' };
@@ -6149,6 +6195,21 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                                 />
                               );
                             })}
+                            {activeDrivenNets.length > 24 && (
+                              <button
+                                type="button"
+                                onClick={() => setShowAllDrivenPins((v) => !v)}
+                                className="w-full py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[10px] font-semibold text-sky-300 cursor-pointer"
+                              >
+                                {showAllDrivenPins
+                                  ? lang === 'en'
+                                    ? 'Show fewer pins'
+                                    : 'Daha az pin göster'
+                                  : lang === 'en'
+                                  ? `Show all ${activeDrivenNets.length} driven pins…`
+                                  : `Tüm ${activeDrivenNets.length} sürülen pini göster…`}
+                              </button>
+                            )}
                           </div>
                         </div>
                       )}
@@ -6450,13 +6511,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                         onChange={(e) => setSelectedSweepInput(e.target.value)}
                         className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs font-mono font-bold text-amber-300"
                       >
-                        {allProbeCandidates
-                          .filter((p) => p.role !== 'PWR')
-                          .map((p) => (
-                            <option key={p.name} value={p.name}>
-                              {p.name}
-                            </option>
-                          ))}
+                        {selectSignalCandidates.map((p) => (
+                          <option key={p.name} value={p.name}>
+                            {p.name}
+                          </option>
+                        ))}
                       </select>
                     </label>
                     <label className="space-y-0.5">
@@ -6468,13 +6527,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                         onChange={(e) => setSelectedDcOutput(e.target.value)}
                         className="w-full bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-xs font-mono font-bold text-sky-300"
                       >
-                        {allProbeCandidates
-                          .filter((p) => p.role !== 'PWR')
-                          .map((p) => (
-                            <option key={p.name} value={p.name}>
-                              V({p.name}) [{p.role}]
-                            </option>
-                          ))}
+                        {selectSignalCandidates.map((p) => (
+                          <option key={p.name} value={p.name}>
+                            V({p.name}) [{p.role}]
+                          </option>
+                        ))}
                       </select>
                     </label>
                   </div>
@@ -6657,9 +6714,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       <span className="font-mono text-emerald-300">
                         Idd = {opResult.iddUa} µA • P = {opResult.staticPowerUw} µW
                       </span>
-                      {allProbeCandidates.some(
-                        (p) => p.role !== 'PWR' && !activeDrivenNets.includes(p.name)
-                      ) && (
+                      {addableDriveCandidates.length > 0 && (
                         <select
                           value=""
                           onChange={(e) => {
@@ -6668,18 +6723,16 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                           className="bg-slate-900 border border-emerald-500/45 rounded px-1 py-0.5 text-[9.5px] font-mono font-bold text-emerald-300 normal-case cursor-pointer"
                         >
                           <option value="">{lang === 'en' ? '+ Drive Pin' : '+ Pin Sür'}</option>
-                          {allProbeCandidates
-                            .filter((p) => p.role !== 'PWR' && !activeDrivenNets.includes(p.name))
-                            .map((p) => (
-                              <option key={p.name} value={p.name}>
-                                + {p.name}
-                              </option>
-                            ))}
+                          {addableDriveCandidates.map((p) => (
+                            <option key={p.name} value={p.name}>
+                              + {p.name}
+                            </option>
+                          ))}
                         </select>
                       )}
                     </div>
                   </div>
-                  {activeDrivenNets.map((inName) => {
+                  {(showAllDrivenPins ? activeDrivenNets : activeDrivenNets.slice(0, 24)).map((inName) => {
                     const isCustomDriven = customDrivenNets.includes(inName) && !classified.inputNets.includes(inName);
                     const isAnalogPin = hasAnyAnalogStim && inName in analogFixedBias;
                     const analogV = analogFixedBias[inName] ?? simVdd * 0.5;
@@ -7071,13 +7124,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                           onChange={(e) => setSelectedAcInput(e.target.value)}
                           className="w-full bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-[10.5px] font-mono font-bold text-amber-300"
                         >
-                          {allProbeCandidates
-                            .filter((p) => p.role !== 'PWR')
-                            .map((p) => (
-                              <option key={p.name} value={p.name}>
-                                {p.name}
-                              </option>
-                            ))}
+                          {selectSignalCandidates.map((p) => (
+                            <option key={p.name} value={p.name}>
+                              {p.name}
+                            </option>
+                          ))}
                         </select>
                       </label>
                       <label className="space-y-0.5">
@@ -7093,8 +7144,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                           <option value="single">
                             {lang === 'en' ? 'Single-Ended' : 'Tek Uçlu'}
                           </option>
-                          {allProbeCandidates
-                            .filter((p) => p.role !== 'PWR' && p.name !== activeAcInput)
+                          {selectSignalCandidates
+                            .filter((p) => p.name !== activeAcInput)
                             .map((p) => (
                               <option key={p.name} value={p.name}>
                                 Diff: {p.name}
@@ -7112,13 +7163,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                           onChange={(e) => setSelectedAcOutput(e.target.value)}
                           className="w-full bg-slate-800 border border-slate-700 rounded px-1.5 py-1 text-[10.5px] font-mono font-bold text-fuchsia-300"
                         >
-                          {allProbeCandidates
-                            .filter((p) => p.role !== 'PWR')
-                            .map((p) => (
-                              <option key={p.name} value={p.name}>
-                                V({p.name}) [{p.role}]
-                              </option>
-                            ))}
+                          {selectSignalCandidates.map((p) => (
+                            <option key={p.name} value={p.name}>
+                              V({p.name}) [{p.role}]
+                            </option>
+                          ))}
                         </select>
                       </label>
                     </div>
@@ -7302,13 +7351,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                         onChange={(e) => setSelectedSweepInput(e.target.value)}
                         className="w-full bg-slate-800 border border-slate-700 rounded px-1.5 py-0.5 text-[10.5px] font-mono font-bold text-amber-300"
                       >
-                        {allProbeCandidates
-                          .filter((p) => p.role !== 'PWR')
-                          .map((p) => (
-                            <option key={p.name} value={p.name}>
-                              {p.name}
-                            </option>
-                          ))}
+                        {selectSignalCandidates.map((p) => (
+                          <option key={p.name} value={p.name}>
+                            {p.name}
+                          </option>
+                        ))}
                       </select>
                     </label>
                     <label className="space-y-0.5">
@@ -7321,13 +7368,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                         onChange={(e) => setSelectedDcOutput(e.target.value)}
                         className="w-full bg-slate-800 border border-slate-700 rounded px-1.5 py-0.5 text-[10.5px] font-mono font-bold text-sky-300"
                       >
-                        {allProbeCandidates
-                          .filter((p) => p.role !== 'PWR')
-                          .map((p) => (
-                            <option key={p.name} value={p.name}>
-                              V({p.name}) [{p.role}]
-                            </option>
-                          ))}
+                        {selectSignalCandidates.map((p) => (
+                          <option key={p.name} value={p.name}>
+                            V({p.name}) [{p.role}]
+                          </option>
+                        ))}
                       </select>
                     </label>
                   </div>
@@ -7504,13 +7549,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                         onChange={(e) => setSelectedSweepInput(e.target.value)}
                         className="w-full bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-[10.5px] font-mono font-bold text-amber-300"
                       >
-                        {allProbeCandidates
-                          .filter((p) => p.role !== 'PWR')
-                          .map((p) => (
-                            <option key={p.name} value={p.name}>
-                              {p.name}
-                            </option>
-                          ))}
+                        {selectSignalCandidates.map((p) => (
+                          <option key={p.name} value={p.name}>
+                            {p.name}
+                          </option>
+                        ))}
                       </select>
                     </label>
                     <label className="space-y-0.5">
@@ -7526,8 +7569,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                         <option value="single">
                           {lang === 'en' ? 'Single (VM)' : 'Tek (VM)'}
                         </option>
-                        {allProbeCandidates
-                          .filter((p) => p.role !== 'PWR' && p.name !== activeSweepInput)
+                        {selectSignalCandidates
+                          .filter((p) => p.name !== activeSweepInput)
                           .map((p) => (
                             <option key={p.name} value={p.name}>
                               Diff: {p.name}
@@ -7545,13 +7588,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                         onChange={(e) => setSelectedDcOutput(e.target.value)}
                         className="w-full bg-slate-800 border border-slate-700 rounded px-1 py-0.5 text-[10.5px] font-mono font-bold text-sky-300"
                       >
-                        {allProbeCandidates
-                          .filter((p) => p.role !== 'PWR')
-                          .map((p) => (
-                            <option key={p.name} value={p.name}>
-                              {p.name}
-                            </option>
-                          ))}
+                        {selectSignalCandidates.map((p) => (
+                          <option key={p.name} value={p.name}>
+                            {p.name}
+                          </option>
+                        ))}
                       </select>
                     </label>
                   </div>
@@ -7900,13 +7941,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     onChange={(e) => setSelectedAcInput(e.target.value)}
                     className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-amber-300"
                   >
-                    {allProbeCandidates
-                      .filter((p) => p.role !== 'PWR')
-                      .map((p) => (
-                        <option key={p.name} value={p.name}>
-                          {p.name}
-                        </option>
-                      ))}
+                    {selectSignalCandidates.map((p) => (
+                      <option key={p.name} value={p.name}>
+                        {p.name}
+                      </option>
+                    ))}
                   </select>
                 </label>
                 <label className="flex items-center gap-1.5">
@@ -7922,8 +7961,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     <option value="single">
                       {lang === 'en' ? 'Single-Ended' : 'Tek Uçlu'}
                     </option>
-                    {allProbeCandidates
-                      .filter((p) => p.role !== 'PWR' && p.name !== activeAcInput)
+                    {selectSignalCandidates
+                      .filter((p) => p.name !== activeAcInput)
                       .map((p) => (
                         <option key={p.name} value={p.name}>
                           Diff: {p.name}
@@ -7941,13 +7980,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                     onChange={(e) => setSelectedAcOutput(e.target.value)}
                     className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-fuchsia-300"
                   >
-                    {allProbeCandidates
-                      .filter((p) => p.role !== 'PWR')
-                      .map((p) => (
-                        <option key={p.name} value={p.name}>
-                          V({p.name}) [{p.role}]
-                        </option>
-                      ))}
+                    {selectSignalCandidates.map((p) => (
+                      <option key={p.name} value={p.name}>
+                        V({p.name}) [{p.role}]
+                      </option>
+                    ))}
                   </select>
                 </label>
               </div>
@@ -8093,13 +8130,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       onChange={(e) => setSelectedSweepInput(e.target.value)}
                       className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-amber-300"
                     >
-                      {allProbeCandidates
-                        .filter((p) => p.role !== 'PWR')
-                        .map((p) => (
-                          <option key={p.name} value={p.name}>
-                            {p.name}
-                          </option>
-                        ))}
+                      {selectSignalCandidates.map((p) => (
+                        <option key={p.name} value={p.name}>
+                          {p.name}
+                        </option>
+                      ))}
                     </select>
                   </label>
                   <label className="flex items-center gap-1.5">
@@ -8112,13 +8147,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       onChange={(e) => setSelectedDcOutput(e.target.value)}
                       className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-sky-300"
                     >
-                      {allProbeCandidates
-                        .filter((p) => p.role !== 'PWR')
-                        .map((p) => (
-                          <option key={p.name} value={p.name}>
-                            V({p.name}) [{p.role}]
-                          </option>
-                        ))}
+                      {selectSignalCandidates.map((p) => (
+                        <option key={p.name} value={p.name}>
+                          V({p.name}) [{p.role}]
+                        </option>
+                      ))}
                     </select>
                   </label>
                 </div>
@@ -8237,13 +8270,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       onChange={(e) => setSelectedSweepInput(e.target.value)}
                       className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-amber-300"
                     >
-                      {allProbeCandidates
-                        .filter((p) => p.role !== 'PWR')
-                        .map((p) => (
-                          <option key={p.name} value={p.name}>
-                            {p.name}
-                          </option>
-                        ))}
+                      {selectSignalCandidates.map((p) => (
+                        <option key={p.name} value={p.name}>
+                          {p.name}
+                        </option>
+                      ))}
                     </select>
                   </label>
                   <label className="flex items-center gap-1.5">
@@ -8259,8 +8290,8 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       <option value="single">
                         {lang === 'en' ? 'Single (VM)' : 'Tek (VM)'}
                       </option>
-                      {allProbeCandidates
-                        .filter((p) => p.role !== 'PWR' && p.name !== activeSweepInput)
+                      {selectSignalCandidates
+                        .filter((p) => p.name !== activeSweepInput)
                         .map((p) => (
                           <option key={p.name} value={p.name}>
                             Diff: {p.name} (V_OS)
@@ -8278,13 +8309,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       onChange={(e) => setSelectedDcOutput(e.target.value)}
                       className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-sky-300"
                     >
-                      {allProbeCandidates
-                        .filter((p) => p.role !== 'PWR')
-                        .map((p) => (
-                          <option key={p.name} value={p.name}>
-                            V({p.name}) [{p.role}]
-                          </option>
-                        ))}
+                      {selectSignalCandidates.map((p) => (
+                        <option key={p.name} value={p.name}>
+                          V({p.name}) [{p.role}]
+                        </option>
+                      ))}
                     </select>
                   </label>
                 </div>
@@ -8358,7 +8387,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
         const renderScopeOp = () => (
           <div className="space-y-3">
             <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2 font-mono">
-              {simNets.map((n) => {
+              {(showAllOpNodes ? simNets : simNets.slice(0, 60)).map((n) => {
                 const v = opResult.nodeVoltages[n.name] ?? 0;
                 return (
                   <div key={n.id} className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
@@ -8370,6 +8399,21 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                 );
               })}
             </div>
+            {simNets.length > 60 && (
+              <button
+                type="button"
+                onClick={() => setShowAllOpNodes((v) => !v)}
+                className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] font-semibold text-sky-300 cursor-pointer"
+              >
+                {showAllOpNodes
+                  ? lang === 'en'
+                    ? 'Show first 60 nodes'
+                    : 'İlk 60 düğümü göster'
+                  : lang === 'en'
+                  ? `Show all ${simNets.length} nodes…`
+                  : `Tüm ${simNets.length} düğümü göster…`}
+              </button>
+            )}
             <div className="overflow-x-auto bg-slate-950 border border-slate-800 rounded-xl">
               <table className="w-full text-xs font-mono text-left">
                 <thead className="bg-slate-900 text-slate-400 border-b border-slate-800">
@@ -8387,7 +8431,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/80">
-                  {simMosfets.map((m) => {
+                  {(showAllOpMos ? simMosfets : simMosfets.slice(0, 60)).map((m) => {
                     const mop = opResult.mosfetOps[m.id];
                     if (!mop) return null;
                     return (
@@ -8784,15 +8828,15 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
             </div>
 
             {/* Driven Pin Sources right inside Pro Scope (full Pro PULSE/SIN/STEP/PWL/DC/IDC editor!) */}
-            {allProbeCandidates.some((p) => p.role !== 'PWR') && (
+            {selectSignalCandidates.length > 0 && (
               <div className="space-y-1.5 pt-2 border-t border-slate-800">
                 <div className="flex items-center justify-between gap-1.5">
                   <span className="text-[10px] font-bold uppercase text-sky-300">
-                    {lang === 'en' ? 'Driven Sources' : 'Giriş Kaynakları'}
+                    {lang === 'en'
+                      ? `Driven Sources (${activeDrivenNets.length})`
+                      : `Giriş Kaynakları (${activeDrivenNets.length})`}
                   </span>
-                  {allProbeCandidates.some(
-                    (p) => p.role !== 'PWR' && !activeDrivenNets.includes(p.name)
-                  ) && (
+                  {addableDriveCandidates.length > 0 && (
                     <select
                       value=""
                       data-testid="scope-add-drive-pin"
@@ -8802,13 +8846,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       className="bg-slate-900 border border-emerald-500/45 rounded px-1.5 py-0.5 text-[10px] font-mono font-bold text-emerald-300 cursor-pointer"
                     >
                       <option value="">{lang === 'en' ? '+ Drive Pin…' : '+ Pin Sür…'}</option>
-                      {allProbeCandidates
-                        .filter((p) => p.role !== 'PWR' && !activeDrivenNets.includes(p.name))
-                        .map((p) => (
-                          <option key={p.name} value={p.name}>
-                            + {p.name} [{p.role}]
-                          </option>
-                        ))}
+                      {addableDriveCandidates.map((p) => (
+                        <option key={p.name} value={p.name}>
+                          + {p.name} [{p.role}]
+                        </option>
+                      ))}
                     </select>
                   )}
                 </div>
@@ -8818,7 +8860,7 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       {lang === 'en' ? 'No active sources (Hi-Z)' : 'Aktif kaynak yok (Hi-Z)'}
                     </div>
                   )}
-                  {activeDrivenNets.map((inName, pIdx) => {
+                  {(showAllDrivenPins ? activeDrivenNets : activeDrivenNets.slice(0, 24)).map((inName, pIdx) => {
                     const isFbLocked =
                       unityGainFeedback && analogPreset.invFeedbackInput === inName;
                     const cfg: PinStimulusConfig = pinStimuli[inName] ?? { kind: 'clock' };
@@ -8843,6 +8885,21 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                       />
                     );
                   })}
+                  {activeDrivenNets.length > 24 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllDrivenPins((v) => !v)}
+                      className="w-full py-1 rounded bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[10px] font-semibold text-sky-300 cursor-pointer"
+                    >
+                      {showAllDrivenPins
+                        ? lang === 'en'
+                          ? 'Show fewer pins'
+                          : 'Daha az pin göster'
+                        : lang === 'en'
+                        ? `Show all ${activeDrivenNets.length} driven pins…`
+                        : `Tüm ${activeDrivenNets.length} sürülen pini göster…`}
+                    </button>
+                  )}
                 </div>
               </div>
             )}
@@ -8888,33 +8945,68 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
           </div>
         );
 
-        const renderProbesSection = () => (
-          <div className="space-y-2 bg-slate-950/90 p-3 rounded-xl border border-slate-800">
-            <div className="font-bold text-emerald-400 uppercase text-[10px]">
-              {lang === 'en' ? 'Signal Channels & Probes' : 'Sinyal Kanalları ve Problar'}
+        const renderProbesSection = () => {
+          const visSet = new Set(visibleSignals.map((s) => s.name));
+          const q = probeSearch.trim().toLowerCase();
+          const filtered = q
+            ? allProbeCandidates.filter((c) => c.name.toLowerCase().includes(q))
+            : allProbeCandidates;
+          const visibleChips = filtered.slice(0, 120);
+          return (
+            <div className="space-y-2 bg-slate-950/90 p-3 rounded-xl border border-slate-800">
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-bold text-emerald-400 uppercase text-[10px]">
+                  {lang === 'en'
+                    ? `Signal Channels & Probes (${allProbeCandidates.length})`
+                    : `Sinyal Kanalları ve Problar (${allProbeCandidates.length})`}
+                </div>
+              </div>
+              {allProbeCandidates.length > 40 && (
+                <div className="relative">
+                  <Search className="w-3 h-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={probeSearch}
+                    onChange={(e) => setProbeSearch(e.target.value)}
+                    placeholder={
+                      lang === 'en'
+                        ? `Filter ${allProbeCandidates.length} nodes…`
+                        : `${allProbeCandidates.length} düğüm içinde ara…`
+                    }
+                    className="w-full bg-slate-900 border border-slate-700 rounded-md pl-6 pr-2 py-1 text-[10.5px] font-mono text-white focus:outline-none focus:border-emerald-400"
+                  />
+                </div>
+              )}
+              <div className="flex flex-wrap gap-1.5">
+                {visibleChips.map((cand) => {
+                  const active = visSet.has(cand.name);
+                  return (
+                    <button
+                      key={cand.name}
+                      type="button"
+                      onClick={() => toggleProbeNet(cand.name)}
+                      className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[10.5px] font-mono font-bold transition cursor-pointer ${
+                        active
+                          ? 'bg-slate-800 border-slate-500 text-white shadow'
+                          : 'bg-slate-950 border-slate-800 text-slate-500 hover:text-slate-300'
+                      }`}
+                    >
+                      <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: active ? cand.color : '#475569' }} />
+                      <span>{cand.name}</span>
+                    </button>
+                  );
+                })}
+              </div>
+              {filtered.length > 120 && (
+                <div className="text-[10px] text-slate-400 italic">
+                  {lang === 'en'
+                    ? `Showing 120 of ${filtered.length} matching nodes — type above to filter.`
+                    : `${filtered.length} düğümden ilk 120 tanesi gösteriliyor — filtrelemek için yukarıya yazın.`}
+                </div>
+              )}
             </div>
-            <div className="flex flex-wrap gap-1.5">
-              {allProbeCandidates.map((cand) => {
-                const active = visibleSignals.some((s) => s.name === cand.name);
-                return (
-                  <button
-                    key={cand.name}
-                    type="button"
-                    onClick={() => toggleProbeNet(cand.name)}
-                    className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[10.5px] font-mono font-bold transition cursor-pointer ${
-                      active
-                        ? 'bg-slate-800 border-slate-500 text-white shadow'
-                        : 'bg-slate-950 border-slate-800 text-slate-500 hover:text-slate-300'
-                    }`}
-                  >
-                    <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: active ? cand.color : '#475569' }} />
-                    <span>{cand.name}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        );
+          );
+        };
 
         const isScopeBusy =
           isSimulatingTran ||
@@ -9224,13 +9316,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                             onChange={(e) => setSelectedTranInput(e.target.value)}
                             className="bg-transparent text-amber-300 font-mono font-bold rounded focus-visible:ring-2 focus-visible:ring-sky-400"
                           >
-                            {allProbeCandidates
-                              .filter((p) => p.role !== 'PWR')
-                              .map((p) => (
-                                <option key={p.name} value={p.name} className="bg-slate-900">
-                                  {p.name}
-                                </option>
-                              ))}
+                            {selectSignalCandidates.map((p) => (
+                              <option key={p.name} value={p.name} className="bg-slate-900">
+                                {p.name}
+                              </option>
+                            ))}
                           </select>
                           <span className="text-slate-500">→</span>
                           <select
@@ -9238,13 +9328,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                             onChange={(e) => setSelectedTranOutput(e.target.value)}
                             className="bg-transparent text-sky-300 font-mono font-bold rounded focus-visible:ring-2 focus-visible:ring-sky-400"
                           >
-                            {allProbeCandidates
-                              .filter((p) => p.role !== 'PWR')
-                              .map((p) => (
-                                <option key={p.name} value={p.name} className="bg-slate-900">
-                                  {p.name}
-                                </option>
-                              ))}
+                            {selectSignalCandidates.map((p) => (
+                              <option key={p.name} value={p.name} className="bg-slate-900">
+                                {p.name}
+                              </option>
+                            ))}
                           </select>
                         </label>
                         <div className="flex items-center bg-slate-950 p-0.5 rounded-lg border border-slate-800">
@@ -9431,13 +9519,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                               onChange={(e) => setSelectedSweepInput(e.target.value)}
                               className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-amber-300"
                             >
-                              {allProbeCandidates
-                                .filter((p) => p.role !== 'PWR')
-                                .map((p) => (
-                                  <option key={p.name} value={p.name}>
-                                    {p.name}
-                                  </option>
-                                ))}
+                              {selectSignalCandidates.map((p) => (
+                                <option key={p.name} value={p.name}>
+                                  {p.name}
+                                </option>
+                              ))}
                             </select>
                           </label>
                           <label className="flex items-center gap-1.5">
@@ -9450,13 +9536,11 @@ export const SpiceSimTab: React.FC<SpiceSimTabProps> = ({
                               onChange={(e) => setSelectedDcOutput(e.target.value)}
                               className="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-[10.5px] font-bold text-sky-300"
                             >
-                              {allProbeCandidates
-                                .filter((p) => p.role !== 'PWR')
-                                .map((p) => (
-                                  <option key={p.name} value={p.name}>
-                                    V({p.name}) [{p.role}]
-                                  </option>
-                                ))}
+                              {selectSignalCandidates.map((p) => (
+                                <option key={p.name} value={p.name}>
+                                  V({p.name}) [{p.role}]
+                                </option>
+                              ))}
                             </select>
                           </label>
                           <div className="flex items-center gap-1.5 font-mono text-[10px]">

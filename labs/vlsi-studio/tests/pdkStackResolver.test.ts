@@ -30,10 +30,14 @@ import {
   transpileSpectreToSpice,
 } from '../src/engine/userPdkSpiceAdapter';
 import { EXAMPLE_CELLS } from '../src/data/exampleLayouts';
+import { getPdkPassiveCatalog } from '../src/data/pdkDeviceCatalog';
+import { generatePCell } from '../src/engine/pcellGenerator';
+import { extractLayout } from '../src/engine/extractor';
 import {
   getSortedPhysicalLayers,
   resolvePhysicalLayer,
 } from '../src/engine/pdkStackResolver';
+import { extractLayout } from '../src/engine/extractor';
 import { buildDynamicFabSteps } from '../src/components/FabProcessModal';
 import { LayoutBox, TechFile } from '../src/types/vlsi';
 
@@ -473,6 +477,116 @@ orderedSpacingRules(
   assert.equal(res.tech.layers.metal1.minWidthLambda, 2);
   assert.equal(res.tech.drcRules.contactEnclosureMetal1Lambda, 1);
   assert.equal(res.tech.drcRules.polyOverhangDiffLambda, 3);
+  assert.equal(res.tech.drcRuleSource, 'imported-pdk');
+});
+
+check('Smart PDK folder intake: SVRF/.rul rules, variant dedup, M1_CAD.TEXT wiring & merged-polygon MIN_WIDTH', () => {
+  const base = TECH_PRESETS[0];
+  const syntheticFolder = [
+    { name: 'README.txt', content: 'Foundry PDK release notes' },
+    { name: 'models/encrypted.lib', content: '.prot\nENCRYPTED_PAYLOAD_BLOCK\n.unprot\n' },
+    {
+      name: 'techfiles/techfile_1P3M',
+      content: `streamLayers( ( ( DIFF drawing ) 10 0 t ) ( ( POLY1 drawing ) 50 0 t ) ( ( M1 drawing ) 60 0 t ) )`,
+    },
+    {
+      name: 'techfiles/techfile_1P6M',
+      content: `streamLayers(
+        ( ( DIFF drawing ) 10 0 t )
+        ( ( NWELL drawing ) 20 0 t )
+        ( ( PPLUS drawing ) 30 0 t )
+        ( ( NPLUS drawing ) 31 0 t )
+        ( ( CONT drawing ) 40 0 t )
+        ( ( POLY1 drawing ) 50 0 t )
+        ( ( M1 drawing ) 60 0 t )
+        ( ( M1_CAD TEXT ) 160 0 t )
+        ( ( M6 drawing ) 66 0 t )
+      )`,
+    },
+    {
+      name: 'rules/layers_generic.cal',
+      content: `
+        LAYER MAP 60 DATATYPE 0 1060
+        LAYER M1 1060
+        LAYER MAP 50 DATATYPE 0 1050
+        LAYER POLY1 1050
+      `,
+    },
+    {
+      name: 'rules/generic_1P6M_drc',
+      content: `
+        LAYOUT SYSTEM GDSII
+        DRC RESULTS DATABASE "out.db"
+        R_M1_W { INT M1 < 0.24 }
+        R_M1_S { EXT M1 < 0.24 }
+        R_PO_W { INT POLY1 < 0.18 }
+        R_NW_ENC { ENC PDIFF NWELL < 0.45 }
+      `,
+    },
+    {
+      name: 'models/spice/core180.lib',
+      content: `.lib tt\n.model nch_18 nmos level=49 vth0=0.42 tox=4.1e-9 lmin=0.18u\n.model pch_18 pmos level=49 vth0=-0.44 tox=4.1e-9 lmin=0.18u\n.endl tt\n`,
+    },
+    {
+      name: 'models/scs/core180.scs',
+      content: `simulator lang=spectre\nsection tt\nmodel nch_18 bsim4 { type=n vth0=0.42 toxe=4.1e-9 }\nendsection tt\n`,
+    },
+  ];
+
+  const bundleRes = parseTechFileBundleDetailed(syntheticFolder, base);
+  assert.ok(bundleRes.intakeReport, 'Must return structured PdkBundleIntakeReport');
+  assert.equal(bundleRes.intakeReport.ready.layers, true);
+  assert.equal(bundleRes.intakeReport.ready.drc, true);
+  assert.equal(bundleRes.intakeReport.ready.spice, true);
+  assert.equal(bundleRes.tech.drcRuleSource, 'imported-pdk');
+  assert.equal(bundleRes.tech.layers.metal1.textGdsLayer, 160, 'M1_CAD.TEXT must auto-wire to metal1.textGdsLayer');
+  assert.equal(bundleRes.tech.layers.metal1.minWidthLambda, 2, 'SVRF INT M1 < 0.24 at 0.09um λ must quantize cleanly to 2λ');
+  assert.ok(
+    bundleRes.intakeReport.skippedFiles.some((s) => s.category === 'alternate-variant' && s.name.includes('1P3M')),
+    'Must auto-skip lower metal stack 1P3M when 1P6M exists'
+  );
+  assert.ok(
+    bundleRes.intakeReport.skippedFiles.some((s) => s.category === 'alternate-variant' && s.name.endsWith('.scs')),
+    'Must auto-skip .scs mirror when native SPICE MOSFET models exist'
+  );
+  assert.ok(
+    bundleRes.intakeReport.skippedFiles.some((s) => s.category === 'encrypted'),
+    'Must flag encrypted model files in skippedFiles'
+  );
+
+  // Verify merged-polygon MIN_WIDTH in extractLayoutFastSpatial (>160 boxes):
+  // Two abutting 100λ×2λ M1 strips form a legal 100λ×4λ bus (0 violations), while an isolated 20λ×1λ strip MUST fail!
+  const sky = TECH_PRESETS[0]; // metal1 minWidthLambda = 3
+  const filler: LayoutBox[] = Array.from({ length: 170 }, (_, idx) => ({
+    id: `f-${idx}`,
+    layer: 'metal2',
+    x1: idx * 10,
+    y1: 200,
+    x2: idx * 10 + 4,
+    y2: 204,
+  }));
+  const abuttingLegal: LayoutBox[] = [
+    ...filler,
+    { id: 'm1-a', layer: 'metal1', x1: 0, y1: 0, x2: 100, y2: 2 },
+    { id: 'm1-b', layer: 'metal1', x1: 0, y1: 2, x2: 100, y2: 4 },
+  ];
+  const extClean = extractLayout(abuttingLegal, [], sky, 'en');
+  assert.equal(
+    extClean.drcViolations.filter((v) => v.ruleCode === 'MIN_WIDTH').length,
+    0,
+    'Abutting 100λ×2λ + 100λ×2λ strips merge to 100λ×4λ (>= 3λ) and must produce 0 MIN_WIDTH errors'
+  );
+
+  const withIsolatedThin: LayoutBox[] = [
+    ...abuttingLegal,
+    { id: 'm1-bad', layer: 'metal1', x1: 0, y1: 50, x2: 20, y2: 51 },
+  ];
+  const extBad = extractLayout(withIsolatedThin, [], sky, 'en');
+  assert.equal(
+    extBad.drcViolations.filter((v) => v.ruleCode === 'MIN_WIDTH').length,
+    1,
+    'Isolated 20λ×1λ M1 strip must still be caught as 1 MIN_WIDTH error'
+  );
 });
 
 async function runAsyncGdsGzCheck() {
@@ -724,6 +838,124 @@ async function run70MbGdsStressBenchmark() {
   );
   passed++;
 }
+
+check('Per-transistor multi-Vt / Core+IO PDK catalog, passive .subckt discovery, PCell model tagging & multi-.lib routing', () => {
+  const base = TECH_PRESETS[0];
+  const coreLib = `
+.lib tt
+.param dv_c=0
+.include "core_dev.mdl"
+.endl tt
+`;
+  const coreMdl = `
+.model n_core18 nmos level=49 version=3.2.4 vth0='0.45+dv_c' tox=4.0e-9 u0=420 lmin=0.18u lmax=10u wmin=0.22u wmax=100u
+.model p_core18 pmos level=49 version=3.2.4 vth0='-0.46-dv_c' tox=4.0e-9 u0=130 lmin=0.18u lmax=10u wmin=0.22u wmax=100u
+`;
+  const ioLib = `
+.lib tt
+.param dv_io=0
+.include "io_dev.mdl"
+.endl tt
+`;
+  const ioMdl = `
+.model n_io33 nmos level=49 version=3.2.4 vth0='0.68+dv_io' tox=7.2e-9 u0=390 lmin=0.35u lmax=10u wmin=0.40u wmax=100u
+.model p_io33 pmos level=49 version=3.2.4 vth0='-0.70-dv_io' tox=7.2e-9 u0=120 lmin=0.35u lmax=10u wmin=0.40u wmax=100u
+`;
+  const resLib = `
+.lib tt
+.include "res_dev.mdl"
+.endl tt
+`;
+  const resMdl = `
+.subckt rpoly_hi a b sub wr=1u lr=10u
+.param rs=350
+r1 a b 'rs * lr / wr'
+.ends rpoly_hi
+`;
+  const capLib = `
+.lib mim_typ
+.include "cap_dev.mdl"
+.endl mim_typ
+`;
+  const capMdl = `
+.subckt mimcap_std p1 p2 w=5u l=5u
+.param cm=1.5e-3
+c1 p1 p2 'w * l * cm'
+.ends mimcap_std
+`;
+
+  const res = parseTechFileBundleDetailed(
+    [
+      { name: 'mimcap_std.lib', content: capLib },
+      { name: 'cap_dev.mdl', content: capMdl },
+      { name: 'core_dev.lib', content: coreLib },
+      { name: 'core_dev.mdl', content: coreMdl },
+      { name: 'io_dev.lib', content: ioLib },
+      { name: 'io_dev.mdl', content: ioMdl },
+      { name: 'res_dev.lib', content: resLib },
+      { name: 'res_dev.mdl', content: resMdl },
+    ],
+    base
+  );
+
+  const report = inspectUserPdkDeck(res.tech);
+  assert.equal(report.nmosModels.length, 2);
+  assert.equal(report.pmosModels.length, 2);
+  assert.equal(report.resistorModels.length, 1);
+  assert.equal(report.resistorModels[0].name, 'rpoly_hi');
+  assert.equal(report.resistorModels[0].sheetResOhmPerSq, 350);
+  assert.equal(report.resistorModels[0].paramStyle, 'wrlr');
+  assert.equal(report.resistorModels[0].portCount, 3);
+  assert.equal(report.capacitorModels.length, 1);
+  assert.equal(report.capacitorModels[0].name, 'mimcap_std');
+  assert.equal(report.capacitorModels[0].areaCapFfPerUm2, 1.5);
+  assert.equal(report.capacitorModels[0].paramStyle, 'wl');
+
+  const dynCat = getPdkPassiveCatalog(res.tech);
+  assert.ok(dynCat.resistors.some((r) => r.pdkModelName === 'rpoly_hi' && r.sheetResOhmPerSq === 350));
+  assert.ok(dynCat.capacitors.some((c) => c.pdkModelName === 'mimcap_std' && c.areaCapFfPerUm2 === 1.5));
+
+  // Verify PCell tagging survives layout extraction for mixed Core + IO devices
+  const coreN = generatePCell(
+    { kind: 'mosfet', mosType: 'nmos', wPerFingerLambda: 10, lLambda: 2, fingers: 1, dummyGates: false, routeSdMetal: false, guardRing: false, pdkModelName: 'n_core18' },
+    res.tech
+  );
+  const ioN = generatePCell(
+    { kind: 'mosfet', mosType: 'nmos', wPerFingerLambda: 10, lLambda: 4, fingers: 1, dummyGates: false, routeSdMetal: false, guardRing: false, pdkModelName: 'n_io33' },
+    res.tech
+  );
+  const ext = extractLayout(
+    [
+      ...coreN.cell.boxes,
+      ...ioN.cell.boxes.map((b) => ({ ...b, id: `io_${b.id}`, x1: b.x1 + 60, x2: b.x2 + 60 })),
+    ],
+    [
+      ...coreN.cell.labels,
+      ...ioN.cell.labels.map((l) => ({ ...l, id: `io_${l.id}`, x: l.x + 60 })),
+    ],
+    res.tech
+  );
+  const modelsFound = ext.mosfets.map((m) => m.modelName).sort();
+  assert.deepEqual(modelsFound, ['n_core18', 'n_io33']);
+
+  // Verify resolveSpiceModelDeckPlan routes ALL requested multi-library devices & passives cleanly
+  const plan = resolveSpiceModelDeckPlan(
+    res.tech,
+    'TT',
+    {},
+    { mos: ['n_core18', 'p_core18', 'n_io33'], passives: ['rpoly_hi', 'mimcap_std'] }
+  );
+  assert.equal(plan.usesUserDeck, true);
+  assert.ok(plan.mosBindingsByName?.['n_core18']?.targetName === 'n_core18');
+  assert.ok(plan.mosBindingsByName?.['n_io33']?.targetName === 'n_io33');
+  assert.ok(plan.passiveBindingsByName?.['rpoly_hi']?.prefix === 'X');
+  assert.ok(plan.passiveBindingsByName?.['mimcap_std']?.prefix === 'X');
+  const libs = plan.headerLines.filter((l) => l.startsWith('.lib '));
+  assert.ok(libs.some((l) => l.includes('/pdk/core_dev.lib') && l.includes('tt')));
+  assert.ok(libs.some((l) => l.includes('/pdk/io_dev.lib') && l.includes('tt')));
+  assert.ok(libs.some((l) => l.includes('/pdk/res_dev.lib') && l.includes('tt')));
+  assert.ok(libs.some((l) => l.includes('/pdk/mimcap_std.lib') && l.includes('mim_typ')));
+});
 
 await runAsyncGdsGzCheck();
 await run70MbGdsStressBenchmark();
