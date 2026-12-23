@@ -97,6 +97,8 @@ export interface MosfetPCellParams {
   gateLabel?: string;
   drainLabel?: string;
   sourceLabel?: string;
+  /** Optional explicit PDK MOSFET model / .subckt name (e.g. core vs IO / LVT / HVT variant) */
+  pdkModelName?: string;
 }
 
 export interface DiffPairPCellParams {
@@ -107,6 +109,7 @@ export interface DiffPairPCellParams {
   pattern: 'abba' | 'quad_2d';
   dummyGates: boolean;
   guardRing: boolean;
+  pdkModelName?: string;
 }
 
 export interface CurrentMirrorPCellParams {
@@ -119,6 +122,7 @@ export interface CurrentMirrorPCellParams {
   diodeConnected: boolean;
   dummyGates: boolean;
   guardRing: boolean;
+  pdkModelName?: string;
 }
 
 export interface GuardRingPCellParams {
@@ -186,6 +190,8 @@ export interface LayoutBox extends Rect {
   passiveMeta?: LayoutPassiveMeta;
   /** Optional live Parametric Cell (PCell) DNA so grouped PCells (e.g. SDL devices) can be edited in place! */
   pcellParams?: AnyPCellParams;
+  /** Optional explicit PDK MOSFET/device model tag on gate poly boxes for per-transistor multi-Vt / Core+IO binding */
+  pdkModelName?: string;
 }
 
 export interface LayoutLabel {
@@ -367,6 +373,14 @@ export interface TechLayerDef {
   gdsLayer?: number;
   /** Authentic GDSII stream datatype number (e.g. 20 for drawing, 44 for capm/via) */
   gdsDatatype?: number;
+  /** Optional GDSII implant mask layer number paired with a shared active/diffusion layer */
+  implantGdsLayer?: number;
+  /** Optional GDSII implant mask datatype paired with a shared active/diffusion layer */
+  implantGdsDatatype?: number;
+  /** Optional GDSII text/pin/label stream layer paired with this conducting layer (e.g. M1_CAD.TEXT or met1.label) */
+  textGdsLayer?: number;
+  /** Optional GDSII text/pin/label stream datatype paired with this conducting layer */
+  textGdsDatatype?: number;
   /** Foundry layer purpose (e.g. "drawing", "pin", "label", "fill", "blockage", "boundary") */
   purpose?: string;
   /** True for non-drawing auxiliary foundry layers (.pin, .label, .text, .fill, .opc, .obs, .nofill) preserved for GDSII & search without cluttering the core palette */
@@ -375,6 +389,54 @@ export interface TechLayerDef {
   drfPacketName?: string;
   enDescription: string;
   description: string;
+}
+
+export type PdkEcosystemId =
+  | 'oa-techfile'
+  | 'svrf-rules'
+  | 'rul-rules'
+  | 'klayout'
+  | 'tech-lef'
+  | 'magic'
+  | 'spice-models'
+  | 'generic-pdk';
+
+export interface PdkIntakeFileEntry {
+  name: string;
+  role: 'stack' | 'drf' | 'drc' | 'spice';
+  formatLabel: string;
+  detailEn: string;
+  detailTr: string;
+}
+
+export interface PdkIntakeSkippedEntry {
+  name: string;
+  category: 'binary' | 'doc' | 'encrypted' | 'alternate-variant' | 'unsupported' | 'oversized';
+  reasonEn: string;
+  reasonTr: string;
+}
+
+export interface PdkIntakeGuidanceItem {
+  severity: 'info' | 'warning';
+  code: string;
+  msgEn: string;
+  msgTr: string;
+}
+
+export interface PdkBundleIntakeReport {
+  ecosystem: PdkEcosystemId;
+  ecosystemLabelEn: string;
+  ecosystemLabelTr: string;
+  totalInputFiles: number;
+  usedFiles: PdkIntakeFileEntry[];
+  skippedFiles: PdkIntakeSkippedEntry[];
+  guidance: PdkIntakeGuidanceItem[];
+  ready: {
+    layers: boolean;
+    colors: boolean;
+    drc: boolean;
+    spice: boolean;
+  };
 }
 
 export interface TechImportResult {
@@ -386,6 +448,8 @@ export interface TechImportResult {
     | 'stream-layermap'
     | 'sexp-tf'
     | 'display-drf'
+    | 'svrf-drc'
+    | 'rul-drc'
     | 'magic-tech'
     | 'spice-model'
     | 'pdk-bundle'
@@ -396,6 +460,7 @@ export interface TechImportResult {
   updatedRulesCount: number;
   summaryEn: string;
   summaryTr: string;
+  intakeReport?: PdkBundleIntakeReport;
 }
 
 export interface DrcRuleSet {
@@ -450,6 +515,8 @@ export interface TechFile {
   prmFileName?: string;
   /** True when a user explicitly uploaded/imported a custom SPICE PDK deck (.lib/.prm/.spice/.scs) */
   isCustom?: boolean;
+  /** Provenance of active geometric DRC rules so layer-only imported stacks (.tf/.layermap/.lyp) can disclose generic-λ fallback rules */
+  drcRuleSource?: 'builtin-preset' | 'imported-pdk' | 'generic-fallback' | 'user-edited';
   /** Optional verbatim SPICE .MODEL cards from a .prm / .mod / .lib file (e.g. sky130.prm BSIM3v3) */
   rawSpiceModels?: string;
   /** Optional multi-file SPICE / Spectre PDK deck bundle mounted into ngspice MEMFS for cross-file .lib / .include resolution */
@@ -582,6 +649,9 @@ export interface ExtractedPassive {
   /** Physical value in SI units (Ohms for res, Farads for cap) */
   valueSi: number;
   pdkModel?: string;
+  /** Optional drawn physical width & length (µm) for geometry-driven PDK passive .subckt / .model binding */
+  wUm?: number;
+  lUm?: number;
   bbox: Rect;
   groupId?: string;
   groupName?: string;

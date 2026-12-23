@@ -2303,6 +2303,10 @@ export function generateSdlLayoutFromNetlist(
     devs.forEach((dev, idx) => {
       const fingers = dev.wLambda > 16 ? Math.min(8, Math.ceil(dev.wLambda / 12)) : 1;
       const wPerF = Math.max(4, Math.round(dev.wLambda / fingers));
+      const explicitPdkModel =
+        dev.modelName && !/^(?:nmos|pmos|nfet|pfet)$/i.test(dev.modelName.trim())
+          ? dev.modelName.trim()
+          : undefined;
       const pcell = generateMosfetPCell(
         {
           kind: 'mosfet',
@@ -2317,6 +2321,7 @@ export function generateSdlLayoutFromNetlist(
           gateLabel: '__G__',
           drainLabel: '__D__',
           sourceLabel: '__S__',
+          ...(explicitPdkModel ? { pdkModelName: explicitPdkModel } : {}),
         },
         tech
       );
@@ -3174,6 +3179,10 @@ export function syncSchematicToLayoutEco(
     const fingers = dev.wLambda > 16 ? Math.min(8, Math.ceil(dev.wLambda / 12)) : 1;
     const wPerF = Math.max(4, Math.round(dev.wLambda / fingers));
     const hints = makeMosfetPinHintLabels(dev);
+    const explicitPdkModel =
+      dev.modelName && !/^(?:nmos|pmos|nfet|pfet)$/i.test(dev.modelName.trim())
+        ? dev.modelName.trim()
+        : undefined;
     const pcell = generateMosfetPCell(
       {
         kind: 'mosfet',
@@ -3188,6 +3197,7 @@ export function syncSchematicToLayoutEco(
         gateLabel: hints.gateLabel,
         drainLabel: hints.drainLabel,
         sourceLabel: hints.sourceLabel,
+        ...(explicitPdkModel ? { pdkModelName: explicitPdkModel } : {}),
       },
       tech
     );
@@ -3561,34 +3571,58 @@ export function computeRatsnestFlylines(
         : palette[netIdx % palette.length];
     netIdx++;
 
-    const connected = new Set<number>([0]);
-    while (connected.size < clusterKeys.length) {
-      let bestDist = Infinity;
-      let bestFrom: PinAnchor | null = null;
-      let bestTo: PinAnchor | null = null;
-      let bestTargetCluster = -1;
+    const nClust = clusterKeys.length;
+    const clusterPins = clusterKeys.map((k) => clusters.get(k)!);
+    const inTree = new Uint8Array(nClust);
+    const minDistSq = new Float64Array(nClust).fill(Infinity);
+    const bestFromPin: Array<PinAnchor | null> = new Array(nClust).fill(null);
+    const bestToPin: Array<PinAnchor | null> = new Array(nClust).fill(null);
 
-      for (const cA of connected) {
-        const pinsA = clusters.get(clusterKeys[cA])!;
-        for (let cB = 0; cB < clusterKeys.length; cB++) {
-          if (connected.has(cB)) continue;
-          const pinsB = clusters.get(clusterKeys[cB])!;
-          for (const pa of pinsA) {
-            for (const pb of pinsB) {
-              const d = Math.hypot(pa.x - pb.x, pa.y - pb.y);
-              if (d < bestDist) {
-                bestDist = d;
-                bestFrom = pa;
-                bestTo = pb;
-                bestTargetCluster = cB;
-              }
+    const relaxFrom = (srcIdx: number) => {
+      const pinsA = clusterPins[srcIdx];
+      for (let cB = 0; cB < nClust; cB++) {
+        if (inTree[cB]) continue;
+        const pinsB = clusterPins[cB];
+        let bestSq = minDistSq[cB];
+        let bA: PinAnchor | null = bestFromPin[cB];
+        let bB: PinAnchor | null = bestToPin[cB];
+        for (let ai = 0; ai < pinsA.length; ai++) {
+          const pa = pinsA[ai];
+          for (let bi = 0; bi < pinsB.length; bi++) {
+            const pb = pinsB[bi];
+            const dx = pa.x - pb.x;
+            const dy = pa.y - pb.y;
+            const dSq = dx * dx + dy * dy;
+            if (dSq < bestSq) {
+              bestSq = dSq;
+              bA = pa;
+              bB = pb;
             }
           }
         }
+        minDistSq[cB] = bestSq;
+        bestFromPin[cB] = bA;
+        bestToPin[cB] = bB;
       }
+    };
 
-      if (bestTargetCluster < 0 || !bestFrom || !bestTo) break;
-      connected.add(bestTargetCluster);
+    inTree[0] = 1;
+    relaxFrom(0);
+
+    for (let step = 1; step < nClust; step++) {
+      let bestDistSq = Infinity;
+      let bestTargetCluster = -1;
+      for (let cB = 0; cB < nClust; cB++) {
+        if (!inTree[cB] && minDistSq[cB] < bestDistSq) {
+          bestDistSq = minDistSq[cB];
+          bestTargetCluster = cB;
+        }
+      }
+      if (bestTargetCluster < 0) break;
+      const bestFrom = bestFromPin[bestTargetCluster];
+      const bestTo = bestToPin[bestTargetCluster];
+      if (!bestFrom || !bestTo) break;
+      inTree[bestTargetCluster] = 1;
       flylines.push({
         id: `fly-${refNet}-${flylines.length}`,
         netName: refNet,
@@ -3600,6 +3634,7 @@ export function computeRatsnestFlylines(
         toPin: bestTo.label,
         color,
       });
+      relaxFrom(bestTargetCluster);
     }
   }
 
@@ -3614,26 +3649,44 @@ export function computeRatsnestFlylines(
         ? '#10b981'
         : splitPalette[sIdx % splitPalette.length];
 
-    const connected = new Set<number>([0]);
-    while (connected.size < sn.islands.length) {
-      let bestDist = Infinity;
-      let bestA = -1;
-      let bestB = -1;
-      for (const iA of connected) {
-        const a = sn.islands[iA];
-        for (let iB = 0; iB < sn.islands.length; iB++) {
-          if (connected.has(iB)) continue;
-          const b = sn.islands[iB];
-          const d = Math.hypot(a.cx - b.cx, a.cy - b.cy);
-          if (d < bestDist) {
-            bestDist = d;
-            bestA = iA;
-            bestB = iB;
-          }
+    const nIsl = sn.islands.length;
+    const inTree = new Uint8Array(nIsl);
+    const minDistSq = new Float64Array(nIsl).fill(Infinity);
+    const nearestFrom = new Int32Array(nIsl).fill(-1);
+
+    const relaxIsland = (srcIdx: number) => {
+      const a = sn.islands[srcIdx];
+      const ax = a.cx;
+      const ay = a.cy;
+      for (let iB = 0; iB < nIsl; iB++) {
+        if (inTree[iB]) continue;
+        const b = sn.islands[iB];
+        const dx = ax - b.cx;
+        const dy = ay - b.cy;
+        const dSq = dx * dx + dy * dy;
+        if (dSq < minDistSq[iB]) {
+          minDistSq[iB] = dSq;
+          nearestFrom[iB] = srcIdx;
         }
       }
-      if (bestA < 0 || bestB < 0) break;
-      connected.add(bestB);
+    };
+
+    inTree[0] = 1;
+    relaxIsland(0);
+
+    for (let step = 1; step < nIsl; step++) {
+      let bestDistSq = Infinity;
+      let bestB = -1;
+      for (let iB = 0; iB < nIsl; iB++) {
+        if (!inTree[iB] && minDistSq[iB] < bestDistSq) {
+          bestDistSq = minDistSq[iB];
+          bestB = iB;
+        }
+      }
+      if (bestB < 0) break;
+      const bestA = nearestFrom[bestB];
+      if (bestA < 0) break;
+      inTree[bestB] = 1;
       const a = sn.islands[bestA];
       const b = sn.islands[bestB];
       flylines.push({
@@ -3647,6 +3700,7 @@ export function computeRatsnestFlylines(
         toPin: b.netName,
         color,
       });
+      relaxIsland(bestB);
     }
   });
 

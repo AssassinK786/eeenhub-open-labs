@@ -28,9 +28,60 @@ export interface ReleaseEntry {
 
 export const RELEASE_NOTES: ReleaseEntry[] = [
   {
-    version: '1.9.7',
+    version: '1.9.8',
     dateEn: 'Latest Release',
     dateTr: 'Son Sürüm',
+    headlineEn:
+      'Real Multi-Variant PDK Components (Per-Transistor Core/IO/LVT/HVT & PDK Passive .subckt Sim), Zero-Config PDK Folder Drop, ngspice-46 Model Sanitizer, Direct .gds.zip & 100× Faster 50k Full-Chip Extraction',
+    headlineTr:
+      'Gerçek Çok Varyantlı PDK Elemanları (Transistör Bazında Core/IO/LVT/HVT & PDK Pasif .subckt Sim), Tek Tıkla PDK Klasör Yükleme, ngspice-46 Model Uyumluluğu, Doğrudan .gds.zip & 100× Hızlı 50k Çıkarım',
+    highlights: [
+      {
+        tagEn: 'PDK Components',
+        tagTr: 'PDK Elemanları',
+        titleEn: 'Per-Transistor Multi-Vt / Core+IO PDK Library & Real PDK Resistor / MIM Cap Simulation',
+        titleTr: 'Transistör Bazında Çoklu Vt / Core+IO PDK Kütüphanesi & Gerçek PDK Direnç / MIM Cap Simülasyonu',
+        detailEn:
+          'Browse and stamp every discovered MOSFET variant (1.8V core, 3.3V IO, LVT, RVT, HVT) plus real PDK resistor and MIM capacitor models directly from + PDK, Schematic Composer, or Circuit → MOSFETs. Mix multiple device variants and passive subcircuits in a single ngspice-46 run with automatic multi-library corner routing.',
+        detailTr:
+          'Yüklenen PDK’daki tüm NMOS/PMOS varyantlarını (1.8V core, 3.3V IO, LVT, RVT, HVT) ve gerçek PDK direnç/MIM kapasitör modellerini doğrudan + PDK menüsünden, Şematik’ten veya Devre → MOSFETs listesinden seçip yerleştirin; aynı ngspice-46 simülasyonunda birden fazla transistör varyantı ve pasif .subckt birlikte koşsun.',
+      },
+      {
+        tagEn: 'Pro PDK Folder',
+        tagTr: 'PDK Klasör Yükleme',
+        titleEn: 'Whole-Folder PDK Drop, SVRF/.rul DRC Parsers & Visual PDK Intake Report Card',
+        titleTr: 'Tüm PDK Klasörünü Bırakma, SVRF/.rul DRC Ayrıştırıcı & Görsel PDK Uyum Raporu',
+        detailEn:
+          'Drop an entire PDK directory or pick via Select PDK Folder: VLSI Studio recursively filters docs/binaries, auto-deduplicates multi-variant stacks (highest M7–M12 metal stack & native SPICE priority), parses SVRF (.cal/.drc) and .rul DRC decks, wires single-active + dual-implant (DIFF + NPLUS/PPLUS) layers without collisions, and displays a collapsible PDK Intake Report Card.',
+        detailTr:
+          'Tüm PDK klasörünü sürükleyip bırakın veya Select PDK Folder ile seçin: doküman ve ikili dosyalar otomatik ayıklanır, en yüksek metal yığını (M7–M12) ve yerel SPICE modelleri otomatik seçilir, SVRF (.cal/.drc) ve .rul DRC kuralları ile tek aktif + çift implant (DIFF + NPLUS/PPLUS) katmanları çakışmasız bağlanır ve görsel PDK Uyum Raporu sunulur.',
+      },
+      {
+        tagEn: 'ngspice-46 Core',
+        tagTr: 'ngspice-46 Çekirdeği',
+        titleEn: 'Clean-Room ngspice-46 BSIM3/BSIM4 Sanitizer, O(N) .scs Transpiler & 4/5/6-Port Subckts',
+        titleTr: 'ngspice-46 BSIM3/BSIM4 Parametre Uyumluluğu, O(N) .scs Dönüştürücü & 4/5/6-Pin Subckt',
+        detailEn:
+          'Exact open-source ngspice-46 parameter allowlists (LEVEL 1/2/3/8/14/49/54) eliminate WASM strtod aborts, smart device-anchored .lib entrypoint routing prevents passive decks from hijacking MOSFET corners, partial .prot/.unprot stripping preserves plaintext models, spaced continuations & reserved subckt params are normalized, and 5/6-terminal RF/triple-well subckts bias cleanly.',
+        detailTr:
+          'Açık kaynak ngspice-46 parametre izin listeleri WASM strtod çökmelerini önler; akıllı .lib giriş noktası seçimi pasif kütüphanelerin köşe seçimini devralmasını engeller; kısmi .prot/.unprot ayıklama, + devam satırı birleştirme ve 5/6 pinli RF/triple-well .subckt öngerilimi sayesinde BSIM3/BSIM4 kütüphaneleri yerel tarayıcıda doğrudan yakınsar.',
+      },
+      {
+        tagEn: '50k Full-Chip',
+        tagTr: '50k Tam-Çip Hızı',
+        titleEn: 'Direct .gds.zip Support, 100× Faster 50k Spatial Extraction & Clickable LOD / DRC Guidance',
+        titleTr: 'Doğrudan .gds.zip Desteği, 100× Hızlı 50k Uzamsal Çıkarım & Tıklanabilir LOD / DRC Rehberi',
+        detailEn:
+          'Open .gds.zip archives natively with zero dependencies, extract 50,000-polygon chips in milliseconds via integer-keyed 2D SpatialRectGrid + O(V²) Prim MST + lazy 120 KB SPICE preview, inspect clickable LOD N ? popovers and 1-click Circuit → MOSFET zoom, and get merged-polygon MIN_WIDTH DRC + S/D diode antenna relief.',
+        detailTr:
+          'Harici kütüphanesiz doğrudan .gds.zip açın; 2B SpatialRectGrid uzamsal indeks, O(V²) Prim MST ve 120 KB özet SPICE önizleme ile 50.000 poligonluk çipleri milisaniyeler içinde çıkarın; tıklanabilir LOD N ? bilgi kartı, Devre → MOSFET tek tık odaklanma ve birleşik çokgen MIN_WIDTH DRC + S/D diyot anten rahatlamasından yararlanın.',
+      },
+    ],
+  },
+  {
+    version: '1.9.7',
+    dateEn: 'v1.9.7',
+    dateTr: 'v1.9.7',
     headlineEn:
       '70–100+ MB Streaming Web-Worker GDSII (.gds / .gds.gz), Clean-Room Multi-File PDK Stack (.tf / display.drf / .layermap / .scs / .lib), Full-Chip Pad-Preserving Render (77× Faster Sign-Off) & Live % Progress Bars Everywhere',
     headlineTr:

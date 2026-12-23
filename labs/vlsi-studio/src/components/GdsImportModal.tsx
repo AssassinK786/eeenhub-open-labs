@@ -54,7 +54,7 @@ function describeProgressPhase(phase: GdsProgressEvent['phase'], lang: Language)
     case 'read':
       return lang === 'en' ? 'Reading GDSII binary stream…' : 'GDSII ikili akışı okunuyor…';
     case 'decompress':
-      return lang === 'en' ? 'Decompressing gzip (.gds.gz)…' : 'Gzip (.gds.gz) açılıyor…';
+      return lang === 'en' ? 'Decompressing archive (.gds.gz / .gds.zip)…' : 'Arşiv açılıyor (.gds.gz / .gds.zip)…';
     case 'parse':
       return lang === 'en' ? 'Parsing GDSII structures & geometry…' : 'GDSII hücreleri ve geometrisi ayrıştırılıyor…';
     case 'inspect':
@@ -601,6 +601,24 @@ export const GdsImportModal: React.FC<GdsImportModalProps> = ({
                 </div>
               </div>
 
+              {/* Full-Chip Polygon Budget vs. Lossless Subcell Guide */}
+              {inspection.totalFlattenedShapes > maxBoxes && (
+                <div
+                  data-testid="gds-budget-subcell-tip"
+                  className="px-3.5 py-2.5 rounded-xl bg-amber-950/35 border border-amber-500/40 text-[11px] text-amber-100/95 flex items-start gap-2.5 leading-relaxed"
+                >
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-bold text-amber-300">
+                      {lang === 'en' ? 'Full-chip overview mode: ' : 'Tam çip özet modu: '}
+                    </span>
+                    {lang === 'en'
+                      ? `"${selectedCell}" has ${formatCompactCount(inspection.totalFlattenedShapes)} shapes, so importing at ${formatCompactCount(maxBoxes)} keeps large pads, power rings & buses and skips tiny poly/via details in deep cells. Want 100% lossless transistors & exact SPICE simulation? Pick a smaller subcell in Target Cell above!`
+                      : `"${selectedCell}" hücresinde ${formatCompactCount(inspection.totalFlattenedShapes)} şekil var; ${formatCompactCount(maxBoxes)} limiti büyük pad, güç halkası ve metal yolları korurken derin hücrelerdeki ince poly/via detaylarını atlar. Transistörleri %100 eksiksiz görmek ve SPICE simüle etmek için yukarıdaki Hedef Hücre listesinden tek bir alt blok seçin!`}
+                  </div>
+                </div>
+              )}
+
               {/* Row 2: Layer / Datatype Mapping Table */}
               <div className="bg-slate-950/70 border border-slate-800 rounded-xl overflow-hidden">
                 <div className="px-3.5 py-2.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
@@ -646,8 +664,8 @@ export const GdsImportModal: React.FC<GdsImportModalProps> = ({
                       <Layers className="w-3.5 h-3.5 text-sky-400 shrink-0 mt-0.5" />
                       <span>
                         {lang === 'en'
-                          ? `Different process layer map (${mappedSummary.matchedLayerCount}/${inspection.layerStats.length} matched active PDK). Unmapped layers are auto-colored for full-chip inspection (pads, metals, vias) — load your PDK .tf / .layermap via + PDK for exact foundry mapping & SPICE extraction.`
-                          : `Farklı süreç katman haritası (${mappedSummary.matchedLayerCount}/${inspection.layerStats.length} aktif PDK ile eşleşti). Pad, metal ve via'ların tamamını görmek için eşlenmeyen katmanlar otomatik renklendirildi — kesin dökümhane eşlemesi ve SPICE için + PDK'dan .tf / .layermap yükleyebilirsiniz.`}
+                          ? `Different process layer map (${mappedSummary.matchedLayerCount}/${inspection.layerStats.length} matched "${tech.name}"). Unmapped layers are auto-colored for Visual Mode inspection — for exact MOSFET extraction, DRC & SPICE, first load your PDK bundle (.tf + .drf + stream.map + .lib/.mdl) via + PDK, then re-open this GDS.`
+                          : `Farklı süreç katman haritası (${mappedSummary.matchedLayerCount}/${inspection.layerStats.length} katman "${tech.name}" ile eşleşti). Eşlenmeyen katmanlar Görsel Mod için renklendirildi — gerçek MOSFET çıkarımı, DRC ve SPICE için önce + PDK'dan PDK paketini (.tf + .drf + stream.map + .lib/.mdl) yükleyip bu GDS'i yeniden açın.`}
                       </span>
                     </div>
                   )}

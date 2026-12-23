@@ -933,6 +933,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
   }, [activeTool, placingCell]);
 
   const [zoom, setZoom] = useState<number>(18);
+  const [showLodHelp, setShowLodHelp] = useState<boolean>(false);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 140, y: 580 });
 
   // Shannon Switch View transition & blade animation state — runs ONLY for ~200ms on enter/toggle, then stops (0% idle CPU!)
@@ -11018,7 +11019,7 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
       {/* Top-Right Zoom, Fit, Paste & Merge Controls (smoothly dissolves in Zen Mode) */}
       <div
         aria-hidden={zenMode}
-        className={`absolute top-3 right-3 flex items-center gap-1 vlsi-instrument-pill rounded-lg px-1.5 py-1 text-[11px] text-slate-200 z-10 transition-all duration-300 ease-out ${
+        className={`absolute top-3 right-3 flex items-center gap-1 vlsi-instrument-pill rounded-lg px-1.5 py-1 text-[11px] text-slate-200 z-40 transition-all duration-300 ease-out ${
           zenMode
             ? 'opacity-0 -translate-y-2.5 scale-95 pointer-events-none'
             : 'opacity-100 translate-y-0 scale-100'
@@ -11133,17 +11134,49 @@ export const LayoutCanvas: React.FC<LayoutCanvasProps> = ({
         </span>
         {activeLodTier > 0 &&
           layerRenderCache.totalBoxCount + instanceRenderCache.totalInstanceBoxes > 120 && (
-            <span
-              data-testid="canvas-lod-badge"
-              title={
-                lang === 'en'
-                  ? `Smart Level-of-Detail (LOD ${activeLodTier}) active for 60 FPS rendering (${layerRenderCache.totalBoxCount + instanceRenderCache.totalInstanceBoxes} shapes)`
-                  : `60 FPS için Akıllı Detay Seviyesi (LOD ${activeLodTier}) aktif (${layerRenderCache.totalBoxCount + instanceRenderCache.totalInstanceBoxes} şekil)`
-              }
-              className="px-1.5 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/45 text-[10px] font-mono tabular-nums font-bold text-emerald-300 whitespace-nowrap"
-            >
-              LOD {activeLodTier}
-            </span>
+            <div className="relative">
+              <button
+                type="button"
+                data-testid="canvas-lod-badge"
+                onClick={() => setShowLodHelp((v) => !v)}
+                title={
+                  lang === 'en'
+                    ? `LOD ${activeLodTier} (${activeLodTier >= 2 ? 'Overview' : 'Balanced'}): sub-pixel shapes are simplified for 60 FPS. Zoom in ≥ 8.5px/λ for full LOD 0 transistor detail, or click for info.`
+                    : `LOD ${activeLodTier} (${activeLodTier >= 2 ? 'Özet' : 'Dengeli'}): 60 FPS için alt-piksel detaylar sadeleştirildi. Tam LOD 0 transistör detayı için ≥ 8.5px/λ yakınlaştırın (bilgi için tıklayın).`
+                }
+                className="px-1.5 py-0.5 rounded bg-emerald-950/90 hover:bg-emerald-900 border border-emerald-500/45 text-[11px] font-mono tabular-nums font-bold text-emerald-300 whitespace-nowrap cursor-pointer"
+              >
+                LOD {activeLodTier} ?
+              </button>
+              {showLodHelp && (
+                <div className="absolute top-full right-0 mt-1.5 w-72 p-3 rounded-xl bg-slate-950/95 border border-emerald-500/45 shadow-2xl text-[11px] text-slate-200 space-y-1.5 z-50 leading-relaxed">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-emerald-300 font-mono">
+                      {lang === 'en'
+                        ? `LOD ${activeLodTier} — ${activeLodTier >= 2 ? 'Chip Overview' : 'Balanced Detail'}`
+                        : `LOD ${activeLodTier} — ${activeLodTier >= 2 ? 'Çip Özeti' : 'Dengeli Detay'}`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowLodHelp(false)}
+                      className="text-slate-400 hover:text-white text-xs px-1 cursor-pointer"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                  <p className="text-slate-300">
+                    {lang === 'en'
+                      ? 'At wide chip zoom (< 8.5px/λ), tiny sub-pixel gates & vias are simplified to keep 60 FPS smooth.'
+                      : 'Geniş çip görünümünde (< 8.5px/λ), 60 FPS akıcılık için alt-piksel kapı ve via detayları sadeleştirilir.'}
+                  </p>
+                  <p className="text-sky-200/95">
+                    {lang === 'en'
+                      ? 'To see transistors in full LOD 0 detail: scroll in deeper (≥ 8.5px/λ), click any transistor in the Circuit → MOSFETs tab to jump straight to it, or import a single subcell from your GDS.'
+                      : 'Transistörleri tam LOD 0 detayda görmek için: daha derine yakınlaştırın (≥ 8.5px/λ), sağdaki Devre → MOSFETs listesinden bir transistöre tıklayıp doğrudan üzerine zıplayın, ya da GDS’ten tek bir alt hücre açın.'}
+                  </p>
+                </div>
+              )}
+            </div>
           )}
         <button
           onClick={() =>

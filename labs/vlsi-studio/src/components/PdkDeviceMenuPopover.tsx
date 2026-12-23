@@ -16,6 +16,7 @@ import {
   solveResistorGeometry,
 } from '../data/pdkDeviceCatalog';
 import { generatePCell } from '../engine/pcellGenerator';
+import { inspectUserPdkDeck } from '../engine/userPdkSpiceAdapter';
 
 interface PdkDeviceMenuPopoverProps {
   lang: Language;
@@ -41,8 +42,22 @@ export const PdkDeviceMenuPopover: React.FC<PdkDeviceMenuPopoverProps> = ({
   const [tab, setTab] = useState<PdkCategoryTab>('all');
   const [targetResStr, setTargetResStr] = useState<string>('10k');
   const [targetCapStr, setTargetCapStr] = useState<string>('50f');
+  const [mosFilter, setMosFilter] = useState<string>('');
 
   const catalog = useMemo(() => getPdkPassiveCatalog(tech), [tech]);
+  const pdkDeckReport = useMemo(() => inspectUserPdkDeck(tech), [tech]);
+  const pdkMosLibrary = useMemo(() => {
+    if (!pdkDeckReport.hasCustomDeck) return [];
+    const combined = [
+      ...pdkDeckReport.nmosModels.map((m) => ({ ...m, pol: 'nmos' as const })),
+      ...pdkDeckReport.pmosModels.map((m) => ({ ...m, pol: 'pmos' as const })),
+    ];
+    const q = mosFilter.trim().toLowerCase();
+    if (!q) return combined;
+    return combined.filter(
+      (d) => d.name.toLowerCase().includes(q) || d.pol.includes(q)
+    );
+  }, [pdkDeckReport, mosFilter]);
   const targetOhms = useMemo(() => parseSpiceEngValue(targetResStr, 10000), [targetResStr]);
   const targetFf = useMemo(() => {
     const raw = parseSpiceEngValue(targetCapStr, 50e-15);
@@ -164,10 +179,10 @@ export const PdkDeviceMenuPopover: React.FC<PdkDeviceMenuPopoverProps> = ({
         <div className="p-3 overflow-y-auto space-y-3">
           {/* 1. ACTIVE TRANSISTORS & ANALOG PAIRS */}
           {(tab === 'all' || tab === 'mos') && (
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-[9.5px] font-bold uppercase tracking-wider text-emerald-300/90 px-0.5">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-emerald-300/90 px-0.5">
                 <span>{lang === 'en' ? 'Active PDK MOSFETs' : 'Aktif PDK MOSFET’ler'}</span>
-                <span className="font-mono text-slate-500">1λ={tech.lambdaUm}µm</span>
+                <span className="font-mono text-slate-400">1λ={tech.lambdaUm}µm</span>
               </div>
               <div className="grid grid-cols-2 gap-1.5">
                 <button
@@ -185,6 +200,7 @@ export const PdkDeviceMenuPopover: React.FC<PdkDeviceMenuPopoverProps> = ({
                           dummyGates: false,
                           routeSdMetal: true,
                           guardRing: false,
+                          pdkModelName: nmosModel,
                         },
                         tech
                       ).cell
@@ -194,9 +210,9 @@ export const PdkDeviceMenuPopover: React.FC<PdkDeviceMenuPopoverProps> = ({
                 >
                   <div className="flex items-center justify-between gap-1 font-bold text-[11px] text-emerald-200">
                     <span>NMOS</span>
-                    <span className="text-[9.5px] font-mono text-emerald-300/80">2F · 10λ</span>
+                    <span className="text-[11px] font-mono text-emerald-300/80">2F · 10λ</span>
                   </div>
-                  <div className="text-[9.5px] font-mono text-slate-400 truncate mt-0.5">
+                  <div className="text-[11px] font-mono text-slate-300 truncate mt-0.5">
                     {nmosModel}
                   </div>
                 </button>
@@ -216,6 +232,7 @@ export const PdkDeviceMenuPopover: React.FC<PdkDeviceMenuPopoverProps> = ({
                           dummyGates: false,
                           routeSdMetal: true,
                           guardRing: false,
+                          pdkModelName: pmosModel,
                         },
                         tech
                       ).cell
@@ -225,9 +242,9 @@ export const PdkDeviceMenuPopover: React.FC<PdkDeviceMenuPopoverProps> = ({
                 >
                   <div className="flex items-center justify-between gap-1 font-bold text-[11px] text-amber-200">
                     <span>PMOS</span>
-                    <span className="text-[9.5px] font-mono text-amber-300/80">2F · 10λ</span>
+                    <span className="text-[11px] font-mono text-amber-300/80">2F · 10λ</span>
                   </div>
-                  <div className="text-[9.5px] font-mono text-slate-400 truncate mt-0.5">
+                  <div className="text-[11px] font-mono text-slate-300 truncate mt-0.5">
                     {pmosModel}
                   </div>
                 </button>
@@ -246,6 +263,7 @@ export const PdkDeviceMenuPopover: React.FC<PdkDeviceMenuPopoverProps> = ({
                           pattern: 'abba',
                           dummyGates: true,
                           guardRing: false,
+                          pdkModelName: nmosModel,
                         },
                         tech
                       ).cell
@@ -256,7 +274,7 @@ export const PdkDeviceMenuPopover: React.FC<PdkDeviceMenuPopoverProps> = ({
                   <div className="font-bold text-[11px] text-slate-100">
                     {lang === 'en' ? 'Diff Pair' : 'Dif. Çift'}
                   </div>
-                  <div className="text-[9.5px] font-mono text-fuchsia-300/85 truncate mt-0.5">
+                  <div className="text-[11px] font-mono text-fuchsia-300/85 truncate mt-0.5">
                     ABBA · Common-Centroid
                   </div>
                 </button>
@@ -277,6 +295,7 @@ export const PdkDeviceMenuPopover: React.FC<PdkDeviceMenuPopoverProps> = ({
                           diodeConnected: true,
                           dummyGates: true,
                           guardRing: false,
+                          pdkModelName: nmosModel,
                         },
                         tech
                       ).cell
@@ -287,11 +306,91 @@ export const PdkDeviceMenuPopover: React.FC<PdkDeviceMenuPopoverProps> = ({
                   <div className="font-bold text-[11px] text-slate-100">
                     {lang === 'en' ? 'Current Mirror' : 'Akım Aynası'}
                   </div>
-                  <div className="text-[9.5px] font-mono text-sky-300/85 truncate mt-0.5">
+                  <div className="text-[11px] font-mono text-sky-300/85 truncate mt-0.5">
                     1:4 · Diode-Tied
                   </div>
                 </button>
               </div>
+
+              {/* REAL DISCOVERED PDK MOSFET VARIANTS (Core / IO / LVT / HVT / RVT from loaded SPICE/.scs!) */}
+              {pdkDeckReport.hasCustomDeck &&
+                pdkDeckReport.nmosModels.length + pdkDeckReport.pmosModels.length > 2 && (
+                  <div
+                    data-testid="pdk-loaded-mos-library"
+                    className="p-2 rounded-xl bg-slate-950/90 border border-sky-500/35 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-sky-300 truncate">
+                        {lang === 'en'
+                          ? `Loaded PDK Models (${pdkDeckReport.nmosModels.length}N / ${pdkDeckReport.pmosModels.length}P)`
+                          : `Yüklenen PDK Modelleri (${pdkDeckReport.nmosModels.length}N / ${pdkDeckReport.pmosModels.length}P)`}
+                      </span>
+                      <span className="text-[11px] font-mono text-slate-400 shrink-0">
+                        {lang === 'en' ? 'Click to place' : 'Tıkla yerleştir'}
+                      </span>
+                    </div>
+                    {pdkDeckReport.nmosModels.length + pdkDeckReport.pmosModels.length > 6 && (
+                      <input
+                        type="text"
+                        data-testid="pdk-mos-filter-input"
+                        value={mosFilter}
+                        onChange={(e) => setMosFilter(e.target.value)}
+                        placeholder={
+                          lang === 'en'
+                            ? 'Filter PDK models (e.g. 33, lvt, hvt)...'
+                            : 'PDK modeli filtrele (örn. 33, lvt, hvt)...'
+                        }
+                        className="w-full px-2 py-1 rounded-lg bg-slate-900 border border-slate-700 focus:border-sky-400 text-[11px] font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                      />
+                    )}
+                    <div className="grid grid-cols-2 gap-1 max-h-36 overflow-y-auto pr-0.5">
+                      {pdkMosLibrary.slice(0, 24).map((dev) => {
+                        const devMinL = dev.minLUm
+                          ? Math.max(minL, Math.ceil(dev.minLUm / Math.max(0.005, tech.lambdaUm)))
+                          : minL;
+                        return (
+                          <button
+                            key={`${dev.pol}-${dev.name}`}
+                            type="button"
+                            data-testid={`pdk-variant-${dev.name}`}
+                            onClick={() =>
+                              placeAndClose(
+                                generatePCell(
+                                  {
+                                    kind: 'mosfet',
+                                    mosType: dev.pol,
+                                    wPerFingerLambda: 10,
+                                    lLambda: devMinL,
+                                    fingers: 2,
+                                    dummyGates: false,
+                                    routeSdMetal: true,
+                                    guardRing: false,
+                                    pdkModelName: dev.name,
+                                  },
+                                  tech
+                                ).cell
+                              )
+                            }
+                            title={`${dev.name} (${dev.pol.toUpperCase()}, ${dev.kind === 'subckt' ? '.subckt' : `L${dev.level}`}${dev.vth0 !== undefined ? `, Vth0=${dev.vth0}V` : ''}${dev.minLUm ? `, Lmin=${dev.minLUm}µm` : ''})`}
+                            className={`px-2 py-1.5 rounded-lg border text-left transition cursor-pointer ${
+                              dev.pol === 'nmos'
+                                ? 'bg-emerald-950/35 hover:bg-emerald-900/50 border-emerald-500/35 text-emerald-200'
+                                : 'bg-amber-950/35 hover:bg-amber-900/50 border-amber-500/35 text-amber-200'
+                            }`}
+                          >
+                            <div className="font-mono font-bold text-[11px] truncate">
+                              {dev.name}
+                            </div>
+                            <div className="text-[11px] font-mono text-slate-400 truncate tabular-nums">
+                              {dev.pol === 'nmos' ? 'N' : 'P'}
+                              {dev.vth0 !== undefined ? ` · Vt ${dev.vth0}V` : dev.minLUm ? ` · L≥${dev.minLUm}µ` : ` · ${dev.kind}`}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
             </div>
           )}
 
